@@ -196,7 +196,8 @@ Prima scheda: Radeon RX 580 8 GB (Polaris, GCN 4, gfx803) del vecchio PC di prov
 - ✅ Bias Q/K/V di Qwen2/Qwen2.5 (CPU e GPU): prima mancavano e Qwen2.5
   rispondeva con testo senza senso. Formati Q4_0, Q4_1, Q5_0, Q5_1 sulla CPU
   (percorso generico, lento: qwen2.5:0.5b ha tensori Q5_0 perché 896 non è
-  multiplo di 256).
+  multiplo di 256). qwen2.5:1.5b sulla GPU: 97,8 token/s (CPU 24,4), testo
+  identico alla CPU.
 - Da fare: meno barriere e prodotti fusi (Q/K/V, gate/up), elaborazione della
   domanda a blocchi, Q5_K, gestione dinamica dell'energia (DPM) con le tabelle
   dello SMC.
