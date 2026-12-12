@@ -192,6 +192,11 @@ impl State {
         }
     }
 
+    /// Stato residuo dopo `Model::forward_head` (ingresso degli strati successivi).
+    pub fn hidden(&self) -> &[f32] {
+        &self.x
+    }
+
     /// Byte usati dalla cache KV.
     pub fn kv_bytes(&self) -> usize {
         (self.k_cache.len() + self.v_cache.len()) * 2
@@ -337,6 +342,17 @@ fn rope(v: &mut [f32], n_heads: usize, head_dim: usize, pos: usize, theta: f32, 
 impl Model<'_> {
     /// Elabora un token alla posizione `st.pos` e lascia i logit in `st.logits`.
     pub fn forward(&self, st: &mut State, token: u32, par: &dyn Parallel, simd: Simd) -> Result<(), String> {
+        self.forward_head(st, token, self.layers.len(), par, simd)?;
+        let c = &self.cfg;
+        rmsnorm_inplace(&mut st.x, &self.out_norm, c.rms_eps);
+        quant::matvec(par, simd, &self.output, &st.x, &mut st.logits, &mut st.scratch);
+        Ok(())
+    }
+
+    /// Embedding e primi `n` strati per il token alla posizione `st.pos` (che
+    /// avanza): lo stato residuo resta in `st.x`. Per i motori misti, dove gli
+    /// strati successivi e l'uscita li calcola la GPU.
+    pub fn forward_head(&self, st: &mut State, token: u32, n: usize, par: &dyn Parallel, simd: Simd) -> Result<(), String> {
         let c = &self.cfg;
         if st.pos >= st.ctx {
             return Err(String::from("contesto pieno"));
@@ -349,7 +365,7 @@ impl Model<'_> {
         let q_dim = c.n_head * c.head_dim;
         self.tok_embd.dequant_row(token as usize, &mut st.x);
 
-        for (l, layer) in self.layers.iter().enumerate() {
+        for (l, layer) in self.layers.iter().enumerate().take(n) {
             rmsnorm(&mut st.xb[..c.n_embd], &st.x, &layer.attn_norm, c.rms_eps);
             quant::matvec(par, simd, &layer.wq, &st.xb[..c.n_embd], &mut st.q, &mut st.scratch);
             quant::matvec(par, simd, &layer.wk, &st.xb[..c.n_embd], &mut st.k, &mut st.scratch);
@@ -433,8 +449,6 @@ impl Model<'_> {
                 st.x[i] += st.xb[i];
             }
         }
-        rmsnorm_inplace(&mut st.x, &self.out_norm, c.rms_eps);
-        quant::matvec(par, simd, &self.output, &st.x, &mut st.logits, &mut st.scratch);
         st.pos += 1;
         Ok(())
     }

@@ -58,15 +58,24 @@ pub fn compat(arch: Option<&str>, quant: Option<&str>, size: u64) -> Compat {
     let ok = reasons.is_empty();
     // Sulla GPU AMD: formati Q8_0, Q4_K (con Q6_K) e almeno 512 posizioni di cache KV.
     let gpu_quant = matches!(quant, Some("Q8_0" | "Q4_K_M" | "Q4_K_S" | "Q4_K" | "Q6_K"));
-    let gpu_tps = match crate::amdgpu::model_vram() {
-        Some(v) if gpu_quant && size + size / 20 + (256 << 20) <= v => Some((130e9 / size.max(1) as f64).min(150.0)),
+    // Stima: tutto nella VRAM, oppure gli ultimi strati sulla GPU e gli altri sulla CPU
+    // (il tempo per token è la somma delle due parti).
+    let gpu = match crate::amdgpu::model_vram() {
+        Some(v) if gpu_quant && size + size / 20 + (256 << 20) <= v => Some((true, (130e9 / size.max(1) as f64).min(150.0))),
+        Some(v) if gpu_quant && size > 0 => {
+            let on_gpu = (v as f64 * 0.85).min(size as f64);
+            let secs = on_gpu / 130e9 + (size as f64 - on_gpu) / (info.mem_bw_gbs.max(1.0) * 0.8e9);
+            Some((false, 1.0 / secs)).filter(|_| on_gpu > size as f64 * 0.3)
+        }
         _ => None,
     };
     let reason = if ok {
         if arch.is_none() {
             String::from("probabilmente compatibile (architettura da verificare)")
-        } else if let Some(g) = gpu_tps {
+        } else if let Some((true, g)) = gpu {
             format!("compatibile, circa {:.0} token/s sulla GPU AMD ({:.0} su CPU)", g, tps)
+        } else if let Some((false, g)) = gpu {
+            format!("compatibile, circa {:.0} token/s con GPU AMD e CPU insieme ({:.0} su sola CPU)", g, tps)
         } else {
             format!("compatibile, circa {:.0} token/s su CPU", tps)
         }

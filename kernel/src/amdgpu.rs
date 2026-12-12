@@ -624,6 +624,17 @@ fn step_load() -> Result<String, String> {
 /// Passo comandato dalla rete o dall'avvio automatico (nel ciclo principale).
 pub fn step(name: &str) -> bool {
     let res = match name {
+        n if n.starts_with("strati-") => match n[7..].parse::<usize>() {
+            Ok(k) => {
+                llm::MAX_LAYERS.store(k, core::sync::atomic::Ordering::Relaxed);
+                Ok(if k == 0 {
+                    String::from("strati sulla GPU scelti in base alla VRAM (dal prossimo caricamento)")
+                } else {
+                    format!("al massimo {} {} sulla GPU (dal prossimo caricamento)", k, if k == 1 { "strato" } else { "strati" })
+                })
+            }
+            Err(_) => Err(String::from("uso: strati-N")),
+        },
         "smc" => step_smc(),
         "carica" => step_load(),
         "calcolo" => step_compute(),

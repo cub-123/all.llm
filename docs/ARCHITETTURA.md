@@ -105,7 +105,14 @@ allineati) la GPU li copia direttamente dal file. I prodotti Q4_K/Q6_K usano 4
 thread per blocco e 4 righe per thread con lo stesso pezzo di x; con matrici
 strette una wave lavora su più righe. L'attenzione è in due programmi:
 `attn_part` (un gruppo per testa e blocco di 256 posizioni) e `attn_combine`.
-La cache KV è la più lunga che entra nella VRAM dopo i pesi. Il passo per un token (embedding, poi per ogni strato RMSNorm, prodotti
+La cache KV è la più lunga che entra nella VRAM dopo i pesi.
+
+Modelli più grandi della VRAM: se pesi e cache KV (almeno 4096 posizioni) non
+ci stanno, la GPU prende gli ultimi strati e l'uscita, contando a ritroso
+finché c'è spazio (cache KV per 8192 posizioni); la CPU fa l'embedding e i
+primi strati con `Model::forward_head`, scrive lo stato residuo in un buffer
+della RAM e la GPU lo copia nella VRAM come primo lancio dell'indirect buffer.
+Il passo `strati-N` di `tools/gpu-amd.sh` limita gli strati sulla GPU (prove). Il passo per un token (embedding, poi per ogni strato RMSNorm, prodotti
 Q/K/V, normalizzazione per testa + RoPE + scrittura nella cache KV in half,
 attenzione, prodotto di uscita, somma, RMSNorm, gate/up, SwiGLU, down, somma;
 infine RMSNorm e logit) è scritto una volta sola come indirect buffer nella

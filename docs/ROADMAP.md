@@ -185,6 +185,10 @@ Prima scheda: Radeon RX 580 8 GB (Polaris, GCN 4, gfx803) del vecchio PC di prov
   CPU**; contesto ridotto se la VRAM non basta.
 - ✅ Attenzione in due passi (blocchi da 256 posizioni, poi combinazione): le
   risposte lunghe non rallentano più (800 token a 26,8 token/s con l'8B).
+- ✅ Modelli più grandi della VRAM divisi fra GPU e CPU: la CPU calcola
+  embedding e primi strati, la GPU gli ultimi strati e l'uscita (lo stato
+  passa dalla RAM). Divisione scelta in base alla VRAM libera. Qwen3-8B con 20
+  strati su 36 sulla GPU: 10,9 token/s (sola CPU 5,7), testo identico alla CPU.
 - Da fare: meno barriere e prodotti fusi (Q/K/V, gate/up), elaborazione della
   domanda a blocchi, Q5_K, gestione dinamica dell'energia (DPM) con le tabelle
   dello SMC.

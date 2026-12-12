@@ -178,6 +178,7 @@ tools/gpu-amd.sh http://<ip> matvec     # prodotto matrice x vettore Q8_0 sulla 
 tools/gpu-amd.sh http://<ip> matvec-k   # prodotti Q4_K e Q6_K su matrici casuali, confronto con la CPU e banda
 tools/gpu-amd.sh http://<ip> attenzione # attenzione in due passi su dati casuali, confronto con la CPU
 tools/gpu-amd.sh http://<ip> modello    # modello caricato anche sulla GPU: logit e generazione contro la CPU
+tools/gpu-amd.sh http://<ip> strati-20  # al prossimo caricamento al massimo 20 strati sulla GPU (strati-0: automatico)
 tools/gpu-amd.sh http://<ip> salva      # firmware sull'SSD (automatico dopo "firmware" su un PC installato)
 tools/gpu-amd.sh http://<ip> dimentica  # toglie i firmware dall'SSD: niente avvio automatico della GPU
 tools/gpu-amd.sh http://<ip> stato      # rapporto (anche: curl http://<ip>/api/gpu)
