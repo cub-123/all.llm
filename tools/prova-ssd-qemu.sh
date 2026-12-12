@@ -107,7 +107,33 @@ wait_log "Rete configurata via DHCP" 60
 grep -q "Kernel avviato dal posto A (definitivo)" "$log" || fail "il kernel definitivo non è partito dal posto A"
 s=$(curl -sf --max-time 5 "$api/api/sistema") || fail "API /api/sistema"
 grep -q '"avviato_da":"A"' <<<"$s" || fail "stato del sistema inatteso: $s"
+wait_log "contatore dei tentativi del posto A azzerato" 90
 echo "quit" | socat - "UNIX-CONNECT:$mon" >/dev/null 2>&1 || true
 wait "$qpid" 2>/dev/null || true
-echo "OK kernel definitivo avviato dal posto A"
+echo "OK kernel definitivo avviato dal posto A, avvio confermato"
+
+# 7) Eccezione su un PC installato: riavvio automatico (riavvio senza UEFI).
+echo prova > "$build/ssd-eccezione.tmp"
+mcopy -o -i "$build/ssd.img@@1M" "$build/ssd-eccezione.tmp" ::/allm/test-eccezione
+rm -f "$build/ssd-eccezione.tmp"
+boot eccezione
+wait_log "ECCEZIONE CPU" 60
+grep -q "riavvio automatico tra" "$log" || fail "dopo l'eccezione non è previsto il riavvio automatico"
+wait_exit 60
+echo "OK eccezione su PC installato: riavvio automatico"
+
+# 8) Kernel definitivo che si blocca a ogni avvio: dopo 3 tentativi torna il kernel di base.
+for n in 2 3; do
+    boot "eccezione$n"
+    wait_log "ECCEZIONE CPU" 60
+    wait_exit 60
+done
+mdel -i "$build/ssd.img@@1M" ::/allm/test-eccezione
+boot ripiego
+wait_log "Rete configurata via DHCP" 60
+grep -q "non ha completato l'avvio 3 volte" "$log" || fail "dopo 3 avvii falliti non è tornato il kernel di base"
+grep -q "Kernel di base dell'SSD" "$log" || fail "kernel di base non avviato"
+echo "quit" | socat - "UNIX-CONNECT:$mon" >/dev/null 2>&1 || true
+wait "$qpid" 2>/dev/null || true
+echo "OK kernel definitivo bloccato 3 volte: torna da solo il kernel di base"
 echo "PROVA SSD SUPERATA"

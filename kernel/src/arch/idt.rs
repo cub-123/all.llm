@@ -270,6 +270,16 @@ extern "sysv64" fn exception_handler(f: &ExceptionFrame) -> ! {
         name, f.vector, f.error_code, f.rip, f.cs, f.rflags, f.rsp, f.ss, cr2, f.rax, f.rbx, f.rcx, f.rdx,
         f.rsi, f.rdi, f.rbp, f.r8, f.r9, f.r10, f.r11, f.r12, f.r13, f.r14, f.r15
     ));
+    // Installato su un disco interno (PC senza nessuno davanti): dopo un po' si
+    // riavvia da solo; un kernel di prova difettoso lascia così il posto a quello buono.
+    if crate::disco::installed() {
+        crate::console::emergency(format_args!(
+            "\x1b[93mPC installato: riavvio automatico tra {} s.\x1b[0m\n",
+            crate::disco::EXCEPTION_REBOOT_S
+        ));
+        super::cpu::delay_us(crate::disco::EXCEPTION_REBOOT_S * 1_000_000);
+        crate::power::reboot();
+    }
     super::halt_forever()
 }
 

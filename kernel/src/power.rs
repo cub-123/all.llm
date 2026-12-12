@@ -1,9 +1,10 @@
 //! Riavvio della macchina.
 //!
 //! Si provano in ordine più metodi, perché non tutti funzionano su ogni PC:
-//! servizio UEFI ResetSystem (valido anche dopo ExitBootServices), registro di
-//! reset ACPI (FADT), porta 0xCF9 del chipset, controller tastiera 8042 e, come
-//! ultima risorsa, un triple fault.
+//! servizio UEFI ResetSystem (solo prima di ExitBootServices: sul firmware AMI
+//! del vecchio PC di prova, dopo, va in #GP perché usa memoria del firmware già
+//! riutilizzata), registro di reset ACPI (FADT), porta 0xCF9 del chipset,
+//! controller tastiera 8042 e, come ultima risorsa, un triple fault.
 
 use crate::arch::cpu;
 use crate::arch::port::{inb, outb};
@@ -29,8 +30,10 @@ pub fn reboot() -> ! {
     unsafe {
         core::arch::asm!("cli", options(nomem, nostack));
 
-        (efi::runtime_services().reset_system)(efi::RESET_COLD, efi::SUCCESS, 0, null());
-        cpu::delay_us(500_000);
+        if efi::boot_services_active() {
+            (efi::runtime_services().reset_system)(efi::RESET_COLD, efi::SUCCESS, 0, null());
+            cpu::delay_us(500_000);
+        }
 
         if let Some(r) = ACPI_RESET.get() {
             match r.space {

@@ -238,6 +238,8 @@ pub struct Slot {
 pub struct SysHeader {
     pub flags: u32,
     pub prova_secondi: u32,
+    /// Avvii del posto A iniziati e non ancora confermati come riusciti.
+    pub tentativi: u32,
     pub slots: [Slot; 2],
 }
 
@@ -246,7 +248,7 @@ impl SysHeader {
         if b.len() < HEADER_SIZE || &b[0..8] != SYS_MAGIC || crc32(&b[0..HEADER_SIZE - 4]) != le32(&b[HEADER_SIZE - 4..]) {
             return None;
         }
-        let mut h = SysHeader { flags: le32(&b[12..]), prova_secondi: le32(&b[16..]), ..Default::default() };
+        let mut h = SysHeader { flags: le32(&b[12..]), prova_secondi: le32(&b[16..]), tentativi: le32(&b[20..]), ..Default::default() };
         for (i, s) in h.slots.iter_mut().enumerate() {
             let o = 64 + i * 128;
             s.len = le64(&b[o..]);
@@ -264,6 +266,7 @@ impl SysHeader {
         b[8..12].copy_from_slice(&1u32.to_le_bytes());
         b[12..16].copy_from_slice(&self.flags.to_le_bytes());
         b[16..20].copy_from_slice(&self.prova_secondi.to_le_bytes());
+        b[20..24].copy_from_slice(&self.tentativi.to_le_bytes());
         for (i, s) in self.slots.iter().enumerate() {
             let o = 64 + i * 128;
             b[o..o + 8].copy_from_slice(&s.len.to_le_bytes());
@@ -360,9 +363,20 @@ pub struct BootInfo {
 }
 
 static BOOT_INFO: spin::Mutex<Option<BootInfo>> = spin::Mutex::new(None);
+static INSTALLED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// Dopo un'eccezione un PC installato si riavvia da solo dopo questi secondi.
+pub const EXCEPTION_REBOOT_S: u64 = 30;
+/// Avvii del posto A non completati dopo i quali si usa il kernel di base.
+const MAX_TRIES: u32 = 3;
 
 pub fn set_boot_info(i: BootInfo) {
+    INSTALLED.store(i.installed, core::sync::atomic::Ordering::Relaxed);
     *BOOT_INFO.lock() = Some(i);
+}
+
+/// Avviato da un disco interno installato (usabile anche nel gestore delle eccezioni).
+pub fn installed() -> bool {
+    INSTALLED.load(core::sync::atomic::Ordering::Relaxed)
 }
 
 pub fn boot_info() -> BootInfo {
@@ -409,6 +423,17 @@ pub fn chain_boot() -> BootInfo {
         let _ = sys.flush();
         (1, Some(h.prova_secondi.clamp(30, 3600) as u64))
     } else if h.slots[0].len > 0 {
+        if h.tentativi >= MAX_TRIES {
+            crate::warn!(
+                "Il kernel del posto A non ha completato l'avvio {} volte di fila: uso il kernel di base",
+                h.tentativi
+            );
+            return info;
+        }
+        // Il kernel del posto A azzera il contatore quando l'avvio è riuscito.
+        h.tentativi += 1;
+        let _ = sys.write(0, &h.to_bytes());
+        let _ = sys.flush();
         (0, None)
     } else {
         return info;
@@ -887,7 +912,10 @@ pub fn write_slot(slot: usize, data: &[u8], version: &str, prova: Option<u32>) -
                 hdr.flags |= FLAG_PROVA;
                 hdr.prova_secondi = t;
             }
-            None => hdr.flags &= !FLAG_PROVA,
+            None => {
+                hdr.flags &= !FLAG_PROVA;
+                hdr.tentativi = 0;
+            }
         }
         let mut hb = hdr.to_bytes();
         hb.resize(HEADER_SIZE.max(bs as usize), 0);
@@ -896,6 +924,25 @@ pub fn write_slot(slot: usize, data: &[u8], version: &str, prova: Option<u32>) -
         sd.header = hdr;
         Ok(())
     })
+}
+
+/// Avvio riuscito (rete attiva da un po'): azzera il contatore dei tentativi.
+pub fn confirm_boot() {
+    let _ = with_system(|sd| {
+        if sd.header.tentativi == 0 {
+            return Ok(());
+        }
+        let mut hdr = sd.header.clone();
+        hdr.tentativi = 0;
+        let bs = sd.nvme.lba_size as usize;
+        let mut hb = hdr.to_bytes();
+        hb.resize(HEADER_SIZE.max(bs), 0);
+        sd.nvme.write(sd.first, &hb)?;
+        sd.nvme.flush()?;
+        sd.header = hdr;
+        crate::ok!("Avvio confermato: contatore dei tentativi del posto A azzerato");
+        Ok(())
+    });
 }
 
 /// Stato per `GET /api/sistema`.

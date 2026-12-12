@@ -661,6 +661,7 @@ extern "sysv64" fn after_exit_boot_services() -> ! {
         kprintln!("\x1b[93mModalità prova: riavvio automatico tra {} s.\x1b[0m", t);
     }
     let mut last = u64::MAX;
+    let mut boot_confirmed = false;
     loop {
         net::poll();
         if let Some(job) = net::take_job() {
@@ -669,6 +670,11 @@ extern "sysv64" fn after_exit_boot_services() -> ! {
         let s = cpu::elapsed_us(boot.boot_tsc) / 1_000_000;
         if s != last {
             last = s;
+            // Kernel del posto A in funzione da un minuto con la rete attiva: avvio riuscito.
+            if !boot_confirmed && s >= 60 && net::ipv4().is_some() {
+                boot_confirmed = true;
+                disco::confirm_boot();
+            }
             let mut right = format!("attivo da {:02}:{:02}:{:02}", s / 3600, (s / 60) % 60, s % 60);
             if let Some(at) = reboot_at {
                 if s >= at {
