@@ -14,8 +14,21 @@ dev="${2:-}"
 if [ -z "$dev" ]; then
     echo "Indica la chiavetta, per esempio: make usb DEV=/dev/sdX"
     echo
-    echo "Dispositivi USB rimovibili collegati:"
-    lsblk -d -o NAME,SIZE,MODEL,TRAN,RM | awk 'NR==1 || ($4=="usb" && $5=="1")'
+    echo "Chiavette USB collegate:"
+    # Il modello può contenere spazi: si filtra su NAME/TRAN/RM e si stampa il resto a parte.
+    found=()
+    while read -r name tran rm; do
+        if [ "$tran" = "usb" ] && [ "$rm" = "1" ]; then
+            found+=("/dev/$name")
+            echo "  /dev/$name - $(lsblk -d -n -o SIZE,VENDOR,MODEL "/dev/$name" | tr -s ' ' | sed 's/^ //')"
+        fi
+    done < <(lsblk -d -n -o NAME,TRAN,RM)
+    if [ "${#found[@]}" -eq 0 ]; then
+        echo "  nessuna: collega la chiavetta e riprova"
+    elif [ "${#found[@]}" -eq 1 ]; then
+        echo
+        echo "Comando: make usb DEV=${found[0]}"
+    fi
     exit 1
 fi
 
