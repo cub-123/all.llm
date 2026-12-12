@@ -65,7 +65,7 @@ fn publish_info(e: &Engine, tps: f64) {
         c.n_layer,
         c.n_embd,
         c.n_vocab,
-        e.state.ctx,
+        e.gpu.as_ref().map_or(e.state.ctx, |g| g.ctx.min(e.state.ctx)),
         e.model.weight_bytes(),
         e.state.kv_bytes(),
         tps,
@@ -106,7 +106,13 @@ pub fn load(file_name: &str) -> Result<String, String> {
     if crate::amdgpu::ready() {
         match crate::amdgpu::llm::load(&e.model, e.state.ctx) {
             Ok(g) => {
-                summary = format!("{}; sulla GPU AMD: {} MiB nella VRAM in {} ms", summary, g.vram_bytes >> 20, g.upload_ms);
+                summary = format!(
+                    "{}; sulla GPU AMD: {} MiB nella VRAM in {} ms, contesto {}",
+                    summary,
+                    g.vram_bytes >> 20,
+                    g.upload_ms,
+                    g.ctx
+                );
                 e.gpu = Some(g);
             }
             Err(err) => summary = format!("{}; GPU non usata: {}", summary, err),
@@ -230,10 +236,12 @@ pub fn chat(
     let msgs: Vec<(&str, &str)> = messages.iter().map(|(r, c)| (r.as_str(), c.as_str())).collect();
     let prompt = tokenizer::chat_prompt_messages(&e.model.cfg.arch, &msgs);
     let ids = e.tok.encode(&prompt, e.tok.add_bos);
-    if ids.len() + 1 >= e.state.ctx {
-        return Err(format!("conversazione troppo lunga: {} token, contesto {}", ids.len(), e.state.ctx));
+    // Sulla GPU il contesto può essere più corto (cache KV nella VRAM).
+    let ctx = e.gpu.as_ref().map_or(e.state.ctx, |g| g.ctx.min(e.state.ctx));
+    if ids.len() + 1 >= ctx {
+        return Err(format!("conversazione troppo lunga: {} token, contesto {}", ids.len(), ctx));
     }
-    let max_tokens = max_tokens.min(e.state.ctx - ids.len() - 1);
+    let max_tokens = max_tokens.min(ctx - ids.len() - 1);
     let par = SmpPar;
     let simd = simd();
     e.state.pos = 0;

@@ -179,9 +179,15 @@ Prima scheda: Radeon RX 580 8 GB (Polaris, GCN 4, gfx803) del vecchio PC di prov
   modello Q8_0, se la GPU è pronta, i pesi vanno anche nella VRAM
   (`tools/verifica-api.py` superata). Risposte lunghe: 74–99 token/s di media
   (l'attenzione rallenta con la lunghezza).
-- Da fare: attenzione parallela sulle posizioni (oggi un gruppo per testa);
-  Q4_K/Q6_K (modelli più grandi); meno barriere e prodotti fusi; gestione
-  dinamica dell'energia (DPM) con le tabelle dello SMC.
+- ✅ Q4_K e Q6_K sulla GPU (Q4_K copiato direttamente dal file, Q6_K con
+  blocchi allargati a 224 byte), 4 righe per thread con lo stesso pezzo di x
+  (110–120 GB/s). **Qwen3-8B Q4_K_M: 28,5 token/s sulla GPU contro 5,6 della
+  CPU**; contesto ridotto se la VRAM non basta.
+- ✅ Attenzione in due passi (blocchi da 256 posizioni, poi combinazione): le
+  risposte lunghe non rallentano più (800 token a 26,8 token/s con l'8B).
+- Da fare: meno barriere e prodotti fusi (Q/K/V, gate/up), elaborazione della
+  domanda a blocchi, Q5_K, gestione dinamica dell'energia (DPM) con le tabelle
+  dello SMC.
 
 ## Fase 7 — Multi-GPU ⏳
 

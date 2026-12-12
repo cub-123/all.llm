@@ -56,9 +56,17 @@ pub fn compat(arch: Option<&str>, quant: Option<&str>, size: u64) -> Compat {
         reasons.push(format!("servono circa {}, disponibili {} in un blocco unico", gib(need), gib(largest)));
     }
     let ok = reasons.is_empty();
+    // Sulla GPU AMD: formati Q8_0, Q4_K (con Q6_K) e almeno 512 posizioni di cache KV.
+    let gpu_quant = matches!(quant, Some("Q8_0" | "Q4_K_M" | "Q4_K_S" | "Q4_K" | "Q6_K"));
+    let gpu_tps = match crate::amdgpu::model_vram() {
+        Some(v) if gpu_quant && size + size / 20 + (256 << 20) <= v => Some((130e9 / size.max(1) as f64).min(150.0)),
+        _ => None,
+    };
     let reason = if ok {
         if arch.is_none() {
             String::from("probabilmente compatibile (architettura da verificare)")
+        } else if let Some(g) = gpu_tps {
+            format!("compatibile, circa {:.0} token/s sulla GPU AMD ({:.0} su CPU)", g, tps)
         } else {
             format!("compatibile, circa {:.0} token/s su CPU", tps)
         }

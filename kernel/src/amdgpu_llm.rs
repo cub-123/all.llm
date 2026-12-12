@@ -27,13 +27,35 @@ const STAGING: u64 = 64 << 20;
 const ARG_SLOT: usize = 128;
 static LAST_TICK: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
-/// Matrice Q8_0 riordinata nella VRAM (offset nella VRAM).
+/// Matrice nella VRAM (offset nella VRAM).
 #[derive(Clone, Copy)]
 struct Q8 {
+    kind: Kind,
     qs: u64,
     sc: u64,
     rows: u32,
     cols: u32,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    /// Q8_0 riordinata: int8 riga dopo riga (qs), scale in f32 (sc).
+    Q8,
+    /// Q4_K nel formato GGUF (blocchi da 144 byte).
+    Q4K,
+    /// Q6_K con blocchi allargati a 224 byte.
+    Q6K,
+}
+
+/// Byte nella VRAM di una matrice del modello (per decidere il contesto).
+fn vram_size(t: &Tensor) -> u64 {
+    let n = (t.rows * t.cols) as u64;
+    match t.ty {
+        GgmlType::Q8_0 => n + n / 8,
+        GgmlType::Q4K => n / 256 * 144,
+        GgmlType::Q6K => n / 256 * 224,
+        _ => 0,
+    }
 }
 
 pub struct GpuModel {
@@ -107,10 +129,12 @@ impl Builder {
         set_sh(COMPUTE_PGM_RSRC1, &[k.rsrc1, rsrc2]);
         set_sh(COMPUTE_USER_DATA_0, &user);
         self.ib.extend_from_slice(&[pkt3(PKT3_DISPATCH_DIRECT, 3), groups.max(1), 1, 1, 1]);
-        // Barriera: il CP aspetta la fine del lancio (CS_PARTIAL_FLUSH), poi la cache
-        // L1 dei CU viene invalidata (i dati nuovi sono nella L2, comune a tutti).
+        // Barriera: il CP aspetta la fine del lancio (CS_PARTIAL_FLUSH), poi vengono
+        // invalidate la cache L1 dei CU e la cache scalare (K$): i dati nuovi sono
+        // nella L2, comune a tutti. Senza la K$ un programma che legge con istruzioni
+        // scalari (indirizzo uguale per tutto il gruppo) vede i dati del lancio precedente.
         self.ib.extend_from_slice(&[pkt3(PKT3_EVENT_WRITE, 0), 7 | (4 << 8)]);
-        self.ib.extend_from_slice(&[pkt3(PKT3_ACQUIRE_MEM, 5), 1 << 22, 0xffff_ffff, 0xff, 0, 0, 0x0a]);
+        self.ib.extend_from_slice(&[pkt3(PKT3_ACQUIRE_MEM, 5), (1 << 22) | (1 << 27), 0xffff_ffff, 0xff, 0, 0, 0x0a]);
         self.calls += 1;
         Ok(())
     }
@@ -170,11 +194,63 @@ impl Uploader<'_> {
         let b: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
         self.bytes(dst, &b)
     }
+    /// Una matrice del modello nella VRAM, nel formato adatto alla GPU.
+    fn matrix(&mut self, alloc: &mut Alloc, t: &Tensor) -> Result<Q8, String> {
+        match t.ty {
+            GgmlType::Q8_0 => self.q8(alloc, t),
+            GgmlType::Q4K => self.q4k(alloc, t),
+            GgmlType::Q6K => self.q6k(alloc, t),
+            other => Err(format!("formato {:?} non ancora supportato sulla GPU (Q8_0, Q4_K, Q6_K)", other)),
+        }
+    }
+
+    /// Q4_K: i blocchi da 144 byte sono già allineati a 16: la GPU li copia
+    /// direttamente dal file nella RAM, senza appoggio.
+    fn q4k(&mut self, alloc: &mut Alloc, t: &Tensor) -> Result<Q8, String> {
+        let len = t.data.len() as u64;
+        let at = alloc.take(len + 256)?;
+        let src = t.data.as_ptr() as u64;
+        if src % 16 != 0 || src + len > AGP_END {
+            self.bytes(at, t.data)?;
+        } else {
+            crate::arch::cpu::wbinvd();
+            let len16 = len / 16;
+            let mut done = 0u64;
+            // Lanci da al massimo 256 MiB (numero di gruppi contenuto).
+            while done < len16 {
+                let n = (len16 - done).min(16 << 20);
+                let args = Args::new().ptr(src + done * 16).ptr(self.t.fb_base + at + done * 16).u(n as u32);
+                cl_dispatch(self.t, "copia", &args.0, (n as u32).div_ceil(256))?;
+                done += n;
+            }
+            self.bytes += len;
+        }
+        Ok(Q8 { kind: Kind::Q4K, qs: at, sc: 0, rows: t.rows as u32, cols: t.cols as u32 })
+    }
+
+    /// Q6_K: blocchi da 210 byte allargati a 224 (letture allineate a 16).
+    fn q6k(&mut self, alloc: &mut Alloc, t: &Tensor) -> Result<Q8, String> {
+        let blocks = t.data.len() / 210;
+        let at = alloc.take(blocks as u64 * 224 + 256)?;
+        let per = STAGING as usize / 224;
+        let mut b0 = 0;
+        while b0 < blocks {
+            let n = per.min(blocks - b0);
+            {
+                let st = self.stage();
+                for i in 0..n {
+                    st[i * 224..i * 224 + 210].copy_from_slice(&t.data[(b0 + i) * 210..(b0 + i + 1) * 210]);
+                    st[i * 224 + 210..i * 224 + 224].fill(0);
+                }
+            }
+            self.flush(at + (b0 * 224) as u64, n * 224)?;
+            b0 += n;
+        }
+        Ok(Q8 { kind: Kind::Q6K, qs: at, sc: 0, rows: t.rows as u32, cols: t.cols as u32 })
+    }
+
     /// Q8_0 dal formato GGUF (blocchi da 34 byte) al formato riordinato.
     fn q8(&mut self, alloc: &mut Alloc, t: &Tensor) -> Result<Q8, String> {
-        if t.ty != GgmlType::Q8_0 {
-            return Err(format!("formato {:?} non ancora supportato sulla GPU (solo Q8_0)", t.ty));
-        }
         let (rows, cols) = (t.rows, t.cols);
         let nb = cols / 32;
         let qs = alloc.take((rows * cols) as u64 + 256)?;
@@ -202,7 +278,7 @@ impl Uploader<'_> {
             self.flush(sc + (r0 * nb * 4) as u64, n * nb * 4)?;
             r0 += n;
         }
-        Ok(Q8 { qs, sc, rows: rows as u32, cols: cols as u32 })
+        Ok(Q8 { kind: Kind::Q8, qs, sc, rows: rows as u32, cols: cols as u32 })
     }
 }
 
@@ -233,11 +309,38 @@ pub fn load(m: &Model, ctx: usize) -> Result<GpuModel, String> {
         enable_system_memory(&t)?;
     }
     let c = &m.cfg;
-    if c.head_dim > 256 || c.n_embd % 32 != 0 || c.n_ff % 32 != 0 {
+    if c.head_dim > 128 || c.head_dim % 8 != 0 || c.n_embd % 256 != 0 || c.n_ff % 256 != 0 {
         return Err(String::from("dimensioni del modello non gestite sulla GPU"));
     }
     let vram_end = (t.regs.r(CONFIG_MEMSIZE) as u64) << 20;
     let mut alloc = Alloc { next: VRAM_BASE, end: vram_end.saturating_sub(16 << 20) };
+    // Formati supportati e spazio: pesi, poi la cache KV più lunga che ci sta.
+    let mut weights = 0u64;
+    let mut mats: Vec<&Tensor> = vec![&m.tok_embd];
+    if m.output.data.as_ptr() != m.tok_embd.data.as_ptr() {
+        mats.push(&m.output);
+    }
+    for l in &m.layers {
+        mats.extend_from_slice(&[&l.wq, &l.wk, &l.wv, &l.wo, &l.w_gate, &l.w_up, &l.w_down]);
+    }
+    for w in &mats {
+        let n = vram_size(w);
+        if n == 0 {
+            return Err(format!("formato {:?} non ancora supportato sulla GPU (Q8_0, Q4_K, Q6_K)", w.ty));
+        }
+        weights += n + 512;
+    }
+    let kv_dim = (c.n_head_kv * c.head_dim) as u64;
+    let per_pos = c.n_layer as u64 * kv_dim * 4 + c.head_dim as u64 * 4 + c.n_head as u64 * 4;
+    let free = (alloc.end - VRAM_BASE).saturating_sub(weights + (64 << 20));
+    let ctx = (ctx as u64).min(free / per_pos) as usize / 256 * 256;
+    if ctx < 512 {
+        return Err(format!(
+            "VRAM insufficiente: pesi {} MiB su {} MiB disponibili",
+            weights >> 20,
+            (alloc.end - VRAM_BASE) >> 20
+        ));
+    }
     let staging = crate::phys::alloc(STAGING, 2 << 20, Some(AGP_END)).ok_or("RAM per il buffer di appoggio non disponibile")?;
     let n_vocab = m.output.rows;
     let logits_len = (n_vocab as u64 * 4).div_ceil(4096) * 4096;
@@ -282,7 +385,10 @@ fn build(m: &Model, ctx: usize, t: &Target, alloc: &mut Alloc, staging: u64, log
     let k = buf(kv_dim)?;
     let v = buf(kv_dim)?;
     let att_out = buf(q_dim)?;
-    let att = buf(c.n_head * ctx)?;
+    // Attenzione in blocchi da 256 posizioni: risultati parziali per testa e blocco.
+    let nch = ctx / 256;
+    let part_o = buf(c.n_head * nch * c.head_dim)?;
+    let part_ms = buf(c.n_head * nch * 2)?;
     let hb = buf(c.n_ff)?;
     let hb2 = buf(c.n_ff)?;
     let rope = alloc.take((ctx * c.head_dim * 4) as u64)?;
@@ -306,8 +412,8 @@ fn build(m: &Model, ctx: usize, t: &Target, alloc: &mut Alloc, staging: u64, log
         up.floats(at, v)?;
         Ok(at)
     };
-    let tok = up.q8(alloc, &m.tok_embd)?;
-    let output = if m.output.data.as_ptr() == m.tok_embd.data.as_ptr() { tok } else { up.q8(alloc, &m.output)? };
+    let tok = up.matrix(alloc, &m.tok_embd)?;
+    let output = if m.output.data.as_ptr() == m.tok_embd.data.as_ptr() { tok } else { up.matrix(alloc, &m.output)? };
     let out_norm = vec_f32(alloc, &mut up, &m.out_norm)?;
 
     let mut b = Builder { fb, ib: Vec::new(), args: Vec::new(), calls: 0 };
@@ -325,22 +431,39 @@ fn build(m: &Model, ctx: usize, t: &Target, alloc: &mut Alloc, staging: u64, log
     let a = |off: u64| fb + off;
     let params = a(CTL_PARAMS);
     let matvec = |b: &mut Builder, w: &Q8, src: u64, dst_addr: u64| -> Result<(), String> {
-        b.call(
-            "matvec_q8_0r",
-            Args::new().ptr(a(w.qs)).ptr(a(w.sc)).ptr(a(src)).ptr(dst_addr).u(w.rows).u(w.cols),
-            w.rows.div_ceil(4),
-        )
+        match w.kind {
+            Kind::Q8 => b.call(
+                "matvec_q8_0r",
+                Args::new().ptr(a(w.qs)).ptr(a(w.sc)).ptr(a(src)).ptr(dst_addr).u(w.rows).u(w.cols),
+                w.rows.div_ceil(4),
+            ),
+            Kind::Q4K | Kind::Q6K => {
+                // Thread per riga: 4 per blocco, potenza di 2, al massimo una wave.
+                let lpr = (w.cols / 256 * 4).next_power_of_two().clamp(4, 64);
+                // 4 wave per gruppo, 64/lpr gruppi di thread per wave, 4 righe ciascuno.
+                let rows_per_group = 4 * (64 / lpr) * 4;
+                b.call(
+                    if w.kind == Kind::Q4K { "matvec_q4_k" } else { "matvec_q6_k" },
+                    Args::new().ptr(a(w.qs)).ptr(a(src)).ptr(dst_addr).u(w.rows).u(w.cols).u(lpr),
+                    w.rows.div_ceil(rows_per_group),
+                )
+            }
+        }
     };
     let g256 = |n: usize| (n as u32).div_ceil(256);
-    b.call("embed_q8_0r", Args::new().ptr(a(tok.qs)).ptr(a(tok.sc)).ptr(a(x)).ptr(params).u(c.n_embd as u32), g256(c.n_embd))?;
+    match tok.kind {
+        Kind::Q8 => b.call("embed_q8_0r", Args::new().ptr(a(tok.qs)).ptr(a(tok.sc)).ptr(a(x)).ptr(params).u(c.n_embd as u32), g256(c.n_embd))?,
+        Kind::Q4K => b.call("embed_q4_k", Args::new().ptr(a(tok.qs)).ptr(a(x)).ptr(params).u(c.n_embd as u32), g256(c.n_embd))?,
+        Kind::Q6K => b.call("embed_q6_k", Args::new().ptr(a(tok.qs)).ptr(a(x)).ptr(params).u(c.n_embd as u32), g256(c.n_embd))?,
+    }
     for (l, layer) in m.layers.iter().enumerate() {
-        let wq = up.q8(alloc, &layer.wq)?;
-        let wk = up.q8(alloc, &layer.wk)?;
-        let wv = up.q8(alloc, &layer.wv)?;
-        let wo = up.q8(alloc, &layer.wo)?;
-        let wg = up.q8(alloc, &layer.w_gate)?;
-        let wu = up.q8(alloc, &layer.w_up)?;
-        let wd = up.q8(alloc, &layer.w_down)?;
+        let wq = up.matrix(alloc, &layer.wq)?;
+        let wk = up.matrix(alloc, &layer.wk)?;
+        let wv = up.matrix(alloc, &layer.wv)?;
+        let wo = up.matrix(alloc, &layer.wo)?;
+        let wg = up.matrix(alloc, &layer.w_gate)?;
+        let wu = up.matrix(alloc, &layer.w_up)?;
+        let wd = up.matrix(alloc, &layer.w_down)?;
         let attn_norm = vec_f32(alloc, &mut up, &layer.attn_norm)?;
         let ffn_norm = vec_f32(alloc, &mut up, &layer.ffn_norm)?;
         let qn = match &layer.q_norm {
@@ -376,19 +499,24 @@ fn build(m: &Model, ctx: usize, t: &Target, alloc: &mut Alloc, staging: u64, log
             (c.n_head + c.n_head_kv) as u32,
         )?;
         b.call(
-            "attention",
+            "attn_part",
             Args::new()
                 .ptr(a(q))
                 .ptr(kcl)
                 .ptr(vcl)
-                .ptr(a(att))
-                .ptr(a(att_out))
+                .ptr(a(part_o))
+                .ptr(a(part_ms))
                 .ptr(params)
                 .u(c.n_head as u32)
                 .u(c.n_head_kv as u32)
                 .u(c.head_dim as u32)
-                .u(ctx as u32)
+                .u(nch as u32)
                 .f(1.0 / libm_sqrt(c.head_dim as f32)),
+            (c.n_head * nch) as u32,
+        )?;
+        b.call(
+            "attn_combine",
+            Args::new().ptr(a(part_o)).ptr(a(part_ms)).ptr(a(att_out)).ptr(params).u(c.head_dim as u32).u(nch as u32),
             c.n_head as u32,
         )?;
         matvec(&mut b, &wo, att_out, a(xb2))?;

@@ -11,6 +11,8 @@
 #      tools/gpu-amd.sh http://IP carico     60 s di calcolo continuo: temperatura e ventola ogni 10 s
 #      tools/gpu-amd.sh http://IP sistema    la GPU legge e scrive la RAM di sistema (apertura AGP), banda PCIe
 #      tools/gpu-amd.sh http://IP matvec     prodotto matrice x vettore Q8_0 4096x4096 sulla GPU, confronto con la CPU
+#      tools/gpu-amd.sh http://IP matvec-k   prodotti Q4_K e Q6_K su matrici casuali, confronto con la CPU e banda
+#      tools/gpu-amd.sh http://IP attenzione attenzione in due passi su dati casuali, confronto con la CPU
 #      tools/gpu-amd.sh http://IP modello    modello caricato (Q8_0) anche sulla GPU: logit e generazione confrontati con la CPU
 #      tools/gpu-amd.sh http://IP flat|riduci   prove di diagnosi (istruzioni flat, riduzioni LDS/ds_bpermute)
 #      tools/gpu-amd.sh http://IP salva      firmware sull'SSD: all'avvio la GPU si prepara da sola
@@ -69,7 +71,7 @@ firmware)
     done
     echo "Firmware in all.llm: $got"
     ;;
-smc|carica|calcolo|tabelle|misura|clock|clock-memoria|ventola|carico|sistema|flat|matvec|riduci|modello|salva|dimentica)
+smc|carica|calcolo|tabelle|misura|clock|clock-memoria|ventola|carico|sistema|flat|matvec|matvec-k|attenzione|riduci|modello|salva|dimentica)
     before=$(rapporto | grep -c "^passo " || true)
     f=$(firma "gpu-passo|$cmd|$(nonce)")
     r=$(curl -s --max-time 10 -X POST -d "{\"passo\":\"$cmd\",\"firma\":\"$f\"}" "$api/api/gpu/passo")

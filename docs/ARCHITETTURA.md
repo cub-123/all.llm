@@ -98,14 +98,21 @@ passano dalle cache della CPU: la CPU le svuota (`wbinvd`) prima che la GPU
 legga e invalida le righe (`clflush`) prima di leggere ciò che la GPU ha scritto.
 
 Motore di inferenza sulla GPU (`amdgpu_llm.rs`): la CPU riordina i pesi Q8_0
-(valori int8 allineati, scale in f32) in un buffer di appoggio da 64 MiB nella
-RAM e la GPU li copia nella VRAM (programma "copia" attraverso l'apertura
-AGP). Il passo per un token (embedding, poi per ogni strato RMSNorm, prodotti
+(valori int8 allineati, scale in f32) e Q6_K (blocchi da 210 byte allargati a
+224) in un buffer di appoggio da 64 MiB nella RAM e la GPU li copia nella VRAM
+(programma "copia" attraverso l'apertura AGP); i blocchi Q4_K (144 byte, già
+allineati) la GPU li copia direttamente dal file. I prodotti Q4_K/Q6_K usano 4
+thread per blocco e 4 righe per thread con lo stesso pezzo di x; con matrici
+strette una wave lavora su più righe. L'attenzione è in due programmi:
+`attn_part` (un gruppo per testa e blocco di 256 posizioni) e `attn_combine`.
+La cache KV è la più lunga che entra nella VRAM dopo i pesi. Il passo per un token (embedding, poi per ogni strato RMSNorm, prodotti
 Q/K/V, normalizzazione per testa + RoPE + scrittura nella cache KV in half,
 attenzione, prodotto di uscita, somma, RMSNorm, gate/up, SwiGLU, down, somma;
 infine RMSNorm e logit) è scritto una volta sola come indirect buffer nella
 VRAM: per ogni lancio i registri SH, il DISPATCH_DIRECT e una barriera
-(EVENT_WRITE CS_PARTIAL_FLUSH + invalidazione della L1). Per ogni token la CPU
+(EVENT_WRITE CS_PARTIAL_FLUSH + invalidazione della L1 e della cache scalare
+K$: clang legge con istruzioni scalari i dati con indirizzo uniforme, e senza
+invalidarla un lancio vedrebbe i dati del lancio precedente). Per ogni token la CPU
 scrive posizione e token nella zona di controllo e lancia l'indirect buffer;
 i logit arrivano nella RAM di sistema (la CPU invalida le righe di cache prima
 di leggerli). Cache NC della GPU durante il passo. Il passo `modello` di

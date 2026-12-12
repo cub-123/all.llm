@@ -35,8 +35,8 @@ hardware diverso:
 > VBIOS porta i clock al massimo: **6,2 TFLOPS e 203 GB/s** di banda della VRAM,
 > con la ventola governata dalla temperatura; sul PC installato la GPU si
 > prepara da sola a ogni avvio. I programmi per la GPU sono scritti in OpenCL C
-> e compilati con LLVM: **Qwen3-0.6B gira interamente sulla GPU a 137 token/s**
-> (39,7 sulla CPU dello stesso PC), con lo stesso testo della CPU.
+> e compilati con LLVM: **Qwen3-8B Q4_K_M gira interamente sulla GPU a 28,5
+> token/s** (5,6 sulla CPU dello stesso PC) e Qwen3-0.6B a 149 token/s.
 > L'inferenza sulla GPU è la prossima tappa: vedi [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## Cosa fa oggi
