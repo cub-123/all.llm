@@ -34,7 +34,9 @@ hardware diverso:
 > esegue programmi GCN compilati con LLVM, senza driver AMD; con le tabelle del
 > VBIOS porta i clock al massimo: **6,2 TFLOPS e 203 GB/s** di banda della VRAM,
 > con la ventola governata dalla temperatura; sul PC installato la GPU si
-> prepara da sola a ogni avvio.
+> prepara da sola a ogni avvio. I programmi per la GPU sono scritti in OpenCL C
+> e compilati con LLVM; la GPU legge la RAM di sistema a 11,6 GB/s e calcola il
+> primo prodotto matrice × vettore Q8_0 a 124 GB/s.
 > L'inferenza sulla GPU è la prossima tappa: vedi [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## Cosa fa oggi

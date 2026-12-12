@@ -628,6 +628,7 @@ extern "sysv64" fn after_exit_boot_services() -> ! {
     }
     if amdgpu::has_gpu() {
         section!("GPU AMD");
+        amdgpu::set_pci(pci::Pci::new(&boot.ecam));
         amdgpu::explore(boot.fb_range);
         if disco::has_system() {
             amdgpu::auto_start();

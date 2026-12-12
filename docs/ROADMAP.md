@@ -161,10 +161,19 @@ Prima scheda: Radeon RX 580 8 GB (Polaris, GCN 4, gfx803) del vecchio PC di prov
 - ✅ Avvio automatico: sui PC installati i firmware ricevuti dalla rete si
   salvano nella partizione sistema dell'SSD; a ogni avvio la GPU si prepara da
   sola (SMC, motori, ventola, clock massimi, prova e misura) in 1,3 s.
-- Da fare: gestione dinamica dell'energia (DPM) con le tabelle dello SMC;
-  caricamento dei pesi nella VRAM (SDMA o copia dalla RAM); kernel di calcolo
-  per l'inferenza (Q4_K/Q8_0, attenzione) compilati con il backend AMDGPU di
-  LLVM.
+- ✅ Programmi in OpenCL C compilati con il clang locale (backend AMDGPU di
+  LLVM, gfx803, senza librerie ROCm) e caricati dal driver con l'ABI HSA
+  (descrittore del kernel, registri utente, argomenti in VRAM).
+- ✅ RAM di sistema vista dalla GPU con l'apertura AGP del controller di
+  memoria: copie RAM → VRAM a 11,6 GB/s e VRAM → RAM a 11,4 GB/s (PCIe 3.0 x16).
+  La GPU non avvisa le cache della CPU: prima `wbinvd`, dopo `clflush`.
+- ✅ Primo calcolo dell'inferenza: prodotto matrice × vettore Q8_0 4096×4096
+  con i pesi riordinati dalla CPU (letture allineate), risultati uguali alla
+  CPU, **124 GB/s** con la cache NC della GPU.
+- Da fare: coda persistente con molti lavori per token; pesi del modello nella
+  VRAM; passo completo del transformer sulla GPU (RMSNorm, RoPE, attenzione,
+  SwiGLU già scritti) e confronto con la CPU; Q4_K/Q6_K; gestione dinamica
+  dell'energia (DPM) con le tabelle dello SMC.
 
 ## Fase 7 — Multi-GPU ⏳
 

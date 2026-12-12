@@ -9,6 +9,9 @@
 #      tools/gpu-amd.sh http://IP tabelle|clock|clock-memoria|misura   livelli del VBIOS, clock massimi, misure
 #      tools/gpu-amd.sh http://IP ventola    la ventola segue la temperatura (lo fa anche clock)
 #      tools/gpu-amd.sh http://IP carico     60 s di calcolo continuo: temperatura e ventola ogni 10 s
+#      tools/gpu-amd.sh http://IP sistema    la GPU legge e scrive la RAM di sistema (apertura AGP), banda PCIe
+#      tools/gpu-amd.sh http://IP matvec     prodotto matrice x vettore Q8_0 4096x4096 sulla GPU, confronto con la CPU
+#      tools/gpu-amd.sh http://IP flat|riduci   prove di diagnosi (istruzioni flat, riduzioni LDS/ds_bpermute)
 #      tools/gpu-amd.sh http://IP salva      firmware sull'SSD: all'avvio la GPU si prepara da sola
 #                                            (succede da solo dopo "firmware" su un PC installato)
 #      tools/gpu-amd.sh http://IP dimentica  toglie i firmware dall'SSD (niente avvio automatico)
@@ -65,7 +68,7 @@ firmware)
     done
     echo "Firmware in all.llm: $got"
     ;;
-smc|carica|calcolo|tabelle|misura|clock|clock-memoria|ventola|carico|salva|dimentica)
+smc|carica|calcolo|tabelle|misura|clock|clock-memoria|ventola|carico|sistema|flat|matvec|riduci|salva|dimentica)
     before=$(rapporto | grep -c "^passo " || true)
     f=$(firma "gpu-passo|$cmd|$(nonce)")
     r=$(curl -s --max-time 10 -X POST -d "{\"passo\":\"$cmd\",\"firma\":\"$f\"}" "$api/api/gpu/passo")

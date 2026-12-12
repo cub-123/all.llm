@@ -12,6 +12,7 @@
 use crate::pci::PciDevice;
 use alloc::format;
 use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
 use core::ptr::{read_volatile, write_volatile};
 use spin::Mutex;
@@ -629,6 +630,10 @@ pub fn step(name: &str) -> bool {
         "clock-memoria" => step_clock(true),
         "ventola" => step_fan(),
         "carico" => step_stress(60),
+        "sistema" => step_system(),
+        "flat" => step_flat(),
+        "matvec" => step_matvec(),
+        "riduci" => step_reduce(),
         "salva" => step_save(),
         "dimentica" => crate::disco::forget_firmware().map(|_| String::from("firmware tolti dall'SSD: al prossimo avvio la GPU resta spenta")),
         _ => Err(format!("passo sconosciuto: {}", name)),
@@ -705,6 +710,8 @@ const PKT3_WRITE_DATA: u32 = 0x37;
 const PKT3_DISPATCH_DIRECT: u32 = 0x15;
 const PKT3_RELEASE_MEM: u32 = 0x49;
 const PKT3_SET_SH_REG: u32 = 0x76;
+const PKT3_ACQUIRE_MEM: u32 = 0x58;
+const HDP_MEM_COHERENCY_FLUSH_CNTL: u32 = 0x1520;
 
 fn pkt3(op: u32, n: u32) -> u32 {
     (3 << 30) | ((n & 0x3fff) << 16) | ((op & 0xff) << 8)
@@ -749,6 +756,140 @@ fn deactivate_hqd(r: &Regs) -> bool {
     ok
 }
 
+/// SH_MEM_CONFIG e SH_MEM_BASES del contesto 0 (modificabili per le prove).
+/// Modalità GPUVM64: con HSA64 le istruzioni flat nel contesto 0 non scrivono (prova "flat").
+static SH_MEM: Mutex<(u32, u32)> = Mutex::new(((3 << 5) | (3 << 8) | (3 << 3), 0x2000_2000));
+static PROGRAM_FLAT: &[u8] = include_bytes!("gpu/flat.bin");
+
+/// Passo "flat": scritture flat (assembly e OpenCL) con varie configurazioni della memoria.
+fn step_flat() -> Result<String, String> {
+    let t = target()?;
+    let area = VRAM_QUEUE + Q_OUTPUT;
+    let mc = t.fb_base + area;
+    let mut out = Vec::new();
+    let saved = *SH_MEM.lock();
+    let modes: [(&str, u32, u32); 4] = [
+        ("HSA64 basi 0x2000", 2 | (3 << 5) | (3 << 8) | (3 << 3), 0x2000_2000),
+        ("GPUVM64 basi 0", (3 << 5) | (3 << 8) | (3 << 3), 0),
+        ("HSA64 basi 0", 2 | (3 << 5) | (3 << 8) | (3 << 3), 0),
+        ("GPUVM64 basi 0x2000", (3 << 5) | (3 << 8) | (3 << 3), 0x2000_2000),
+    ];
+    for (name, cfg, bases) in modes {
+        *SH_MEM.lock() = (cfg, bases);
+        let clear = |t: &Target| {
+            for i in 0..512u64 {
+                vram_w32(t, area + i * 4, 0);
+            }
+        };
+        clear(&t);
+        let asm = dispatch(&t, &Dispatch::asm(PROGRAM_FLAT, &[mc as u32, (mc >> 32) as u32], 4, 8, 16));
+        let good_asm = (0..256u64).filter(|&i| vram_r32(&t, area + i * 4) == 0x2000 + i as u32).count();
+        let first = vram_r32(&t, area);
+        clear(&t);
+        let mut args = Vec::new();
+        args.extend_from_slice(&mc.to_le_bytes());
+        args.extend_from_slice(&256u32.to_le_bytes());
+        let cl = cl_dispatch(&t, "segna", &args, 1);
+        let good_cl = (0..256u64).filter(|&i| vram_r32(&t, area + i * 4) == 0xC0DE_0000 + i as u32).count();
+        out.push(format!(
+            "{}: assembly {}/256 (prima parola {:#x}{}), OpenCL {}/256 (prima parola {:#x}{})",
+            name,
+            good_asm,
+            first,
+            asm.err().map(|e| format!(", {}", e)).unwrap_or_default(),
+            good_cl,
+            vram_r32(&t, area),
+            cl.err().map(|e| format!(", {}", e)).unwrap_or_default()
+        ));
+    }
+    *SH_MEM.lock() = saved;
+    Ok(out.join("; "))
+}
+
+/// Programmi in OpenCL C compilati con clang (kernel/src/gpu/inferenza.cl, tools/gpu-cl.py).
+static PROGRAMS_CL: &[u8] = include_bytes!("gpu/inferenza.bin");
+const Q_KERNARG: u64 = 0x5000;
+
+/// Un programma del pacchetto: posizione nel codice e descrittore (formato HSA).
+struct ClKernel {
+    entry: u64,
+    kernarg_size: u32,
+    lds: u32,
+    rsrc1: u32,
+    rsrc2: u32,
+    props: u32,
+}
+
+fn cl_code() -> &'static [u8] {
+    let n = le32(PROGRAMS_CL, 8) as usize;
+    &PROGRAMS_CL[16 + n * 128..]
+}
+
+fn cl_kernel(name: &str) -> Result<ClKernel, String> {
+    let b = PROGRAMS_CL;
+    if &b[0..8] != b"ALLMGPU1" {
+        return Err(String::from("pacchetto dei programmi GPU non valido"));
+    }
+    for i in 0..le32(b, 8) as usize {
+        let e = &b[16 + i * 128..16 + (i + 1) * 128];
+        let len = e[..56].iter().position(|&c| c == 0).unwrap_or(56);
+        if &e[..len] == name.as_bytes() {
+            let d = &e[64..128];
+            return Ok(ClKernel {
+                entry: le32(e, 56) as u64,
+                lds: le32(d, 0),
+                kernarg_size: le32(d, 8),
+                rsrc1: le32(d, 0x30),
+                rsrc2: le32(d, 0x34),
+                props: le16(d, 0x38) as u32,
+            });
+        }
+    }
+    Err(format!("programma GPU {} non trovato", name))
+}
+
+/// Lancia un programma compilato con clang: argomenti nella VRAM della coda,
+/// registri utente come vuole il descrittore (ABI HSA), `groups` gruppi da 256 thread.
+fn cl_dispatch(t: &Target, name: &str, args: &[u8], groups: u32) -> Result<(u64, String), String> {
+    let k = cl_kernel(name)?;
+    if args.len() as u32 != k.kernarg_size {
+        return Err(format!("{}: {} byte di argomenti invece di {}", name, args.len(), k.kernarg_size));
+    }
+    vram_write(t, VRAM_QUEUE + Q_KERNARG + 0x1000, args);
+    let kernarg = t.fb_base + VRAM_QUEUE + Q_KERNARG + 0x1000;
+    let mut user = Vec::new();
+    for (bit, n) in [(0, 4), (1, 2), (2, 2), (3, 2), (4, 2), (5, 2), (6, 1)] {
+        if k.props & (1 << bit) != 0 {
+            if bit == 3 {
+                user.extend_from_slice(&[kernarg as u32, (kernarg >> 32) as u32]);
+            } else if bit == 1 || bit == 6 {
+                return Err(format!("{}: il programma chiede registri utente non gestiti ({:#x})", name, k.props));
+            } else {
+                user.extend(core::iter::repeat_n(0, n));
+            }
+        }
+    }
+    if user.len() as u32 != (k.rsrc2 >> 1) & 0x1f {
+        return Err(format!("{}: {} registri utente invece di {}", name, user.len(), (k.rsrc2 >> 1) & 0x1f));
+    }
+    // LDS_SIZE (unità da 512 byte) va nel registro: con i comandi PM4 non c'è il pacchetto AQL.
+    let rsrc2 = (k.rsrc2 & !(0x1ff << 15)) | (k.lds.div_ceil(512) << 15);
+    dispatch(
+        t,
+        &Dispatch {
+            program: cl_code(),
+            user: &user,
+            groups,
+            vgprs: 0,
+            sgprs: 0,
+            prefix: &[],
+            entry: k.entry,
+            rsrc: Some((k.rsrc1, rsrc2)),
+            threads: 256,
+        },
+    )
+}
+
 /// Programmi per la GPU (kernel/src/gpu/*.s, assemblati con LLVM per gfx803).
 static PROGRAM_BANDA: &[u8] = include_bytes!("gpu/banda.bin");
 static PROGRAM_CALCOLO: &[u8] = include_bytes!("gpu/calcolo.bin");
@@ -762,6 +903,17 @@ struct Dispatch<'a> {
     sgprs: u32,
     /// Comandi in testa (per esempio una scrittura di prova).
     prefix: &'a [u32],
+    /// Programmi compilati con clang: posizione nel codice, registri RSRC1/RSRC2 e
+    /// thread per gruppo dal descrittore (per gli altri: 0, None, 64).
+    entry: u64,
+    rsrc: Option<(u32, u32)>,
+    threads: u32,
+}
+
+impl<'a> Dispatch<'a> {
+    fn asm(program: &'a [u8], user: &'a [u32], groups: u32, vgprs: u32, sgprs: u32) -> Dispatch<'a> {
+        Dispatch { program, user, groups, vgprs, sgprs, prefix: &[], entry: 0, rsrc: None, threads: 64 }
+    }
 }
 
 /// Esegue un programma: coda ME1/pipe 0/coda 0 programmata direttamente (come
@@ -776,17 +928,33 @@ fn dispatch(t: &Target, d: &Dispatch) -> Result<(u64, String), String> {
     let at = |off: u64| VRAM_QUEUE + off;
     // Memoria per i programmi del contesto 0 (come gfx_v8_0_constants_init).
     srbm_select(r, 0, 0, 0, 0);
-    r.w(SH_MEM_CONFIG, (3 << 5) | (3 << 8) | (3 << 3));
-    r.w(SH_MEM_BASES, 0);
+    // Indirizzi "flat" a 64 bit (GPUVM64), accessi non allineati, memoria non in cache (UC)
+    // salvo prove; aperture LDS e privata a 0x2000_0000_0000_0000 (come KFD sulle GPU VI),
+    // lontane dalla VRAM (0xF4_0000_0000) e dalla RAM di sistema.
+    let (cfg, bases) = *SH_MEM.lock();
+    r.w(SH_MEM_CONFIG, cfg);
+    r.w(SH_MEM_BASES, bases);
     r.w(SH_MEM_APE1_BASE, 1);
     r.w(SH_MEM_APE1_LIMIT, 0);
     for off in (0..0x5000u64).step_by(4) {
         vram_w32(t, at(off), 0);
     }
     vram_write(t, at(Q_PROGRAM), d.program);
-    let pgm = mc(Q_PROGRAM);
+    let pgm = mc(Q_PROGRAM) + d.entry;
     let fence1 = mc(Q_FENCE + 8);
     let mut ring: Vec<u32> = Vec::new();
+    // Cache invalidate (istruzioni, costanti, L1, L2) e L2 riscritta: il programma e i
+    // dati appena scritti dalla CPU devono essere quelli visti dalla GPU
+    // (come gfx_v8_0_emit_mem_sync_compute).
+    ring.extend_from_slice(&[
+        pkt3(PKT3_ACQUIRE_MEM, 5),
+        (1 << 22) | (1 << 23) | (1 << 27) | (1 << 29) | (1 << 18),
+        0xffff_ffff,
+        0xff,
+        0,
+        0,
+        0x0a,
+    ]);
     ring.extend_from_slice(d.prefix);
     let set_sh = |ring: &mut Vec<u32>, reg: u32, vals: &[u32]| {
         ring.push(pkt3(PKT3_SET_SH_REG, vals.len() as u32));
@@ -794,11 +962,13 @@ fn dispatch(t: &Target, d: &Dispatch) -> Result<(u64, String), String> {
         ring.extend_from_slice(vals);
     };
     set_sh(&mut ring, COMPUTE_START_X, &[0, 0, 0]);
-    set_sh(&mut ring, COMPUTE_NUM_THREAD_X, &[64, 1, 1]);
+    set_sh(&mut ring, COMPUTE_NUM_THREAD_X, &[d.threads, 1, 1]);
     set_sh(&mut ring, COMPUTE_PGM_LO, &[(pgm >> 8) as u32, (pgm >> 40) as u32]);
     // RSRC1: VGPR e SGPR (granularità 4 e 8), denormali, DX10_CLAMP. RSRC2: SGPR utente, id del gruppo in X.
-    let rsrc1 = ((d.vgprs.max(1) - 1) / 4) | (((d.sgprs.max(1) - 1) / 8) << 6) | (0xc0 << 12) | (1 << 21);
-    let rsrc2 = ((d.user.len() as u32) << 1) | (1 << 7);
+    let (rsrc1, rsrc2) = d.rsrc.unwrap_or((
+        ((d.vgprs.max(1) - 1) / 4) | (((d.sgprs.max(1) - 1) / 8) << 6) | (0xc0 << 12) | (1 << 21),
+        ((d.user.len() as u32) << 1) | (1 << 7),
+    ));
     set_sh(&mut ring, COMPUTE_PGM_RSRC1, &[rsrc1, rsrc2]);
     set_sh(&mut ring, COMPUTE_RESOURCE_LIMITS, &[0]);
     set_sh(&mut ring, COMPUTE_STATIC_THREAD_MGMT_SE0, &[0xffff_ffff, 0xffff_ffff]);
@@ -852,6 +1022,9 @@ fn dispatch(t: &Target, d: &Dispatch) -> Result<(u64, String), String> {
     r.w(CP_MQD_BASE_ADDR, mqd as u32 & !3);
     r.w(CP_MQD_BASE_ADDR_HI, (mqd >> 32) as u32);
     r.w(CP_MQD_CONTROL, r.r(CP_MQD_CONTROL) & !0xf);
+    // Le scritture della CPU attraverso la finestra BAR0 passano dall'HDP: svuotarlo.
+    r.w(HDP_MEM_COHERENCY_FLUSH_CNTL, 1);
+    let _ = r.r(HDP_MEM_COHERENCY_FLUSH_CNTL);
     // Il puntatore di scrittura indica già tutti i comandi: la coda parte all'attivazione.
     r.w(CP_HQD_PQ_WPTR, wptr);
     let t0 = crate::arch::cpu::rdtsc();
@@ -867,9 +1040,73 @@ fn dispatch(t: &Target, d: &Dispatch) -> Result<(u64, String), String> {
         r.r(CP_HQD_ERROR),
         r.r(GRBM_STATUS)
     );
-    deactivate_hqd(r);
+    if done {
+        deactivate_hqd(r);
+        srbm_select(r, 0, 0, 0, 0);
+        return Ok((us, state));
+    }
+    // Lavoro bloccato: stato delle wave ancora vive (come il debugfs di amdgpu), poi
+    // rimozione della coda azzerando le wave, perché le prove successive possano girare.
     srbm_select(r, 0, 0, 0, 0);
-    if done { Ok((us, state)) } else { Err(format!("fence non arrivato entro 5 s: {}", state)) }
+    let waves = dump_waves(r, mc(Q_PROGRAM));
+    srbm_select(r, 1, 0, 0, 0);
+    r.w(CP_HQD_DEQUEUE_REQUEST, 2);
+    let freed = crate::drivers::mmio::wait_until(500_000, || r.r(CP_HQD_ACTIVE) & 1 == 0);
+    r.w(CP_HQD_DEQUEUE_REQUEST, 0);
+    srbm_select(r, 0, 0, 0, 0);
+    let after = format!(
+        "coda {}, GRBM_STATUS dopo {:#010x}",
+        if freed { "tolta azzerando le wave" } else { "NON tolta" },
+        r.r(GRBM_STATUS)
+    );
+    Err(format!("fence non arrivato entro 5 s: {}; wave: {}; {}", state, waves, after))
+}
+
+const GRBM_GFX_INDEX: u32 = 0xc200;
+const SQ_IND_INDEX: u32 = 0x2378;
+const SQ_IND_DATA: u32 = 0x2379;
+
+/// Wave vive sulla GPU: posizione nel programma, stato, eccezioni (TRAPSTS), istruzione.
+fn dump_waves(r: &Regs, pgm_base: u64) -> String {
+    let rd = |simd: u32, wave: u32, ix: u32| {
+        r.w(SQ_IND_INDEX, wave | (simd << 4) | (ix << 16) | (1 << 13));
+        r.r(SQ_IND_DATA)
+    };
+    let mut out = Vec::new();
+    let mut count = 0;
+    for se in 0..4u32 {
+        for cu in 0..16u32 {
+            r.w(GRBM_GFX_INDEX, (se << 16) | cu);
+            for simd in 0..4u32 {
+                for wave in 0..10u32 {
+                    let st = rd(simd, wave, 0x12);
+                    if st & 0x1_0000 == 0 || st == 0xffff_ffff {
+                        continue;
+                    }
+                    count += 1;
+                    if out.len() < 4 {
+                        let pc = ((rd(simd, wave, 0x19) as u64) << 32) | rd(simd, wave, 0x18) as u64;
+                        out.push(format!(
+                            "SE{} CU{} SIMD{} W{}: pc +{:#x} status {:#x} trapsts {:#x} istruzione {:08x} {:08x} exec {:#x} m0 {:#x}",
+                            se,
+                            cu,
+                            simd,
+                            wave,
+                            pc.wrapping_sub(pgm_base),
+                            st,
+                            rd(simd, wave, 0x13),
+                            rd(simd, wave, 0x1a),
+                            rd(simd, wave, 0x1b),
+                            rd(simd, wave, 0x27e),
+                            rd(simd, wave, 0x27c)
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    r.w(GRBM_GFX_INDEX, 0xe000_0000);
+    format!("{} vive; {}", count, out.join(" | "))
 }
 
 fn step_compute() -> Result<String, String> {
@@ -883,7 +1120,7 @@ fn step_compute() -> Result<String, String> {
     let prefix = [pkt3(PKT3_WRITE_DATA, 3), (5 << 8) | (1 << 20), fence0 as u32, (fence0 >> 32) as u32, 0x1234];
     let (us, state) = dispatch(
         &t,
-        &Dispatch { program: PROGRAM_PROVA, user: &[out_mc as u32, (out_mc >> 32) as u32], groups: 4, vgprs: 4, sgprs: 16, prefix: &prefix },
+        &Dispatch { prefix: &prefix, ..Dispatch::asm(PROGRAM_PROVA, &[out_mc as u32, (out_mc >> 32) as u32], 4, 4, 16) },
     )?;
     let good = (0..256u64).filter(|&i| vram_r32(&t, at(Q_OUTPUT + i * 4)) == 0x1000 + i as u32).count();
     let msg = format!(
@@ -920,12 +1157,12 @@ fn step_measure() -> Result<String, String> {
     let groups = (VRAM_BENCH_LEN / 4096) as u32;
     let user = [src as u32, (src >> 32) as u32, out as u32, (out >> 32) as u32];
     let (us_mem, _) =
-        dispatch(&t, &Dispatch { program: PROGRAM_BANDA, user: &user, groups, vgprs: 20, sgprs: 24, prefix: &[] })?;
+        dispatch(&t, &Dispatch::asm(PROGRAM_BANDA, &user, groups, 20, 24))?;
     let gbs = VRAM_BENCH_LEN as f64 / us_mem as f64 / 1e3;
     let groups_alu: u32 = 16384;
     let (us_alu, state) = dispatch(
         &t,
-        &Dispatch { program: PROGRAM_CALCOLO, user: &[out as u32, (out >> 32) as u32], groups: groups_alu, vgprs: 24, sgprs: 16, prefix: &[] },
+        &Dispatch::asm(PROGRAM_CALCOLO, &[out as u32, (out >> 32) as u32], groups_alu, 24, 16),
     )?;
     let flop = groups_alu as f64 * 64.0 * 256.0 * 16.0 * 2.0;
     let gflops = flop / us_alu as f64 / 1e3;
@@ -961,7 +1198,7 @@ fn step_stress(secs: u64) -> Result<String, String> {
     loop {
         let (us, _) = dispatch(
             &t,
-            &Dispatch { program: PROGRAM_CALCOLO, user: &[out as u32, (out >> 32) as u32], groups, vgprs: 24, sgprs: 16, prefix: &[] },
+            &Dispatch::asm(PROGRAM_CALCOLO, &[out as u32, (out >> 32) as u32], groups, 24, 16),
         )?;
         n += 1;
         gpu_us += us;
@@ -1513,4 +1750,250 @@ pub fn auto_start() {
     }
     tick();
     crate::ok!("GPU AMD pronta in {:.1} s", crate::arch::cpu::elapsed_us(t0) as f64 / 1e6);
+}
+
+// ---------------------------------------------------------------------------
+// RAM di sistema vista dalla GPU (apertura AGP del controller di memoria)
+// ---------------------------------------------------------------------------
+//
+// Gli indirizzi della GPU in [AGP_BOT, AGP_TOP] vanno alla RAM di sistema
+// (indirizzo - AGP_BOT + AGP_BASE). Con BOT = BASE = 0 un indirizzo fisico
+// della RAM è anche l'indirizzo per la GPU, come fa amdgpu sulle GPU più recenti.
+
+const MC_VM_SYSTEM_APERTURE_DEFAULT_ADDR: u32 = 0x80f;
+const MC_VM_MX_L1_TLB_CNTL: u32 = 0x819;
+/// RAM di sistema raggiungibile dalla GPU: i primi 64 GiB di indirizzi fisici.
+const AGP_END: u64 = 64 << 30;
+
+static PCI: Mutex<Option<crate::pci::Pci>> = Mutex::new(None);
+static AGP_ON: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+pub fn set_pci(pci: crate::pci::Pci) {
+    *PCI.lock() = Some(pci);
+}
+
+/// Bus mastering della GPU (il firmware può toglierlo) e apertura AGP.
+fn enable_system_memory(t: &Target) -> Result<String, String> {
+    let caps = CAPTURE.lock();
+    let c = caps.first().ok_or("nessuna GPU AMD Polaris")?;
+    let dev = c.dev;
+    drop(caps);
+    let pci = PCI.lock();
+    let pci = pci.as_ref().ok_or("accesso PCI non disponibile")?;
+    let before = pci.read32(dev.segment, dev.bus, dev.dev, dev.func, 0x04) as u16;
+    let cmd = pci.enable_dma(&dev);
+    let r = &t.regs;
+    let old = format!(
+        "prima: AGP {:#x}-{:#x} base {:#x}, apertura di sistema {:#x}-{:#x}, MC_VM_MX_L1_TLB_CNTL {:#x}, comando PCI {:#06x}",
+        r.r(MC_VM_AGP_BOT),
+        r.r(MC_VM_AGP_TOP),
+        r.r(MC_VM_AGP_BASE),
+        r.r(MC_VM_SYSTEM_APERTURE_LOW_ADDR),
+        r.r(MC_VM_SYSTEM_APERTURE_HIGH_ADDR),
+        r.r(MC_VM_MX_L1_TLB_CNTL),
+        before
+    );
+    let fb = r.r(MC_VM_FB_LOCATION);
+    let fb_end = ((((fb >> 16) & 0xffff) as u64) << 24) | 0xff_ffff;
+    r.w(MC_VM_AGP_BASE, 0);
+    r.w(MC_VM_AGP_BOT, 0);
+    r.w(MC_VM_AGP_TOP, ((AGP_END - 1) >> 22) as u32);
+    // Apertura di sistema: dalla RAM (AGP) alla fine della VRAM (come gmc_v9 con l'AGP).
+    r.w(MC_VM_SYSTEM_APERTURE_LOW_ADDR, 0);
+    r.w(MC_VM_SYSTEM_APERTURE_HIGH_ADDR, (fb_end >> 12) as u32);
+    r.w(MC_VM_SYSTEM_APERTURE_DEFAULT_ADDR, ((t.fb_base + VRAM_QUEUE + 0xf000) >> 12) as u32);
+    AGP_ON.store(true, core::sync::atomic::Ordering::Relaxed);
+    Ok(format!("{}; dopo: AGP 0-{} GiB, comando PCI {:#06x}", old, AGP_END >> 30, cmd))
+}
+
+/// Passo "sistema": la GPU copia dalla RAM alla VRAM e ritorno; confronto e banda PCIe.
+fn step_system() -> Result<String, String> {
+    let t = target()?;
+    // Prima il programma OpenCL da solo, in VRAM (zona raggiungibile dalla finestra BAR0).
+    let (src, dst) = (VRAM_QUEUE + Q_OUTPUT, VRAM_QUEUE + Q_OUTPUT + 0x10000);
+    for i in 0..1024u64 {
+        vram_w32(&t, src + i * 4, 0x1234_0000 + i as u32);
+        vram_w32(&t, dst + i * 4, 0);
+    }
+    let mut args = Vec::new();
+    args.extend_from_slice(&(t.fb_base + src).to_le_bytes());
+    args.extend_from_slice(&(t.fb_base + dst).to_le_bytes());
+    args.extend_from_slice(&256u32.to_le_bytes());
+    let (us, state) = cl_dispatch(&t, "copia", &args, 1)?;
+    let good = (0..1024u64).filter(|&i| vram_r32(&t, dst + i * 4) == 0x1234_0000 + i as u32).count();
+    if good != 1024 {
+        return Err(format!("programma OpenCL copia in VRAM: {}/1024 parole corrette ({} us, {})", good, us, state));
+    }
+    let setup = enable_system_memory(&t)?;
+    const LEN: u64 = 64 << 20;
+    let a = crate::phys::alloc(LEN, 2 << 20, Some(AGP_END)).ok_or("RAM per la prova non disponibile")?;
+    let b = match crate::phys::alloc(LEN, 2 << 20, Some(AGP_END)) {
+        Some(b) => b,
+        None => {
+            crate::phys::free(a, LEN);
+            return Err(String::from("RAM per la prova non disponibile"));
+        }
+    };
+    let res = (|| -> Result<String, String> {
+        let n = (LEN / 4) as usize;
+        let pa = unsafe { core::slice::from_raw_parts_mut(a as *mut u32, n) };
+        let pb = unsafe { core::slice::from_raw_parts_mut(b as *mut u32, n) };
+        for (i, w) in pa.iter_mut().enumerate() {
+            *w = (i as u32).wrapping_mul(0x9e37_79b9) ^ 0x5a5a_a5a5;
+        }
+        pb.fill(0xdead_beef);
+        // La GPU non avvisa le cache della CPU: tutto in RAM prima, righe di B invalidate dopo.
+        crate::arch::cpu::wbinvd();
+        let vram = t.fb_base + VRAM_BENCH_SRC;
+        let blocks = (LEN / 16) as u32;
+        let args = |src: u64, dst: u64| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&src.to_le_bytes());
+            v.extend_from_slice(&dst.to_le_bytes());
+            v.extend_from_slice(&blocks.to_le_bytes());
+            v
+        };
+        let groups = blocks.div_ceil(256);
+        let (us_in, _) = cl_dispatch(&t, "copia", &args(a, vram), groups)?;
+        let (us_out, state) = cl_dispatch(&t, "copia", &args(vram, b), groups)?;
+        let (us_vv, _) = cl_dispatch(&t, "copia", &args(vram, t.fb_base + VRAM_BENCH_OUT), groups)?;
+        crate::arch::cpu::clflush_range(b, LEN);
+        let bad = pa.iter().zip(pb.iter()).filter(|(x, y)| x != y).count();
+        let first_bad = pa.iter().zip(pb.iter()).position(|(x, y)| x != y);
+        let gbs = |us: u64| LEN as f64 / us.max(1) as f64 / 1e3;
+        let msg = format!(
+            "{}; RAM -> VRAM {:.1} GB/s, VRAM -> RAM {:.1} GB/s, VRAM -> VRAM {:.1} GB/s ({} MiB, programma OpenCL copia); \
+             parole diverse {}{}; {}",
+            setup,
+            gbs(us_in),
+            gbs(us_out),
+            gbs(us_vv) * 2.0,
+            LEN >> 20,
+            bad,
+            first_bad.map(|i| format!(" (la prima: {} = {:#x} invece di {:#x})", i, pb[i], pa[i])).unwrap_or_default(),
+            state
+        );
+        if bad == 0 { Ok(format!("programma OpenCL corretto in VRAM; RAM DI SISTEMA RAGGIUNTA DALLA GPU: {}", msg)) } else { Err(msg) }
+    })();
+    crate::phys::free(a, LEN);
+    crate::phys::free(b, LEN);
+    res
+}
+
+/// Passo "matvec": y = W x con W 4096 x 4096 in Q8_0 sulla GPU, confronto con la CPU;
+/// memoria della GPU non in cache (UC) e in cache (NC).
+fn step_matvec() -> Result<String, String> {
+    use allm_llm::gguf::GgmlType;
+    let t = target()?;
+    const ROWS: usize = 4096;
+    const COLS: usize = 4096;
+    let row_bytes = COLS / 32 * 34;
+    let (w_off, x_off, y_off) = (212u64 << 20, 232u64 << 20, 236u64 << 20);
+    let mut seed = 0x1234_5678_9abc_def0u64;
+    let mut rnd = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let mut w = vec![0u8; ROWS * row_bytes];
+    for blk in w.chunks_mut(34) {
+        let d = allm_llm::quant::f32_to_f16(((rnd() % 1000) as f32 + 1.0) * 1e-5);
+        blk[0..2].copy_from_slice(&d.to_le_bytes());
+        for q in blk[2..].iter_mut() {
+            *q = rnd() as u8;
+        }
+    }
+    let x: Vec<f32> = (0..COLS).map(|_| (rnd() % 2001) as f32 / 1000.0 - 1.0).collect();
+    // Riferimento sulla CPU.
+    let mut want = vec![0f32; ROWS];
+    let mut row = vec![0f32; COLS];
+    for (r, y) in want.iter_mut().enumerate() {
+        allm_llm::quant::dequant(GgmlType::Q8_0, &w[r * row_bytes..(r + 1) * row_bytes], &mut row);
+        *y = row.iter().zip(&x).map(|(a, b)| a * b).sum();
+    }
+    // Riordino per la GPU: valori int8 riga dopo riga, poi le scale in f32.
+    let nb = COLS / 32;
+    let mut qs = vec![0u8; ROWS * COLS];
+    let mut sc = Vec::with_capacity(ROWS * nb * 4);
+    for (i, blk) in w.chunks(34).enumerate() {
+        qs[i * 32..(i + 1) * 32].copy_from_slice(&blk[2..34]);
+        let d = allm_llm::quant::f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        sc.extend_from_slice(&d.to_le_bytes());
+    }
+    let sc_off = w_off + qs.len() as u64;
+    vram_write(&t, w_off, &qs);
+    vram_write(&t, sc_off, &sc);
+    let xb: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
+    vram_write(&t, x_off, &xb);
+    let mut args = Vec::new();
+    for off in [w_off, sc_off, x_off, y_off] {
+        args.extend_from_slice(&(t.fb_base + off).to_le_bytes());
+    }
+    args.extend_from_slice(&(ROWS as u32).to_le_bytes());
+    args.extend_from_slice(&(COLS as u32).to_le_bytes());
+    let saved = *SH_MEM.lock();
+    let mut out = Vec::new();
+    // MTYPE CC (2) blocca le scritture: le wave restano ferme su s_endpgm.
+    for (name, mtype) in [("UC", 3u32), ("NC", 1u32)] {
+        for i in 0..ROWS as u64 {
+            vram_w32(&t, y_off + i * 4, 0x7fc0_0000);
+        }
+        *SH_MEM.lock() = ((mtype << 5) | (mtype << 8) | (3 << 3), saved.1);
+        let res = cl_dispatch(&t, "matvec_q8_0r", &args, (ROWS / 4) as u32);
+        *SH_MEM.lock() = saved;
+        let us = match res {
+            Ok((us, _)) => us,
+            Err(e) => {
+                out.push(format!("{}: {}", name, e));
+                continue;
+            }
+        };
+        let mut max_err = 0f32;
+        let mut bad = 0;
+        for (i, want) in want.iter().enumerate() {
+            let got = f32::from_bits(vram_r32(&t, y_off + i as u64 * 4));
+            let err = (got - want).abs() / want.abs().max(1e-3);
+            if !(err < 1e-3) {
+                bad += 1;
+            }
+            if err > max_err || err.is_nan() {
+                max_err = if err.is_nan() { f32::INFINITY } else { err };
+            }
+        }
+        out.push(format!(
+            "{}: {} us, {:.1} GB/s di pesi, errore relativo massimo {:.1e}, righe fuori tolleranza {}",
+            name,
+            us,
+            w.len() as f64 / us.max(1) as f64 / 1e3,
+            max_err,
+            bad
+        ));
+    }
+    Ok(format!("Q8_0 riordinata {}x{} ({} MiB): {}", ROWS, COLS, (qs.len() + sc.len()) >> 20, out.join("; ")))
+}
+
+/// Passo "riduci": somma di 256 valori sulla GPU con la LDS e con ds_bpermute.
+fn step_reduce() -> Result<String, String> {
+    let t = target()?;
+    let (x_off, o_off) = (VRAM_QUEUE + Q_OUTPUT, VRAM_QUEUE + Q_OUTPUT + 0x2000);
+    let mut want = 0f32;
+    for i in 0..256u64 {
+        let v = i as f32 * 0.5 - 20.0;
+        want += v;
+        vram_w32(&t, x_off + i * 4, v.to_bits());
+    }
+    for i in 0..8u64 {
+        vram_w32(&t, o_off + i * 4, 0x7fc0_0000);
+    }
+    let mut args = Vec::new();
+    args.extend_from_slice(&(t.fb_base + x_off).to_le_bytes());
+    args.extend_from_slice(&(t.fb_base + o_off).to_le_bytes());
+    let (us1, _) = cl_dispatch(&t, "riduci_lds", &args, 1)?;
+    let lds = f32::from_bits(vram_r32(&t, o_off));
+    let (us2, _) = cl_dispatch(&t, "riduci_perm", &args, 1)?;
+    let perm: f32 = (1..5u64).map(|i| f32::from_bits(vram_r32(&t, o_off + i * 4))).sum();
+    let ok = (lds - want).abs() < 1e-3 && (perm - want).abs() < 1e-3;
+    let msg = format!("atteso {}, LDS {} ({} us), ds_bpermute {} ({} us)", want, lds, us1, perm, us2);
+    if ok { Ok(msg) } else { Err(msg) }
 }

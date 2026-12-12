@@ -174,6 +174,26 @@ pub fn rdtsc() -> u64 {
     unsafe { _rdtsc() }
 }
 
+/// Riscrive in RAM e invalida tutte le cache: prima che un dispositivo che non
+/// avvisa le cache della CPU (la GPU attraverso l'apertura AGP) legga o scriva la RAM.
+pub fn wbinvd() {
+    unsafe { core::arch::asm!("wbinvd", options(nostack, preserves_flags)) }
+}
+
+/// Invalida (riscrivendole se modificate) le righe di cache di un intervallo:
+/// dopo che un dispositivo ha scritto la RAM, prima di leggerla.
+pub fn clflush_range(addr: u64, len: u64) {
+    unsafe {
+        core::arch::asm!("mfence", options(nostack, preserves_flags));
+        let mut p = addr & !63;
+        while p < addr + len {
+            core::arch::asm!("clflush [{}]", in(reg) p, options(nostack, preserves_flags));
+            p += 64;
+        }
+        core::arch::asm!("mfence", options(nostack, preserves_flags));
+    }
+}
+
 /// Misura la frequenza del TSC usando un'attesa nota (Stall del firmware).
 pub fn calibrate_tsc(stall_us: impl Fn(usize)) -> u64 {
     let mut best = u64::MAX;

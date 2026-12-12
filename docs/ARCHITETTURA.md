@@ -79,6 +79,24 @@ con la curva del produttore (tabella della ventola PowerPlay) più un margine;
 sopra 90 °C il motore scende al livello più basso finché non si torna sotto
 75 °C. Il passo `clock` attiva sempre prima la ventola.
 
+Programmi per l'inferenza: `kernel/src/gpu/inferenza.cl` (OpenCL C) si
+compila con il clang locale (`tools/gpu-programmi.sh`: `-target
+amdgcn-amd-amdhsa -mcpu=gfx803 -nogpulib`); `tools/gpu-cl.py` mette in un
+pacchetto (`inferenza.bin`, nel repository: la compilazione del sistema non
+richiede LLVM) il codice e il descrittore di ogni kernel. Il driver
+(`cl_dispatch`) ricava dal descrittore RSRC1/RSRC2 e i registri utente
+dell'ABI HSA (segmento privato, puntatore agli argomenti) e lancia il kernel
+con i pacchetti PM4. Le istruzioni flat usate da clang funzionano nel contesto
+0 solo con SH_MEM_CONFIG in modalità GPUVM64; la cache "CC" blocca le
+scritture, si usano UC o NC. Prima di ogni lavoro ACQUIRE_MEM invalida le
+cache della GPU (istruzioni, costanti, L1, L2).
+
+RAM di sistema: l'apertura AGP del controller di memoria (MC_VM_AGP_BOT/TOP/BASE)
+fa corrispondere gli indirizzi GPU da 0 a 64 GiB agli indirizzi fisici della
+RAM, con il bus mastering attivo. Le scritture e letture della GPU non
+passano dalle cache della CPU: la CPU le svuota (`wbinvd`) prima che la GPU
+legga e invalida le righe (`clflush`) prima di leggere ciò che la GPU ha scritto.
+
 Avvio automatico: i firmware ricevuti dalla rete (`POST /api/gpu/firmware`)
 si salvano nella partizione sistema dell'SSD, dopo i due posti del kernel
 (65 MiB, intestazione con nomi, lunghezze e SHA-256, poi i dati). A ogni avvio,
