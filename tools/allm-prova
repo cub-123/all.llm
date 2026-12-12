@@ -9,6 +9,7 @@
 #                                     imposta all.llm come prossimo avvio (una sola
 #                                     volta, l'ordine di avvio non cambia) e riavvia.
 #                                     all.llm torna da solo a Linux dopo [secondi].
+#   sudo allm-prova annulla           annulla il prossimo avvio di all.llm (BootNext)
 #   sudo allm-prova registro          stampa il registro dell'ultimo avvio di all.llm
 #   sudo allm-prova rimuovi           elimina la voce di avvio e i file dalla ESP
 #   allm-prova stato                  mostra voce di avvio e file presenti
@@ -28,6 +29,16 @@ entry_id() {
     efibootmgr | grep -oP "^Boot\K[0-9A-Fa-f]{4}(?=\*? ${label//./\\.}\b)" | head -n1 || true
 }
 
+# Programmi che bloccano davvero lo spegnimento (inibitori "block" su "shutdown").
+shutdown_blockers() {
+    busctl --json=short call org.freedesktop.login1 /org/freedesktop/login1 \
+        org.freedesktop.login1.Manager ListInhibitors 2>/dev/null |
+        python3 -c 'import json, sys
+for what, who, why, mode, uid, pid in json.load(sys.stdin)["data"][0]:
+    if mode == "block" and "shutdown" in what.split(":"):
+        print(f"  {who} (pid {pid}): {why}")' 2>/dev/null || true
+}
+
 need_root() {
     [ "$(id -u)" -eq 0 ] || { echo "Serve sudo: sudo allm-prova $*" >&2; exit 1; }
 }
@@ -44,6 +55,13 @@ avvia)
     [ -f "$src" ] || { echo "Manca $src" >&2; exit 1; }
     [ "$(head -c 2 "$src")" = "MZ" ] || { echo "$src non è un eseguibile EFI" >&2; exit 1; }
     [ "$(stat -c %s "$src")" -lt $((64 * 1024 * 1024)) ] || { echo "$src troppo grande" >&2; exit 1; }
+
+    blockers=$(shutdown_blockers)
+    if [ -n "$blockers" ]; then
+        echo "Riavvio non eseguito: questi programmi stanno bloccando lo spegnimento:" >&2
+        echo "$blockers" >&2
+        exit 1
+    fi
 
     install -D -m 0644 "$src" "$esp/EFI/allm/allm.efi"
     mkdir -p "$esp/allm"
@@ -62,8 +80,20 @@ avvia)
     fi
     efibootmgr -n "$id" >/dev/null
     echo "Prossimo avvio (una sola volta): Boot$id $label - riavvio automatico dopo $secs s."
-    systemd-run --quiet --on-active=2 --unit="allm-prova-riavvio-$$" /usr/bin/systemctl reboot
-    echo "Riavvio tra 2 secondi."
+    # Nessun programma blocca davvero (controllato sopra): si ignorano i blocchi
+    # solo formali che systemd applica alle richieste non interattive. Gli
+    # inibitori "delay" (es. aggiornamenti automatici) vengono comunque rispettati.
+    if ! systemctl reboot --check-inhibitors=no; then
+        efibootmgr -N >/dev/null || true
+        echo "Riavvio rifiutato dal sistema: annullato anche il prossimo avvio di $label." >&2
+        exit 1
+    fi
+    echo "ALLM-PROVA: riavvio in corso."
+    ;;
+annulla)
+    need_root annulla
+    efibootmgr -N >/dev/null 2>&1 || true
+    echo "Prossimo avvio riportato all'ordine normale."
     ;;
 registro)
     need_root registro
@@ -85,7 +115,7 @@ stato)
     ls -la "$esp/allm" 2>/dev/null || echo "Nessun file di all.llm sulla ESP."
     ;;
 *)
-    sed -n '2,20p' "$0"
+    sed -n '2,21p' "$0"
     exit 2
     ;;
 esac

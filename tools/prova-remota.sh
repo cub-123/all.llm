@@ -27,7 +27,13 @@ rssh 'sudo -n /usr/local/sbin/allm-prova stato >/dev/null' ||
 boot_id=$(rssh 'cat /proc/sys/kernel/random/boot_id')
 rssh 'mkdir -p ~/allm-prova'
 scp -q "${ssh_opts[@]}" "$efi" "$host:allm-prova/allm.efi"
-rssh "sudo -n /usr/local/sbin/allm-prova avvia $secs"
+# La connessione può chiudersi durante lo spegnimento: conta il messaggio, non il codice d'uscita.
+avvio=$(rssh "sudo -n /usr/local/sbin/allm-prova avvia $secs" 2>&1) || true
+echo "$avvio"
+if ! grep -q "Prossimo avvio (una sola volta)" <<<"$avvio" || grep -qE "Riavvio (rifiutato|non eseguito)" <<<"$avvio"; then
+    echo "PROVA NON AVVIATA: il PC remoto non si è riavviato." >&2
+    exit 1
+fi
 t0=$(date +%s)
 echo "Il PC remoto si riavvia in all.llm (ritorno automatico dopo $secs s)..."
 
