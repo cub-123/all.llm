@@ -1,0 +1,275 @@
+//! Prove su dati sintetici (il confronto con un modello vero si fa a parte).
+
+use crate::gguf::writer::{self, Meta};
+use crate::gguf::{GgmlType, Gguf};
+use crate::model::{self, Model, State};
+use crate::quant::{self, f16_to_f32, f32_to_f16};
+use crate::sampler::Sampler;
+use crate::tokenizer::Tokenizer;
+use crate::{Serial, Simd, StdThreads};
+
+/// Generatore pseudo-casuale riproducibile.
+struct Rng(u64);
+impl Rng {
+    fn f(&mut self) -> f32 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        ((self.0 >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+    }
+}
+
+fn simd() -> Simd {
+    if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") && std::is_x86_feature_detected!("f16c") {
+        Simd::Avx2
+    } else {
+        Simd::Scalar
+    }
+}
+
+fn q8_0(vals: &[f32]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for blk in vals.chunks(32) {
+        let amax = blk.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        let d = amax / 127.0;
+        let id = if d != 0.0 { 1.0 / d } else { 0.0 };
+        out.extend_from_slice(&f32_to_f16(d).to_le_bytes());
+        for v in blk {
+            out.push((v * id).round() as i8 as u8);
+        }
+    }
+    out
+}
+
+fn f32s(vals: &[f32]) -> Vec<u8> {
+    vals.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
+#[test]
+fn f16_round_trip() {
+    for &v in &[0.0f32, 1.0, -2.5, 0.000123, 65504.0, 1e-7, -0.333333] {
+        let back = f16_to_f32(f32_to_f16(v));
+        assert!((back - v).abs() <= v.abs() * 1e-3 + 6e-8, "{} -> {}", v, back);
+    }
+    assert_eq!(f32_to_f16(1.0), 0x3c00);
+    assert_eq!(f32_to_f16(-2.0), 0xc000);
+}
+
+#[test]
+fn q8_dot_matches_reference() {
+    let mut r = Rng(42);
+    let n = 256;
+    let w: Vec<f32> = (0..n).map(|_| r.f()).collect();
+    let x: Vec<f32> = (0..n).map(|_| r.f() * 3.0).collect();
+    let wq = q8_0(&w);
+    let mut wd = vec![0.0; n];
+    quant::dequant(GgmlType::Q8_0, &wq, &mut wd);
+    let exact: f64 = wd.iter().zip(&x).map(|(a, b)| *a as f64 * *b as f64).sum();
+    let mut xq = quant::Q8Vec::new(n);
+    xq.quantize(&x);
+    let s = quant::dot_q8_0(Simd::Scalar, &wq, &xq.d, &xq.q);
+    let v = quant::dot_q8_0(simd(), &wq, &xq.d, &xq.q);
+    assert!((s - v).abs() < 1e-3, "scalare {} vs simd {}", s, v);
+    assert!((s as f64 - exact).abs() < 0.02 * exact.abs().max(1.0), "{} vs {}", s, exact);
+}
+
+#[test]
+fn math() {
+    assert!(model::math_self_test());
+}
+
+/// Modello minuscolo in formato GGUF, con pesi casuali.
+fn tiny_model() -> Vec<u8> {
+    let (n_embd, n_head, n_kv, hd, n_ff, n_vocab, n_layer) = (64usize, 4usize, 2usize, 16usize, 96usize, 50usize, 2usize);
+    let mut r = Rng(7);
+    let mut t: Vec<(String, Vec<u64>, u32, Vec<u8>)> = Vec::new();
+    let mat = |name: &str, rows: usize, cols: usize, r: &mut Rng| {
+        let v: Vec<f32> = (0..rows * cols).map(|_| r.f() * 0.2).collect();
+        (String::from(name), vec![cols as u64, rows as u64], 8u32, q8_0(&v))
+    };
+    t.push(mat("token_embd.weight", n_vocab, n_embd, &mut r));
+    for l in 0..n_layer {
+        let b = |s: &str| format!("blk.{}.{}", l, s);
+        t.push(mat(&b("attn_q.weight"), n_head * hd, n_embd, &mut r));
+        t.push(mat(&b("attn_k.weight"), n_kv * hd, n_embd, &mut r));
+        t.push(mat(&b("attn_v.weight"), n_kv * hd, n_embd, &mut r));
+        t.push(mat(&b("attn_output.weight"), n_embd, n_head * hd, &mut r));
+        t.push(mat(&b("ffn_gate.weight"), n_ff, n_embd, &mut r));
+        t.push(mat(&b("ffn_up.weight"), n_ff, n_embd, &mut r));
+        t.push(mat(&b("ffn_down.weight"), n_embd, n_ff, &mut r));
+        for (name, len) in [("attn_norm.weight", n_embd), ("ffn_norm.weight", n_embd), ("attn_q_norm.weight", hd), ("attn_k_norm.weight", hd)] {
+            let v: Vec<f32> = (0..len).map(|_| 1.0 + r.f() * 0.1).collect();
+            t.push((b(name), vec![len as u64], 0, f32s(&v)));
+        }
+    }
+    let v: Vec<f32> = (0..n_embd).map(|_| 1.0 + r.f() * 0.1).collect();
+    t.push((String::from("output_norm.weight"), vec![n_embd as u64], 0, f32s(&v)));
+    let meta = vec![
+        ("general.architecture", Meta::Str("qwen3".into())),
+        ("qwen3.embedding_length", Meta::U32(n_embd as u32)),
+        ("qwen3.block_count", Meta::U32(n_layer as u32)),
+        ("qwen3.attention.head_count", Meta::U32(n_head as u32)),
+        ("qwen3.attention.head_count_kv", Meta::U32(n_kv as u32)),
+        ("qwen3.attention.key_length", Meta::U32(hd as u32)),
+        ("qwen3.feed_forward_length", Meta::U32(n_ff as u32)),
+        ("qwen3.context_length", Meta::U32(128)),
+        ("qwen3.rope.freq_base", Meta::F32(10000.0)),
+        ("qwen3.attention.layer_norm_rms_epsilon", Meta::F32(1e-6)),
+    ];
+    let refs: Vec<(&str, Vec<u64>, u32, Vec<u8>)> = t.iter().map(|(n, d, ty, b)| (n.as_str(), d.clone(), *ty, b.clone())).collect();
+    writer::write(&meta, &refs)
+}
+
+/// Implementazione di riferimento, semplice e in doppia precisione, con i pesi dequantizzati.
+fn reference_logits(g: &Gguf, tokens: &[u32]) -> Vec<f64> {
+    let deq = |name: &str| {
+        let t = g.tensor(name).unwrap();
+        let mut v = vec![0.0f32; t.elements() as usize];
+        quant::dequant(t.ty, g.tensor_data(t), &mut v);
+        (v.iter().map(|x| *x as f64).collect::<Vec<f64>>(), t.dims[0] as usize)
+    };
+    let cfg = Model::load(g).unwrap().cfg;
+    let (hd, nh, nkv, ne) = (cfg.head_dim, cfg.n_head, cfg.n_head_kv, cfg.n_embd);
+    let mv = |w: &(Vec<f64>, usize), x: &[f64]| -> Vec<f64> {
+        let cols = w.1;
+        (0..w.0.len() / cols).map(|r| (0..cols).map(|c| w.0[r * cols + c] * x[c]).sum()).collect()
+    };
+    let rms = |x: &[f64], w: &[f64]| -> Vec<f64> {
+        let s = 1.0 / (x.iter().map(|v| v * v).sum::<f64>() / x.len() as f64 + 1e-6).sqrt();
+        x.iter().zip(w).map(|(a, b)| a * s * b).collect()
+    };
+    let rope = |v: &mut [f64], heads: usize, pos: usize| {
+        for h in 0..heads {
+            for i in 0..hd / 2 {
+                let f = 10000f64.powf(-2.0 * i as f64 / hd as f64);
+                let (s, c) = (pos as f64 * f).sin_cos();
+                let (a, b) = (h * hd + i, h * hd + i + hd / 2);
+                let (x0, x1) = (v[a], v[b]);
+                v[a] = x0 * c - x1 * s;
+                v[b] = x0 * s + x1 * c;
+            }
+        }
+    };
+    let emb = deq("token_embd.weight");
+    let mut kc: Vec<Vec<Vec<f64>>> = vec![Vec::new(); cfg.n_layer];
+    let mut vc: Vec<Vec<Vec<f64>>> = vec![Vec::new(); cfg.n_layer];
+    let mut logits = Vec::new();
+    for (pos, &tok) in tokens.iter().enumerate() {
+        let mut x: Vec<f64> = emb.0[tok as usize * ne..(tok as usize + 1) * ne].to_vec();
+        for l in 0..cfg.n_layer {
+            let b = |s: &str| format!("blk.{}.{}", l, s);
+            let xb = rms(&x, &deq(&b("attn_norm.weight")).0);
+            let mut q = mv(&deq(&b("attn_q.weight")), &xb);
+            let mut k = mv(&deq(&b("attn_k.weight")), &xb);
+            let v = mv(&deq(&b("attn_v.weight")), &xb);
+            let qn = deq(&b("attn_q_norm.weight")).0;
+            let kn = deq(&b("attn_k_norm.weight")).0;
+            for h in 0..nh {
+                let r = rms(&q[h * hd..(h + 1) * hd], &qn);
+                q[h * hd..(h + 1) * hd].copy_from_slice(&r);
+            }
+            for h in 0..nkv {
+                let r = rms(&k[h * hd..(h + 1) * hd], &kn);
+                k[h * hd..(h + 1) * hd].copy_from_slice(&r);
+            }
+            rope(&mut q, nh, pos);
+            rope(&mut k, nkv, pos);
+            kc[l].push(k);
+            vc[l].push(v);
+            let mut out = vec![0.0; nh * hd];
+            for h in 0..nh {
+                let kvh = h / (nh / nkv);
+                let sc: Vec<f64> = (0..=pos)
+                    .map(|t| (0..hd).map(|d| q[h * hd + d] * kc[l][t][kvh * hd + d]).sum::<f64>() / (hd as f64).sqrt())
+                    .collect();
+                let m = sc.iter().cloned().fold(f64::MIN, f64::max);
+                let e: Vec<f64> = sc.iter().map(|s| (s - m).exp()).collect();
+                let sum: f64 = e.iter().sum();
+                for t in 0..=pos {
+                    for d in 0..hd {
+                        out[h * hd + d] += e[t] / sum * vc[l][t][kvh * hd + d];
+                    }
+                }
+            }
+            let o = mv(&deq(&b("attn_output.weight")), &out);
+            for i in 0..ne {
+                x[i] += o[i];
+            }
+            let xb = rms(&x, &deq(&b("ffn_norm.weight")).0);
+            let g1 = mv(&deq(&b("ffn_gate.weight")), &xb);
+            let u = mv(&deq(&b("ffn_up.weight")), &xb);
+            let h: Vec<f64> = g1.iter().zip(&u).map(|(g, u)| g / (1.0 + (-g).exp()) * u).collect();
+            let d = mv(&deq(&b("ffn_down.weight")), &h);
+            for i in 0..ne {
+                x[i] += d[i];
+            }
+        }
+        let xn = rms(&x, &deq("output_norm.weight").0);
+        logits = mv(&emb, &xn);
+    }
+    logits
+}
+
+#[test]
+fn tiny_model_matches_reference() {
+    let file = tiny_model();
+    let g = Gguf::parse(&file).unwrap();
+    let m = Model::load(&g).unwrap();
+    assert_eq!(m.cfg.n_vocab, 50);
+    let tokens = [3u32, 17, 42, 5, 9];
+    let expected = reference_logits(&g, &tokens);
+    for (par, name) in [(&Serial as &dyn crate::Parallel, "1 thread"), (&StdThreads(4), "4 thread")] {
+        let mut st = State::new(&m.cfg, 64, par.threads());
+        for &t in &tokens {
+            m.forward(&mut st, t, par, simd()).unwrap();
+        }
+        let max_err = st.logits.iter().zip(&expected).map(|(a, b)| (*a as f64 - b).abs()).fold(0.0, f64::max);
+        let scale = expected.iter().map(|v| v.abs()).fold(0.0, f64::max);
+        // Il nostro motore quantizza anche le attivazioni (come llama.cpp): piccolo scarto atteso.
+        assert!(max_err < 0.05 * scale.max(1.0), "{}: errore massimo {} (scala {})", name, max_err, scale);
+        let mut s = Sampler::greedy();
+        let best = s.sample(&st.logits);
+        let exp_best = (0..expected.len()).max_by(|a, b| expected[*a].partial_cmp(&expected[*b]).unwrap()).unwrap();
+        assert_eq!(best as usize, exp_best, "{}: token scelto diverso", name);
+    }
+}
+
+#[test]
+fn tokenizer_round_trip() {
+    // Vocabolario: i 256 caratteri di byte + qualche fusione.
+    let enc: Vec<char> = {
+        let mut t = Vec::new();
+        let mut n = 0u32;
+        for b in 0..256u32 {
+            let p = (33..=126).contains(&b) || (0xa1..=0xac).contains(&b) || (0xae..=0xff).contains(&b);
+            t.push(if p { char::from_u32(b).unwrap() } else { n += 1; char::from_u32(255 + n).unwrap() });
+        }
+        t
+    };
+    let mut tokens: Vec<String> = enc.iter().map(|c| c.to_string()).collect();
+    let sp = enc[b' ' as usize];
+    let merges = vec![format!("{} c", sp), format!("{}c i", sp), format!("{}ci a", sp), String::from("o ,")];
+    for m in &merges {
+        tokens.push(m.replace(' ', ""));
+    }
+    tokens.push(String::from("<|im_start|>"));
+    let mut kinds = vec![1i32; tokens.len()];
+    *kinds.last_mut().unwrap() = 3;
+    let file = writer::write(
+        &[
+            ("tokenizer.ggml.model", Meta::Str("gpt2".into())),
+            ("tokenizer.ggml.pre", Meta::Str("qwen2".into())),
+            ("tokenizer.ggml.tokens", Meta::StrArr(tokens.clone())),
+            ("tokenizer.ggml.token_type", Meta::I32Arr(kinds)),
+            ("tokenizer.ggml.merges", Meta::StrArr(merges)),
+        ],
+        &[],
+    );
+    let g = Gguf::parse(&file).unwrap();
+    let tk = Tokenizer::load(&g).unwrap();
+    let text = "<|im_start|>o, ciao città 42!";
+    let ids = tk.encode(text, false);
+    assert_eq!(ids[0], 260, "token speciale riconosciuto");
+    assert!(ids.contains(&258), "fusione ' cia' applicata");
+    assert_eq!(tk.decode(&ids), text);
+}

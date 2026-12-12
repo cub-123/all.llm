@@ -554,6 +554,9 @@ extern "sysv64" fn after_exit_boot_services() -> ! {
     if !sha256::self_test() {
         warn!("SHA-256: prova di autoverifica fallita");
     }
+    if !allm_llm::model::math_self_test() {
+        warn!("Motore di inferenza: prova delle funzioni matematiche fallita");
+    }
     if net::start_stack() {
         ok!("Ricezione attiva, stack TCP/IP avviato: richiesta DHCP in corso, server web sulla porta 80");
     } else {

@@ -35,7 +35,11 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             kernel/target
+            llm/target
           key: ${{ runner.os }}-cargo-${{ hashFiles('rust-toolchain.toml', 'kernel/Cargo.lock') }}
+
+      - name: Prove del motore di inferenza (Linux)
+        run: cd llm && cargo test --release
 
       - name: Compila e prova
         run: make test

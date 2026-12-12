@@ -1,0 +1,21 @@
+[package]
+name = "allm-llm"
+version = "0.1.0"
+edition = "2024"
+description = "all.llm: motore di inferenza (GGUF, tokenizer, transformer) no_std, usato dal kernel e provabile su Linux"
+publish = false
+
+[features]
+# Con `std` la libreria si compila e si prova su Linux (cargo test --features std).
+std = []
+
+[dependencies]
+
+[[bin]]
+name = "allm-cli"
+required-features = ["std"]
+
+[profile.release]
+opt-level = 3
+codegen-units = 1
+debug = false

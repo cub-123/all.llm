@@ -12,6 +12,7 @@ test = false
 bench = false
 
 [dependencies]
+allm-llm = { version = "0.1.0", path = "../llm" }
 linked_list_allocator = "0.10.6"
 smoltcp = { version = "0.14", default-features = false, features = ["alloc", "medium-ethernet", "proto-ipv4", "proto-dhcpv4", "socket-tcp", "socket-udp", "socket-dhcpv4", "socket-dns", "proto-dns"] }
 spin = { version = "0.12.3", default-features = false, features = ["spin_mutex", "once"] }

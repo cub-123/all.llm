@@ -1,0 +1,441 @@
+//! Transformer stile Llama / Qwen (decoder, RMSNorm, RoPE, attenzione a
+//! gruppi GQA, MLP SwiGLU). Qwen3 aggiunge la normalizzazione per testa di
+//! Q e K prima della RoPE.
+
+use crate::gguf::Gguf;
+use crate::quant::{self, Scratch, Tensor};
+use crate::{Parallel, Simd, SyncPtr};
+use alloc::format;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Rope {
+    /// Coppie adiacenti (Llama, Mistral).
+    Normal,
+    /// Prima metà con seconda metà (Qwen2, Qwen3, ...).
+    Neox,
+}
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub arch: String,
+    pub name: String,
+    pub n_layer: usize,
+    pub n_embd: usize,
+    pub n_head: usize,
+    pub n_head_kv: usize,
+    pub head_dim: usize,
+    pub n_ff: usize,
+    pub n_vocab: usize,
+    pub ctx_train: usize,
+    pub rope_theta: f32,
+    pub rms_eps: f32,
+    pub rope: Rope,
+}
+
+pub struct Layer<'a> {
+    attn_norm: Vec<f32>,
+    wq: Tensor<'a>,
+    wk: Tensor<'a>,
+    wv: Tensor<'a>,
+    wo: Tensor<'a>,
+    q_norm: Option<Vec<f32>>,
+    k_norm: Option<Vec<f32>>,
+    ffn_norm: Vec<f32>,
+    w_gate: Tensor<'a>,
+    w_up: Tensor<'a>,
+    w_down: Tensor<'a>,
+}
+
+pub struct Model<'a> {
+    pub cfg: Config,
+    tok_embd: Tensor<'a>,
+    layers: Vec<Layer<'a>>,
+    out_norm: Vec<f32>,
+    output: Tensor<'a>,
+}
+
+fn tensor<'a>(g: &Gguf<'a>, name: &str) -> Result<Tensor<'a>, String> {
+    let t = g.tensor(name).ok_or_else(|| format!("tensore mancante: {}", name))?;
+    if !quant::supported(t.ty) {
+        return Err(format!("formato {:?} del tensore {} non ancora supportato", t.ty, name));
+    }
+    let cols = t.dims[0] as usize;
+    let rows = t.dims.iter().skip(1).product::<u64>() as usize;
+    Ok(Tensor { ty: t.ty, rows, cols, data: g.tensor_data(t) })
+}
+
+fn vector(g: &Gguf, name: &str) -> Result<Vec<f32>, String> {
+    let t = tensor(g, name)?;
+    let mut v = vec![0.0; t.cols * t.rows];
+    quant::dequant(t.ty, t.data, &mut v);
+    Ok(v)
+}
+
+impl<'a> Model<'a> {
+    pub fn load(g: &Gguf<'a>) -> Result<Self, String> {
+        let arch = String::from(g.get_str("general.architecture").ok_or("architettura non indicata")?);
+        let rope = match arch.as_str() {
+            "llama" | "mistral" | "granite" => Rope::Normal,
+            "qwen2" | "qwen3" | "qwen2moe" | "qwen3moe" | "phi3" | "gemma" | "gemma2" | "gemma3" | "stablelm" => {
+                Rope::Neox
+            }
+            other => return Err(format!("architettura '{}' non ancora supportata", other)),
+        };
+        if arch.ends_with("moe") || arch.starts_with("gemma") || arch == "phi3" || arch == "stablelm" {
+            return Err(format!("architettura '{}' non ancora supportata", arch));
+        }
+        let k = |s: &str| format!("{}.{}", arch, s);
+        let u = |s: &str| g.get_u64(&k(s)).map(|v| v as usize).ok_or_else(|| format!("metadato mancante: {}", k(s)));
+        let n_embd = u("embedding_length")?;
+        let n_head = u("attention.head_count")?;
+        let n_head_kv = g.get_u64(&k("attention.head_count_kv")).map(|v| v as usize).unwrap_or(n_head);
+        let head_dim = g.get_u64(&k("attention.key_length")).map(|v| v as usize).unwrap_or(n_embd / n_head);
+        let tok_embd = tensor(g, "token_embd.weight")?;
+        let cfg = Config {
+            name: String::from(g.get_str("general.name").unwrap_or("")),
+            n_layer: u("block_count")?,
+            n_embd,
+            n_head,
+            n_head_kv,
+            head_dim,
+            n_ff: u("feed_forward_length")?,
+            n_vocab: tok_embd.rows,
+            ctx_train: u("context_length").unwrap_or(4096),
+            rope_theta: g.get_f32(&k("rope.freq_base")).unwrap_or(10000.0),
+            rms_eps: g.get_f32(&k("attention.layer_norm_rms_epsilon")).unwrap_or(1e-6),
+            rope,
+            arch,
+        };
+        if cfg.n_head % cfg.n_head_kv != 0 || cfg.head_dim % 2 != 0 {
+            return Err(String::from("dimensioni delle teste di attenzione non valide"));
+        }
+        let mut layers = Vec::with_capacity(cfg.n_layer);
+        for i in 0..cfg.n_layer {
+            let b = |s: &str| format!("blk.{}.{}", i, s);
+            layers.push(Layer {
+                attn_norm: vector(g, &b("attn_norm.weight"))?,
+                wq: tensor(g, &b("attn_q.weight"))?,
+                wk: tensor(g, &b("attn_k.weight"))?,
+                wv: tensor(g, &b("attn_v.weight"))?,
+                wo: tensor(g, &b("attn_output.weight"))?,
+                q_norm: vector(g, &b("attn_q_norm.weight")).ok(),
+                k_norm: vector(g, &b("attn_k_norm.weight")).ok(),
+                ffn_norm: vector(g, &b("ffn_norm.weight"))?,
+                w_gate: tensor(g, &b("ffn_gate.weight"))?,
+                w_up: tensor(g, &b("ffn_up.weight"))?,
+                w_down: tensor(g, &b("ffn_down.weight"))?,
+            });
+        }
+        let out_norm = vector(g, "output_norm.weight")?;
+        // Molti modelli piccoli riusano la matrice di embedding come uscita.
+        let output = tensor(g, "output.weight").unwrap_or(tok_embd);
+        Ok(Model { cfg, tok_embd, layers, out_norm, output })
+    }
+
+    /// Byte occupati dai pesi.
+    pub fn weight_bytes(&self) -> usize {
+        let t = |x: &Tensor| x.data.len();
+        let mut s = t(&self.tok_embd) + if self.output.data.as_ptr() != self.tok_embd.data.as_ptr() { t(&self.output) } else { 0 };
+        for l in &self.layers {
+            s += t(&l.wq) + t(&l.wk) + t(&l.wv) + t(&l.wo) + t(&l.w_gate) + t(&l.w_up) + t(&l.w_down);
+        }
+        s
+    }
+}
+
+/// Stato di una conversazione: cache KV e buffer di lavoro.
+pub struct State {
+    pub ctx: usize,
+    pub pos: usize,
+    k_cache: Vec<f32>,
+    v_cache: Vec<f32>,
+    x: Vec<f32>,
+    xb: Vec<f32>,
+    q: Vec<f32>,
+    k: Vec<f32>,
+    v: Vec<f32>,
+    att_out: Vec<f32>,
+    att: Vec<f32>,
+    hb: Vec<f32>,
+    hb2: Vec<f32>,
+    pub logits: Vec<f32>,
+    scratch: Scratch,
+}
+
+impl State {
+    pub fn new(cfg: &Config, ctx: usize, threads: usize) -> Self {
+        let kv = cfg.n_head_kv * cfg.head_dim;
+        let qd = cfg.n_head * cfg.head_dim;
+        let max_cols = cfg.n_embd.max(cfg.n_ff).max(qd);
+        State {
+            ctx,
+            pos: 0,
+            k_cache: vec![0.0; cfg.n_layer * ctx * kv],
+            v_cache: vec![0.0; cfg.n_layer * ctx * kv],
+            x: vec![0.0; cfg.n_embd],
+            xb: vec![0.0; cfg.n_embd.max(qd)],
+            q: vec![0.0; qd],
+            k: vec![0.0; kv],
+            v: vec![0.0; kv],
+            att_out: vec![0.0; qd],
+            att: vec![0.0; cfg.n_head * ctx],
+            hb: vec![0.0; cfg.n_ff],
+            hb2: vec![0.0; cfg.n_ff],
+            logits: vec![0.0; cfg.n_vocab],
+            scratch: Scratch::new(max_cols, threads.max(1)),
+        }
+    }
+
+    /// Byte usati dalla cache KV.
+    pub fn kv_bytes(&self) -> usize {
+        (self.k_cache.len() + self.v_cache.len()) * 4
+    }
+}
+
+fn rmsnorm(out: &mut [f32], x: &[f32], w: &[f32], eps: f32) {
+    let ss = x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
+    let s = 1.0 / libm_sqrt(ss + eps);
+    for i in 0..x.len() {
+        out[i] = x[i] * s * w[i];
+    }
+}
+
+fn rmsnorm_inplace(x: &mut [f32], w: &[f32], eps: f32) {
+    let ss = x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
+    let s = 1.0 / libm_sqrt(ss + eps);
+    for i in 0..x.len() {
+        x[i] = x[i] * s * w[i];
+    }
+}
+
+// Funzioni matematiche senza libm (no_std).
+fn libm_sqrt(x: f32) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        use core::arch::x86_64::*;
+        _mm_cvtss_f32(_mm_sqrt_ss(_mm_set_ss(x)))
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let mut r = x;
+        for _ in 0..20 {
+            r = 0.5 * (r + x / r);
+        }
+        r
+    }
+}
+
+/// e^x con precisione adeguata per softmax e SiLU.
+pub fn exp(x: f32) -> f32 {
+    if x < -87.0 {
+        return 0.0;
+    }
+    if x > 88.0 {
+        return f32::INFINITY;
+    }
+    // e^x = 2^(x*log2 e) = 2^n * 2^f
+    let t = x * core::f32::consts::LOG2_E;
+    let n = if t >= 0.0 { t as i32 } else { t as i32 - 1 };
+    let f = (t - n as f32) * core::f32::consts::LN_2; // in [0, ln 2)
+    // Serie di Taylor fino al grado 7 (errore relativo < 1e-7 sull'intervallo).
+    let p = 1.0
+        + f * (1.0 + f * (0.5 + f * (1.0 / 6.0 + f * (1.0 / 24.0 + f * (1.0 / 120.0 + f * (1.0 / 720.0 + f / 5040.0))))));
+    p * f32::from_bits(((n + 127) as u32) << 23)
+}
+
+fn powf(base: f32, e: f32) -> f32 {
+    // base > 0: exp(e * ln(base)), con ln in doppia precisione per la RoPE.
+    let x = e as f64 * ln_f64(base as f64);
+    exp_f64(x) as f32
+}
+
+fn ln_f64(x: f64) -> f64 {
+    // ln x = k ln2 + ln m, con m in [1, 2): serie di atanh.
+    let bits = x.to_bits();
+    let k = ((bits >> 52) & 0x7ff) as i64 - 1023;
+    let m = f64::from_bits((bits & 0x000f_ffff_ffff_ffff) | 0x3ff0_0000_0000_0000);
+    let y = (m - 1.0) / (m + 1.0);
+    let y2 = y * y;
+    let mut term = y;
+    let mut sum = 0.0;
+    let mut i = 1.0;
+    for _ in 0..30 {
+        sum += term / i;
+        term *= y2;
+        i += 2.0;
+    }
+    2.0 * sum + k as f64 * core::f64::consts::LN_2
+}
+
+fn floor_f64(x: f64) -> f64 {
+    let t = x as i64 as f64;
+    if t > x { t - 1.0 } else { t }
+}
+
+fn exp_f64(x: f64) -> f64 {
+    let t = x * core::f64::consts::LOG2_E;
+    let n = floor_f64(t);
+    let f = (t - n) * core::f64::consts::LN_2;
+    let mut term = 1.0;
+    let mut sum = 1.0;
+    for i in 1..25 {
+        term *= f / i as f64;
+        sum += term;
+    }
+    sum * f64::from_bits(((n as i64 + 1023) as u64) << 52)
+}
+
+fn sin_cos_f64(x: f64) -> (f64, f64) {
+    // Riduzione a [-pi, pi], poi serie di Taylor.
+    let two_pi = 2.0 * core::f64::consts::PI;
+    let k = floor_f64(x / two_pi + 0.5);
+    let r = x - k * two_pi;
+    let r2 = r * r;
+    let (mut s, mut c) = (0.0, 0.0);
+    let (mut ts, mut tc) = (r, 1.0);
+    for i in 0..20 {
+        s += ts;
+        c += tc;
+        let n = 2 * i + 2;
+        ts *= -r2 / ((n * (n + 1)) as f64);
+        tc *= -r2 / (((n - 1) * n) as f64);
+    }
+    (s, c)
+}
+
+fn rope(v: &mut [f32], n_heads: usize, head_dim: usize, pos: usize, theta: f32, kind: Rope) {
+    let half = head_dim / 2;
+    for i in 0..half {
+        let freq = powf(theta, -2.0 * i as f32 / head_dim as f32) as f64;
+        let (s, c) = sin_cos_f64(pos as f64 * freq);
+        let (s, c) = (s as f32, c as f32);
+        for h in 0..n_heads {
+            let base = h * head_dim;
+            let (a, b) = match kind {
+                Rope::Neox => (base + i, base + i + half),
+                Rope::Normal => (base + 2 * i, base + 2 * i + 1),
+            };
+            let (x0, x1) = (v[a], v[b]);
+            v[a] = x0 * c - x1 * s;
+            v[b] = x0 * s + x1 * c;
+        }
+    }
+}
+
+impl Model<'_> {
+    /// Elabora un token alla posizione `st.pos` e lascia i logit in `st.logits`.
+    pub fn forward(&self, st: &mut State, token: u32, par: &dyn Parallel, simd: Simd) -> Result<(), String> {
+        let c = &self.cfg;
+        if st.pos >= st.ctx {
+            return Err(String::from("contesto pieno"));
+        }
+        if token as usize >= c.n_vocab {
+            return Err(String::from("token fuori dal vocabolario"));
+        }
+        let pos = st.pos;
+        let kv_dim = c.n_head_kv * c.head_dim;
+        let q_dim = c.n_head * c.head_dim;
+        self.tok_embd.dequant_row(token as usize, &mut st.x);
+
+        for (l, layer) in self.layers.iter().enumerate() {
+            rmsnorm(&mut st.xb[..c.n_embd], &st.x, &layer.attn_norm, c.rms_eps);
+            quant::matvec(par, simd, &layer.wq, &st.xb[..c.n_embd], &mut st.q, &mut st.scratch);
+            quant::matvec(par, simd, &layer.wk, &st.xb[..c.n_embd], &mut st.k, &mut st.scratch);
+            quant::matvec(par, simd, &layer.wv, &st.xb[..c.n_embd], &mut st.v, &mut st.scratch);
+            if let Some(qn) = &layer.q_norm {
+                for h in st.q.chunks_mut(c.head_dim) {
+                    rmsnorm_inplace(h, qn, c.rms_eps);
+                }
+            }
+            if let Some(kn) = &layer.k_norm {
+                for h in st.k.chunks_mut(c.head_dim) {
+                    rmsnorm_inplace(h, kn, c.rms_eps);
+                }
+            }
+            rope(&mut st.q, c.n_head, c.head_dim, pos, c.rope_theta, c.rope);
+            rope(&mut st.k, c.n_head_kv, c.head_dim, pos, c.rope_theta, c.rope);
+
+            let base = l * st.ctx * kv_dim;
+            st.k_cache[base + pos * kv_dim..base + (pos + 1) * kv_dim].copy_from_slice(&st.k);
+            st.v_cache[base + pos * kv_dim..base + (pos + 1) * kv_dim].copy_from_slice(&st.v);
+
+            // Attenzione: una testa per volta, teste divise fra i thread.
+            let group = c.n_head / c.n_head_kv;
+            let scale = 1.0 / libm_sqrt(c.head_dim as f32);
+            let n = par.threads().max(1);
+            let per = c.n_head.div_ceil(n);
+            let (q, kc, vc) = (&st.q, &st.k_cache, &st.v_cache);
+            let att = SyncPtr(st.att.as_mut_ptr());
+            let out = SyncPtr(st.att_out.as_mut_ptr());
+            let ctx = st.ctx;
+            par.run(&|t| {
+                let (att, out) = (att, out);
+                for h in t * per..((t + 1) * per).min(c.n_head) {
+                    let qh = &q[h * c.head_dim..(h + 1) * c.head_dim];
+                    let kvh = h / group;
+                    let a = unsafe { core::slice::from_raw_parts_mut(att.0.add(h * ctx), pos + 1) };
+                    let mut max = f32::NEG_INFINITY;
+                    for (ti, at) in a.iter_mut().enumerate() {
+                        let ko = base + ti * kv_dim + kvh * c.head_dim;
+                        let kh = &kc[ko..ko + c.head_dim];
+                        let mut s = 0.0;
+                        for d in 0..c.head_dim {
+                            s += qh[d] * kh[d];
+                        }
+                        *at = s * scale;
+                        max = max.max(*at);
+                    }
+                    let mut sum = 0.0;
+                    for at in a.iter_mut() {
+                        *at = exp(*at - max);
+                        sum += *at;
+                    }
+                    let o = unsafe { core::slice::from_raw_parts_mut(out.0.add(h * c.head_dim), c.head_dim) };
+                    o.fill(0.0);
+                    for (ti, at) in a.iter().enumerate() {
+                        let w = at / sum;
+                        let vo = base + ti * kv_dim + kvh * c.head_dim;
+                        for d in 0..c.head_dim {
+                            o[d] += w * vc[vo + d];
+                        }
+                    }
+                }
+            });
+            quant::matvec(par, simd, &layer.wo, &st.att_out[..q_dim], &mut st.xb[..c.n_embd], &mut st.scratch);
+            for i in 0..c.n_embd {
+                st.x[i] += st.xb[i];
+            }
+
+            // MLP SwiGLU
+            rmsnorm(&mut st.xb[..c.n_embd], &st.x, &layer.ffn_norm, c.rms_eps);
+            quant::matvec(par, simd, &layer.w_gate, &st.xb[..c.n_embd], &mut st.hb, &mut st.scratch);
+            quant::matvec(par, simd, &layer.w_up, &st.xb[..c.n_embd], &mut st.hb2, &mut st.scratch);
+            for i in 0..c.n_ff {
+                let g = st.hb[i];
+                st.hb[i] = g / (1.0 + exp(-g)) * st.hb2[i];
+            }
+            quant::matvec(par, simd, &layer.w_down, &st.hb, &mut st.xb[..c.n_embd], &mut st.scratch);
+            for i in 0..c.n_embd {
+                st.x[i] += st.xb[i];
+            }
+        }
+        rmsnorm_inplace(&mut st.x, &self.out_norm, c.rms_eps);
+        quant::matvec(par, simd, &self.output, &st.x, &mut st.logits, &mut st.scratch);
+        st.pos += 1;
+        Ok(())
+    }
+}
+
+/// Verifica delle funzioni matematiche interne.
+pub fn math_self_test() -> bool {
+    let close = |a: f64, b: f64, tol: f64| (a - b).abs() <= tol * b.abs().max(1.0);
+    close(exp(1.0) as f64, core::f64::consts::E, 1e-6)
+        && close(exp(-3.5) as f64, 0.030197383422318501, 1e-6)
+        && close(ln_f64(10.0), core::f64::consts::LN_10, 1e-12)
+        && close(powf(1_000_000.0, -0.5) as f64, 0.001, 1e-6)
+        && close(sin_cos_f64(1000.0).0, 0.8268795405320025, 1e-9)
+        && close(sin_cos_f64(1000.0).1, 0.5623790762907029, 1e-9)
+}

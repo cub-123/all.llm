@@ -1,0 +1,288 @@
+//! Formati dei pesi e prodotti matrice-vettore.
+//!
+//! Per i pesi Q8_0 si segue lo schema di llama.cpp: anche il vettore di
+//! ingresso viene quantizzato in blocchi Q8_0 (scala arrotondata a f16) e il
+//! prodotto si fa su interi a 8 bit, con AVX2 se disponibile.
+
+use crate::gguf::GgmlType;
+use crate::{Parallel, Simd, SyncPtr};
+use alloc::vec;
+use alloc::vec::Vec;
+
+pub fn f16_to_f32(h: u16) -> f32 {
+    let sign = ((h >> 15) as u32) << 31;
+    let exp = ((h >> 10) & 0x1f) as u32;
+    let mant = (h & 0x3ff) as u32;
+    let bits = if exp == 0 {
+        if mant == 0 {
+            sign
+        } else {
+            // Subnormale: si normalizza.
+            let mut e: i32 = 127 - 15 + 1;
+            let mut m = mant;
+            while m & 0x400 == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            sign | ((e as u32) << 23) | ((m & 0x3ff) << 13)
+        }
+    } else if exp == 31 {
+        sign | 0x7f80_0000 | (mant << 13)
+    } else {
+        sign | ((exp + 127 - 15) << 23) | (mant << 13)
+    };
+    f32::from_bits(bits)
+}
+
+/// f32 -> f16 con arrotondamento al pari più vicino.
+pub fn f32_to_f16(f: f32) -> u16 {
+    let x = f.to_bits();
+    let sign = ((x >> 16) & 0x8000) as u16;
+    let exp = ((x >> 23) & 0xff) as i32;
+    let mant = x & 0x7f_ffff;
+    if exp == 0xff {
+        return sign | 0x7c00 | if mant != 0 { 0x200 } else { 0 };
+    }
+    let e = exp - 127 + 15;
+    if e >= 31 {
+        return sign | 0x7c00;
+    }
+    if e <= 0 {
+        if e < -10 {
+            return sign;
+        }
+        let m = mant | 0x80_0000;
+        let shift = (14 - e) as u32;
+        let half = 1u32 << (shift - 1);
+        let rem = m & ((1 << shift) - 1);
+        let mut r = m >> shift;
+        if rem > half || (rem == half && r & 1 != 0) {
+            r += 1;
+        }
+        return sign | r as u16;
+    }
+    let mut r = ((e as u32) << 10) | (mant >> 13);
+    let rem = mant & 0x1fff;
+    if rem > 0x1000 || (rem == 0x1000 && r & 1 != 0) {
+        r += 1;
+    }
+    sign | r as u16
+}
+
+pub fn bf16_to_f32(h: u16) -> f32 {
+    f32::from_bits((h as u32) << 16)
+}
+
+/// Matrice di pesi: `rows` righe da `cols` valori, nel formato `ty`.
+#[derive(Clone, Copy)]
+pub struct Tensor<'a> {
+    pub ty: GgmlType,
+    pub rows: usize,
+    pub cols: usize,
+    pub data: &'a [u8],
+}
+
+impl<'a> Tensor<'a> {
+    pub fn row_bytes(&self) -> usize {
+        let (bs, bb) = self.ty.block().unwrap_or((1, 4));
+        self.cols / bs * bb
+    }
+
+    pub fn row(&self, r: usize) -> &'a [u8] {
+        let rb = self.row_bytes();
+        &self.data[r * rb..(r + 1) * rb]
+    }
+
+    /// Riga `r` convertita in f32.
+    pub fn dequant_row(&self, r: usize, out: &mut [f32]) {
+        dequant(self.ty, self.row(r), out);
+    }
+}
+
+pub fn supported(ty: GgmlType) -> bool {
+    matches!(ty, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 | GgmlType::Q8_0)
+}
+
+pub fn dequant(ty: GgmlType, src: &[u8], out: &mut [f32]) {
+    match ty {
+        GgmlType::F32 => {
+            for (i, o) in out.iter_mut().enumerate() {
+                *o = f32::from_le_bytes([src[i * 4], src[i * 4 + 1], src[i * 4 + 2], src[i * 4 + 3]]);
+            }
+        }
+        GgmlType::F16 => {
+            for (i, o) in out.iter_mut().enumerate() {
+                *o = f16_to_f32(u16::from_le_bytes([src[i * 2], src[i * 2 + 1]]));
+            }
+        }
+        GgmlType::BF16 => {
+            for (i, o) in out.iter_mut().enumerate() {
+                *o = bf16_to_f32(u16::from_le_bytes([src[i * 2], src[i * 2 + 1]]));
+            }
+        }
+        GgmlType::Q8_0 => {
+            for (b, chunk) in out.chunks_mut(32).enumerate() {
+                let blk = &src[b * 34..b * 34 + 34];
+                let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                for (j, o) in chunk.iter_mut().enumerate() {
+                    *o = d * (blk[2 + j] as i8) as f32;
+                }
+            }
+        }
+        _ => out.fill(0.0),
+    }
+}
+
+/// Vettore quantizzato Q8_0 (scale già arrotondate a f16 e riconvertite).
+pub struct Q8Vec {
+    pub d: Vec<f32>,
+    pub q: Vec<i8>,
+}
+
+impl Q8Vec {
+    pub fn new(n: usize) -> Self {
+        Q8Vec { d: vec![0.0; n / 32], q: vec![0; n] }
+    }
+
+    pub fn quantize(&mut self, x: &[f32]) {
+        for (b, blk) in x.chunks(32).enumerate() {
+            let amax = blk.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            let d = amax / 127.0;
+            let id = if d != 0.0 { 1.0 / d } else { 0.0 };
+            self.d[b] = f16_to_f32(f32_to_f16(d));
+            for (j, v) in blk.iter().enumerate() {
+                self.q[b * 32 + j] = round_half_away(v * id) as i8;
+            }
+        }
+    }
+}
+
+/// Arrotondamento come `roundf` del C (metà lontano da zero).
+fn round_half_away(v: f32) -> f32 {
+    let t = v as i32 as f32; // troncamento verso zero
+    let diff = v - t;
+    if diff >= 0.5 {
+        t + 1.0
+    } else if diff <= -0.5 {
+        t - 1.0
+    } else {
+        t
+    }
+}
+
+fn dot_q8_0_scalar(w: &[u8], xd: &[f32], xq: &[i8]) -> f32 {
+    let mut sum = 0.0f32;
+    for b in 0..xd.len() {
+        let blk = &w[b * 34..b * 34 + 34];
+        let dw = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let mut s: i32 = 0;
+        for j in 0..32 {
+            s += (blk[2 + j] as i8) as i32 * xq[b * 32 + j] as i32;
+        }
+        sum += dw * xd[b] * s as f32;
+    }
+    sum
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn dot_q8_0_avx2(w: &[u8], xd: &[f32], xq: &[i8]) -> f32 {
+    use core::arch::x86_64::*;
+    unsafe {
+        let ones = _mm256_set1_epi16(1);
+        let mut acc = _mm256_setzero_ps();
+        let wp = w.as_ptr();
+        let xp = xq.as_ptr();
+        for b in 0..xd.len() {
+            let blk = wp.add(b * 34);
+            let h = core::ptr::read_unaligned(blk as *const u16);
+            let dw = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(h as i32)));
+            let d = _mm256_set1_ps(dw * *xd.get_unchecked(b));
+            let wq = _mm256_loadu_si256(blk.add(2) as *const __m256i);
+            let xv = _mm256_loadu_si256(xp.add(b * 32) as *const __m256i);
+            // Prodotto di interi con segno: |w| (senza segno) per x con il segno di w.
+            let aw = _mm256_sign_epi8(wq, wq);
+            let sx = _mm256_sign_epi8(xv, wq);
+            let p16 = _mm256_maddubs_epi16(aw, sx);
+            let p32 = _mm256_madd_epi16(p16, ones);
+            acc = _mm256_fmadd_ps(d, _mm256_cvtepi32_ps(p32), acc);
+        }
+        let hi = _mm256_extractf128_ps(acc, 1);
+        let lo = _mm256_castps256_ps128(acc);
+        let s = _mm_add_ps(hi, lo);
+        let s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+        let s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
+        _mm_cvtss_f32(s)
+    }
+}
+
+/// Prodotto di una riga Q8_0 per un vettore Q8_0 (`xd` scale, `xq` valori).
+pub fn dot_q8_0(simd: Simd, w: &[u8], xd: &[f32], xq: &[i8]) -> f32 {
+    match simd {
+        #[cfg(target_arch = "x86_64")]
+        Simd::Avx2 => unsafe { dot_q8_0_avx2(w, xd, xq) },
+        _ => dot_q8_0_scalar(w, xd, xq),
+    }
+}
+
+fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
+    // Quattro somme parziali: il compilatore le vettorizza.
+    let mut s = [0.0f32; 4];
+    let n = a.len().min(b.len());
+    let mut i = 0;
+    while i + 4 <= n {
+        for k in 0..4 {
+            s[k] += a[i + k] * b[i + k];
+        }
+        i += 4;
+    }
+    let mut r = s[0] + s[1] + s[2] + s[3];
+    while i < n {
+        r += a[i] * b[i];
+        i += 1;
+    }
+    r
+}
+
+/// Spazio di lavoro riutilizzabile per i prodotti matrice-vettore.
+pub struct Scratch {
+    q8: Q8Vec,
+    rows: Vec<Vec<f32>>,
+}
+
+impl Scratch {
+    pub fn new(max_cols: usize, threads: usize) -> Self {
+        Scratch { q8: Q8Vec::new(max_cols.div_ceil(32) * 32), rows: (0..threads).map(|_| vec![0.0; max_cols]).collect() }
+    }
+}
+
+/// y = W x, con le righe di W divise fra i thread.
+pub fn matvec(par: &dyn Parallel, simd: Simd, w: &Tensor, x: &[f32], y: &mut [f32], scratch: &mut Scratch) {
+    let rows = w.rows;
+    let n = par.threads().max(1);
+    let per = rows.div_ceil(n);
+    let yp = SyncPtr(y.as_mut_ptr());
+    if w.ty == GgmlType::Q8_0 {
+        let nb = w.cols / 32;
+        scratch.q8.quantize(&x[..w.cols]);
+        let (xd, xq) = (&scratch.q8.d[..nb], &scratch.q8.q[..nb * 32]);
+        par.run(&|t| {
+            let yp = yp;
+            let (a, b) = (t * per, ((t + 1) * per).min(rows));
+            for r in a..b {
+                unsafe { *yp.0.add(r) = dot_q8_0(simd, w.row(r), xd, xq) };
+            }
+        });
+    } else {
+        let bufs = SyncPtr(scratch.rows.as_mut_ptr());
+        par.run(&|t| {
+            let (yp, bufs) = (yp, bufs);
+            let (a, b) = (t * per, ((t + 1) * per).min(rows));
+            let row = unsafe { &mut *bufs.0.add(t) };
+            for r in a..b {
+                w.dequant_row(r, &mut row[..w.cols]);
+                unsafe { *yp.0.add(r) = dot_f32(&row[..w.cols], x) };
+            }
+        });
+    }
+}
