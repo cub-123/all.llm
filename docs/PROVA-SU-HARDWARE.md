@@ -175,6 +175,7 @@ tools/gpu-amd.sh http://<ip> ventola    # ventola governata dalla temperatura (l
 tools/gpu-amd.sh http://<ip> carico     # 60 s di calcolo continuo: temperatura e ventola ogni 10 s
 tools/gpu-amd.sh http://<ip> sistema    # la GPU legge e scrive la RAM di sistema: banda PCIe e verifica
 tools/gpu-amd.sh http://<ip> matvec     # prodotto matrice x vettore Q8_0 sulla GPU, confronto con la CPU
+tools/gpu-amd.sh http://<ip> modello    # modello Q8_0 caricato anche sulla GPU: logit e generazione contro la CPU
 tools/gpu-amd.sh http://<ip> salva      # firmware sull'SSD (automatico dopo "firmware" su un PC installato)
 tools/gpu-amd.sh http://<ip> dimentica  # toglie i firmware dall'SSD: niente avvio automatico della GPU
 tools/gpu-amd.sh http://<ip> stato      # rapporto (anche: curl http://<ip>/api/gpu)

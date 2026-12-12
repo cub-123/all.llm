@@ -33,6 +33,8 @@ struct Engine {
     model: Model<'static>,
     tok: Tokenizer,
     state: State,
+    /// Copia dei pesi sulla GPU AMD, se caricata.
+    gpu: Option<crate::amdgpu::llm::GpuModel>,
 }
 
 static ENGINE: Mutex<Option<Engine>> = Mutex::new(None);
@@ -96,10 +98,99 @@ pub fn load(file_name: &str) -> Result<String, String> {
         ctx,
         state.kv_bytes() >> 20
     );
-    let e = Engine { name, file: String::from(file_name), model, tok, state };
+    let e = Engine { name, file: String::from(file_name), model, tok, state, gpu: None };
     publish_info(&e, 0.0);
     *ENGINE.lock() = Some(e);
     Ok(summary)
+}
+
+/// Prova del motore sulla GPU: gli stessi token sulla CPU e sulla GPU, confronto
+/// dei logit; poi 32 token greedy su entrambe e velocità.
+pub fn gpu_test() -> Result<String, String> {
+    let mut guard = ENGINE.lock();
+    let e = guard.as_mut().ok_or("nessun modello caricato (POST /api/carica)")?;
+    let mut notes = Vec::new();
+    if e.gpu.is_none() {
+        let g = crate::amdgpu::llm::load(&e.model, e.state.ctx)?;
+        notes.push(format!(
+            "pesi e cache nella VRAM: {} MiB in {} ms, {} lanci per token",
+            g.vram_bytes >> 20,
+            g.upload_ms,
+            g.dispatches
+        ));
+        e.gpu = Some(g);
+    }
+    let g = e.gpu.as_ref().unwrap();
+    let ids = e.tok.encode(&tokenizer::chat_prompt_messages(&e.model.cfg.arch, &[("user", "Qual è la capitale dell'Italia?")]), e.tok.add_bos);
+    let par = SmpPar;
+    let simd = simd();
+    e.state.pos = 0;
+    let argmax = |v: &[f32]| v.iter().enumerate().fold((0, f32::NEG_INFINITY), |b, (i, &x)| if x > b.1 { (i, x) } else { b }).0;
+    let (mut max_diff, mut max_logit, mut same) = (0f32, 0f32, 0usize);
+    let (mut cpu_us, mut gpu_us) = (0u64, 0u64);
+    for (i, &tk) in ids.iter().enumerate() {
+        let t0 = cpu::rdtsc();
+        e.model.forward(&mut e.state, tk, &par, simd)?;
+        cpu_us += cpu::elapsed_us(t0);
+        let t0 = cpu::rdtsc();
+        let lg = g.forward(tk, i)?;
+        gpu_us += cpu::elapsed_us(t0);
+        for (a, b) in lg.iter().zip(e.state.logits.iter()) {
+            let d = (a - b).abs();
+            if !(d <= max_diff) {
+                max_diff = if d.is_nan() { f32::INFINITY } else { d };
+            }
+            max_logit = max_logit.max(b.abs());
+        }
+        if argmax(lg) == argmax(&e.state.logits) {
+            same += 1;
+        }
+        net::poll();
+    }
+    notes.push(format!(
+        "domanda di {} token: stesso token più probabile {}/{}, differenza massima dei logit {:.4} (logit fino a {:.1}); CPU {:.1} ms/token, GPU {:.1} ms/token",
+        ids.len(),
+        same,
+        ids.len(),
+        max_diff,
+        max_logit,
+        cpu_us as f64 / 1e3 / ids.len() as f64,
+        gpu_us as f64 / 1e3 / ids.len() as f64
+    ));
+    // Generazione greedy: prima la CPU, poi la GPU (dalla stessa cache della domanda).
+    let n = 32;
+    let start = ids.len();
+    let mut cpu_ids = Vec::new();
+    let mut next = argmax(&e.state.logits) as u32;
+    let t0 = cpu::rdtsc();
+    for _ in 0..n {
+        cpu_ids.push(next);
+        e.model.forward(&mut e.state, next, &par, simd)?;
+        next = argmax(&e.state.logits) as u32;
+    }
+    let cpu_tps = n as f64 / (cpu::elapsed_us(t0) as f64 / 1e6);
+    let mut gpu_ids = Vec::new();
+    let mut next = cpu_ids[0];
+    let t0 = cpu::rdtsc();
+    for i in 0..n {
+        gpu_ids.push(next);
+        next = argmax(g.forward(next, start + i)?) as u32;
+    }
+    let gpu_tps = n as f64 / (cpu::elapsed_us(t0) as f64 / 1e6);
+    let text = |v: &[u32]| String::from_utf8_lossy(&v.iter().flat_map(|&t| e.tok.token_bytes(t)).collect::<Vec<u8>>()).into_owned();
+    let equal = cpu_ids.iter().zip(&gpu_ids).take_while(|(a, b)| a == b).count();
+    notes.push(format!(
+        "generazione greedy di {} token: CPU {:.1} token/s, GPU {:.1} token/s, uguali i primi {}; GPU: {:?}",
+        n,
+        cpu_tps,
+        gpu_tps,
+        equal,
+        text(&gpu_ids)
+    ));
+    if equal < n {
+        notes.push(format!("CPU: {:?}", text(&cpu_ids)));
+    }
+    Ok(notes.join("; "))
 }
 
 pub struct ChatResult {

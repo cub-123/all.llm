@@ -170,10 +170,14 @@ Prima scheda: Radeon RX 580 8 GB (Polaris, GCN 4, gfx803) del vecchio PC di prov
 - ✅ Primo calcolo dell'inferenza: prodotto matrice × vettore Q8_0 4096×4096
   con i pesi riordinati dalla CPU (letture allineate), risultati uguali alla
   CPU, **124 GB/s** con la cache NC della GPU.
-- Da fare: coda persistente con molti lavori per token; pesi del modello nella
-  VRAM; passo completo del transformer sulla GPU (RMSNorm, RoPE, attenzione,
-  SwiGLU già scritti) e confronto con la CPU; Q4_K/Q6_K; gestione dinamica
-  dell'energia (DPM) con le tabelle dello SMC.
+- ✅ **Primo modello sulla GPU** (12/12/2026): Qwen3-0.6B Q8_0 con pesi e
+  cache KV nella VRAM (1540 MiB caricati in 0,54 s), passo del transformer
+  come 395 programmi OpenCL in un indirect buffer, logit scritti nella RAM di
+  sistema. **137 token/s** contro i 39,7 della CPU i7-4790K; 32 token greedy
+  identici alla CPU.
+- Da fare: chat dalla pagina web e API sulla GPU; Q4_K/Q6_K (modelli più
+  grandi); programmi più veloci (meno barriere, prodotti fusi); gestione
+  dinamica dell'energia (DPM) con le tabelle dello SMC.
 
 ## Fase 7 — Multi-GPU ⏳
 

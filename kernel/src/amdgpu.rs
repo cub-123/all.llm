@@ -9,6 +9,9 @@
 //! amdgpu di Linux (licenza MIT): gfx_8_0_d.h, gmc_8_1_d.h, oss_3_0_d.h,
 //! bif_5_0_d.h, smu_7_1_3_d.h.
 
+#[path = "amdgpu_llm.rs"]
+pub mod llm;
+
 use crate::pci::PciDevice;
 use alloc::format;
 use alloc::string::String;
@@ -634,6 +637,7 @@ pub fn step(name: &str) -> bool {
         "flat" => step_flat(),
         "matvec" => step_matvec(),
         "riduci" => step_reduce(),
+        "modello" => crate::ai::gpu_test(),
         "salva" => step_save(),
         "dimentica" => crate::disco::forget_firmware().map(|_| String::from("firmware tolti dall'SSD: al prossimo avvio la GPU resta spenta")),
         _ => Err(format!("passo sconosciuto: {}", name)),
@@ -920,41 +924,10 @@ impl<'a> Dispatch<'a> {
 /// kgd_hqd_load), comandi PM4, attesa del fence. Restituisce i microsecondi
 /// dall'attivazione della coda al fence e una descrizione dello stato.
 fn dispatch(t: &Target, d: &Dispatch) -> Result<(u64, String), String> {
-    let r = &t.regs;
-    if r.r(CP_MEC_CNTL) & (1 << 30) != 0 {
-        return Err(String::from("motore di calcolo (MEC1) fermo: prima i passi smc e carica"));
-    }
-    let mc = |off: u64| t.fb_base + VRAM_QUEUE + off;
-    let at = |off: u64| VRAM_QUEUE + off;
-    // Memoria per i programmi del contesto 0 (come gfx_v8_0_constants_init).
-    srbm_select(r, 0, 0, 0, 0);
-    // Indirizzi "flat" a 64 bit (GPUVM64), accessi non allineati, memoria non in cache (UC)
-    // salvo prove; aperture LDS e privata a 0x2000_0000_0000_0000 (come KFD sulle GPU VI),
-    // lontane dalla VRAM (0xF4_0000_0000) e dalla RAM di sistema.
-    let (cfg, bases) = *SH_MEM.lock();
-    r.w(SH_MEM_CONFIG, cfg);
-    r.w(SH_MEM_BASES, bases);
-    r.w(SH_MEM_APE1_BASE, 1);
-    r.w(SH_MEM_APE1_LIMIT, 0);
-    for off in (0..0x5000u64).step_by(4) {
-        vram_w32(t, at(off), 0);
-    }
-    vram_write(t, at(Q_PROGRAM), d.program);
-    let pgm = mc(Q_PROGRAM) + d.entry;
-    let fence1 = mc(Q_FENCE + 8);
+    vram_write(t, VRAM_QUEUE + Q_PROGRAM, d.program);
+    let pgm_base = t.fb_base + VRAM_QUEUE + Q_PROGRAM;
+    let pgm = pgm_base + d.entry;
     let mut ring: Vec<u32> = Vec::new();
-    // Cache invalidate (istruzioni, costanti, L1, L2) e L2 riscritta: il programma e i
-    // dati appena scritti dalla CPU devono essere quelli visti dalla GPU
-    // (come gfx_v8_0_emit_mem_sync_compute).
-    ring.extend_from_slice(&[
-        pkt3(PKT3_ACQUIRE_MEM, 5),
-        (1 << 22) | (1 << 23) | (1 << 27) | (1 << 29) | (1 << 18),
-        0xffff_ffff,
-        0xff,
-        0,
-        0,
-        0x0a,
-    ]);
     ring.extend_from_slice(d.prefix);
     let set_sh = |ring: &mut Vec<u32>, reg: u32, vals: &[u32]| {
         ring.push(pkt3(PKT3_SET_SH_REG, vals.len() as u32));
@@ -976,6 +949,46 @@ fn dispatch(t: &Target, d: &Dispatch) -> Result<(u64, String), String> {
     set_sh(&mut ring, COMPUTE_STATIC_THREAD_MGMT_SE2, &[0xffff_ffff, 0xffff_ffff]);
     set_sh(&mut ring, COMPUTE_USER_DATA_0, d.user);
     ring.extend_from_slice(&[pkt3(PKT3_DISPATCH_DIRECT, 3), d.groups, 1, 1, 1]);
+    run_ring(t, &ring, pgm_base)
+}
+
+/// Esegue un anello di comandi PM4 (preceduto dall'invalidazione delle cache e
+/// seguito dal fence) sulla coda ME1/pipe 0/coda 0 programmata direttamente.
+fn run_ring(t: &Target, body: &[u32], pgm_base: u64) -> Result<(u64, String), String> {
+    let r = &t.regs;
+    if r.r(CP_MEC_CNTL) & (1 << 30) != 0 {
+        return Err(String::from("motore di calcolo (MEC1) fermo: prima i passi smc e carica"));
+    }
+    let mc = |off: u64| t.fb_base + VRAM_QUEUE + off;
+    let at = |off: u64| VRAM_QUEUE + off;
+    // Memoria per i programmi del contesto 0 (come gfx_v8_0_constants_init).
+    srbm_select(r, 0, 0, 0, 0);
+    // Indirizzi "flat" a 64 bit (GPUVM64), accessi non allineati, memoria non in cache (UC)
+    // salvo prove; aperture LDS e privata a 0x2000_0000_0000_0000 (come KFD sulle GPU VI),
+    // lontane dalla VRAM (0xF4_0000_0000) e dalla RAM di sistema.
+    let (cfg, bases) = *SH_MEM.lock();
+    r.w(SH_MEM_CONFIG, cfg);
+    r.w(SH_MEM_BASES, bases);
+    r.w(SH_MEM_APE1_BASE, 1);
+    r.w(SH_MEM_APE1_LIMIT, 0);
+    for off in (0..0x5000u64).step_by(4) {
+        vram_w32(t, at(off), 0);
+    }
+    let fence1 = mc(Q_FENCE + 8);
+    let mut ring: Vec<u32> = Vec::new();
+    // Cache invalidate (istruzioni, costanti, L1, L2) e L2 riscritta: il programma e i
+    // dati appena scritti dalla CPU devono essere quelli visti dalla GPU
+    // (come gfx_v8_0_emit_mem_sync_compute).
+    ring.extend_from_slice(&[
+        pkt3(PKT3_ACQUIRE_MEM, 5),
+        (1 << 22) | (1 << 23) | (1 << 27) | (1 << 29) | (1 << 18),
+        0xffff_ffff,
+        0xff,
+        0,
+        0,
+        0x0a,
+    ]);
+    ring.extend_from_slice(body);
     // Fine: svuotamento delle cache e scrittura del fence (come gfx_v8_0_ring_emit_fence_compute).
     ring.extend_from_slice(&[
         pkt3(PKT3_RELEASE_MEM, 5),
@@ -1048,7 +1061,7 @@ fn dispatch(t: &Target, d: &Dispatch) -> Result<(u64, String), String> {
     // Lavoro bloccato: stato delle wave ancora vive (come il debugfs di amdgpu), poi
     // rimozione della coda azzerando le wave, perché le prove successive possano girare.
     srbm_select(r, 0, 0, 0, 0);
-    let waves = dump_waves(r, mc(Q_PROGRAM));
+    let waves = dump_waves(r, pgm_base);
     srbm_select(r, 1, 0, 0, 0);
     r.w(CP_HQD_DEQUEUE_REQUEST, 2);
     let freed = crate::drivers::mmio::wait_until(500_000, || r.r(CP_HQD_ACTIVE) & 1 == 0);

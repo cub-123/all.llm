@@ -220,3 +220,12 @@ __kernel void riduci_perm(__global const float *x, __global float *out) {
     float v = wave_sum(x[LID]);
     if ((LID & 63) == 0) out[1 + (LID >> 6)] = v;
 }
+
+// x = riga p[1] (il token) della matrice di embedding Q8_0 riordinata.
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__kernel void embed_q8_0r(__global const char *qs, __global const float *sc, __global float *x,
+                          __global const uint *p, uint cols) {
+    uint i = GRP * 256 + LID;
+    ulong row = p[1];
+    if (i < cols) x[i] = sc[row * (cols >> 5) + (i >> 5)] * (float)qs[row * cols + i];
+}

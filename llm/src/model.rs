@@ -36,25 +36,26 @@ pub struct Config {
 }
 
 pub struct Layer<'a> {
-    attn_norm: Vec<f32>,
-    wq: Tensor<'a>,
-    wk: Tensor<'a>,
-    wv: Tensor<'a>,
-    wo: Tensor<'a>,
-    q_norm: Option<Vec<f32>>,
-    k_norm: Option<Vec<f32>>,
-    ffn_norm: Vec<f32>,
-    w_gate: Tensor<'a>,
-    w_up: Tensor<'a>,
-    w_down: Tensor<'a>,
+    pub attn_norm: Vec<f32>,
+    pub wq: Tensor<'a>,
+    pub wk: Tensor<'a>,
+    pub wv: Tensor<'a>,
+    pub wo: Tensor<'a>,
+    pub q_norm: Option<Vec<f32>>,
+    pub k_norm: Option<Vec<f32>>,
+    pub ffn_norm: Vec<f32>,
+    pub w_gate: Tensor<'a>,
+    pub w_up: Tensor<'a>,
+    pub w_down: Tensor<'a>,
 }
 
+/// I campi sono pubblici per i motori su GPU, che copiano i pesi nella loro memoria.
 pub struct Model<'a> {
     pub cfg: Config,
-    tok_embd: Tensor<'a>,
-    layers: Vec<Layer<'a>>,
-    out_norm: Vec<f32>,
-    output: Tensor<'a>,
+    pub tok_embd: Tensor<'a>,
+    pub layers: Vec<Layer<'a>>,
+    pub out_norm: Vec<f32>,
+    pub output: Tensor<'a>,
 }
 
 fn tensor<'a>(g: &Gguf<'a>, name: &str) -> Result<Tensor<'a>, String> {
@@ -308,12 +309,18 @@ fn sin_cos_f64(x: f64) -> (f64, f64) {
     (s, c)
 }
 
+/// Coseno e seno della RoPE per la coppia `i` alla posizione `pos` (gli stessi
+/// valori della CPU, per le tabelle dei motori su GPU).
+pub fn rope_cos_sin(theta: f32, head_dim: usize, pos: usize, i: usize) -> (f32, f32) {
+    let freq = powf(theta, -2.0 * i as f32 / head_dim as f32) as f64;
+    let (s, c) = sin_cos_f64(pos as f64 * freq);
+    (c as f32, s as f32)
+}
+
 fn rope(v: &mut [f32], n_heads: usize, head_dim: usize, pos: usize, theta: f32, kind: Rope) {
     let half = head_dim / 2;
     for i in 0..half {
-        let freq = powf(theta, -2.0 * i as f32 / head_dim as f32) as f64;
-        let (s, c) = sin_cos_f64(pos as f64 * freq);
-        let (s, c) = (s as f32, c as f32);
+        let (c, s) = rope_cos_sin(theta, head_dim, pos, i);
         for h in 0..n_heads {
             let base = h * head_dim;
             let (a, b) = match kind {

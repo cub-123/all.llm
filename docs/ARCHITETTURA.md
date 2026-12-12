@@ -97,6 +97,20 @@ RAM, con il bus mastering attivo. Le scritture e letture della GPU non
 passano dalle cache della CPU: la CPU le svuota (`wbinvd`) prima che la GPU
 legga e invalida le righe (`clflush`) prima di leggere ciò che la GPU ha scritto.
 
+Motore di inferenza sulla GPU (`amdgpu_llm.rs`): la CPU riordina i pesi Q8_0
+(valori int8 allineati, scale in f32) in un buffer di appoggio da 64 MiB nella
+RAM e la GPU li copia nella VRAM (programma "copia" attraverso l'apertura
+AGP). Il passo per un token (embedding, poi per ogni strato RMSNorm, prodotti
+Q/K/V, normalizzazione per testa + RoPE + scrittura nella cache KV in half,
+attenzione, prodotto di uscita, somma, RMSNorm, gate/up, SwiGLU, down, somma;
+infine RMSNorm e logit) è scritto una volta sola come indirect buffer nella
+VRAM: per ogni lancio i registri SH, il DISPATCH_DIRECT e una barriera
+(EVENT_WRITE CS_PARTIAL_FLUSH + invalidazione della L1). Per ogni token la CPU
+scrive posizione e token nella zona di controllo e lancia l'indirect buffer;
+i logit arrivano nella RAM di sistema (la CPU invalida le righe di cache prima
+di leggerli). Cache NC della GPU durante il passo. Il passo `modello` di
+`tools/gpu-amd.sh` confronta logit e generazione con la CPU.
+
 Avvio automatico: i firmware ricevuti dalla rete (`POST /api/gpu/firmware`)
 si salvano nella partizione sistema dell'SSD, dopo i due posti del kernel
 (65 MiB, intestazione con nomi, lunghezze e SHA-256, poi i dati). A ogni avvio,
