@@ -22,10 +22,12 @@ hardware diverso:
 - **un'unica interfaccia web** sia per la chat sia per la configurazione;
 - **app create dall'AI** che girano dentro il sistema.
 
-> Stato: **fase 0 completata** (avvio, rilevamento hardware, presa in carico
-> della macchina), **fase 1 in corso** (console di rete e uso di tutti i core
-> già funzionanti su hardware reale). L'inferenza vera arriva con le fasi
-> successive: vedi [docs/ROADMAP.md](docs/ROADMAP.md).
+> Stato: **il primo modello gira senza sistema operativo.** Sul portatile di
+> prova all.llm scarica Qwen3-0.6B dalla rete locale (609 MiB in 2,4 s), lo
+> carica e risponde tramite un'API compatibile OpenAI a **75 token/s su 24
+> CPU**, con testo identico a quello di llama.cpp. GPU, HTTPS (Hugging Face,
+> Ollama) e interfaccia di chat arrivano nelle prossime fasi: vedi
+> [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## Cosa fa oggi
 
@@ -44,7 +46,19 @@ All'avvio all.llm:
    tabelle GDT/IDT: da qui gira da solo sull'hardware;
 7. avvia tutti i core della CPU e misura calcolo in parallelo e banda di memoria;
 8. invia il proprio registro in rete (UDP) con i driver Realtek RTL8125 e Intel
-   e1000/e1000e: dal PC di sviluppo lo si legge con `tools/console-rete.py`.
+   e1000/e1000e: dal PC di sviluppo lo si legge con `tools/console-rete.py`;
+9. ottiene un indirizzo via DHCP e pubblica su `http://<indirizzo>/` una pagina
+   di stato e le API: scaricare un modello GGUF da un URL (`/api/scarica`),
+   caricarlo (`/api/carica`) e conversare (`/v1/chat/completions`, OpenAI).
+
+Esempio, dal PC di sviluppo:
+
+```sh
+python3 -m http.server 8000 --directory build/modelli &
+curl -X POST --data "http://<ip-pc>:8000/Qwen3-0.6B-Q8_0.gguf" http://<ip-allm>/api/scarica
+curl -X POST --data "Qwen3-0.6B-Q8_0.gguf" http://<ip-allm>/api/carica
+curl http://<ip-allm>/v1/chat/completions -d '{"messages":[{"role":"user","content":"Ciao!"}]}'
+```
 
 ![Schermata in QEMU](docs/img/fase0-qemu.png)
 
@@ -82,6 +96,9 @@ poi si avvia il PC dalla chiavetta, con il boot UEFI e Secure Boot disattivato.
 | `kernel/src/acpi.rs`, `pci.rs` | tabelle ACPI ed enumerazione PCI Express |
 | `kernel/src/drivers/` | seriale, framebuffer, font |
 | `kernel/src/simd.rs` | primitive di calcolo SSE2/AVX2/AVX-512 |
+| `kernel/src/net/` | driver di rete in uso, TCP/IP, DHCP, server e client HTTP |
+| `kernel/src/ai.rs` | inferenza nel kernel e API OpenAI |
+| `llm/` | motore di inferenza (GGUF, tokenizer, transformer), provabile su Linux |
 | `tools/` | creazione dell'immagine, QEMU, scrittura della chiavetta |
 | `docs/` | roadmap, architettura, guida alle prove |
 

@@ -33,9 +33,10 @@ Legenda: ✅ fatto · 🔨 in corso · ⏳ da fare
   firmware ([esempio](hardware/hp-omen-max-16-console-rete.txt)).
 - ✅ IOMMU Intel VT-d: stato letto dalla tabella DMAR. Il firmware HP la tiene
   attiva fino a ExitBootServices: la console di rete parte dopo.
-- Tabelle delle pagine proprie: memoria in pagine da 1 GiB/2 MiB,
-  framebuffer write-combining, MMIO non in cache.
-- Allocatore di pagine fisiche per grandi blocchi (pesi dei modelli, decine di GiB).
+- ✅ Tabelle delle pagine proprie: memoria in pagine da 1 GiB/2 MiB,
+  framebuffer write-combining, MMIO non in cache (portatile: 4 TiB mappati).
+- ✅ Allocatore di pagine fisiche per grandi blocchi (portatile: 62 GiB liberi,
+  blocco contiguo da 60 GiB); le allocazioni grandi del kernel lo usano.
 - ✅ Multiprocessore: avvio di tutti i core (INIT-SIPI-SIPI, xAPIC/x2APIC),
   GDT/TSS e pila per core, lavoro in parallelo con attesa MWAIT a basso
   consumo, riconoscimento dei core P/E. Sul portatile: 24/24 CPU,
@@ -46,7 +47,17 @@ Legenda: ✅ fatto · 🔨 in corso · ⏳ da fare
 - Lettura dei file del modello dalla chiavetta/ESP prima di lasciare il firmware.
 - Spegnimento e riavvio via ACPI.
 
-## Fase 2 — Inferenza su CPU ⏳
+## Fase 2 — Inferenza su CPU 🔨
+
+Primo modello funzionante: **Qwen3-0.6B Q8_0 sul portatile, 75 token/s su
+24 CPU**, testo identico a llama.cpp in 5 domande su 6 (libreria `llm/`).
+
+- ✅ Lettura dei file GGUF; F32, F16, BF16, Q8_0 (prodotto Q8_0 x Q8_0 AVX2).
+- ✅ Tokenizer BPE a livello di byte (Qwen, Llama 3), identico a llama.cpp.
+- ✅ Transformer Llama/Qwen3 con GQA, RoPE, cache KV f16, tutti i core.
+- ✅ Campionamento greedy, temperatura, top-k, top-p.
+- ⏳ Altre quantizzazioni (Q4_K, Q5_K, Q6_K, IQ*), altre architetture (MoE, Gemma).
+- ⏳ Prompt elaborato a blocchi (oggi un token per volta), AVX-512/AVX-VNNI.
 
 - Lettura dei file GGUF (metadati, tensori, quantizzazioni).
 - Tokenizer BPE/SentencePiece dai metadati GGUF, template di chat.
@@ -55,7 +66,12 @@ Legenda: ✅ fatto · 🔨 in corso · ⏳ da fare
 - Kernel AVX2/AVX-512 multi-core, cache KV, campionamento (temperatura, top-k/p).
 - Verifica di correttezza: confronto dei logit con llama.cpp sugli stessi pesi.
 
-## Fase 3 — Rete e interfaccia web ⏳
+## Fase 3 — Rete e interfaccia web 🔨
+
+- ✅ Ricezione nei driver RTL8125 ed e1000/e1000e, TCP/IP (smoltcp), DHCP.
+- ✅ Server HTTP: pagina di stato, `/api/stato`, `/api/scarica`, `/api/carica`.
+- ✅ API compatibile OpenAI: `/v1/models`, `/v1/chat/completions` (SSE in un pezzo).
+- ⏳ Streaming token per token, API Ollama, chat nella pagina web.
 
 - Driver di rete: virtio-net, Intel e1000/e1000e, igb (I210/I211), igc
   (I225/I226), Realtek r8169/r8125.
@@ -67,7 +83,10 @@ Legenda: ✅ fatto · 🔨 in corso · ⏳ da fare
   rete, utenti) in un'unica pagina.
 - Accesso protetto da token; TLS per l'interfaccia.
 
-## Fase 4 — Archivio modelli e download ⏳
+## Fase 4 — Archivio modelli e download 🔨
+
+- ✅ Download HTTP dalla rete locale direttamente nella memoria per i modelli,
+  con SHA-256 (portatile: 609 MiB in 2,4 s, 269 MB/s).
 
 - Driver NVMe e USB mass storage; partizione dati di all.llm per i modelli.
 - Client HTTPS (TLS 1.3) con certificati radice aggiornabili.

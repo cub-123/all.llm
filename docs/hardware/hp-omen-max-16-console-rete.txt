@@ -5,7 +5,7 @@ Fase 0: avvio UEFI, rilevamento hardware, presa in carico della macchina
 
 == Firmware ==
   [ ok ] UEFI 2.9 - INSYDE Corp. (rev. 0xf240000)
-         Data e ora: 12/12/2026 11:16:49
+         Data e ora: 12/12/2026 12:50:33
   [ ok ] Schermo 2560x1600 pixel, font 16x32
          Porta seriale COM1 assente
 
@@ -15,10 +15,11 @@ Fase 0: avvio UEFI, rilevamento hardware, presa in carico della macchina
          Frequenza TSC: 3072 MHz (invariante)
          Funzioni: SSE4.2 AVX AVX2 FMA F16C AVX-VNNI pagine 1G x2APIC
   [ ok ] Unità vettoriali attivate: AVX2+FMA
+         Immagine di all.llm in memoria: 0x140000000-0x1400d4000 (848 KiB)
 
 == Memoria ==
   [ ok ] RAM utilizzabile: 63.3 GiB (indirizzo massimo 0x1080000000)
-         libera 63.2 GiB - boot services 118.9 MiB - all.llm 128.2 MiB - runtime 32.4 MiB - ACPI 95.7 MiB
+         libera 63.2 GiB - boot services 118.9 MiB - all.llm 128.8 MiB - runtime 32.4 MiB - ACPI 95.7 MiB
          81 regioni nella mappa UEFI (dettaglio nel file di registro)
 
   Mappa di memoria UEFI:
@@ -91,8 +92,8 @@ Fase 0: avvio UEFI, rilevamento hardware, presa in carico della macchina
     0x000063d3f000-0x000063fff000    2.8 MiB ACPI (recuperabile)
     0x000063fff000-0x000064000000      4 KiB dati boot services
     0x000100000000-0x000140000000    1.0 GiB libera
-    0x000140000000-0x000140040000    256 KiB codice all.llm
-    0x000140040000-0x001080000000   61.0 GiB libera
+    0x000140000000-0x0001400d4000    848 KiB codice all.llm
+    0x0001400d4000-0x001080000000   61.0 GiB libera
     0x0000000a0000-0x000000100000    384 KiB riservata
     0x000064000000-0x00006c000000  128.0 MiB riservata
     0x00006c000000-0x00006de00000   30.0 MiB riservata
@@ -165,35 +166,59 @@ Fase 0: avvio UEFI, rilevamento hardware, presa in carico della macchina
          La console di rete partirà dopo l'uscita dal firmware: ora l'IOMMU del firmware blocca il DMA
 
 == Prova di calcolo vettoriale (1 core) ==
-  [ ok ] SSE2        47.48 GFLOPS (risultato corretto)
-  [ ok ] AVX2+FMA    54.42 GFLOPS (risultato corretto)
+  [ ok ] SSE2        47.29 GFLOPS (risultato corretto)
+  [ ok ] AVX2+FMA    76.55 GFLOPS (risultato corretto)
 
 == Riepilogo ==
   [ ok ] CPU: 24 logiche - RAM: 63.3 GiB - GPU: 1 NVIDIA, 0 AMD - rete: 2 - NVMe: 2 - USB xHCI: 2
          Heap del kernel in uso: 15.8 MiB
 
 == Uscita dal firmware ==
-  [ !! ] Modalità prova: riavvio automatico 30 s dopo l'avvio (file \allm\riavvio-automatico)
+  [ !! ] Modalità prova: riavvio automatico 150 s dopo l'avvio (file \allm\riavvio-automatico)
          Salvataggio del registro di avvio in \allm\boot-log.txt ...
-  [ ok ] Registro salvato sulla chiavetta (9843 byte)
+  [ ok ] Registro salvato sulla chiavetta (9919 byte)
          Chiusura dei servizi di boot UEFI: da qui in poi l'hardware è gestito solo da all.llm
   [ ok ] Servizi di boot chiusi - GDT, TSS e IDT di all.llm installate
 --- fine del registro accumulato, da qui in diretta ---
   [ ok ] Console di rete avviata dopo l'uscita dal firmware: scheda pronta (comando PCI 0x0406)
 
+== Memoria ==
+  [ ok ] Tabelle delle pagine di all.llm attive: 4096.0 GiB mappati (4095 pagine da 1 GiB, 512 da 2 MiB, tabelle 40 KiB)
+         RAM in cache (write-back), dispositivi fuori cache, framebuffer in write-combining
+
 == Processori ==
   [ ok ] 24 CPU attive su 24 (APIC x2APIC, attesa MWAIT a basso consumo)
          CPU ibrida: 8 core per le prestazioni (P), 16 per l'efficienza (E)
-  [ ok ] Calcolo in parallelo (AVX2+FMA): 660 GFLOPS totali (P 317, E 343)
-  [ ok ] Banda di memoria in lettura: 80.5 GB/s con tutte le CPU (25.5 GB/s con una sola)
+  [ ok ] Calcolo in parallelo (AVX2+FMA): 799 GFLOPS totali (P 423, E 376)
+  [ ok ] Banda di memoria in lettura: 80.5 GB/s con tutte le CPU (25.9 GB/s con una sola)
          Stima per l'inferenza: un modello da 4 GB può generare circa 20 token/s su CPU
+  [ ok ] Memoria libera per i modelli: 62.3 GiB (blocco contiguo più grande 60.0 GiB)
+  [ ok ] Prova di allocazione: blocco da 4.0 GiB a 0x140200000 scritto e liberato
   [ ok ] Memoria a disposizione di all.llm: 62.3 GiB
+
+== Rete ==
+  [ ok ] SHA-256: autoverifica superata
+  [ ok ] Ricezione attiva, stack TCP/IP avviato: richiesta DHCP in corso, server web sulla porta 80
          CPU Intel(R) Core(TM) Ultra 9 275HX - 24 logiche - calcolo AVX2+FMA
-  [ ok ] Avvio completato in 0.73 s
+  [ ok ] Avvio completato in 0.75 s
 
 all.llm è in esecuzione sull'hardware, senza sistema operativo.
 Prossime fasi: inferenza su CPU, rete e interfaccia web (vedi docs/ROADMAP.md).
 Per tornare a Linux premi il tasto reset o tieni premuto il pulsante di accensione.
 [ALLM-BOOT-OK]
-Modalità prova: riavvio automatico tra 30 s.
+Modalità prova: riavvio automatico tra 150 s.
+  [ ok ] Rete configurata via DHCP: indirizzo IP 192.168.1.131/24 (gateway 192.168.1.1) - interfaccia web: http://192.168.1.131/
+         Download avviato: http://192.168.1.201:18000/Qwen3-0.6B-Q8_0.gguf
+         Download in corso: /Qwen3-0.6B-Q8_0.gguf (609 MiB) nella memoria a 0x200000
+  [ ok ] Scaricato /Qwen3-0.6B-Q8_0.gguf (609 MiB in 2.4 s, 269 MB/s) - SHA-256 9465e63a22add5354d9bb4b99e90117043c7124007664907259bd16d043bb031
+
+== Modello ==
+         Caricamento di Qwen3-0.6B-Q8_0.gguf ...
+  [ ok ] Modello pronto: Qwen3 0.6B Instruct (qwen3): 28 strati, dimensione 1024, 16 teste (8 KV), vocabolario 151936, pesi 603 MiB, contesto 8192 (cache KV 896 MiB)
+         Domanda di prova: Qual è la capitale d'Italia? Rispondi in una frase.
+         Risposta: La capitale d'Italia è Roma.
+  [ ok ] Prova di generazione: 9 token in risposta, 75.7 token/s su 24 CPU
+
+[chat 1] Un sistema operativo è un software che gestisce le funzionalità di un computer, come l'accesso al desktop, la gestione del software, e la comunicazione tra i dispositivi.
+[chat 1: 42 token, 74.1 token/s]
 Riavvio in corso (modalità prova)...
