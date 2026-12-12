@@ -56,6 +56,27 @@ Un solo servizio HTTP espone:
 Sullo schermo collegato al PC resta una console locale con lo stato e, dalla
 fase 1, una shell con la tastiera.
 
+### Download e catalogo dei modelli
+
+`net/fetch.rs` è il client HTTP/HTTPS: una macchina a stati (DNS → TCP → TLS →
+intestazioni → corpo) fatta avanzare dal ciclo di rete, con redirect (Hugging
+Face e Ollama rimandano ai loro CDN) e codifica chunked. Il corpo va in memoria
+(risposte delle API) oppure direttamente nella memoria per i modelli, con
+SHA-256 calcolato durante il download e confrontato con quello atteso.
+
+`net/tls.rs` usa l'API "unbuffered" di rustls, l'unica disponibile senza
+`std`: i byte cifrati passano tra il socket TCP di smoltcp e rustls senza
+thread né I/O bloccante. I numeri casuali vengono da RDSEED/RDRAND (backend
+`custom` di `getrandom`), l'ora per la validità dei certificati dall'orologio
+del firmware più il TSC.
+
+`net/catalogo.rs` interroga l'API di Hugging Face (`/api/models` con
+l'architettura dal GGUF, `/api/models/<repo>/tree/main` per file, dimensioni e
+SHA-256) e i manifest del registro Ollama, e valuta la compatibilità con la
+macchina: architettura e formato supportati dal motore, memoria (file + cache
+KV + margine) rispetto al blocco libero più grande, velocità stimata dalla banda
+di memoria misurata all'avvio.
+
 ## Sicurezza
 
 Il sistema gira tutto in ring 0 e i driver usano il DMA. Per questo:

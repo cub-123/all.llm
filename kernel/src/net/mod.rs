@@ -3,7 +3,10 @@
 pub mod console;
 pub mod frame;
 pub mod http;
+pub mod catalogo;
+pub mod fetch;
 pub mod stack;
+pub mod tls;
 
 use crate::drivers::{e1000, rtl8125};
 use crate::pci::{Pci, PciDevice};

@@ -26,9 +26,10 @@ hardware diverso:
 > all.llm scarica un modello GGUF dalla rete locale (Qwen3-8B Q4_K_M, 4,8 GB,
 > in 18 s), lo carica e risponde tramite un'API compatibile OpenAI:
 > **Qwen3-8B a 13,5 token/s, Qwen3-0.6B a 107 token/s su 24 CPU**. Formati
-> Q8_0, Q6_K, Q5_K_M, Q4_K_M; risultati confrontati con llama.cpp. GPU, HTTPS (Hugging Face,
-> Ollama) e interfaccia di chat arrivano nelle prossime fasi: vedi
-> [docs/ROADMAP.md](docs/ROADMAP.md).
+> Q8_0, Q6_K, Q5_K_M, Q4_K_M; risultati confrontati con llama.cpp. Dalla pagina
+> web si sceglie il modello da **Hugging Face** o dal **registro Ollama** (HTTPS
+> con verifica dei certificati) vedendo subito quali sono compatibili con la
+> macchina. Le GPU arrivano nelle prossime fasi: vedi [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## Cosa fa oggi
 
@@ -49,8 +50,11 @@ All'avvio all.llm:
 8. invia il proprio registro in rete (UDP) con i driver Realtek RTL8125 e Intel
    e1000/e1000e: dal PC di sviluppo lo si legge con `tools/console-rete.py`;
 9. ottiene un indirizzo via DHCP e pubblica su `http://<indirizzo>/` la sua
-   interfaccia web: **chat** con le risposte che compaiono man mano, modelli
-   da scaricare e caricare, stato del sistema;
+   interfaccia web: **chat** con le risposte che compaiono man mano, **catalogo
+   dei modelli** (Hugging Face, Ollama o un indirizzo qualsiasi) con la
+   compatibilità calcolata sull'hardware (formato, architettura, memoria
+   libera, velocità stimata), modelli in memoria da caricare o eliminare,
+   stato del sistema con CPU, memoria, GPU e rete;
 10. offre le API **compatibili OpenAI** (`http://<indirizzo>/v1`) e **Ollama**
     (`http://<indirizzo>:11434`), con risposte anche a flusso: funzionano i
     programmi che già parlano con questi servizi (Open WebUI, plugin per editor, ...).
@@ -58,7 +62,9 @@ All'avvio all.llm:
 Esempio, dal PC di sviluppo:
 
 ```sh
-python3 -m http.server 8000 --directory build/modelli &
+# da Hugging Face (con verifica SHA-256), dal registro Ollama o da un PC della rete locale
+curl -X POST -d '{"fonte":"hf","repo":"Qwen/Qwen3-0.6B-GGUF","file":"Qwen3-0.6B-Q8_0.gguf"}' http://<ip-allm>/api/scarica
+curl -X POST -d '{"fonte":"ollama","modello":"qwen3","tag":"0.6b"}' http://<ip-allm>/api/scarica
 curl -X POST --data "http://<ip-pc>:8000/Qwen3-0.6B-Q8_0.gguf" http://<ip-allm>/api/scarica
 curl -X POST --data "Qwen3-0.6B-Q8_0.gguf" http://<ip-allm>/api/carica
 curl http://<ip-allm>/v1/chat/completions -d '{"messages":[{"role":"user","content":"Ciao!"}]}'
@@ -110,5 +116,9 @@ poi si avvia il PC dalla chiavetta, con il boot UEFI e Secure Boot disattivato.
 ## Licenze
 
 Il font incorporato è *Terminus Font* (SIL Open Font License 1.1,
-`kernel/assets/fonts/LICENSE-Terminus-OFL.txt`). La licenza di all.llm sarà
+`kernel/assets/fonts/LICENSE-Terminus-OFL.txt`). Per l'HTTPS all.llm usa
+[rustls](https://github.com/rustls/rustls) (Apache-2.0/MIT/ISC), la crittografia
+[RustCrypto](https://github.com/RustCrypto) tramite `rustls-rustcrypto`
+(Apache-2.0/MIT) e i certificati radice di Mozilla da `webpki-roots`
+(CDLA-Permissive-2.0). La licenza di all.llm sarà
 scelta prima di rendere pubblico il repository.

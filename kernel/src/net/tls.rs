@@ -1,0 +1,242 @@
+//! HTTPS: TLS 1.2/1.3 con rustls (API "unbuffered", senza sistema operativo),
+//! crittografia RustCrypto e certificati radice di Mozilla (webpki-roots).
+//!
+//! I certificati dei server vengono verificati: servono un'ora corretta
+//! (orologio del firmware + TSC) e numeri casuali di qualità (RDSEED/RDRAND).
+
+use alloc::format;
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec;
+use alloc::vec::Vec;
+use rustls::client::UnbufferedClientConnection;
+use rustls::pki_types::{ServerName, UnixTime};
+use rustls::unbuffered::{ConnectionState, EncodeError, EncryptError};
+use rustls::{ClientConfig, RootCertStore};
+use spin::Once;
+
+// --- Numeri casuali hardware per la crittografia ---
+
+fn rdseed() -> Option<u64> {
+    for _ in 0..64 {
+        let (v, ok): (u64, u8);
+        unsafe { core::arch::asm!("rdseed {}", "setc {}", out(reg) v, out(reg_byte) ok, options(nomem, nostack)) };
+        if ok != 0 {
+            return Some(v);
+        }
+        core::hint::spin_loop();
+    }
+    None
+}
+
+fn rdrand() -> Option<u64> {
+    for _ in 0..64 {
+        let (v, ok): (u64, u8);
+        unsafe { core::arch::asm!("rdrand {}", "setc {}", out(reg) v, out(reg_byte) ok, options(nomem, nostack)) };
+        if ok != 0 {
+            return Some(v);
+        }
+    }
+    None
+}
+
+fn has_rdseed() -> bool {
+    core::arch::x86_64::__cpuid_count(7, 0).ebx & (1 << 18) != 0
+}
+
+fn has_rdrand() -> bool {
+    core::arch::x86_64::__cpuid_count(1, 0).ecx & (1 << 30) != 0
+}
+
+pub fn random_available() -> bool {
+    has_rdseed() || has_rdrand()
+}
+
+/// Sorgente per `getrandom`, usata dalla crittografia RustCrypto.
+#[unsafe(no_mangle)]
+unsafe extern "Rust" fn __getrandom_v03_custom(dest: *mut u8, len: usize) -> Result<(), getrandom::Error> {
+    let seed = has_rdseed();
+    let rand = has_rdrand();
+    let mut i = 0;
+    while i < len {
+        let v = if seed { rdseed().or_else(rdrand) } else if rand { rdrand() } else { None };
+        let Some(v) = v else { return Err(getrandom::Error::UNSUPPORTED) };
+        for b in v.to_le_bytes() {
+            if i < len {
+                unsafe { *dest.add(i) = b };
+                i += 1;
+            }
+        }
+    }
+    Ok(())
+}
+
+// --- Configurazione ---
+
+#[derive(Debug)]
+struct Clock;
+
+impl rustls::time_provider::TimeProvider for Clock {
+    fn current_time(&self) -> Option<UnixTime> {
+        let now = crate::sysinfo::unix_now();
+        // Senza un'ora plausibile i certificati non si possono verificare.
+        if now < 1_700_000_000 {
+            None
+        } else {
+            Some(UnixTime::since_unix_epoch(core::time::Duration::from_secs(now)))
+        }
+    }
+}
+
+static CONFIG: Once<Arc<ClientConfig>> = Once::new();
+
+fn config() -> Result<Arc<ClientConfig>, String> {
+    if !random_available() {
+        return Err(String::from("la CPU non ha un generatore casuale hardware (RDRAND): HTTPS non disponibile"));
+    }
+    Ok(CONFIG
+        .call_once(|| {
+            let mut roots = RootCertStore::empty();
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            let cfg = ClientConfig::builder_with_details(Arc::new(rustls_rustcrypto::provider()), Arc::new(Clock))
+                .with_safe_default_protocol_versions()
+                .expect("versioni TLS")
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            Arc::new(cfg)
+        })
+        .clone())
+}
+
+// --- Sessione ---
+
+pub struct Tls {
+    conn: UnbufferedClientConnection,
+    /// Byte TLS arrivati dalla rete e non ancora elaborati.
+    incoming: Vec<u8>,
+    /// Byte TLS da spedire.
+    outgoing: Vec<u8>,
+    /// Dati in chiaro in attesa di essere cifrati.
+    app_out: Vec<u8>,
+    /// Dati in chiaro ricevuti.
+    pub plain_in: Vec<u8>,
+    pub ready: bool,
+    pub closed: bool,
+    pub error: Option<String>,
+}
+
+impl Tls {
+    pub fn new(host: &str) -> Result<Tls, String> {
+        let name = ServerName::try_from(String::from(host)).map_err(|_| format!("nome di server non valido: {}", host))?;
+        let conn = UnbufferedClientConnection::new(config()?, name).map_err(|e| format!("TLS: {:?}", e))?;
+        Ok(Tls {
+            conn,
+            incoming: Vec::new(),
+            outgoing: Vec::new(),
+            app_out: Vec::new(),
+            plain_in: Vec::new(),
+            ready: false,
+            closed: false,
+            error: None,
+        })
+    }
+
+    pub fn feed(&mut self, data: &[u8]) {
+        self.incoming.extend_from_slice(data);
+    }
+
+    pub fn write(&mut self, data: &[u8]) {
+        self.app_out.extend_from_slice(data);
+    }
+
+    pub fn take_outgoing(&mut self) -> Vec<u8> {
+        core::mem::take(&mut self.outgoing)
+    }
+
+    /// Fa avanzare la sessione con i dati disponibili.
+    pub fn process(&mut self) {
+        let Tls { conn, incoming, outgoing, app_out, plain_in, ready, closed, error } = self;
+        while error.is_none() {
+            let status = conn.process_tls_records(incoming);
+            let mut discard = status.discard;
+            let mut again = false;
+            match status.state {
+                Err(e) => *error = Some(format!("TLS: {:?}", e)),
+                Ok(ConnectionState::EncodeTlsData(mut s)) => {
+                    let mut buf = vec![0u8; 4096];
+                    loop {
+                        match s.encode(&mut buf) {
+                            Ok(n) => {
+                                outgoing.extend_from_slice(&buf[..n]);
+                                break;
+                            }
+                            Err(EncodeError::InsufficientSize(e)) => buf.resize(e.required_size, 0),
+                            Err(EncodeError::AlreadyEncoded) => break,
+                        }
+                    }
+                    again = true;
+                }
+                Ok(ConnectionState::TransmitTlsData(mut s)) => {
+                    // I byte in `outgoing` verranno spediti dal chiamante.
+                    if let Some(mut w) = s.may_encrypt_app_data() {
+                        if !app_out.is_empty() {
+                            if let Err(e) = encrypt(&mut w, app_out, outgoing) {
+                                *error = Some(e);
+                            }
+                        }
+                    }
+                    s.done();
+                    again = true;
+                }
+                Ok(ConnectionState::WriteTraffic(mut w)) => {
+                    *ready = true;
+                    if !app_out.is_empty() {
+                        if let Err(e) = encrypt(&mut w, app_out, outgoing) {
+                            *error = Some(e);
+                        }
+                    }
+                }
+                Ok(ConnectionState::ReadTraffic(mut r)) => {
+                    while let Some(rec) = r.next_record() {
+                        match rec {
+                            Ok(rec) => {
+                                discard += rec.discard;
+                                plain_in.extend_from_slice(rec.payload);
+                            }
+                            Err(e) => {
+                                *error = Some(format!("TLS: {:?}", e));
+                                break;
+                            }
+                        }
+                    }
+                    again = true;
+                }
+                Ok(ConnectionState::PeerClosed) | Ok(ConnectionState::Closed) => *closed = true,
+                Ok(_) => {} // BlockedHandshake: servono altri dati dalla rete
+            }
+            incoming.drain(..discard);
+            if !again {
+                break;
+            }
+        }
+    }
+}
+
+fn encrypt(
+    w: &mut rustls::unbuffered::WriteTraffic<'_, rustls::client::ClientConnectionData>,
+    app_out: &mut Vec<u8>,
+    outgoing: &mut Vec<u8>,
+) -> Result<(), String> {
+    let mut buf = vec![0u8; app_out.len() + 1024];
+    loop {
+        match w.encrypt(app_out, &mut buf) {
+            Ok(n) => {
+                outgoing.extend_from_slice(&buf[..n]);
+                app_out.clear();
+                return Ok(());
+            }
+            Err(EncryptError::InsufficientSize(e)) => buf.resize(e.required_size, 0),
+            Err(e) => return Err(format!("TLS: {:?}", e)),
+        }
+    }
+}

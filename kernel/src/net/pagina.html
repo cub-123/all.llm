@@ -29,6 +29,15 @@
   progress { width:100%; height:14px; } .ok { color:var(--ok); } .warn { color:var(--warn); } small, .dim { color:var(--dim); }
   table { width:100%; border-collapse:collapse; } td { padding:4px 6px 4px 0; border-top:1px solid #8882; overflow-wrap:anywhere; vertical-align:middle; }
   code { font-size:13px; }
+  h3 { margin:16px 0 4px; font-size:13px; color:var(--dim); font-weight:600; }
+  .tabs { display:flex; gap:4px; margin-bottom:10px; border-bottom:1px solid #8883; }
+  .tab { background:transparent; color:var(--dim); border-radius:6px 6px 0 0; font-weight:500; padding:6px 12px; }
+  .tab.on { color:var(--fg); box-shadow: inset 0 -2px 0 var(--acc); }
+  .list { margin-top:8px; } .list td { padding:6px 8px 6px 0; }
+  .tag { display:inline-block; font-size:12px; padding:1px 7px; border-radius:10px; border:1px solid #8885; color:var(--dim); margin-right:4px; }
+  .tag.ok { border-color:var(--ok); color:var(--ok); } .tag.warn { border-color:var(--warn); color:var(--warn); }
+  .sub td { border-top:0; } .sub > td { padding:0 0 10px 18px; }
+  td.r { text-align:right; white-space:nowrap; }
   #msgs { display:flex; flex-direction:column; gap:10px; max-height:55vh; min-height:120px; overflow-y:auto; padding:4px 2px 10px; }
   .msg { padding:10px 12px; border-radius:10px; white-space:pre-wrap; overflow-wrap:anywhere; max-width:85%; }
   .me { align-self:flex-end; background:var(--me); }
@@ -47,11 +56,25 @@
       <div style="display:flex;flex-direction:column;gap:6px"><button id="send">Invia</button><button type="button" class="sec" id="new">Nuova</button></div>
     </form>
   </section>
-  <section class="wide"><h2><span>Modelli e file</span></h2>
-    <form id="dl"><input id="url" placeholder="http://indirizzo:porta/modello.gguf" required><button>Scarica</button></form>
-    <div id="dlst" style="margin-top:10px"></div>
-    <table id="files" style="margin-top:10px"></table>
-    <p><small>Per ora: indirizzi IP su HTTP (per esempio un PC della rete locale con <code>python3 -m http.server</code>). Hugging Face e Ollama arriveranno con HTTPS.<br>
+  <section class="wide"><h2><span>Modelli</span><span id="fit" class="dim" style="text-transform:none;letter-spacing:0"></span></h2>
+    <div class="tabs"><button class="tab on" data-t="ol">Ollama</button><button class="tab" data-t="hf">Hugging Face</button><button class="tab" data-t="url">Indirizzo</button></div>
+    <div id="t-hf" hidden>
+      <form id="hfs"><input id="hfq" value="qwen3" placeholder="Cerca su Hugging Face (per esempio qwen3, llama 3.2, Qwen/Qwen3-8B-GGUF)"><button>Cerca</button></form>
+      <label style="display:block;margin-top:6px"><small><input type="checkbox" id="hfall" style="flex:none;padding:0"> mostra anche i modelli con architettura non supportata</small></label>
+      <table id="hfr" class="list"></table>
+    </div>
+    <div id="t-ol">
+      <form id="olf"><input id="oln" placeholder="Altro modello del registro Ollama: nome:tag (per esempio qwen3:4b)"><button>Scarica</button></form>
+      <table id="oll" class="list"></table>
+    </div>
+    <div id="t-url" hidden>
+      <form id="dl"><input id="url" placeholder="https://…/modello.gguf oppure http://indirizzo:porta/modello.gguf" required><button>Scarica</button></form>
+      <p><small>Qualsiasi file GGUF raggiungibile in HTTP o HTTPS, anche da un PC della rete locale (<code>python3 -m http.server</code>).</small></p>
+    </div>
+    <div id="dlst" style="margin-top:12px"></div>
+    <h3>In memoria</h3>
+    <table id="files"><tr><td class="dim">nessun file</td></tr></table>
+    <p><small>Compatibilità: formato e architettura supportati dal motore, memoria libera e velocità stimata dalla banda della memoria (inferenza su CPU).<br>
     API per altri programmi: OpenAI <code id="ep1">http://…/v1</code> &middot; Ollama <code id="ep2">http://…:11434</code></small></p>
   </section>
   <section><h2><span>Processore</span></h2><dl>
@@ -74,7 +97,7 @@
 </main>
 <script>
 const $ = id => document.getElementById(id);
-const gib = b => (b / 1073741824).toFixed(1) + ' GiB';
+const gib = b => (b / 1073741824).toFixed(1).replace('.', ',') + ' GiB';
 const mib = b => (b / 1048576).toFixed(0) + ' MiB';
 const esc = s => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 function dur(s) { const h = Math.floor(s/3600), m = Math.floor(s/60)%60; return (h ? h+' h ' : '') + m + ' min ' + (s%60) + ' s'; }
@@ -104,6 +127,8 @@ async function aggiorna() {
     $('ep1').textContent = 'http://' + host + '/v1'; $('ep2').textContent = 'http://' + host + ':11434';
     loaded = s.modello;
     $('mod').textContent = loaded ? loaded.nome + ' · contesto ' + loaded.contesto + (loaded.token_al_secondo ? ' · ' + loaded.token_al_secondo + ' token/s' : '') : 'nessun modello caricato: scaricalo e caricalo qui sotto';
+    $('fit').textContent = 'memoria libera ' + gib(s.memoria_libera_byte) +
+      (s.memoria_blocco_max_byte < 0.9 * s.memoria_libera_byte ? ' (blocco più grande ' + gib(s.memoria_blocco_max_byte) + ')' : '') + ' · banda ' + s.banda_memoria_gbs + ' GB/s';
     const d = s.download;
     if (d) {
       const pct = d.totale ? (100 * d.byte / d.totale) : 0;
@@ -111,11 +136,12 @@ async function aggiorna() {
         (d.totale ? mib(d.byte) + ' / ' + mib(d.totale) : '') + (d.errore ? ' &mdash; ' + esc(d.errore) : '') + '</div>' +
         (d.stato == 'in corso' ? '<progress max="100" value="' + pct + '"></progress>' : '');
     }
-    $('files').innerHTML = s.file.map(f => {
-      const active = loaded && loaded.file == f.nome;
-      return '<tr><td>' + esc(f.nome) + '</td><td>' + mib(f.byte) + '</td><td><small>' + f.sha256.slice(0, 16) + '…</small></td><td style="text-align:right">' +
-        (f.nome.endsWith('.gguf') ? (active ? '<span class="ok">in uso</span>' : '<button class="sec" onclick="carica(\'' + esc(f.nome) + '\')">Carica</button>') : '') + '</td></tr>';
-    }).join('');
+    $('files').innerHTML = s.file.length ? s.file.map(f => {
+      const active = loaded && loaded.file == f.nome, n = esc(JSON.stringify(f.nome));
+      return '<tr><td>' + esc(f.nome) + '</td><td>' + mib(f.byte) + '</td><td><small>SHA-256 ' + f.sha256.slice(0, 16) + '…</small></td><td class="r">' +
+        (f.nome.endsWith('.gguf') ? (active ? '<span class="ok">in uso</span> ' : '<button class="sec" onclick="carica(' + n + ')">Carica</button> ') : '') +
+        '<button class="sec" onclick="elimina(' + n + ')">Elimina</button></td></tr>';
+    }).join('') : '<tr><td class="dim">nessun file: scegline uno qui sopra</td></tr>';
   } catch (e) {}
 }
 
@@ -123,6 +149,82 @@ async function carica(nome) {
   await fetch('/api/carica', {method:'POST', body: nome});
   $('mod').textContent = 'caricamento di ' + nome + '…';
 }
+async function elimina(nome) {
+  if (!confirm('Eliminare ' + nome + ' dalla memoria?' + (loaded && loaded.file == nome ? ' Il modello in uso verrà scaricato.' : ''))) return;
+  await fetch('/api/elimina', {method:'POST', body: nome}); setTimeout(aggiorna, 300);
+}
+async function scarica(req) {
+  const r = await fetch('/api/scarica', {method:'POST', body: JSON.stringify(req)});
+  const j = await r.json().catch(() => ({}));
+  $('dlst').innerHTML = r.ok ? '<div class="dim">download richiesto…</div>' : '<div class="warn">' + esc(j.errore || r.statusText) + '</div>';
+  setTimeout(aggiorna, 500);
+}
+
+// --- Catalogo ---
+const params = n => n >= 1e9 ? (n / 1e9).toFixed(1).replace('.', ',') + ' mld di parametri' : n >= 1e6 ? Math.round(n / 1e6) + ' mln di parametri' : '';
+const migliaia = n => n >= 1e6 ? (n / 1e6).toFixed(1).replace('.', ',') + ' mln' : n >= 1e3 ? Math.round(n / 1e3) + ' mila' : String(n);
+function compatTag(ok, motivo) { return '<span class="tag ' + (ok ? 'ok' : 'warn') + '">' + (ok ? 'compatibile' : 'non compatibile') + '</span><small>' + esc(motivo) + '</small>'; }
+function scheda(t) {
+  document.querySelectorAll('.tab').forEach(x => x.classList.toggle('on', x.dataset.t === t));
+  ['hf', 'ol', 'url'].forEach(k => $('t-' + k).hidden = k !== t);
+}
+document.querySelectorAll('.tab').forEach(b => b.onclick = () => scheda(b.dataset.t));
+async function cercaHf() {
+  const q = $('hfq').value.trim(); if (!q) return;
+  $('hfr').innerHTML = '<tr><td class="dim">ricerca su Hugging Face…</td></tr>';
+  try {
+    const r = await fetch('/api/catalogo/hf?q=' + encodeURIComponent(q)), j = await r.json();
+    if (!r.ok) throw new Error(j.errore || r.statusText);
+    window.hfRepos = j; mostraHf();
+    // Nome esatto di un repository: se ne aprono subito i file.
+    const esatto = j.findIndex(m => m.repo.toLowerCase() === q.toLowerCase());
+    if (esatto >= 0 && j[esatto].supportata !== false) fileHf(esatto);
+  } catch (e) { $('hfr').innerHTML = '<tr><td class="warn">Errore: ' + esc(e.message) + '</td></tr>'; }
+}
+function mostraHf() {
+  const j = window.hfRepos || [], all = $('hfall').checked, hidden = j.filter(m => m.supportata === false).length;
+  const rows = j.map((m, i) => {
+      if (m.supportata === false && !all) return '';
+      const st = m.supportata === true ? '<span class="tag ok">' + esc(m.architettura) + '</span>' : m.supportata === null ? '<span class="tag">architettura da verificare</span>' : '<span class="tag warn">' + esc(m.architettura) + ' non supportata</span>';
+      return '<tr><td><b>' + esc(m.repo) + '</b><br>' + st + '<small>' + params(m.parametri) + (m.download ? ' · ' + migliaia(m.download) + ' download' : '') + '</small></td>' +
+        '<td class="r"><button class="sec" onclick="fileHf(' + i + ')"' + (m.supportata === false ? ' disabled' : '') + '>File</button></td></tr><tr class="sub"><td colspan="2" id="hff' + i + '"></td></tr>';
+    }).join('');
+  $('hfr').innerHTML = (rows || '<tr><td class="dim">nessun modello GGUF eseguibile trovato</td></tr>') +
+    (hidden && !all ? '<tr><td class="dim" colspan="2"><small>' + hidden + ' risultati nascosti: architettura non ancora supportata dal motore</small></td></tr>' : '');
+}
+$('hfall').onchange = mostraHf;
+async function fileHf(i) {
+  const m = window.hfRepos[i], cell = $('hff' + i);
+  if (cell.innerHTML) { cell.innerHTML = ''; return; }
+  cell.innerHTML = '<span class="dim">elenco dei file…</span>';
+  try {
+    const r = await fetch('/api/catalogo/hf/file?repo=' + encodeURIComponent(m.repo) + '&arch=' + encodeURIComponent(m.architettura)), j = await r.json();
+    if (!r.ok) throw new Error(j.errore || r.statusText);
+    window.hfFiles = window.hfFiles || {}; window.hfFiles[i] = j;
+    cell.innerHTML = j.length ? '<table>' + j.map((f, k) => '<tr><td>' + esc(f.file) + '<br>' + compatTag(f.compatibile, f.motivo) + '</td><td class="r">' + esc(f.quant) + '</td><td class="r">' + mib(f.byte) + '</td><td class="r">' +
+      '<button onclick="scaricaHf(' + i + ',' + k + ')"' + (f.compatibile ? '' : ' class="sec"') + '>Scarica</button></td></tr>').join('') + '</table>' : '<span class="dim">nessun file GGUF nella cartella principale</span>';
+  } catch (e) { cell.innerHTML = '<span class="warn">Errore: ' + esc(e.message) + '</span>'; }
+}
+function scaricaHf(i, k) {
+  const m = window.hfRepos[i], f = window.hfFiles[i][k];
+  if (!f.compatibile && !confirm(f.file + ': ' + f.motivo + '. Scaricarlo comunque?')) return;
+  scarica({fonte: 'hf', repo: m.repo, file: f.file, sha256: f.sha256});
+}
+async function ollama() {
+  try {
+    const j = await (await fetch('/api/catalogo/ollama')).json();
+    window.olList = j;
+    $('oll').innerHTML = j.map((m, i) => '<tr><td><b>' + esc(m.modello) + ':' + esc(m.tag) + '</b> <small>' + esc(m.descrizione) + '</small><br>' + compatTag(m.compatibile, m.motivo) + '</td><td class="r">circa ' + mib(m.byte) + '</td>' +
+      '<td class="r"><button onclick="scaricaOl(' + i + ')"' + (m.compatibile ? '' : ' class="sec"') + '>Scarica</button></td></tr>').join('');
+  } catch (e) { $('oll').innerHTML = '<tr><td class="warn">Errore: ' + esc(e.message) + '</td></tr>'; }
+}
+function scaricaOl(i) {
+  const m = window.olList[i];
+  if (!m.compatibile && !confirm(m.modello + ':' + m.tag + ': ' + m.motivo + '. Scaricarlo comunque?')) return;
+  scarica({fonte: 'ollama', modello: m.modello, tag: m.tag});
+}
+$('hfs').onsubmit = e => { e.preventDefault(); cercaHf(); };
+$('olf').onsubmit = e => { e.preventDefault(); const [n, t] = $('oln').value.trim().split(':'); if (n) scarica({fonte: 'ollama', modello: n, tag: t || 'latest'}); };
 
 function bubble(cls, text) {
   const d = document.createElement('div'); d.className = 'msg ' + cls; d.textContent = text;
@@ -170,8 +272,10 @@ async function invia() {
 $('chat').onsubmit = e => { e.preventDefault(); invia(); };
 $('q').onkeydown = e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); invia(); } };
 $('new').onclick = () => { history = []; $('msgs').innerHTML = ''; $('q').focus(); };
-$('dl').onsubmit = async e => { e.preventDefault(); await fetch('/api/scarica', {method:'POST', body: $('url').value}); aggiorna(); };
-aggiorna(); setInterval(aggiorna, 1500);
+$('dl').onsubmit = e => { e.preventDefault(); scarica({url: $('url').value.trim()}); };
+aggiorna(); setInterval(aggiorna, 1500); ollama();
+// Indirizzo della pagina con #hf=ricerca: apre subito la ricerca su Hugging Face.
+if (location.hash.startsWith('#hf=')) { scheda('hf'); $('hfq').value = decodeURIComponent(location.hash.slice(4)); cercaHf(); }
 </script>
 </body>
 </html>

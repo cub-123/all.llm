@@ -81,7 +81,7 @@ Primo modello funzionante: **Qwen3-0.6B Q8_0 sul portatile, 75 token/s su
   `/api/generate` (NDJSON a flusso), `/api/version`, `/api/ps`, `/api/show`.
 - ✅ Chat nella pagina web, con le risposte che compaiono man mano; CORS aperto.
 - ✅ Il modello chiesto da un client viene caricato da solo, se già scaricato.
-- ⏳ Autenticazione, HTTPS, nome `allm.local` (mDNS), più conversazioni insieme.
+- ⏳ Autenticazione, HTTPS per l'interfaccia, nome `allm.local` (mDNS), più conversazioni insieme.
 
 - Driver di rete: virtio-net, Intel e1000/e1000e, igb (I210/I211), igc
   (I225/I226), Realtek r8169/r8125.
@@ -98,11 +98,21 @@ Primo modello funzionante: **Qwen3-0.6B Q8_0 sul portatile, 75 token/s su
 - ✅ Download HTTP dalla rete locale direttamente nella memoria per i modelli,
   con SHA-256 (portatile: 609 MiB in 2,4 s, 269 MB/s).
 
+- ✅ Client HTTPS (TLS 1.2/1.3 con rustls e RustCrypto, certificati radice di
+  Mozilla, numeri casuali da RDSEED/RDRAND, ora dal firmware), DNS, redirect,
+  codifica chunked.
+- ✅ Catalogo nella pagina web: ricerca su **Hugging Face** (repository GGUF con
+  architettura, poi i file con quantizzazione, dimensione e SHA-256) e modelli
+  del **registro Ollama** (manifest → blob GGUF, SHA-256 dal digest), più un
+  indirizzo qualsiasi. Per ogni modello: compatibile o no, e perché (formato,
+  architettura, memoria libera in un blocco unico), con la velocità stimata
+  dalla banda della memoria. In QEMU: 609 MiB da Hugging Face in 12,9 s.
+- ✅ Caricamento ed eliminazione dei modelli dal browser.
 - Driver NVMe e USB mass storage; partizione dati di all.llm per i modelli.
-- Client HTTPS (TLS 1.3) con certificati radice aggiornabili.
-- Download da Hugging Face (file GGUF, ripresa dei download) e dal registro
-  Ollama (manifest OCI → blob GGUF), con verifica SHA-256.
-- Caricamento di un modello anche dal browser.
+- Ripresa dei download interrotti; modelli divisi in più file; certificati
+  radice aggiornabili senza ricompilare.
+- Altre architetture (Qwen3.5/3.8, Gemma 3, Phi, MoE) e tokenizer SentencePiece:
+  oggi sono le famiglie più scaricate su Hugging Face.
 
 ## Fase 5 — GPU NVIDIA ⏳
 

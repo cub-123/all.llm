@@ -1,0 +1,222 @@
+//! Catalogo dei modelli: Hugging Face (ricerca e file GGUF), registro Ollama
+//! (elenco curato) e valutazione della compatibilità con l'hardware.
+
+use super::http::json_escape;
+use crate::json::{self, Json};
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+/// Architetture che il motore sa eseguire (con tokenizer BPE come Qwen e Llama 3).
+pub fn arch_supported(arch: &str) -> bool {
+    matches!(arch, "llama" | "qwen2" | "qwen3")
+}
+
+/// Formato di quantizzazione dal nome del file (convenzione di llama.cpp).
+pub fn quant_from_name(name: &str) -> Option<&'static str> {
+    let up = name.to_ascii_uppercase();
+    // Dal più specifico al più generico (BF16 prima di F16, Q4_K_M prima di Q4_K).
+    const ALL: [&str; 36] = [
+        "IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ2_M", "IQ3_XXS", "IQ3_XS", "IQ3_S", "IQ3_M", "IQ4_XS", "IQ4_NL",
+        "Q2_K_S", "Q2_K", "Q3_K_S", "Q3_K_M", "Q3_K_L", "Q4_K_S", "Q4_K_M", "Q4_K_L", "Q4_K_XL", "Q5_K_S", "Q5_K_M",
+        "Q5_K_L", "Q6_K", "Q8_0", "Q4_0", "Q4_1", "Q5_0", "Q5_1", "MXFP4", "BF16", "F16", "F32", "Q4_K", "Q5_K",
+    ];
+    ALL.iter().find(|q| up.contains(*q)).copied()
+}
+
+pub fn quant_supported(q: &str) -> bool {
+    matches!(q, "Q4_K_S" | "Q4_K_M" | "Q4_K" | "Q5_K_S" | "Q5_K_M" | "Q5_K" | "Q6_K" | "Q8_0" | "BF16" | "F16" | "F32")
+}
+
+pub struct Compat {
+    pub ok: bool,
+    pub reason: String,
+}
+
+/// Il modello (file di `size` byte) può girare su questa macchina?
+pub fn compat(arch: Option<&str>, quant: Option<&str>, size: u64) -> Compat {
+    let info = crate::sysinfo::get();
+    let (_, largest) = crate::phys::stats();
+    // Il file + cache KV (contesto 8192) + margine.
+    let need = size + size / 10 + (1u64 << 30);
+    // GiB con la virgola decimale, come nella pagina.
+    let gib = |b: u64| format!("{:.1} GiB", b as f64 / (1u64 << 30) as f64).replace('.', ",");
+    let tps = if size > 0 { info.mem_bw_gbs * 0.8 / (size as f64 / 1e9) } else { 0.0 };
+    let mut reasons: Vec<String> = Vec::new();
+    match arch {
+        Some(a) if !arch_supported(a) => reasons.push(format!("architettura {} non ancora supportata", a)),
+        _ => {}
+    }
+    match quant {
+        Some(q) if !quant_supported(q) => reasons.push(format!("formato {} non ancora supportato", q)),
+        None => reasons.push(String::from("formato non riconosciuto dal nome")),
+        _ => {}
+    }
+    if need > largest {
+        reasons.push(format!("servono circa {}, disponibili {} in un blocco unico", gib(need), gib(largest)));
+    }
+    let ok = reasons.is_empty();
+    let reason = if ok {
+        if arch.is_none() {
+            String::from("probabilmente compatibile (architettura da verificare)")
+        } else {
+            format!("compatibile, circa {:.0} token/s su CPU", tps)
+        }
+    } else {
+        reasons.join("; ")
+    };
+    Compat { ok, reason }
+}
+
+/// Ricerca su Hugging Face: elenco dei repository GGUF con architettura.
+pub fn hf_search_url(q: &str) -> String {
+    format!(
+        "https://huggingface.co/api/models?search={}&filter=gguf&sort=downloads&direction=-1&limit=60&expand[]=gguf&expand[]=downloads",
+        super::fetch::url_encode(q)
+    )
+}
+
+pub fn hf_search_json(body: &[u8]) -> Result<String, String> {
+    let j = json::parse(core::str::from_utf8(body).map_err(|_| "risposta non UTF-8")?)?;
+    let mut items: Vec<(u8, u64, String)> = Vec::new();
+    for m in j.as_arr().unwrap_or(&[]) {
+        let id = m.get("id").and_then(Json::as_str).unwrap_or("");
+        let g = m.get("gguf");
+        let arch = g.and_then(|g| g.get("architecture")).and_then(Json::as_str).unwrap_or("");
+        let params = g.and_then(|g| g.get("total")).and_then(Json::as_f64).unwrap_or(0.0);
+        let downloads = m.get("downloads").and_then(Json::as_f64).unwrap_or(0.0) as u64;
+        // 2 = supportata, 1 = da verificare, 0 = non supportata.
+        let rank = if arch.is_empty() { 1u8 } else if arch_supported(arch) { 2 } else { 0 };
+        let supported = ["false", "null", "true"][rank as usize];
+        items.push((
+            rank,
+            downloads,
+            format!(
+                "{{\"repo\":\"{}\",\"architettura\":\"{}\",\"parametri\":{},\"download\":{},\"supportata\":{}}}",
+                json_escape(id),
+                json_escape(arch),
+                params as u64,
+                downloads,
+                supported
+            ),
+        ));
+    }
+    // Prima i supportati, poi i più scaricati.
+    items.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+    let list: Vec<String> = items.into_iter().map(|i| i.2).collect();
+    Ok(format!("[{}]", list.join(",")))
+}
+
+pub fn hf_files_url(repo: &str) -> String {
+    format!("https://huggingface.co/api/models/{}/tree/main", repo)
+}
+
+pub fn hf_files_json(body: &[u8], arch: &str) -> Result<String, String> {
+    let j = json::parse(core::str::from_utf8(body).map_err(|_| "risposta non UTF-8")?)?;
+    let arch = if arch.is_empty() { None } else { Some(arch) };
+    let mut items: Vec<(bool, u64, String)> = Vec::new();
+    for f in j.as_arr().unwrap_or(&[]) {
+        let path = f.get("path").and_then(Json::as_str).unwrap_or("");
+        if !path.to_ascii_lowercase().ends_with(".gguf") || f.get("type").and_then(Json::as_str) != Some("file") {
+            continue;
+        }
+        let size = f.get("size").and_then(Json::as_f64).unwrap_or(0.0) as u64;
+        let sha = f.get("lfs").and_then(|l| l.get("oid")).and_then(Json::as_str).unwrap_or("");
+        let q = quant_from_name(path);
+        let mut c = compat(arch, q, size);
+        let lower = path.to_ascii_lowercase();
+        if lower.contains("-of-0") {
+            c.ok = false;
+            c.reason = String::from("modello diviso in più file: non ancora supportato");
+        } else if lower.contains("mmproj") {
+            c.ok = false;
+            c.reason = String::from("proiettore per immagini, non un modello di testo");
+        }
+        items.push((
+            c.ok,
+            size,
+            format!(
+                "{{\"file\":\"{}\",\"byte\":{},\"sha256\":\"{}\",\"quant\":\"{}\",\"compatibile\":{},\"motivo\":\"{}\"}}",
+                json_escape(path),
+                size,
+                json_escape(sha),
+                q.unwrap_or("?"),
+                c.ok,
+                json_escape(&c.reason)
+            ),
+        ));
+    }
+    items.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    let list: Vec<String> = items.into_iter().map(|i| i.2).collect();
+    Ok(format!("[{}]", list.join(",")))
+}
+
+/// Modelli Ollama più usati (il registro non ha un'API di ricerca).
+/// (nome, tag, architettura, dimensione approssimativa in MB, descrizione)
+const OLLAMA: &[(&str, &str, &str, u64, &str)] = &[
+    ("qwen3", "0.6b", "qwen3", 523, "Qwen3 0,6B: piccolissimo, per prove"),
+    ("qwen3", "1.7b", "qwen3", 1400, "Qwen3 1,7B"),
+    ("qwen3", "4b", "qwen3", 2500, "Qwen3 4B"),
+    ("qwen3", "8b", "qwen3", 5200, "Qwen3 8B: buon equilibrio"),
+    ("qwen3", "14b", "qwen3", 9300, "Qwen3 14B"),
+    ("qwen3", "32b", "qwen3", 20000, "Qwen3 32B"),
+    ("qwen2.5", "0.5b", "qwen2", 398, "Qwen2.5 0,5B"),
+    ("qwen2.5", "1.5b", "qwen2", 986, "Qwen2.5 1,5B"),
+    ("qwen2.5", "3b", "qwen2", 1900, "Qwen2.5 3B"),
+    ("qwen2.5", "7b", "qwen2", 4700, "Qwen2.5 7B"),
+    ("qwen2.5", "14b", "qwen2", 9000, "Qwen2.5 14B"),
+    ("qwen2.5-coder", "1.5b", "qwen2", 986, "Qwen2.5 Coder 1,5B: per il codice"),
+    ("qwen2.5-coder", "7b", "qwen2", 4700, "Qwen2.5 Coder 7B: per il codice"),
+    ("llama3.2", "1b", "llama", 1300, "Llama 3.2 1B"),
+    ("llama3.2", "3b", "llama", 2000, "Llama 3.2 3B"),
+    ("llama3.1", "8b", "llama", 4900, "Llama 3.1 8B"),
+    ("llama3.3", "70b", "llama", 43000, "Llama 3.3 70B"),
+];
+
+pub fn ollama_list_json() -> String {
+    let items: Vec<String> = OLLAMA
+        .iter()
+        .map(|(name, tag, arch, mb, desc)| {
+            let size = mb * 1_000_000;
+            let c = compat(Some(arch), Some("Q4_K_M"), size);
+            format!(
+                "{{\"modello\":\"{}\",\"tag\":\"{}\",\"architettura\":\"{}\",\"byte\":{},\"descrizione\":\"{}\",\"compatibile\":{},\"motivo\":\"{}\"}}",
+                name,
+                tag,
+                arch,
+                size,
+                desc,
+                c.ok,
+                json_escape(&c.reason)
+            )
+        })
+        .collect();
+    format!("[{}]", items.join(","))
+}
+
+pub fn ollama_repo(name: &str) -> String {
+    if name.contains('/') { String::from(name) } else { format!("library/{}", name) }
+}
+
+/// Nome del file in memoria per un modello Ollama.
+pub fn ollama_file_name(name: &str, tag: &str) -> String {
+    format!("{}-{}.gguf", name.replace('/', "_"), tag)
+}
+
+pub fn ollama_manifest_url(name: &str, tag: &str) -> String {
+    format!("https://registry.ollama.ai/v2/{}/manifests/{}", ollama_repo(name), tag)
+}
+
+/// Dal manifest Ollama: (URL del blob GGUF, digest SHA-256, dimensione).
+pub fn ollama_model_blob(body: &[u8], name: &str) -> Result<(String, String, u64), String> {
+    let j = json::parse(core::str::from_utf8(body).map_err(|_| "manifest non UTF-8")?)?;
+    for l in j.get("layers").and_then(Json::as_arr).unwrap_or(&[]) {
+        if l.get("mediaType").and_then(Json::as_str) == Some("application/vnd.ollama.image.model") {
+            let digest = l.get("digest").and_then(Json::as_str).unwrap_or("");
+            let size = l.get("size").and_then(Json::as_f64).unwrap_or(0.0) as u64;
+            let url = format!("https://registry.ollama.ai/v2/{}/blobs/{}", ollama_repo(name), digest);
+            return Ok((url, String::from(digest.trim_start_matches("sha256:")), size));
+        }
+    }
+    Err(String::from("il manifest non contiene un modello GGUF"))
+}

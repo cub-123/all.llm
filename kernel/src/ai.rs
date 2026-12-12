@@ -218,7 +218,21 @@ pub fn run_job(job: http::Action) {
             }
         }
         http::Action::Chat { conn, epoch, body, api } => serve_chat(conn, epoch, &body, api),
-        http::Action::Download(_) => {}
+        http::Action::Delete(name) => {
+            if loaded_file().as_deref() == Some(name.as_str()) {
+                *ENGINE.lock() = None;
+                *http::MODEL_INFO.lock() = None;
+                *http::MODEL_NAME.lock() = None;
+                crate::kprintln!("         Modello {} scaricato dalla memoria", name);
+            }
+            let mut files = http::FILES.lock();
+            if let Some(i) = files.iter().position(|f| f.name == name) {
+                let f = files.remove(i);
+                crate::phys::free(f.addr, f.len);
+                crate::kprintln!("         File {} eliminato: {} MiB liberati", name, f.len >> 20);
+            }
+        }
+        _ => {} // download e catalogo: gestiti dallo stack di rete
     }
 }
 

@@ -1,6 +1,8 @@
 //! Stack TCP/IP (smoltcp) sopra i nostri driver: DHCP, server web, download.
 
-use super::http::{self, Action, Download};
+use super::catalogo;
+use super::fetch::{Fetch, Target};
+use super::http::{self, Action, CatalogKind};
 use super::{IPV4, NetDevice};
 use alloc::format;
 use alloc::string::String;
@@ -9,9 +11,9 @@ use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{self, Device, DeviceCapabilities, Medium};
-use smoltcp::socket::dhcpv4;
+use smoltcp::socket::{dhcpv4, dns};
 use smoltcp::time::Instant;
-use smoltcp::wire::{EthernetAddress, HardwareAddress, IpCidr, Ipv4Address};
+use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr, Ipv4Address};
 
 // --- Adattatore fra il nostro driver e smoltcp ---
 
@@ -78,12 +80,24 @@ pub struct NetConfig {
     pub dns: Vec<Ipv4Address>,
 }
 
+/// Cosa fare quando una richiesta di rete finisce.
+enum Purpose {
+    /// Risposta a una richiesta al catalogo.
+    Reply { conn: usize, epoch: u64, kind: CatalogKind },
+    /// Manifest Ollama: poi si scarica il GGUF.
+    OllamaManifest { name: String, tag: String },
+}
+
 pub struct Stack {
     iface: Interface,
     sockets: SocketSet<'static>,
     dhcp: SocketHandle,
+    dns: SocketHandle,
     http: http::Server,
-    download: Option<Download>,
+    /// Download del modello (uno alla volta).
+    download: Option<Fetch>,
+    /// Richieste brevi (catalogo, manifest).
+    tasks: Vec<(Fetch, Purpose)>,
     start_tsc: u64,
     next_port: u16,
     pub config: Option<NetConfig>,
@@ -119,14 +133,17 @@ impl Stack {
         let iface = Interface::new(cfg, &mut SmolDev { dev }, now(start_tsc));
         let mut sockets = SocketSet::new(Vec::new());
         let dhcp = sockets.add(dhcpv4::Socket::new());
+        let dns = sockets.add(dns::Socket::new(&[], Vec::new()));
         // Porta 80: pagina web e API OpenAI; 11434: la porta abituale di Ollama.
         let http = http::Server::new(&mut sockets, &[(80, 8), (11434, 4)]);
         Stack {
             iface,
             sockets,
             dhcp,
+            dns,
             http,
             download: None,
+            tasks: Vec::new(),
             start_tsc,
             next_port: 49152 + (seed % 8192) as u16,
             config: None,
@@ -139,9 +156,21 @@ impl Stack {
         self.iface.poll(t, &mut SmolDev { dev }, &mut self.sockets);
 
         // DHCP
-        match self.sockets.get_mut::<dhcpv4::Socket>(self.dhcp).poll() {
+        // Si copiano i dati dell'evento: l'evento tiene in prestito il socket DHCP.
+        let dhcp_event = match self.sockets.get_mut::<dhcpv4::Socket>(self.dhcp).poll() {
             Some(dhcpv4::Event::Configured(c)) => {
-                let addr = c.address;
+                Some(Some((c.address, c.router, c.dns_servers.iter().copied().collect::<Vec<Ipv4Address>>())))
+            }
+            Some(dhcpv4::Event::Deconfigured) => Some(None),
+            None => None,
+        };
+        match dhcp_event {
+            Some(Some((addr, router, dns_servers))) => {
+                struct C {
+                    router: Option<Ipv4Address>,
+                    dns_servers: Vec<Ipv4Address>,
+                }
+                let c = C { router, dns_servers };
                 self.iface.update_ip_addrs(|a| {
                     a.clear();
                     let _ = a.push(IpCidr::Ipv4(addr));
@@ -152,7 +181,13 @@ impl Stack {
                     self.iface.routes_mut().remove_default_ipv4_route();
                 }
                 IPV4.store(u32::from_be_bytes(addr.address().octets()), Ordering::Relaxed);
-                let dns: Vec<Ipv4Address> = c.dns_servers.iter().copied().collect();
+                let mut dns: Vec<Ipv4Address> = c.dns_servers.iter().copied().collect();
+                if dns.is_empty() {
+                    // Senza DNS dal DHCP si usa il router come server.
+                    dns.extend(c.router);
+                }
+                let servers: Vec<IpAddress> = dns.iter().map(|a| IpAddress::Ipv4(*a)).collect();
+                self.sockets.get_mut::<dns::Socket>(self.dns).update_servers(&servers);
                 events.push(format!(
                     "  \x1b[92m[ ok ]\x1b[0m Rete configurata via DHCP: indirizzo IP {} (gateway {}) - interfaccia web: http://{}/",
                     addr,
@@ -161,7 +196,7 @@ impl Stack {
                 ));
                 self.config = Some(NetConfig { address: format!("{}", addr), gateway: c.router, dns });
             }
-            Some(dhcpv4::Event::Deconfigured) => {
+            Some(None) => {
                 self.iface.update_ip_addrs(|a| a.clear());
                 self.iface.routes_mut().remove_default_ipv4_route();
                 IPV4.store(0, Ordering::Relaxed);
@@ -180,35 +215,65 @@ impl Stack {
         self.http.poll(&mut self.sockets, &status, &mut actions);
         for a in actions {
             match a {
-                Action::Download(url) => {
-                    if self.download.as_ref().is_some_and(|d| d.active()) {
-                        events.push(String::from("  [ !! ] Download già in corso: richiesta ignorata"));
-                        continue;
-                    }
-                    self.next_port = if self.next_port >= 65000 { 49152 } else { self.next_port + 1 };
-                    match Download::start(&url, &mut self.iface, &mut self.sockets, self.next_port, t) {
-                        Ok(d) => {
-                            events.push(format!("         Download avviato: {}", url));
-                            self.download = Some(d);
+                Action::Download { url, name, sha256 } => self.start_download(&url, &name, sha256, "", t, events),
+                Action::OllamaPull { name, tag } => {
+                    let accept = "Accept: application/vnd.docker.distribution.manifest.v2+json\r\n";
+                    match Fetch::new(&catalogo::ollama_manifest_url(&name, &tag), accept, Target::Memory { max: 1 << 20 }, t) {
+                        Ok(f) => {
+                            events.push(format!("         Ollama: richiesta del modello {}:{}", name, tag));
+                            self.tasks.push((f, Purpose::OllamaManifest { name, tag }));
                         }
-                        Err(e) => events.push(format!("  \x1b[93m[ !! ]\x1b[0m Download non avviato ({}): {}", url, e)),
+                        Err(e) => events.push(format!("  \x1b[93m[ !! ]\x1b[0m Ollama: {}", e)),
+                    }
+                }
+                Action::Catalog { conn, epoch, kind } => {
+                    let url = match &kind {
+                        CatalogKind::HfSearch(q) => catalogo::hf_search_url(q),
+                        CatalogKind::HfFiles { repo, .. } => catalogo::hf_files_url(repo),
+                    };
+                    match Fetch::new(&url, "", Target::Memory { max: 8 << 20 }, t) {
+                        Ok(f) => self.tasks.push((f, Purpose::Reply { conn, epoch, kind })),
+                        Err(e) => self.http.respond(conn, epoch, http::json_response("400 Bad Request", &error_json(&e))),
                     }
                 }
                 other => self.jobs.push(other),
             }
         }
+        let dns = self.dns;
         if let Some(d) = self.download.as_mut() {
-            d.poll(&mut self.sockets, t, events);
+            let was_active = d.active();
+            d.poll(&mut self.iface, &mut self.sockets, dns, &mut self.next_port, t, events);
+            if was_active && d.state == super::fetch::State::Failed {
+                events.push(format!("  \x1b[93m[ !! ]\x1b[0m Download fallito ({}): {}", d.url, d.error));
+            }
+        }
+        let busy = self.download.as_ref().is_some_and(|d| d.active())
+            || self.tasks.iter().any(|(_, p)| matches!(p, Purpose::OllamaManifest { .. }));
+        // Le richieste accettate dal server HTTP sono già state avviate qui sopra.
+        if !busy {
+            http::DOWNLOAD_BUSY.store(false, Ordering::Relaxed);
+        }
+        // Richieste brevi: si fanno avanzare e, se finite, si gestisce il risultato.
+        let mut i = 0;
+        while i < self.tasks.len() {
+            let (f, _) = &mut self.tasks[i];
+            f.poll(&mut self.iface, &mut self.sockets, dns, &mut self.next_port, t, events);
+            if f.active() {
+                i += 1;
+                continue;
+            }
+            let (f, purpose) = self.tasks.remove(i);
+            self.finish_task(f, purpose, t, events);
         }
     }
 
     fn status_json(&self) -> String {
         let info = crate::sysinfo::get();
         let dl = self.download.as_ref().map(|d| d.json()).unwrap_or_else(|| String::from("null"));
-        let (free, _) = crate::phys::stats();
+        let (free, largest) = crate::phys::stats();
         format!(
             "{{\"versione\":\"{}\",\"cpu\":\"{}\",\"cpu_logiche\":{},\"core_p\":{},\"core_e\":{},\"simd\":\"{}\",\
-             \"ram_byte\":{},\"memoria_libera_byte\":{},\"gflops\":{:.0},\"banda_memoria_gbs\":{:.1},\
+             \"ram_byte\":{},\"memoria_libera_byte\":{},\"memoria_blocco_max_byte\":{},\"gflops\":{:.0},\"banda_memoria_gbs\":{:.1},\
              \"rete\":\"{}\",\"collegamento\":\"{}\",\"ip\":\"{}\",\"gpu\":\"{}\",\"firmware\":\"{}\",\
              \"attivo_da_s\":{},\"download\":{},\"file\":{},\"modello\":{},\"gpu_elenco\":{}}}",
             crate::VERSION,
@@ -219,6 +284,7 @@ impl Stack {
             info.simd,
             info.ram_bytes,
             free,
+            largest,
             info.gflops,
             info.mem_bw_gbs,
             http::json_escape(&info.nic),
@@ -247,5 +313,65 @@ impl Stack {
     }
     pub fn stream_end(&mut self, conn: usize, epoch: u64) {
         self.http.stream_end(conn, epoch)
+    }
+}
+
+fn error_json(e: &str) -> String {
+    format!("{{\"errore\":\"{}\"}}", http::json_escape(e))
+}
+
+impl Stack {
+    fn start_download(&mut self, url: &str, name: &str, sha256: Option<String>, headers: &str, t: Instant, events: &mut Vec<String>) {
+        if self.download.as_ref().is_some_and(|d| d.active()) {
+            events.push(String::from("  [ !! ] Download già in corso: richiesta ignorata"));
+            return;
+        }
+        let name = if name.is_empty() { String::from("modello.gguf") } else { String::from(name) };
+        if http::FILES.lock().iter().any(|f| f.name == name) {
+            events.push(format!("  \x1b[93m[ !! ]\x1b[0m {} è già in memoria: eliminalo prima di scaricarlo di nuovo", name));
+            return;
+        }
+        match Fetch::new(url, headers, Target::File { name: name.clone(), expected_sha256: sha256 }, t) {
+            Ok(f) => {
+                events.push(format!("         Download avviato: {} -> {}", url, name));
+                self.download = Some(f);
+            }
+            Err(e) => events.push(format!("  \x1b[93m[ !! ]\x1b[0m Download non avviato ({}): {}", url, e)),
+        }
+    }
+
+    fn finish_task(&mut self, f: Fetch, purpose: Purpose, t: Instant, events: &mut Vec<String>) {
+        let ok = f.state == super::fetch::State::Done;
+        match purpose {
+            Purpose::Reply { conn, epoch, kind } => {
+                let result = if !ok {
+                    Err(f.error.clone())
+                } else {
+                    match &kind {
+                        CatalogKind::HfSearch(_) => catalogo::hf_search_json(&f.body),
+                        CatalogKind::HfFiles { arch, .. } => catalogo::hf_files_json(&f.body, arch),
+                    }
+                };
+                let resp = match result {
+                    Ok(j) => http::json_response("200 OK", &j),
+                    Err(e) => http::json_response("502 Bad Gateway", &error_json(&e)),
+                };
+                self.http.respond(conn, epoch, resp);
+            }
+            Purpose::OllamaManifest { name, tag } => {
+                if !ok {
+                    events.push(format!("  \x1b[93m[ !! ]\x1b[0m Ollama {}:{}: {}", name, tag, f.error));
+                    return;
+                }
+                match catalogo::ollama_model_blob(&f.body, &name) {
+                    Ok((url, sha, size)) => {
+                        let file = catalogo::ollama_file_name(&name, &tag);
+                        events.push(format!("         Ollama {}:{}: {} MiB", name, tag, size >> 20));
+                        self.start_download(&url, &file, Some(sha), "", t, events);
+                    }
+                    Err(e) => events.push(format!("  \x1b[93m[ !! ]\x1b[0m Ollama {}:{}: {}", name, tag, e)),
+                }
+            }
+        }
     }
 }

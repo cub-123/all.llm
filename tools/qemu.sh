@@ -90,6 +90,16 @@ net_checks() {
         net_result="download: stato '$stato', SHA-256 '$got' invece di '$want'"
         return
     fi
+    # HTTPS (TLS, DNS, certificati): ricerca nel catalogo di Hugging Face.
+    # Si prova solo se il PC che lancia la prova raggiunge Internet.
+    if curl -sf --max-time 10 -o /dev/null https://huggingface.co/api/models?limit=1; then
+        local cat
+        cat=$(curl -sf --max-time 60 "$api/api/catalogo/hf?q=qwen3") || { net_result="catalogo Hugging Face (HTTPS) non riuscito: $(curl -s --max-time 60 "$api/api/catalogo/hf?q=qwen3")"; return; }
+        grep -q '"repo"' <<<"$cat" || { net_result="catalogo Hugging Face: risposta non valida"; return; }
+        https_note=" e HTTPS verso Hugging Face"
+    else
+        https_note=" (HTTPS non provato: Internet non raggiungibile)"
+    fi
     net_result=ok
 }
 
@@ -174,7 +184,7 @@ test)
     show_log "$build/serial.log"
     [ "$result" = ok ] || { echo "PROVA FALLITA (avvio): $result" >&2; exit 1; }
     [ "$net_result" = ok ] || { echo "PROVA FALLITA (rete): $net_result" >&2; exit 1; }
-    echo "OK rete: DHCP, pagina web, API e download di 64 MiB con SHA-256 corretto"
+    echo "OK rete: DHCP, pagina web, API e download di 64 MiB con SHA-256 corretto${https_note:-}"
     # Il registro di avvio deve essere stato scritto sulla chiavetta.
     if ! mcopy -n -i "$img@@1M" ::/allm/boot-log.txt "$build/boot-log.txt" 2>/dev/null; then
         echo "PROVA FALLITA: boot-log.txt non trovato sulla chiavetta" >&2

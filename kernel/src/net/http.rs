@@ -1,15 +1,12 @@
 //! HTTP/1.1 minimo: server per l'interfaccia web e l'API, client per
 //! scaricare file (modelli) direttamente nella memoria per i modelli.
 
-use crate::sha256::{self, Sha256};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use smoltcp::iface::{Interface, SocketHandle, SocketSet};
+use smoltcp::iface::{SocketHandle, SocketSet};
 use smoltcp::socket::tcp;
-use smoltcp::time::Instant;
-use smoltcp::wire::Ipv4Address;
 use spin::Mutex;
 
 pub fn json_escape(s: &str) -> String {
@@ -39,6 +36,9 @@ pub struct MemFile {
     pub sha256: String,
 }
 
+/// Un download (o la richiesta del manifest Ollama) è in corso.
+pub static DOWNLOAD_BUSY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 pub static FILES: Mutex<Vec<MemFile>> = Mutex::new(Vec::new());
 
 pub fn files_json() -> String {
@@ -65,8 +65,20 @@ pub enum Api {
     OllamaGenerate,
 }
 
+/// Richieste al catalogo (risposta più tardi su `conn`).
+pub enum CatalogKind {
+    HfSearch(String),
+    HfFiles { repo: String, arch: String },
+}
+
 pub enum Action {
-    Download(String),
+    /// Scarica un file nella memoria per i modelli.
+    Download { url: String, name: String, sha256: Option<String> },
+    /// Scarica un modello dal registro Ollama (manifest, poi il GGUF).
+    OllamaPull { name: String, tag: String },
+    Catalog { conn: usize, epoch: u64, kind: CatalogKind },
+    /// Toglie un file dalla memoria (scaricando il modello se è in uso).
+    Delete(String),
     /// Carica un modello già scaricato (nome del file).
     Load(String),
     /// Richiesta di generazione: la risposta arriva più tardi su `conn`.
@@ -125,14 +137,94 @@ fn find(h: &[u8], needle: &[u8]) -> Option<usize> {
     h.windows(needle.len()).position(|w| w == needle)
 }
 
-/// Richiesta completa? Restituisce (metodo, percorso, corpo).
-fn parse(req: &[u8]) -> Option<(String, String, Vec<u8>)> {
+/// Valore di un parametro della query (`a=1&b=2`), decodificato.
+pub fn query_param(query: &str, key: &str) -> String {
+    for kv in query.split('&') {
+        let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
+        if k == key {
+            let b = v.as_bytes();
+            let mut out = Vec::new();
+            let mut i = 0;
+            while i < b.len() {
+                match b[i] {
+                    b'+' => out.push(b' '),
+                    b'%' if i + 2 < b.len() => {
+                        let h = core::str::from_utf8(&b[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok());
+                        match h {
+                            Some(c) => {
+                                out.push(c);
+                                i += 2;
+                            }
+                            None => out.push(b'%'),
+                        }
+                    }
+                    c => out.push(c),
+                }
+                i += 1;
+            }
+            return String::from_utf8_lossy(&out).into_owned();
+        }
+    }
+    String::new()
+}
+
+fn file_name(path: &str) -> String {
+    String::from(path.rsplit('/').next().unwrap_or(path).split('?').next().unwrap_or(""))
+}
+
+/// Corpo di POST /api/scarica: URL, file di Hugging Face o modello Ollama.
+fn download_action(body: &[u8]) -> Result<Action, String> {
+    let text = core::str::from_utf8(body).unwrap_or("").trim();
+    if !text.starts_with('{') {
+        if text.starts_with("http://") || text.starts_with("https://") {
+            return Ok(Action::Download { url: String::from(text), name: file_name(text), sha256: None });
+        }
+        return Err(String::from("serve un indirizzo http:// o https://"));
+    }
+    let j = crate::json::parse(text)?;
+    let field = |k: &str| j.get(k).and_then(|v| v.as_str()).map(String::from).unwrap_or_default();
+    match field("fonte").as_str() {
+        "hf" => {
+            let (repo, file) = (field("repo"), field("file"));
+            if repo.is_empty() || file.is_empty() {
+                return Err(String::from("servono repo e file"));
+            }
+            let sha = field("sha256");
+            Ok(Action::Download {
+                url: format!("https://huggingface.co/{}/resolve/main/{}", repo, file),
+                name: file_name(&file),
+                sha256: if sha.is_empty() { None } else { Some(sha) },
+            })
+        }
+        "ollama" => {
+            let (name, tag) = (field("modello"), field("tag"));
+            if name.is_empty() {
+                return Err(String::from("serve il nome del modello"));
+            }
+            Ok(Action::OllamaPull { name, tag: if tag.is_empty() { String::from("latest") } else { tag } })
+        }
+        _ => {
+            let url = field("url");
+            if url.starts_with("http://") || url.starts_with("https://") {
+                let sha = field("sha256");
+                Ok(Action::Download { name: file_name(&url), url, sha256: if sha.is_empty() { None } else { Some(sha) } })
+            } else {
+                Err(String::from("serve un indirizzo http:// o https://"))
+            }
+        }
+    }
+}
+
+/// Richiesta completa? Restituisce (metodo, percorso, query, corpo).
+fn parse(req: &[u8]) -> Option<(String, String, String, Vec<u8>)> {
     let end = find(req, b"\r\n\r\n")?;
     let head = core::str::from_utf8(&req[..end]).ok()?;
     let mut lines = head.split("\r\n");
     let mut first = lines.next()?.split(' ');
     let method = String::from(first.next()?);
-    let path = String::from(first.next()?.split('?').next().unwrap_or("/"));
+    let target = first.next()?;
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let (path, query) = (String::from(path), String::from(query));
     let mut len = 0usize;
     for l in lines {
         if let Some((k, v)) = l.split_once(':') {
@@ -145,7 +237,7 @@ fn parse(req: &[u8]) -> Option<(String, String, Vec<u8>)> {
     if req.len() < body_start + len {
         return None; // corpo non ancora arrivato tutto
     }
-    Some((method, path, req[body_start..body_start + len].to_vec()))
+    Some((method, path, query, req[body_start..body_start + len].to_vec()))
 }
 
 fn body_text_or_field(body: &[u8], field: &str) -> String {
@@ -189,7 +281,15 @@ fn ollama_tags() -> String {
     format!("{{\"models\":[{}]}}", items.join(","))
 }
 
-fn handle(method: &str, path: &str, body: &[u8], status: &str, conn: (usize, u64), actions: &mut Vec<Action>) -> Reply {
+fn handle(
+    method: &str,
+    path: &str,
+    query: &str,
+    body: &[u8],
+    status: &str,
+    conn: (usize, u64),
+    actions: &mut Vec<Action>,
+) -> Reply {
     let later = |actions: &mut Vec<Action>, api: Api| {
         actions.push(Action::Chat { conn: conn.0, epoch: conn.1, body: body.to_vec(), api });
         Reply::Later
@@ -215,14 +315,49 @@ fn handle(method: &str, path: &str, body: &[u8], status: &str, conn: (usize, u64
                 json_response("404 Not Found", "{\"ok\":false,\"errore\":\"file non trovato: scaricalo prima\"}")
             }
         }
-        ("POST", "/api/scarica") => {
-            // Corpo: l'URL, come testo semplice oppure JSON {"url": "..."}.
-            let url = body_text_or_field(body, "url");
-            if url.starts_with("http://") {
-                actions.push(Action::Download(url));
+        ("POST", "/api/scarica") => match download_action(body) {
+            Ok(a) => {
+                let name = match &a {
+                    Action::Download { name, .. } => name.clone(),
+                    Action::OllamaPull { name, tag } => super::catalogo::ollama_file_name(name, tag),
+                    _ => String::new(),
+                };
+                if DOWNLOAD_BUSY.load(core::sync::atomic::Ordering::Relaxed) {
+                    return Reply::Now(json_response("409 Conflict", "{\"ok\":false,\"errore\":\"c'è già un download in corso\"}"));
+                }
+                if FILES.lock().iter().any(|f| f.name == name) {
+                    let e = format!("{} è già in memoria: eliminalo prima di scaricarlo di nuovo", name);
+                    return Reply::Now(json_response("409 Conflict", &format!("{{\"ok\":false,\"errore\":\"{}\"}}", json_escape(&e))));
+                }
+                DOWNLOAD_BUSY.store(true, core::sync::atomic::Ordering::Relaxed);
+                actions.push(a);
+                json_response("202 Accepted", "{\"ok\":true}")
+            }
+            Err(e) => json_response("400 Bad Request", &format!("{{\"ok\":false,\"errore\":\"{}\"}}", json_escape(&e))),
+        },
+        ("POST", "/api/elimina") => {
+            let name = body_text_or_field(body, "file");
+            if FILES.lock().iter().any(|f| f.name == name) {
+                actions.push(Action::Delete(name));
                 json_response("202 Accepted", "{\"ok\":true}")
             } else {
-                json_response("400 Bad Request", "{\"ok\":false,\"errore\":\"serve un URL http://\"}")
+                json_response("404 Not Found", "{\"ok\":false,\"errore\":\"file non trovato\"}")
+            }
+        }
+        // --- Catalogo dei modelli ---
+        ("GET", "/api/catalogo/ollama") => json_response("200 OK", &super::catalogo::ollama_list_json()),
+        ("GET", "/api/catalogo/hf") => {
+            actions.push(Action::Catalog { conn: conn.0, epoch: conn.1, kind: CatalogKind::HfSearch(query_param(query, "q")) });
+            return Reply::Later;
+        }
+        ("GET", "/api/catalogo/hf/file") => {
+            let repo = query_param(query, "repo");
+            if repo.is_empty() || repo.contains("..") {
+                json_response("400 Bad Request", "{\"errore\":\"repo mancante\"}")
+            } else {
+                let arch = query_param(query, "arch");
+                actions.push(Action::Catalog { conn: conn.0, epoch: conn.1, kind: CatalogKind::HfFiles { repo, arch } });
+                return Reply::Later;
             }
         }
         // --- OpenAI ---
@@ -358,13 +493,13 @@ impl Server {
                         (b.len(), ())
                     });
                 }
-                if let Some((m, p, body)) = parse(&c.req) {
+                if let Some((m, p, q, body)) = parse(&c.req) {
                     // Sulla porta di Ollama "/" risponde come Ollama.
                     let p = if c.port == 11434 && p == "/" { String::from("/ollama") } else { p };
                     let r = if p == "/ollama" {
                         Reply::Now(response("200 OK", "text/plain; charset=utf-8", b"Ollama is running"))
                     } else {
-                        handle(&m, &p, &body, status, (idx, c.epoch), actions)
+                        handle(&m, &p, &q, &body, status, (idx, c.epoch), actions)
                     };
                     match r {
                         Reply::Now(r) => c.resp = r,
@@ -388,227 +523,5 @@ impl Server {
                 s.close();
             }
         }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Client: download nella memoria per i modelli
-// ---------------------------------------------------------------------------
-
-#[derive(PartialEq, Eq, Clone, Copy)]
-enum DlState {
-    Connecting,
-    Headers,
-    Body,
-    Done,
-    Failed,
-}
-
-pub struct Download {
-    url: String,
-    host: String,
-    path: String,
-    handle: SocketHandle,
-    state: DlState,
-    header: Vec<u8>,
-    total: u64,
-    received: u64,
-    dest: u64,
-    sha: Sha256,
-    sha_hex: String,
-    started: Instant,
-    finished: Option<Instant>,
-    error: String,
-}
-
-fn parse_url(url: &str) -> Result<(Ipv4Address, u16, String, String), String> {
-    let rest = url.strip_prefix("http://").ok_or("solo URL http:// per ora")?;
-    let (hostport, path) = match rest.find('/') {
-        Some(i) => (&rest[..i], &rest[i..]),
-        None => (rest, "/"),
-    };
-    let (host, port) = match hostport.split_once(':') {
-        Some((h, p)) => (h, p.parse::<u16>().map_err(|_| "porta non valida")?),
-        None => (hostport, 80),
-    };
-    let ip: Ipv4Address = host.parse().map_err(|_| "per ora serve un indirizzo IP (DNS non ancora attivo)")?;
-    Ok((ip, port, String::from(path), String::from(hostport)))
-}
-
-impl Download {
-    pub fn start(
-        url: &str,
-        iface: &mut Interface,
-        sockets: &mut SocketSet<'static>,
-        local_port: u16,
-        now: Instant,
-    ) -> Result<Download, String> {
-        let (ip, port, path, host) = parse_url(url)?;
-        // Finestra TCP contenuta (512 KiB): deve stare nell'anello di ricezione
-        // della scheda, altrimenti a 2,5 Gbit/s i pacchetti in eccesso vengono
-        // scartati e il recupero (senza SACK) diventa lentissimo.
-        let mut s = tcp::Socket::new(
-            tcp::SocketBuffer::new(vec![0u8; 512 * 1024]),
-            tcp::SocketBuffer::new(vec![0u8; 4096]),
-        );
-        s.connect(iface.context(), (ip, port), local_port).map_err(|e| format!("{:?}", e))?;
-        Ok(Download {
-            url: String::from(url),
-            host,
-            path,
-            handle: sockets.add(s),
-            state: DlState::Connecting,
-            header: Vec::new(),
-            total: 0,
-            received: 0,
-            dest: 0,
-            sha: Sha256::new(),
-            sha_hex: String::new(),
-            started: now,
-            finished: None,
-            error: String::new(),
-        })
-    }
-
-    pub fn active(&self) -> bool {
-        matches!(self.state, DlState::Connecting | DlState::Headers | DlState::Body)
-    }
-
-    fn fail(&mut self, sockets: &mut SocketSet<'static>, why: String, events: &mut Vec<String>) {
-        self.state = DlState::Failed;
-        sockets.get_mut::<tcp::Socket>(self.handle).abort();
-        if self.dest != 0 {
-            crate::phys::free(self.dest, self.total);
-            self.dest = 0;
-        }
-        events.push(format!("  \x1b[93m[ !! ]\x1b[0m Download fallito ({}): {}", self.url, why));
-        self.error = why;
-    }
-
-    fn body(&mut self, data: &[u8]) -> usize {
-        let n = data.len().min((self.total - self.received) as usize);
-        unsafe {
-            core::ptr::copy_nonoverlapping(data.as_ptr(), (self.dest + self.received) as *mut u8, n);
-        }
-        self.sha.update(&data[..n]);
-        self.received += n as u64;
-        n
-    }
-
-    pub fn poll(&mut self, sockets: &mut SocketSet<'static>, now: Instant, events: &mut Vec<String>) {
-        let s = sockets.get_mut::<tcp::Socket>(self.handle);
-        match self.state {
-            DlState::Connecting => {
-                if s.may_send() {
-                    let req = format!(
-                        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: all.llm/{}\r\nConnection: close\r\n\r\n",
-                        self.path,
-                        self.host,
-                        crate::VERSION
-                    );
-                    let _ = s.send_slice(req.as_bytes());
-                    self.state = DlState::Headers;
-                } else if !s.is_open() || (now - self.started).total_millis() > 10_000 {
-                    self.fail(sockets, String::from("connessione non riuscita"), events);
-                }
-            }
-            DlState::Headers => {
-                if s.can_recv() {
-                    let _ = s.recv(|b| {
-                        self.header.extend_from_slice(b);
-                        (b.len(), ())
-                    });
-                }
-                if let Some(end) = find(&self.header, b"\r\n\r\n") {
-                    let head = String::from_utf8_lossy(&self.header[..end]).into_owned();
-                    let code = head.split(' ').nth(1).unwrap_or("");
-                    if code != "200" {
-                        let line = String::from(head.lines().next().unwrap_or(""));
-                        self.fail(sockets, format!("risposta del server: {}", line), events);
-                        return;
-                    }
-                    let len = head
-                        .lines()
-                        .find_map(|l| {
-                            let (k, v) = l.split_once(':')?;
-                            k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().parse::<u64>().ok())?
-                        })
-                        .unwrap_or(0);
-                    if len == 0 {
-                        self.fail(sockets, String::from("il server non indica la dimensione del file"), events);
-                        return;
-                    }
-                    let Some(dest) = crate::phys::alloc(len, 2 << 20, None) else {
-                        self.fail(sockets, format!("memoria insufficiente per {} byte", len), events);
-                        return;
-                    };
-                    self.total = len;
-                    self.dest = dest;
-                    self.state = DlState::Body;
-                    let rest = self.header[end + 4..].to_vec();
-                    self.body(&rest);
-                    events.push(format!(
-                        "         Download in corso: {} ({} MiB) nella memoria a {:#x}",
-                        self.path,
-                        len >> 20,
-                        dest
-                    ));
-                } else if !s.may_recv() {
-                    self.fail(sockets, String::from("connessione chiusa durante l'intestazione"), events);
-                }
-            }
-            DlState::Body => {
-                let s = sockets.get_mut::<tcp::Socket>(self.handle);
-                while s.can_recv() && self.received < self.total {
-                    let r = s.recv(|b| {
-                        let n = self.body(b);
-                        (n, n)
-                    });
-                    if !matches!(r, Ok(n) if n > 0) {
-                        break;
-                    }
-                }
-                if self.received >= self.total {
-                    s.close();
-                    self.state = DlState::Done;
-                    self.finished = Some(now);
-                    self.sha_hex = sha256::hex(&core::mem::take(&mut self.sha).finish());
-                    let secs = ((now - self.started).total_micros() as f64 / 1e6).max(1e-6);
-                    let name = String::from(self.path.rsplit('/').next().unwrap_or(&self.path));
-                    FILES.lock().push(MemFile { name, addr: self.dest, len: self.total, sha256: self.sha_hex.clone() });
-                    events.push(format!(
-                        "  \x1b[92m[ ok ]\x1b[0m Scaricato {} ({} MiB in {:.1} s, {:.0} MB/s) - SHA-256 {}",
-                        self.path,
-                        self.total >> 20,
-                        secs,
-                        self.total as f64 / secs / 1e6,
-                        self.sha_hex
-                    ));
-                } else if !s.may_recv() {
-                    let why = format!("connessione chiusa dopo {} byte su {}", self.received, self.total);
-                    self.fail(sockets, why, events);
-                }
-            }
-            DlState::Done | DlState::Failed => {}
-        }
-    }
-
-    pub fn json(&self) -> String {
-        let stato = match self.state {
-            DlState::Connecting => "connessione",
-            DlState::Headers => "intestazione",
-            DlState::Body => "in corso",
-            DlState::Done => "completato",
-            DlState::Failed => "fallito",
-        };
-        format!(
-            "{{\"url\":\"{}\",\"stato\":\"{}\",\"byte\":{},\"totale\":{},\"sha256\":\"{}\",\"errore\":\"{}\"}}",
-            json_escape(&self.url),
-            stato,
-            self.received,
-            self.total,
-            self.sha_hex,
-            json_escape(&self.error)
-        )
     }
 }
