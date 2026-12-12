@@ -15,6 +15,7 @@ mod ai;
 mod arch;
 mod drivers;
 mod efi;
+mod gpu;
 mod iommu;
 mod json;
 mod mem;
@@ -236,6 +237,22 @@ pub extern "efiapi" fn efi_main(image: efi::Handle, st: *mut efi::SystemTable) -
             kprintln!("               \x1b[90m-> {}\x1b[0m", note);
         }
     }
+    let gpus = gpu::probe(&bus, &devices);
+    for g in &gpus {
+        let vram = if g.integrated {
+            String::from("memoria condivisa con la RAM")
+        } else if g.vram > 0 {
+            format!("VRAM {} (letta dai registri)", mem::human(g.vram))
+        } else if !g.active {
+            String::from("VRAM da rilevare: scheda non attivata dal firmware (lo farà il driver)")
+        } else {
+            String::from("VRAM da rilevare: registro non ancora noto per questa famiglia")
+        };
+        ok!("GPU {} {} - {} - {}", g.pci, g.name, vram, g.note);
+        info!("{}", g.diag);
+    }
+    let gpu_list = gpus.clone();
+    sysinfo::update(move |i| i.gpu_list = gpu_list);
     let count = |pred: &dyn Fn(&pci::PciDevice) -> bool| devices.iter().filter(|d| pred(d)).count();
     let gpus_nv = count(&|d| d.vendor == 0x10de && d.class == 0x03);
     let gpus_amd = count(&|d| d.vendor == 0x1002 && d.class == 0x03);

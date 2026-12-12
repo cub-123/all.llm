@@ -1,0 +1,169 @@
+//! GPU: riconoscimento e lettura delle informazioni di base, in sola lettura.
+//!
+//! I driver GPU arriveranno nelle fasi 5 (NVIDIA) e 6 (AMD); per ora si
+//! leggono solo pochi registri documentati dai driver liberi di Linux
+//! (nouveau, amdgpu), per sapere quanta VRAM c'è. Ogni valore viene accettato
+//! solo se plausibile; se la scheda è spenta (per esempio la GPU dedicata di
+//! un portatile) i registri restituiscono 0xffffffff e la VRAM resta "da rilevare".
+
+use crate::pci::{self, Pci, PciDevice};
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::ptr::read_volatile;
+
+#[derive(Clone)]
+pub struct GpuInfo {
+    pub name: String,
+    pub family: &'static str,
+    pub vendor: u16,
+    pub device: u16,
+    pub pci: String,
+    /// VRAM in byte (0 = non rilevata; per le integrate la memoria è la RAM).
+    pub vram: u64,
+    pub integrated: bool,
+    pub note: &'static str,
+    /// Valori grezzi letti (per la diagnosi e per i driver futuri).
+    pub diag: String,
+    /// Il firmware ha attivato la scheda (decodifica della memoria accesa).
+    pub active: bool,
+}
+
+fn known_name(vendor: u16, device: u16) -> Option<&'static str> {
+    Some(match (vendor, device) {
+        (0x10de, 0x1e82) | (0x10de, 0x1e87) => "NVIDIA GeForce RTX 2080",
+        (0x10de, 0x1e81) => "NVIDIA GeForce RTX 2080 SUPER",
+        (0x10de, 0x1e04) | (0x10de, 0x1e07) => "NVIDIA GeForce RTX 2080 Ti",
+        (0x10de, 0x2204) => "NVIDIA GeForce RTX 3090",
+        (0x10de, 0x2684) => "NVIDIA GeForce RTX 4090",
+        (0x10de, 0x2b85) => "NVIDIA GeForce RTX 5090",
+        (0x10de, 0x2c02) => "NVIDIA GeForce RTX 5080",
+        (0x10de, 0x2c59) => "NVIDIA GeForce RTX 5080 Laptop",
+        (0x1002, 0x67df) => "AMD Radeon RX 470/480/570/580",
+        (0x1002, 0x6fdf) => "AMD Radeon RX 580 2048SP",
+        (0x1002, 0x744c) => "AMD Radeon RX 7900 XT/XTX",
+        (0x8086, 0x7d67) => "Intel Arc (Arrow Lake, integrata)",
+        _ => return None,
+    })
+}
+
+fn mmio32(base: u64, off: u64) -> u32 {
+    unsafe { read_volatile((base + off) as *const u32) }
+}
+
+/// VRAM di una GPU NVIDIA dai registri del BAR0 (come nouveau).
+fn nvidia_vram(bar0: u64, device: u16) -> u64 {
+    let ampere_or_later = device >= 0x2200 && !(0x2320..=0x234f).contains(&device);
+    if ampere_or_later {
+        // GA102 e successive: MiB in 0x1183a4.
+        let v = mmio32(bar0, 0x1183a4);
+        if v == 0xffff_ffff { 0 } else { (v as u64) << 20 }
+    } else {
+        // Da Pascal a Turing: 0x100ce0 = (mantissa << scala), con riduzione per ECC.
+        let d = mmio32(bar0, 0x100ce0);
+        if d == 0xffff_ffff {
+            return 0;
+        }
+        let lmag = ((d & 0x3f0) >> 4) as u64;
+        let lsca = (d & 0xf) as u64;
+        let size = lmag << (lsca + 20);
+        if d & 0x4000_0000 != 0 { size / 16 * 15 } else { size }
+    }
+}
+
+/// VRAM di una GPU AMD GCN (Polaris e simili): CONFIG_MEMSIZE nel BAR5, in MiB.
+fn amd_vram(bar5: u64) -> u64 {
+    let v = mmio32(bar5, 0x150a * 4);
+    if v == 0xffff_ffff { 0 } else { (v as u64) << 20 }
+}
+
+/// Esamina le GPU trovate sul bus PCI.
+pub fn probe(bus: &Pci, devices: &[PciDevice]) -> Vec<GpuInfo> {
+    let mut out = Vec::new();
+    for d in devices.iter().filter(|d| d.class == 0x03) {
+        let cmd = bus.read32(d.segment, d.bus, d.dev, d.func, 0x04);
+        let mem_on = cmd & 0x2 != 0 && cmd != 0xffff_ffff;
+        let mut diag = format!("comando PCI {:#06x}", cmd & 0xffff);
+        let (family, mut vram, integrated) = match d.vendor {
+            0x10de => {
+                let bar0 = d.bars[0];
+                let v = if mem_on && d.bar_io & 1 == 0 && bar0 != 0 {
+                    diag += &format!(
+                        ", BAR0 {:#x}, PMC_BOOT_0 {:#010x}, 0x100ce0 {:#010x}, 0x1183a4 {:#010x}",
+                        bar0,
+                        mmio32(bar0, 0),
+                        mmio32(bar0, 0x100ce0),
+                        mmio32(bar0, 0x1183a4)
+                    );
+                    nvidia_vram(bar0, d.device)
+                } else {
+                    diag += ", memoria non abilitata: registri non letti";
+                    0
+                };
+                (pci::nvidia_arch(d.device), v, false)
+            }
+            0x1002 => {
+                let gcn = matches!(d.device, 0x67c0..=0x67ff | 0x6fdf | 0x6980..=0x699f | 0x6860..=0x687f);
+                let v = if gcn && mem_on && d.bar_io & (1 << 5) == 0 && d.bars[5] != 0 {
+                    diag += &format!(", BAR5 {:#x}, CONFIG_MEMSIZE {:#010x}", d.bars[5], mmio32(d.bars[5], 0x150a * 4));
+                    amd_vram(d.bars[5])
+                } else {
+                    diag += ", registri non letti";
+                    0
+                };
+                (pci::amd_arch(d.device), v, false)
+            }
+            0x8086 => ("Intel integrata", 0, true),
+            _ => ("", 0, false),
+        };
+        // Valori fuori misura (registro diverso su un'architettura nuova): meglio non mostrarli.
+        if !(256u64 << 20..=512u64 << 30).contains(&vram) {
+            vram = 0;
+        }
+        let name = known_name(d.vendor, d.device)
+            .map(String::from)
+            .unwrap_or_else(|| format!("{} {:04x}", pci::vendor_name(d.vendor), d.device));
+        let note = if integrated {
+            "usa la RAM di sistema"
+        } else if d.vendor == 0x10de || d.vendor == 0x1002 {
+            "driver in sviluppo: l'inferenza usa la CPU"
+        } else {
+            "non supportata"
+        };
+        out.push(GpuInfo {
+            name,
+            family,
+            vendor: d.vendor,
+            device: d.device,
+            pci: format!("{:02x}:{:02x}.{}", d.bus, d.dev, d.func),
+            vram,
+            integrated,
+            note,
+            diag,
+            active: mem_on,
+        });
+    }
+    out
+}
+
+pub fn json(gpus: &[GpuInfo]) -> String {
+    let items: Vec<String> = gpus
+        .iter()
+        .map(|g| {
+            format!(
+                "{{\"nome\":\"{}\",\"famiglia\":\"{}\",\"pci\":\"{}\",\"id\":\"{:04x}:{:04x}\",\"vram_byte\":{},\"vram_usata_byte\":0,\
+                 \"integrata\":{},\"attiva\":{},\"stato\":\"{}\"}}",
+                crate::net::http::json_escape(&g.name),
+                g.family,
+                g.pci,
+                g.vendor,
+                g.device,
+                g.vram,
+                g.integrated,
+                g.active,
+                g.note
+            )
+        })
+        .collect();
+    format!("[{}]", items.join(","))
+}

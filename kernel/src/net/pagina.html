@@ -12,7 +12,8 @@
   header { padding:16px 24px; border-bottom:1px solid #8882; display:flex; align-items:baseline; gap:14px; flex-wrap:wrap; }
   h1 { margin:0; font-size:22px; } h1 span { color:var(--acc); }
   header p { margin:0; color:var(--dim); }
-  main { max-width:1200px; margin:0 auto; padding:20px 24px; display:grid; gap:16px; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); }
+  main { max-width:1280px; margin:0 auto; padding:20px 24px; display:grid; gap:16px; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); }
+  .gpu { margin-bottom:10px; } .gpu b { display:block; } .bar { height:8px; border-radius:4px; background:#8883; overflow:hidden; margin:4px 0; } .bar i { display:block; height:100%; background:var(--acc); }
   section { background:var(--card); border:1px solid #8882; border-radius:10px; padding:16px 18px; }
   .wide { grid-column: 1 / -1; }
   h2 { margin:0 0 10px; font-size:14px; text-transform:uppercase; letter-spacing:.04em; color:var(--dim); display:flex; justify-content:space-between; gap:8px; }
@@ -63,11 +64,11 @@
     <dt>RAM</dt><dd id="ram">-</dd>
     <dt>Libera per i modelli</dt><dd id="free" class="big">-</dd>
   </dl></section>
-  <section><h2><span>Rete e dispositivi</span></h2><dl>
+  <section><h2><span>GPU</span></h2><div id="gpus" class="dim">-</div></section>
+  <section><h2><span>Rete e sistema</span></h2><dl>
     <dt>Scheda</dt><dd id="nic">-</dd>
     <dt>Collegamento</dt><dd id="link">-</dd>
     <dt>Indirizzo IP</dt><dd id="ip">-</dd>
-    <dt>GPU</dt><dd id="gpu">-</dd>
     <dt>Firmware</dt><dd id="fw">-</dd>
   </dl></section>
 </main>
@@ -88,7 +89,17 @@ async function aggiorna() {
     $('gf').textContent = s.gflops + ' GFLOPS'; $('bw').textContent = s.banda_memoria_gbs + ' GB/s';
     $('ram').textContent = gib(s.ram_byte); $('free').textContent = gib(s.memoria_libera_byte);
     $('nic').textContent = s.rete; $('link').textContent = s.collegamento; $('ip').textContent = s.ip || 'in attesa del DHCP';
-    $('gpu').textContent = s.gpu || 'nessuna'; $('fw').textContent = s.firmware;
+    $('fw').textContent = s.firmware;
+    const g = s.gpu_elenco || [];
+    $('gpus').innerHTML = g.length ? g.map(x => {
+      let mem;
+      if (x.integrata) mem = '<div class="dim">Memoria condivisa con la RAM</div>';
+      else if (x.vram_byte) {
+        const used = x.vram_usata_byte, pct = 100 * used / x.vram_byte;
+        mem = '<div class="bar"><i style="width:' + pct + '%"></i></div><div>VRAM: ' + gib(used) + ' usati, ' + gib(x.vram_byte - used) + ' liberi su ' + gib(x.vram_byte) + '</div>';
+      } else mem = '<div class="dim">VRAM da rilevare' + (x.attiva ? '' : ' (scheda non ancora attivata)') + '</div>';
+      return '<div class="gpu"><b>' + esc(x.nome) + '</b><small>' + esc(x.famiglia) + ' &middot; PCI ' + x.pci + '</small>' + mem + '<small>' + esc(x.stato) + '</small></div>';
+    }).join('') : 'nessuna GPU';
     const host = location.hostname;
     $('ep1').textContent = 'http://' + host + '/v1'; $('ep2').textContent = 'http://' + host + ':11434';
     loaded = s.modello;

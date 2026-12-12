@@ -210,7 +210,7 @@ impl Stack {
             "{{\"versione\":\"{}\",\"cpu\":\"{}\",\"cpu_logiche\":{},\"core_p\":{},\"core_e\":{},\"simd\":\"{}\",\
              \"ram_byte\":{},\"memoria_libera_byte\":{},\"gflops\":{:.0},\"banda_memoria_gbs\":{:.1},\
              \"rete\":\"{}\",\"collegamento\":\"{}\",\"ip\":\"{}\",\"gpu\":\"{}\",\"firmware\":\"{}\",\
-             \"attivo_da_s\":{},\"download\":{},\"file\":{},\"modello\":{}}}",
+             \"attivo_da_s\":{},\"download\":{},\"file\":{},\"modello\":{},\"gpu_elenco\":{}}}",
             crate::VERSION,
             http::json_escape(&info.cpu),
             info.cpus,
@@ -229,7 +229,8 @@ impl Stack {
             crate::sysinfo::uptime_s(),
             dl,
             http::files_json(),
-            http::MODEL_INFO.lock().clone().unwrap_or_else(|| String::from("null"))
+            http::MODEL_INFO.lock().clone().unwrap_or_else(|| String::from("null")),
+            crate::gpu::json(&info.gpu_list)
         )
     }
 }

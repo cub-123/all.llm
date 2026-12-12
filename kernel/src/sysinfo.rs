@@ -17,6 +17,7 @@ pub struct SysInfo {
     pub nic: String,
     pub link: String,
     pub gpus: String,
+    pub gpu_list: alloc::vec::Vec<crate::gpu::GpuInfo>,
     pub firmware: String,
     pub boot_tsc: u64,
     /// Ora dell'avvio (secondi Unix, dall'orologio del firmware, considerato UTC).
