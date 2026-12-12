@@ -6,6 +6,7 @@
 //!
 //! - [`gguf`]: lettura dei file GGUF (metadati e tensori);
 //! - [`quant`]: formati quantizzati e prodotti scalari SIMD;
+//! - [`kquant`]: quantizzazioni "K" (Q4_K, Q5_K, Q6_K) di llama.cpp;
 //! - [`tokenizer`]: BPE a livello di byte (GPT-2/Qwen/Llama 3);
 //! - [`model`]: transformer stile Llama/Qwen3 e cache KV;
 //! - [`sampler`]: scelta del token successivo.
@@ -15,6 +16,7 @@
 extern crate alloc;
 
 pub mod gguf;
+pub mod kquant;
 pub mod model;
 pub mod quant;
 pub mod sampler;

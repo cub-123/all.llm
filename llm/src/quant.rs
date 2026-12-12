@@ -5,6 +5,7 @@
 //! prodotto si fa su interi a 8 bit, con AVX2 se disponibile.
 
 use crate::gguf::GgmlType;
+use crate::kquant::{self, Q8K, QK_K};
 use crate::{Parallel, Simd, SyncPtr};
 use alloc::vec;
 use alloc::vec::Vec;
@@ -119,7 +120,14 @@ impl<'a> Tensor<'a> {
 }
 
 pub fn supported(ty: GgmlType) -> bool {
-    matches!(ty, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 | GgmlType::Q8_0)
+    matches!(
+        ty,
+        GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 | GgmlType::Q8_0 | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K
+    )
+}
+
+fn is_kquant(ty: GgmlType) -> bool {
+    matches!(ty, GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K)
 }
 
 pub fn dequant(ty: GgmlType, src: &[u8], out: &mut [f32]) {
@@ -148,6 +156,9 @@ pub fn dequant(ty: GgmlType, src: &[u8], out: &mut [f32]) {
                 }
             }
         }
+        GgmlType::Q4K => kquant::dequant_q4k(src, out),
+        GgmlType::Q5K => kquant::dequant_q5k(src, out),
+        GgmlType::Q6K => kquant::dequant_q6k(src, out),
         _ => out.fill(0.0),
     }
 }
@@ -266,12 +277,17 @@ fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
 /// Spazio di lavoro riutilizzabile per i prodotti matrice-vettore.
 pub struct Scratch {
     q8: Q8Vec,
+    q8k: Q8K,
     rows: Vec<Vec<f32>>,
 }
 
 impl Scratch {
     pub fn new(max_cols: usize, threads: usize) -> Self {
-        Scratch { q8: Q8Vec::new(max_cols.div_ceil(32) * 32), rows: (0..threads).map(|_| vec![0.0; max_cols]).collect() }
+        Scratch {
+            q8: Q8Vec::new(max_cols.div_ceil(32) * 32),
+            q8k: Q8K::new(max_cols.div_ceil(QK_K) * QK_K),
+            rows: (0..threads).map(|_| vec![0.0; max_cols]).collect(),
+        }
     }
 }
 
@@ -290,6 +306,24 @@ pub fn matvec(par: &dyn Parallel, simd: Simd, w: &Tensor, x: &[f32], y: &mut [f3
             let (a, b) = (t * per, ((t + 1) * per).min(rows));
             for r in a..b {
                 unsafe { *yp.0.add(r) = dot_q8_0(simd, w.row(r), xd, xq) };
+            }
+        });
+    } else if is_kquant(w.ty) && w.cols % QK_K == 0 {
+        // Attivazioni in Q8_K, come llama.cpp per i formati K.
+        let nb = w.cols / QK_K;
+        scratch.q8k.quantize(&x[..w.cols]);
+        let y8 = &scratch.q8k;
+        let ty = w.ty;
+        par.run(&|t| {
+            let yp = yp;
+            let (a, b) = (t * per, ((t + 1) * per).min(rows));
+            for r in a..b {
+                let v = match ty {
+                    GgmlType::Q4K => kquant::dot_q4k(simd, w.row(r), y8, nb),
+                    GgmlType::Q5K => kquant::dot_q5k(simd, w.row(r), y8, nb),
+                    _ => kquant::dot_q6k(simd, w.row(r), y8, nb),
+                };
+                unsafe { *yp.0.add(r) = v };
             }
         });
     } else {

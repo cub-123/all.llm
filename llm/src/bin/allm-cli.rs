@@ -19,6 +19,10 @@ fn main() {
         eprintln!("uso: {} modello.gguf \"domanda\" [token_max] [thread]", args[0]);
         std::process::exit(2);
     }
+    if args[2] == "--perplessita" {
+        perplexity(&args);
+        return;
+    }
     let max_new: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(64);
     let threads: usize = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(8);
     let file = std::fs::read(&args[1]).expect("lettura del modello");
@@ -69,4 +73,42 @@ fn main() {
         t_gen.as_secs_f64(),
         out.len() as f64 / t_gen.as_secs_f64().max(1e-9)
     );
+}
+
+/// Perplessità su un file di testo, con lo stesso metodo di llama-perplexity:
+/// blocchi da `ctx` token, si valutano le previsioni della seconda metà.
+/// Uso: allm-cli modello.gguf --perplessita testo.txt [ctx] [thread]
+fn perplexity(args: &[String]) {
+    let ctx: usize = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(512);
+    let threads: usize = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(16);
+    let file = std::fs::read(&args[1]).expect("lettura del modello");
+    let g = Gguf::parse(&file).expect("GGUF non valido");
+    let model = Model::load(&g).expect("modello non supportato");
+    let tk = Tokenizer::load(&g).expect("tokenizer non supportato");
+    let simd = if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") && is_x86_feature_detected!("f16c") {
+        Simd::Avx2
+    } else {
+        Simd::Scalar
+    };
+    let text = std::fs::read_to_string(args.get(3).expect("manca il file di testo")).expect("lettura del testo");
+    let toks = tk.encode(&text, tk.add_bos);
+    let chunks = toks.len() / ctx;
+    let par = StdThreads(threads);
+    let (mut nll, mut count) = (0.0f64, 0usize);
+    for c in 0..chunks {
+        let chunk = &toks[c * ctx..(c + 1) * ctx];
+        let mut st = State::new(&model.cfg, ctx, threads);
+        for i in 0..ctx - 1 {
+            model.forward(&mut st, chunk[i], &par, simd).unwrap();
+            if i >= ctx / 2 {
+                let max = st.logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max) as f64;
+                let sum: f64 = st.logits.iter().map(|&l| (l as f64 - max).exp()).sum();
+                let lp = st.logits[chunk[i + 1] as usize] as f64 - max - sum.ln();
+                nll -= lp;
+                count += 1;
+            }
+        }
+        println!("[{}] {:.4}", c + 1, (nll / count as f64).exp());
+    }
+    println!("perplessita {:.4} su {} token ({} blocchi da {})", (nll / count.max(1) as f64).exp(), count, chunks, ctx);
 }

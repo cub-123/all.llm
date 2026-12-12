@@ -273,3 +273,44 @@ fn tokenizer_round_trip() {
     assert!(ids.contains(&258), "fusione ' cia' applicata");
     assert_eq!(tk.decode(&ids), text);
 }
+
+/// Blocchi K casuali con scale ragionevoli; verifica decodifica + prodotto:
+/// scalare == decodifica in f64 (a meno degli arrotondamenti) e AVX2 == scalare.
+#[test]
+fn kquant_dots_match() {
+    use crate::kquant::{self, Q8K, QK_K};
+    let mut r = Rng(99);
+    let nb = 4;
+    let mut byte = || ((r.f() + 1.0) * 127.9) as u8;
+    let x: Vec<f32> = {
+        let mut r2 = Rng(5);
+        (0..nb * QK_K).map(|_| r2.f() * 2.0).collect()
+    };
+    let mut y = Q8K::new(nb * QK_K);
+    y.quantize(&x);
+    let y_deq: Vec<f64> = (0..nb * QK_K).map(|i| y.d[i / QK_K] as f64 * y.q[i] as f64).collect();
+    for (ty, bytes) in [(GgmlType::Q4K, 144usize), (GgmlType::Q5K, 176), (GgmlType::Q6K, 210)] {
+        let mut w: Vec<u8> = (0..nb * bytes).map(|_| byte()).collect();
+        for b in 0..nb {
+            // d (e dmin) in f16 ragionevoli.
+            let d_off = if ty == GgmlType::Q6K { b * bytes + 208 } else { b * bytes };
+            w[d_off..d_off + 2].copy_from_slice(&f32_to_f16(0.01).to_le_bytes());
+            if ty != GgmlType::Q6K {
+                w[d_off + 2..d_off + 4].copy_from_slice(&f32_to_f16(0.003).to_le_bytes());
+            }
+        }
+        let mut wd = vec![0.0f32; nb * QK_K];
+        quant::dequant(ty, &w, &mut wd);
+        let exact: f64 = wd.iter().zip(&y_deq).map(|(a, b)| *a as f64 * b).sum();
+        let dot = |s| match ty {
+            GgmlType::Q4K => kquant::dot_q4k(s, &w, &y, nb),
+            GgmlType::Q5K => kquant::dot_q5k(s, &w, &y, nb),
+            _ => kquant::dot_q6k(s, &w, &y, nb),
+        };
+        let sc = dot(Simd::Scalar);
+        let sv = dot(simd());
+        let tol = 1e-4 * wd.iter().zip(&y_deq).map(|(a, b)| (*a as f64 * b).abs()).sum::<f64>() + 1e-4;
+        assert!((sc as f64 - exact).abs() < tol, "{:?}: scalare {} vs decodifica {}", ty, sc, exact);
+        assert!((sv - sc).abs() as f64 <= tol, "{:?}: simd {} vs scalare {}", ty, sv, sc);
+    }
+}
