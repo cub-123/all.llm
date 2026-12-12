@@ -46,6 +46,24 @@ manteniamo la mappatura identità della memoria.
   registri sono documentati nel driver libero amdgpu, e i kernel di calcolo si
   compilano in anticipo con LLVM (backend AMDGPU).
 
+### Driver GPU AMD (Polaris)
+
+`amdgpu.rs`, a tappe come il driver Linux amdgpu (da cui vengono gli indirizzi
+dei registri, file di intestazione con licenza MIT):
+
+1. prima di ExitBootServices: VBIOS e dimensioni dei BAR dai servizi PCI del firmware;
+2. dopo: esplorazione dei registri e prova della VRAM;
+3. `smc`: firmware dello SMC caricato nella sua SRAM (accesso indiretto
+   SMC_IND_INDEX_11/DATA_11) e avviato; in modalità protetta lo SMC verifica la
+   firma del firmware;
+4. `carica`: i firmware di RLC, CP (CE/PFP/ME/MEC) e SDMA copiati in VRAM, un
+   elenco (TOC) passato allo SMC con i messaggi DRV_DRAM_ADDR e LoadUcodes;
+5. `calcolo`: coda di calcolo ME1/pipe 0/coda 0 programmata direttamente
+   (registri CP_HQD_*), anello di comandi PM4 in VRAM, programma GCN.
+
+Le zone usate sono tutte in VRAM (indirizzi del controller di memoria nello
+spazio FB): per ora non serve la tabella delle pagine della GPU.
+
 ## Rete e interfacce
 
 Un solo servizio HTTP espone:

@@ -1,0 +1,860 @@
+//! Driver per le GPU AMD GCN 4 (Polaris: RX 470/480/570/580), a tappe.
+//!
+//! Tappa 1 (questa): esplorazione. Prima di ExitBootServices si prendono dal
+//! firmware il VBIOS e le dimensioni dei BAR; dopo si leggono i registri
+//! (stato del controller di memoria, dei motori GFX/MEC/RLC e dello SMC) e si
+//! prova la VRAM in una zona libera (oltre il framebuffer dello schermo).
+//!
+//! Gli indirizzi dei registri vengono dai file di intestazione del driver
+//! amdgpu di Linux (licenza MIT): gfx_8_0_d.h, gmc_8_1_d.h, oss_3_0_d.h,
+//! bif_5_0_d.h, smu_7_1_3_d.h.
+
+use crate::pci::PciDevice;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::ptr::{read_volatile, write_volatile};
+use spin::Mutex;
+
+// --- Registri (indice in dword: offset MMIO = indice * 4) ---
+const MM_INDEX: u32 = 0x0;
+const MM_DATA: u32 = 0x1;
+const MM_INDEX_HI: u32 = 0x6;
+const SMC_IND_INDEX_11: u32 = 0x1ac;
+const SMC_IND_DATA_11: u32 = 0x1ad;
+const SRBM_STATUS2: u32 = 0x393;
+const SRBM_STATUS: u32 = 0x394;
+const VM_CONTEXT0_CNTL: u32 = 0x504;
+const MC_SHARED_CHMAP: u32 = 0x801;
+const MC_VM_FB_LOCATION: u32 = 0x809;
+const MC_VM_AGP_TOP: u32 = 0x80a;
+const MC_VM_AGP_BOT: u32 = 0x80b;
+const MC_VM_AGP_BASE: u32 = 0x80c;
+const MC_VM_SYSTEM_APERTURE_LOW_ADDR: u32 = 0x80d;
+const MC_VM_SYSTEM_APERTURE_HIGH_ADDR: u32 = 0x80e;
+const MC_VM_FB_OFFSET: u32 = 0x81a;
+const MC_SEQ_MISC0: u32 = 0xa80;
+const CONFIG_MEMSIZE: u32 = 0x150a;
+const BIF_FB_EN: u32 = 0x1524;
+const GRBM_STATUS2: u32 = 0x2002;
+const GRBM_STATUS: u32 = 0x2004;
+const CP_MEC_CNTL: u32 = 0x208d;
+const CP_STAT: u32 = 0x21a0;
+const CP_ME_CNTL: u32 = 0x21b6;
+const CC_GC_SHADER_ARRAY_CONFIG: u32 = 0x226f;
+const GB_ADDR_CONFIG: u32 = 0x263e;
+const RLC_CNTL: u32 = 0xec00;
+const RLC_GPM_STAT: u32 = 0xec40;
+// Registri dello SMC (spazio indiretto).
+const IX_SMC_SYSCON_RESET_CNTL: u32 = 0x8000_0000;
+const IX_SMC_SYSCON_CLOCK_CNTL_0: u32 = 0x8000_0004;
+const IX_SMC_PC_C: u32 = 0x8000_0370;
+const IX_FIRMWARE_FLAGS: u32 = 0x3f000;
+const SMU7_FIRMWARE_HEADER: u32 = 0x20000;
+
+/// Dati presi dal firmware prima di ExitBootServices.
+#[derive(Clone)]
+pub struct Capture {
+    pub dev: PciDevice,
+    pub rom: Vec<u8>,
+    pub bar_len: [u64; 6],
+}
+
+static CAPTURE: Mutex<Vec<Capture>> = Mutex::new(Vec::new());
+static REPORT: Mutex<Option<String>> = Mutex::new(None);
+
+/// Prima di ExitBootServices: VBIOS e BAR delle GPU AMD supportate.
+pub fn capture(devices: &[PciDevice]) {
+    let mut out = Vec::new();
+    for d in devices.iter().filter(|d| d.vendor == 0x1002 && d.class == 0x03 && is_polaris(d.device)) {
+        if let Some((rom, bar_len)) = crate::efi::pci_rom_and_bars(d.segment, d.bus, d.dev, d.func) {
+            out.push(Capture { dev: *d, rom, bar_len });
+        }
+    }
+    *CAPTURE.lock() = out;
+}
+
+pub fn has_gpu() -> bool {
+    !CAPTURE.lock().is_empty()
+}
+
+pub fn is_polaris(device: u16) -> bool {
+    matches!(device, 0x67c0..=0x67ff | 0x6fdf | 0x6980..=0x699f | 0x694c..=0x694f)
+}
+
+/// Firmware SMC adatto a questa revisione (come amdgpu_cgs.c).
+pub fn smc_firmware_name(device: u16, rev: u8) -> &'static str {
+    let p20 = (device == 0x67df && matches!(rev, 0xe3 | 0xe4 | 0xe5 | 0xe7 | 0xef))
+        || (device == 0x6fdf && matches!(rev, 0xef | 0xff));
+    let p30 = device == 0x67df && matches!(rev, 0xe1 | 0xf7);
+    if p20 {
+        "polaris10_k_smc.bin"
+    } else if p30 {
+        "polaris10_k2_smc.bin"
+    } else {
+        "polaris10_smc.bin"
+    }
+}
+
+struct Regs(u64);
+
+impl Regs {
+    fn r(&self, idx: u32) -> u32 {
+        unsafe { read_volatile((self.0 + idx as u64 * 4) as *const u32) }
+    }
+    fn w(&self, idx: u32, v: u32) {
+        unsafe { write_volatile((self.0 + idx as u64 * 4) as *mut u32, v) }
+    }
+    fn smc(&self, ix: u32) -> u32 {
+        self.w(SMC_IND_INDEX_11, ix);
+        self.r(SMC_IND_DATA_11)
+    }
+    /// Lettura della VRAM tramite MM_INDEX/MM_DATA (indipendente dalla finestra BAR0).
+    fn vram_dword(&self, off: u64) -> u32 {
+        self.w(MM_INDEX, 0x8000_0000 | (off as u32 & 0x7fff_ffff));
+        self.w(MM_INDEX_HI, (off >> 31) as u32);
+        self.r(MM_DATA)
+    }
+}
+
+/// Informazioni dal VBIOS (tabelle ATOM).
+fn vbios_info(rom: &[u8]) -> String {
+    if rom.len() < 0x100 || rom[0] != 0x55 || rom[1] != 0xaa {
+        return String::from("VBIOS non disponibile dal firmware");
+    }
+    let u16at = |o: usize| -> usize { if o + 2 <= rom.len() { u16::from_le_bytes([rom[o], rom[o + 1]]) as usize } else { 0 } };
+    let u32at = |o: usize| -> u32 { if o + 4 <= rom.len() { u32::from_le_bytes(rom[o..o + 4].try_into().unwrap()) } else { 0 } };
+    let hdr = u16at(0x48);
+    if hdr + 0x24 > rom.len() || &rom[hdr + 4..hdr + 8] != b"ATOM" {
+        return format!("VBIOS di {} KiB senza tabelle ATOM", rom.len() >> 10);
+    }
+    let text = |o: usize| -> String {
+        let end = rom[o.min(rom.len())..].iter().position(|&c| c == 0 || c == b'\r' || c == b'\n').unwrap_or(0).min(80);
+        String::from_utf8_lossy(&rom[o..o + end]).trim().into()
+    };
+    let boot_msg = text(u16at(hdr + 0x10));
+    let data_tables = u16at(hdr + 0x20);
+    let fw_info = u16at(data_tables + 4 + 4 * 2);
+    let clocks = if fw_info != 0 && fw_info + 16 <= rom.len() {
+        format!(
+            ", clock di avvio motore {} MHz, memoria {} MHz",
+            u32at(fw_info + 8) / 100,
+            u32at(fw_info + 12) / 100
+        )
+    } else {
+        String::new()
+    };
+    format!("VBIOS {} KiB: {}{}", rom.len() >> 10, boot_msg, clocks)
+}
+
+/// Tappa 1: esplorazione in sola lettura e prova della VRAM. Restituisce le righe del rapporto.
+pub fn explore(fb_range: Option<(u64, u64)>) {
+    let caps = CAPTURE.lock().clone();
+    let mut report = Vec::new();
+    for c in caps {
+        let d = &c.dev;
+        let mmio = d.bars[5];
+        let vram_bar = d.bars[0];
+        crate::ok!(
+            "GPU AMD {:02x}:{:02x}.{} ({:04x} rev {:#04x}): firmware SMC adatto {}",
+            d.bus,
+            d.dev,
+            d.func,
+            d.device,
+            d.revision,
+            smc_firmware_name(d.device, d.revision)
+        );
+        report.push(format!("pci={:02x}:{:02x}.{} device={:04x} rev={:#04x}", d.bus, d.dev, d.func, d.device, d.revision));
+        let info = vbios_info(&c.rom);
+        crate::info!("{}", info);
+        report.push(info);
+        crate::info!(
+            "BAR: VRAM {:#x} ({} MiB), doorbell {:#x} ({} KiB), registri {:#x} ({} KiB)",
+            vram_bar,
+            c.bar_len[0] >> 20,
+            d.bars[2],
+            c.bar_len[2] >> 10,
+            mmio,
+            c.bar_len[5] >> 10
+        );
+        report.push(format!("bar0={:#x}/{:#x} bar2={:#x}/{:#x} bar5={:#x}/{:#x}", vram_bar, c.bar_len[0], d.bars[2], c.bar_len[2], mmio, c.bar_len[5]));
+        if mmio == 0 || vram_bar == 0 {
+            crate::warn!("BAR della GPU non assegnati: esplorazione impossibile");
+            continue;
+        }
+        let r = Regs(mmio);
+        if r.r(CONFIG_MEMSIZE) == 0xffff_ffff {
+            crate::warn!("La GPU non risponde (registri a 0xffffffff)");
+            continue;
+        }
+        // Controller di memoria e spazi di indirizzi della GPU.
+        let fb = r.r(MC_VM_FB_LOCATION);
+        let fb_base = ((fb & 0xffff) as u64) << 24;
+        let fb_top = (((fb >> 16) as u64) << 24) | 0xff_ffff;
+        let mem_type = match r.r(MC_SEQ_MISC0) >> 28 {
+            1 => "DDR2",
+            2 => "DDR3",
+            3 => "GDDR3",
+            4 => "GDDR4",
+            5 => "GDDR5",
+            6 => "HBM",
+            _ => "?",
+        };
+        crate::info!(
+            "Memoria: {} MiB {}, VRAM nello spazio della GPU {:#x}-{:#x}, apertura di sistema {:#x}-{:#x}, AGP {:#x}-{:#x} (base {:#x})",
+            r.r(CONFIG_MEMSIZE),
+            mem_type,
+            fb_base,
+            fb_top,
+            (r.r(MC_VM_SYSTEM_APERTURE_LOW_ADDR) as u64) << 12,
+            (r.r(MC_VM_SYSTEM_APERTURE_HIGH_ADDR) as u64) << 12,
+            ((r.r(MC_VM_AGP_BOT) & 0xffff) as u64) << 22,
+            ((r.r(MC_VM_AGP_TOP) & 0xffff) as u64) << 22,
+            ((r.r(MC_VM_AGP_BASE) & 0x3ffff) as u64) << 22
+        );
+        let regs: [(&str, u32); 17] = [
+            ("CONFIG_MEMSIZE", CONFIG_MEMSIZE),
+            ("MC_VM_FB_LOCATION", MC_VM_FB_LOCATION),
+            ("MC_VM_FB_OFFSET", MC_VM_FB_OFFSET),
+            ("MC_SHARED_CHMAP", MC_SHARED_CHMAP),
+            ("VM_CONTEXT0_CNTL", VM_CONTEXT0_CNTL),
+            ("BIF_FB_EN", BIF_FB_EN),
+            ("GRBM_STATUS", GRBM_STATUS),
+            ("GRBM_STATUS2", GRBM_STATUS2),
+            ("SRBM_STATUS", SRBM_STATUS),
+            ("SRBM_STATUS2", SRBM_STATUS2),
+            ("CP_STAT", CP_STAT),
+            ("CP_ME_CNTL", CP_ME_CNTL),
+            ("CP_MEC_CNTL", CP_MEC_CNTL),
+            ("RLC_CNTL", RLC_CNTL),
+            ("RLC_GPM_STAT", RLC_GPM_STAT),
+            ("GB_ADDR_CONFIG", GB_ADDR_CONFIG),
+            ("CC_GC_SHADER_ARRAY_CONFIG", CC_GC_SHADER_ARRAY_CONFIG),
+        ];
+        let dump: Vec<String> = regs.iter().map(|(n, i)| format!("{}={:#010x}", n, r.r(*i))).collect();
+        crate::info!("Registri: {}", dump.join(" "));
+        report.push(dump.join(" "));
+        // Motori: CP_ME_CNTL e CP_MEC_CNTL hanno i bit "halt" (ME 28, PFP 26, CE 24; MEC ME1 30, ME2 28).
+        let me = r.r(CP_ME_CNTL);
+        let mec = r.r(CP_MEC_CNTL);
+        crate::info!(
+            "Motori: GFX {}, calcolo (MEC1) {}, RLC {}",
+            if me & (1 << 28) != 0 { "fermo" } else { "attivo" },
+            if mec & (1 << 30) != 0 { "fermo" } else { "attivo" },
+            if r.r(RLC_CNTL) & 1 != 0 { "attivo" } else { "fermo" }
+        );
+        // SMC: è in esecuzione un firmware? (come smu7_is_smc_ram_running)
+        let ck_disable = r.smc(IX_SMC_SYSCON_CLOCK_CNTL_0) & 1;
+        let pc = r.smc(IX_SMC_PC_C);
+        let running = ck_disable == 0 && pc >= 0x20100;
+        let ver = r.smc(SMU7_FIRMWARE_HEADER + 20);
+        let flags = r.smc(IX_FIRMWARE_FLAGS);
+        let smc = format!(
+            "SMC: {} (PC {:#x}, reset {:#x}, clock {}, versione firmware {:#x}, flag {:#x})",
+            if running { "firmware in esecuzione" } else { "fermo" },
+            pc,
+            r.smc(IX_SMC_SYSCON_RESET_CNTL),
+            if ck_disable == 0 { "attivo" } else { "spento" },
+            ver,
+            flags
+        );
+        crate::info!("{}", smc);
+        report.push(smc);
+
+        // Prova della VRAM: zona libera a 192 MiB (oltre il framebuffer dello schermo).
+        let test_off: u64 = 192 << 20;
+        let test_len: usize = 4 << 20;
+        if c.bar_len[0] < test_off + test_len as u64 {
+            crate::warn!("Finestra VRAM troppo piccola per la prova");
+            continue;
+        }
+        if let Some((fa, fe)) = fb_range {
+            if fa < vram_bar + test_off + test_len as u64 && fe > vram_bar + test_off {
+                crate::warn!("La zona di prova coincide con il framebuffer: prova saltata");
+                continue;
+            }
+        }
+        let base = (vram_bar + test_off) as *mut u64;
+        let n = test_len / 8;
+        let pat = |i: usize| (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0xa11d_11a0;
+        let t0 = crate::arch::cpu::rdtsc();
+        for i in 0..n {
+            unsafe { write_volatile(base.add(i), pat(i)) };
+        }
+        let w_us = crate::arch::cpu::elapsed_us(t0).max(1);
+        let t0 = crate::arch::cpu::rdtsc();
+        let mut bad = 0usize;
+        for i in 0..n {
+            if unsafe { read_volatile(base.add(i)) } != pat(i) {
+                bad += 1;
+            }
+        }
+        let r_us = crate::arch::cpu::elapsed_us(t0).max(1);
+        // Stessa zona letta dal lato GPU (MM_INDEX/MM_DATA): conferma la corrispondenza BAR0 = VRAM da 0.
+        let via_index = (0..4).all(|k| r.vram_dword(test_off + k * 8) == pat(k as usize) as u32);
+        let vram = format!(
+            "VRAM: {} MiB scritti a {:.0} MB/s e riletti a {:.0} MB/s dalla CPU, {} errori; lettura dal lato GPU {}",
+            test_len >> 20,
+            test_len as f64 / w_us as f64,
+            test_len as f64 / r_us as f64,
+            bad,
+            if via_index { "corrispondente" } else { "diversa" }
+        );
+        if bad == 0 && via_index {
+            crate::ok!("{}", vram);
+        } else {
+            crate::warn!("{}", vram);
+        }
+        report.push(vram);
+    }
+    if !report.is_empty() {
+        *REPORT.lock() = Some(report.join("\n"));
+    }
+}
+
+/// Rapporto dell'esplorazione e dei passi (per `GET /api/gpu`).
+pub fn report() -> String {
+    format!(
+        "{}\nfirmware: {}\n{}",
+        REPORT.lock().clone().unwrap_or_default(),
+        firmware_list(),
+        steps_report()
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Tappe 2 e 3: firmware dello SMC e caricamento dei motori (RLC, CP, MEC, SDMA)
+// ---------------------------------------------------------------------------
+
+const SMC_IND_ACCESS_CNTL: u32 = 0x92;
+const SMC_MESSAGE_0: u32 = 0x94;
+const SMC_RESP_0: u32 = 0x95;
+const SMC_MSG_ARG_0: u32 = 0xa4;
+const AUTO_INCREMENT_IND_11: u32 = 0x800;
+const IX_SMU_FIRMWARE: u32 = 0xe000_30a4;
+const IX_SMU_STATUS: u32 = 0xe000_3088;
+const IX_RCU_UC_EVENTS: u32 = 0xc000_0004;
+const MSG_TEST: u32 = 0x100;
+const MSG_DRV_DRAM_ADDR_HI: u32 = 0x250;
+const MSG_DRV_DRAM_ADDR_LO: u32 = 0x251;
+const MSG_SMU_DRAM_ADDR_HI: u32 = 0x252;
+const MSG_SMU_DRAM_ADDR_LO: u32 = 0x253;
+const MSG_LOAD_UCODES: u32 = 0x254;
+/// Offset di SoftRegisters in SMU74_Firmware_Header e di UcodeLoadStatus in SMU74_SoftRegisters.
+const FW_HEADER_SOFT_REGS: u32 = 48;
+const SOFT_REG_UCODE_LOAD_STATUS: u32 = 108;
+
+// Zone di VRAM usate dal driver (offset nella VRAM, raggiungibili dalla finestra BAR0).
+const VRAM_SMU_BUFFER: u64 = 196 << 20;
+const VRAM_TOC: u64 = 199 << 20;
+const VRAM_UCODES: u64 = 200 << 20;
+
+static FIRMWARE: Mutex<Vec<(String, Vec<u8>)>> = Mutex::new(Vec::new());
+static STEPS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+pub fn set_firmware(name: &str, data: Vec<u8>) {
+    let mut f = FIRMWARE.lock();
+    f.retain(|(n, _)| n != name);
+    f.push((String::from(name), data));
+}
+
+fn firmware(name: &str) -> Result<Vec<u8>, String> {
+    FIRMWARE
+        .lock()
+        .iter()
+        .find(|(n, _)| n == name)
+        .map(|(_, d)| d.clone())
+        .ok_or_else(|| format!("firmware {} non caricato (POST /api/gpu/firmware)", name))
+}
+
+/// Firmware con intestazione amdgpu: (versione, dati del microcodice, intestazione intera).
+struct Ucode {
+    version: u32,
+    data: Vec<u8>,
+    raw: Vec<u8>,
+}
+
+fn ucode(name: &str) -> Result<Ucode, String> {
+    let raw = firmware(name)?;
+    let u32at = |o: usize| u32::from_le_bytes(raw[o..o + 4].try_into().unwrap());
+    if raw.len() < 36 {
+        return Err(format!("{}: file troppo corto", name));
+    }
+    let size = u32at(20) as usize;
+    let off = u32at(24) as usize;
+    if off + size > raw.len() || size == 0 {
+        return Err(format!("{}: intestazione non valida", name));
+    }
+    Ok(Ucode { version: u32at(12), data: raw[off..off + size].to_vec(), raw })
+}
+
+impl Regs {
+    fn smc_w(&self, ix: u32, v: u32) {
+        self.w(SMC_IND_INDEX_11, ix);
+        self.w(SMC_IND_DATA_11, v);
+    }
+    fn smc_field(&self, ix: u32, mask: u32, set: bool) {
+        let v = self.smc(ix);
+        self.smc_w(ix, if set { v | mask } else { v & !mask });
+    }
+    fn wait_smc(&self, ix: u32, mask: u32, want_set: bool, ms: u64) -> bool {
+        crate::drivers::mmio::wait_until(ms * 1000, || (self.smc(ix) & mask != 0) == want_set)
+    }
+    /// Messaggio allo SMC; restituisce la risposta (1 = ok).
+    fn smc_msg(&self, msg: u32, arg: Option<u32>) -> u32 {
+        crate::drivers::mmio::wait_until(500_000, || self.r(SMC_RESP_0) & 0xffff != 0);
+        if let Some(a) = arg {
+            self.w(SMC_MSG_ARG_0, a);
+        }
+        self.w(SMC_RESP_0, 0);
+        self.w(SMC_MESSAGE_0, msg);
+        crate::drivers::mmio::wait_until(2_000_000, || self.r(SMC_RESP_0) & 0xffff != 0);
+        self.r(SMC_RESP_0) & 0xffff
+    }
+    fn smc_running(&self) -> bool {
+        self.smc(IX_SMC_SYSCON_CLOCK_CNTL_0) & 1 == 0 && self.smc(IX_SMC_PC_C) >= 0x20100
+    }
+}
+
+struct Target {
+    regs: Regs,
+    vram_bar: u64,
+    fb_base: u64,
+    device: u16,
+    revision: u8,
+}
+
+fn target() -> Result<Target, String> {
+    let caps = CAPTURE.lock();
+    let c = caps.first().ok_or("nessuna GPU AMD Polaris")?;
+    let regs = Regs(c.dev.bars[5]);
+    let fb = regs.r(MC_VM_FB_LOCATION);
+    Ok(Target { fb_base: ((fb & 0xffff) as u64) << 24, regs, vram_bar: c.dev.bars[0], device: c.dev.device, revision: c.dev.revision })
+}
+
+fn vram_write(t: &Target, off: u64, data: &[u8]) {
+    let dst = (t.vram_bar + off) as *mut u32;
+    for (i, ch) in data.chunks(4).enumerate() {
+        let mut w = [0u8; 4];
+        w[..ch.len()].copy_from_slice(ch);
+        unsafe { write_volatile(dst.add(i), u32::from_le_bytes(w)) };
+    }
+}
+
+/// Tappa 2: avvio del firmware dello SMC (come polaris10_start_smu).
+fn step_smc() -> Result<String, String> {
+    let t = target()?;
+    let r = &t.regs;
+    if r.smc_running() {
+        return Ok(format!("SMC già in esecuzione (versione firmware {:#x})", r.smc(SMU7_FIRMWARE_HEADER + 20)));
+    }
+    let fw_reg = r.smc(IX_SMU_FIRMWARE);
+    let protected = fw_reg & 0x10000 != 0;
+    let hard_key = fw_reg & 0x20000 != 0;
+    let name = if hard_key { smc_firmware_name(t.device, t.revision) } else { "polaris10_smc_sk.bin" };
+    let u = ucode(name)?;
+    if u.data.len() % 4 != 0 || u.data.len() > 0x20000 {
+        return Err(format!("{}: dimensione {} non valida", name, u.data.len()));
+    }
+    let upload = |r: &Regs| {
+        r.w(SMC_IND_INDEX_11, 0x20000);
+        r.w(SMC_IND_ACCESS_CNTL, r.r(SMC_IND_ACCESS_CNTL) | AUTO_INCREMENT_IND_11);
+        for w in u.data.chunks(4) {
+            r.w(SMC_IND_DATA_11, u32::from_le_bytes(w.try_into().unwrap()));
+        }
+        r.w(SMC_IND_ACCESS_CNTL, r.r(SMC_IND_ACCESS_CNTL) & !AUTO_INCREMENT_IND_11);
+    };
+    let mut notes = Vec::new();
+    if protected {
+        // Modalità protetta: il firmware firmato viene verificato dallo SMC.
+        r.smc_field(IX_SMC_SYSCON_RESET_CNTL, 1, true);
+        upload(r);
+        r.smc_w(IX_SMU_STATUS, 0);
+        r.smc_field(IX_SMC_SYSCON_CLOCK_CNTL_0, 1, false);
+        r.smc_field(IX_SMC_SYSCON_RESET_CNTL, 1, false);
+        if !r.wait_smc(IX_RCU_UC_EVENTS, 0x10000, true, 2000) {
+            return Err(String::from("SMC: interrupt non abilitati dopo il reset"));
+        }
+        let resp = r.smc_msg(MSG_TEST, Some(0x20000));
+        notes.push(format!("messaggio Test {:#x}", resp));
+        if !r.wait_smc(IX_SMU_STATUS, 1, true, 2000) {
+            return Err(String::from("SMC: verifica del firmware non completata"));
+        }
+        if r.smc(IX_SMU_STATUS) & 2 == 0 {
+            return Err(String::from("SMC: firmware rifiutato (SMU_PASS = 0)"));
+        }
+        r.smc_w(IX_FIRMWARE_FLAGS, 0);
+        r.smc_field(IX_SMC_SYSCON_RESET_CNTL, 1, true);
+        r.smc_field(IX_SMC_SYSCON_RESET_CNTL, 1, false);
+    } else {
+        if !r.wait_smc(IX_RCU_UC_EVENTS, 0x80, true, 2000) {
+            return Err(String::from("SMC: sequenza di avvio non completata"));
+        }
+        r.smc_w(IX_FIRMWARE_FLAGS, 0);
+        r.smc_field(IX_SMC_SYSCON_RESET_CNTL, 1, true);
+        upload(r);
+        // Salto all'inizio del firmware (istruzione all'indirizzo 0).
+        r.smc_w(0, 0xe000_8040);
+        r.smc_field(IX_SMC_SYSCON_CLOCK_CNTL_0, 1, false);
+        r.smc_field(IX_SMC_SYSCON_RESET_CNTL, 1, false);
+    }
+    if !r.wait_smc(IX_FIRMWARE_FLAGS, 1, true, 3000) {
+        return Err(format!("SMC: firmware {} caricato ma non partito (PC {:#x})", name, r.smc(IX_SMC_PC_C)));
+    }
+    Ok(format!(
+        "SMC avviato con {} (modalità {}, versione {:#x}, PC {:#x}{}{})",
+        name,
+        if protected { "protetta" } else { "non protetta" },
+        r.smc(SMU7_FIRMWARE_HEADER + 20),
+        r.smc(IX_SMC_PC_C),
+        if notes.is_empty() { "" } else { ", " },
+        notes.join(", ")
+    ))
+}
+
+/// Tappa 3: i firmware dei motori in VRAM, elenco (TOC) e caricamento da parte dello SMC.
+fn step_load() -> Result<String, String> {
+    let t = target()?;
+    let r = &t.regs;
+    if !r.smc_running() {
+        return Err(String::from("SMC non in esecuzione: prima il passo smc"));
+    }
+    // (id, file, flag "avvia dopo il caricamento")
+    let list: [(u16, &str, u16); 7] = [
+        (10, "polaris10_rlc.bin", 1),
+        (3, "polaris10_ce_2.bin", 0),
+        (4, "polaris10_pfp_2.bin", 0),
+        (5, "polaris10_me_2.bin", 0),
+        (6, "polaris10_mec_2.bin", 1),
+        (1, "polaris10_sdma.bin", 0),
+        (2, "polaris10_sdma1.bin", 0),
+    ];
+    let mut entries: Vec<[u8; 28]> = Vec::new();
+    let mut off = VRAM_UCODES;
+    let entry = |id: u16, version: u32, mc: u64, size: u32, flags: u16| {
+        let mut e = [0u8; 28];
+        e[0..2].copy_from_slice(&id.to_le_bytes());
+        e[2..4].copy_from_slice(&(version as u16).to_le_bytes());
+        e[4..8].copy_from_slice(&((mc >> 32) as u32).to_le_bytes());
+        e[8..12].copy_from_slice(&(mc as u32).to_le_bytes());
+        e[20..24].copy_from_slice(&size.to_le_bytes());
+        e[24..26].copy_from_slice(&flags.to_le_bytes());
+        e
+    };
+    let mut loaded = Vec::new();
+    for (id, name, flags) in list {
+        let u = ucode(name)?;
+        let mc = t.fb_base + off;
+        vram_write(&t, off, &u.data);
+        let aligned = (u.data.len() as u64).div_ceil(4096) * 4096;
+        if id == 6 {
+            // MEC: il microcodice fino alla tabella di salto, poi la tabella (JT1, JT2) copiata a parte.
+            let jt_offset = u32::from_le_bytes(u.raw[40..44].try_into().unwrap()) as usize * 4;
+            let jt_size = u32::from_le_bytes(u.raw[44..48].try_into().unwrap()) as usize * 4;
+            if jt_offset + jt_size > u.data.len() {
+                return Err(format!("{}: tabella di salto fuori dal file", name));
+            }
+            vram_write(&t, off + aligned, &u.data[jt_offset..jt_offset + jt_size]);
+            entries.push(entry(6, u.version, mc, jt_offset as u32, flags));
+            entries.push(entry(7, u.version, mc + aligned, jt_size as u32, 0));
+            entries.push(entry(8, u.version, mc + aligned, jt_size as u32, 0));
+            off += aligned + (jt_size as u64).div_ceil(4096) * 4096;
+        } else {
+            entries.push(entry(id, u.version, mc, u.data.len() as u32, flags));
+            off += aligned;
+        }
+        loaded.push(format!("{} {} KiB", name, u.data.len() >> 10));
+    }
+    // TOC: versione 1, numero di voci, voci da 28 byte.
+    let mut toc = Vec::new();
+    toc.extend_from_slice(&1u32.to_le_bytes());
+    toc.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    for e in &entries {
+        toc.extend_from_slice(e);
+    }
+    toc.resize(4096, 0);
+    vram_write(&t, VRAM_TOC, &toc);
+    let soft = r.smc(SMU7_FIRMWARE_HEADER + FW_HEADER_SOFT_REGS);
+    let status_ix = soft + SOFT_REG_UCODE_LOAD_STATUS;
+    if soft != 0 {
+        r.smc_w(status_ix, 0);
+    }
+    let smu_buf = t.fb_base + VRAM_SMU_BUFFER;
+    let toc_mc = t.fb_base + VRAM_TOC;
+    let mut resp = Vec::new();
+    resp.push(r.smc_msg(MSG_SMU_DRAM_ADDR_HI, Some((smu_buf >> 32) as u32)));
+    resp.push(r.smc_msg(MSG_SMU_DRAM_ADDR_LO, Some(smu_buf as u32)));
+    resp.push(r.smc_msg(MSG_DRV_DRAM_ADDR_HI, Some((toc_mc >> 32) as u32)));
+    resp.push(r.smc_msg(MSG_DRV_DRAM_ADDR_LO, Some(toc_mc as u32)));
+    // RLC_G + SDMA0 + SDMA1 + CE + ME + PFP + MEC
+    let mask: u32 = 0x400 | 0x2 | 0x4 | 0x8 | 0x20 | 0x10 | 0x40;
+    resp.push(r.smc_msg(MSG_LOAD_UCODES, Some(mask)));
+    let done = soft != 0 && crate::drivers::mmio::wait_until(3_000_000, || r.smc(status_ix) & mask == mask);
+    let status = if soft != 0 { r.smc(status_ix) } else { 0 };
+    let after = format!(
+        "CP_ME_CNTL={:#010x} CP_MEC_CNTL={:#010x} RLC_CNTL={:#010x} RLC_GPM_STAT={:#010x} GRBM_STATUS={:#010x}",
+        r.r(CP_ME_CNTL),
+        r.r(CP_MEC_CNTL),
+        r.r(RLC_CNTL),
+        r.r(RLC_GPM_STAT),
+        r.r(GRBM_STATUS)
+    );
+    let msg = format!(
+        "{}: stato {:#x} su {:#x} (risposte SMC {:?}); firmware: {}; dopo: {}",
+        if done { "Motori caricati dallo SMC" } else { "Caricamento non completato" },
+        status,
+        mask,
+        resp,
+        loaded.join(", "),
+        after
+    );
+    if done { Ok(msg) } else { Err(msg) }
+}
+
+/// Passo comandato dalla rete (nel ciclo principale).
+pub fn step(name: &str) {
+    let res = match name {
+        "smc" => step_smc(),
+        "carica" => step_load(),
+        "calcolo" => step_compute(),
+        _ => Err(format!("passo sconosciuto: {}", name)),
+    };
+    let line = match &res {
+        Ok(m) => {
+            crate::ok!("GPU AMD, passo {}: {}", name, m);
+            format!("passo {}: ok - {}", name, m)
+        }
+        Err(e) => {
+            crate::warn!("GPU AMD, passo {}: {}", name, e);
+            format!("passo {}: ERRORE - {}", name, e)
+        }
+    };
+    STEPS.lock().push(line);
+}
+
+pub fn firmware_list() -> String {
+    FIRMWARE.lock().iter().map(|(n, d)| format!("{} ({} byte)", n, d.len())).collect::<Vec<_>>().join(", ")
+}
+
+pub fn steps_report() -> String {
+    STEPS.lock().join("\n")
+}
+
+// ---------------------------------------------------------------------------
+// Tappa 4: coda di calcolo (HQD) programmata direttamente e primo programma
+// ---------------------------------------------------------------------------
+
+const SRBM_GFX_CNTL: u32 = 0x391;
+const SH_MEM_BASES: u32 = 0x230a;
+const SH_MEM_APE1_BASE: u32 = 0x230b;
+const SH_MEM_APE1_LIMIT: u32 = 0x230c;
+const SH_MEM_CONFIG: u32 = 0x230d;
+const CP_PQ_WPTR_POLL_CNTL: u32 = 0x3083;
+const CP_MQD_BASE_ADDR: u32 = 0x3245;
+const CP_MQD_BASE_ADDR_HI: u32 = 0x3246;
+const CP_HQD_ACTIVE: u32 = 0x3247;
+const CP_HQD_VMID: u32 = 0x3248;
+const CP_HQD_PERSISTENT_STATE: u32 = 0x3249;
+const CP_HQD_QUANTUM: u32 = 0x324c;
+const CP_HQD_PQ_BASE: u32 = 0x324d;
+const CP_HQD_PQ_BASE_HI: u32 = 0x324e;
+const CP_HQD_PQ_RPTR: u32 = 0x324f;
+const CP_HQD_PQ_RPTR_REPORT_ADDR: u32 = 0x3250;
+const CP_HQD_PQ_RPTR_REPORT_ADDR_HI: u32 = 0x3251;
+const CP_HQD_PQ_WPTR_POLL_ADDR: u32 = 0x3252;
+const CP_HQD_PQ_WPTR_POLL_ADDR_HI: u32 = 0x3253;
+const CP_HQD_PQ_DOORBELL_CONTROL: u32 = 0x3254;
+const CP_HQD_PQ_WPTR: u32 = 0x3255;
+const CP_HQD_PQ_CONTROL: u32 = 0x3256;
+const CP_HQD_IB_CONTROL: u32 = 0x325a;
+const CP_HQD_DEQUEUE_REQUEST: u32 = 0x325d;
+const CP_MQD_CONTROL: u32 = 0x3267;
+const CP_HQD_EOP_BASE_ADDR: u32 = 0x326a;
+const CP_HQD_EOP_BASE_ADDR_HI: u32 = 0x326b;
+const CP_HQD_EOP_CONTROL: u32 = 0x326c;
+const CP_HQD_ERROR: u32 = 0x3278;
+// Registri SH (programmati con il pacchetto SET_SH_REG, base 0x2c00).
+const SH_REG_START: u32 = 0x2c00;
+const COMPUTE_START_X: u32 = 0x2e04;
+const COMPUTE_NUM_THREAD_X: u32 = 0x2e07;
+const COMPUTE_PGM_LO: u32 = 0x2e0c;
+const COMPUTE_PGM_RSRC1: u32 = 0x2e12;
+const COMPUTE_RESOURCE_LIMITS: u32 = 0x2e15;
+const COMPUTE_STATIC_THREAD_MGMT_SE0: u32 = 0x2e16;
+const COMPUTE_TMPRING_SIZE: u32 = 0x2e18;
+const COMPUTE_STATIC_THREAD_MGMT_SE2: u32 = 0x2e19;
+const COMPUTE_USER_DATA_0: u32 = 0x2e40;
+// Pacchetti PM4 (vid.h).
+const PKT3_WRITE_DATA: u32 = 0x37;
+const PKT3_DISPATCH_DIRECT: u32 = 0x15;
+const PKT3_RELEASE_MEM: u32 = 0x49;
+const PKT3_SET_SH_REG: u32 = 0x76;
+
+fn pkt3(op: u32, n: u32) -> u32 {
+    (3 << 30) | ((n & 0x3fff) << 16) | ((op & 0xff) << 8)
+}
+
+/// Programma di prova (kernel/src/gpu/prova.s, assemblato con LLVM per gfx803).
+static PROGRAM_PROVA: &[u8] = include_bytes!("gpu/prova.bin");
+
+// Zone di VRAM per la coda di calcolo.
+const VRAM_QUEUE: u64 = 208 << 20;
+const Q_RING: u64 = 0;
+const Q_RPTR: u64 = 0x1000;
+const Q_WPTR: u64 = 0x1040;
+const Q_EOP: u64 = 0x2000;
+const Q_MQD: u64 = 0x3000;
+const Q_FENCE: u64 = 0x4000;
+const Q_PROGRAM: u64 = 0x10000;
+const Q_OUTPUT: u64 = 0x100000;
+
+fn vram_r32(t: &Target, off: u64) -> u32 {
+    unsafe { read_volatile((t.vram_bar + off) as *const u32) }
+}
+
+fn vram_w32(t: &Target, off: u64, v: u32) {
+    unsafe { write_volatile((t.vram_bar + off) as *mut u32, v) }
+}
+
+/// Seleziona coda (ME, pipe, coda) e VMID per i registri per-coda.
+fn srbm_select(r: &Regs, me: u32, pipe: u32, queue: u32, vmid: u32) {
+    r.w(SRBM_GFX_CNTL, (pipe & 3) | ((me & 3) << 2) | ((vmid & 15) << 4) | ((queue & 7) << 8));
+}
+
+fn deactivate_hqd(r: &Regs) -> bool {
+    let mut ok = true;
+    if r.r(CP_HQD_ACTIVE) & 1 != 0 {
+        r.w(CP_HQD_DEQUEUE_REQUEST, 1);
+        ok = crate::drivers::mmio::wait_until(100_000, || r.r(CP_HQD_ACTIVE) & 1 == 0);
+    }
+    r.w(CP_HQD_DEQUEUE_REQUEST, 0);
+    r.w(CP_HQD_PQ_RPTR, 0);
+    r.w(CP_HQD_PQ_WPTR, 0);
+    ok
+}
+
+fn step_compute() -> Result<String, String> {
+    let t = target()?;
+    let r = &t.regs;
+    if r.r(CP_MEC_CNTL) & (1 << 30) != 0 {
+        return Err(String::from("motore di calcolo (MEC1) fermo: prima i passi smc e carica"));
+    }
+    let mc = |off: u64| t.fb_base + VRAM_QUEUE + off;
+    let at = |off: u64| VRAM_QUEUE + off;
+
+    // Memoria per i programmi del contesto 0 (come gfx_v8_0_constants_init).
+    srbm_select(r, 0, 0, 0, 0);
+    r.w(SH_MEM_CONFIG, (3 << 5) | (3 << 8) | (3 << 3)); // MTYPE UC, APE1 UC, accesso non allineato
+    r.w(SH_MEM_BASES, 0);
+    r.w(SH_MEM_APE1_BASE, 1);
+    r.w(SH_MEM_APE1_LIMIT, 0);
+
+    // Dati in VRAM: anello, fence, programma, buffer di uscita.
+    for off in (0..0x5000u64).step_by(4) {
+        vram_w32(&t, at(off), 0);
+    }
+    for i in 0..256u64 {
+        vram_w32(&t, at(Q_OUTPUT + i * 4), 0xdead_beef);
+    }
+    vram_write(&t, at(Q_PROGRAM), PROGRAM_PROVA);
+    let out_mc = mc(Q_OUTPUT);
+    let pgm = mc(Q_PROGRAM);
+
+    // Comandi.
+    let mut ring: Vec<u32> = Vec::new();
+    let fence0 = mc(Q_FENCE);
+    let fence1 = mc(Q_FENCE + 8);
+    ring.extend_from_slice(&[pkt3(PKT3_WRITE_DATA, 3), (5 << 8) | (1 << 20), fence0 as u32, (fence0 >> 32) as u32, 0x1234]);
+    let set_sh = |ring: &mut Vec<u32>, reg: u32, vals: &[u32]| {
+        ring.push(pkt3(PKT3_SET_SH_REG, vals.len() as u32));
+        ring.push(reg - SH_REG_START);
+        ring.extend_from_slice(vals);
+    };
+    set_sh(&mut ring, COMPUTE_START_X, &[0, 0, 0]);
+    set_sh(&mut ring, COMPUTE_NUM_THREAD_X, &[64, 1, 1]);
+    set_sh(&mut ring, COMPUTE_PGM_LO, &[(pgm >> 8) as u32, (pgm >> 40) as u32]);
+    // RSRC1: 4 VGPR, 16 SGPR, denormali, DX10_CLAMP. RSRC2: 2 SGPR utente, id del gruppo in X.
+    set_sh(&mut ring, COMPUTE_PGM_RSRC1, &[(1 << 6) | (0xc0 << 12) | (1 << 21), (2 << 1) | (1 << 7)]);
+    set_sh(&mut ring, COMPUTE_RESOURCE_LIMITS, &[0]);
+    set_sh(&mut ring, COMPUTE_STATIC_THREAD_MGMT_SE0, &[0xffff_ffff, 0xffff_ffff]);
+    set_sh(&mut ring, COMPUTE_TMPRING_SIZE, &[0]);
+    set_sh(&mut ring, COMPUTE_STATIC_THREAD_MGMT_SE2, &[0xffff_ffff, 0xffff_ffff]);
+    set_sh(&mut ring, COMPUTE_USER_DATA_0, &[out_mc as u32, (out_mc >> 32) as u32]);
+    ring.extend_from_slice(&[pkt3(PKT3_DISPATCH_DIRECT, 3), 4, 1, 1, 1]);
+    // Fine: svuotamento delle cache e scrittura del fence (come gfx_v8_0_ring_emit_fence_compute).
+    ring.extend_from_slice(&[
+        pkt3(PKT3_RELEASE_MEM, 5),
+        (1 << 16) | (1 << 17) | (1 << 15) | 0x14 | (5 << 8),
+        1 << 29,
+        fence1 as u32 & !3,
+        (fence1 >> 32) as u32,
+        0x5678,
+        0,
+    ]);
+    for (i, w) in ring.iter().enumerate() {
+        vram_w32(&t, at(Q_RING + i as u64 * 4), *w);
+    }
+    let wptr = ring.len() as u32;
+    vram_w32(&t, at(Q_WPTR), wptr);
+
+    // Coda ME1, pipe 0, coda 0 (come kgd_hqd_load / gfx_v8_0_mqd_commit).
+    srbm_select(r, 1, 0, 0, 0);
+    r.w(CP_PQ_WPTR_POLL_CNTL, r.r(CP_PQ_WPTR_POLL_CNTL) & !(1 << 31));
+    let was_clean = deactivate_hqd(r);
+    let eop = mc(Q_EOP) >> 8;
+    r.w(CP_HQD_VMID, 0);
+    r.w(CP_HQD_PERSISTENT_STATE, (r.r(CP_HQD_PERSISTENT_STATE) & !(0x3ff << 8)) | (0x53 << 8));
+    r.w(CP_HQD_QUANTUM, 1 | (1 << 4) | (10 << 8));
+    let ring_mc = mc(Q_RING) >> 8;
+    r.w(CP_HQD_PQ_BASE, ring_mc as u32);
+    r.w(CP_HQD_PQ_BASE_HI, (ring_mc >> 32) as u32);
+    let rp = mc(Q_RPTR);
+    r.w(CP_HQD_PQ_RPTR_REPORT_ADDR, rp as u32 & !3);
+    r.w(CP_HQD_PQ_RPTR_REPORT_ADDR_HI, (rp >> 32) as u32 & 0xffff);
+    let wp = mc(Q_WPTR);
+    r.w(CP_HQD_PQ_WPTR_POLL_ADDR, wp as u32 & !3);
+    r.w(CP_HQD_PQ_WPTR_POLL_ADDR_HI, (wp >> 32) as u32 & 0xffff);
+    r.w(CP_HQD_PQ_DOORBELL_CONTROL, 0);
+    // Anello da 4 KiB (1024 dword): QUEUE_SIZE 9, blocchi di rptr da 4 KiB, coda privilegiata del kernel.
+    let pq = (r.r(CP_HQD_PQ_CONTROL) & !(0x3f | (0x3f << 8) | (1 << 28) | (1 << 29))) | 9 | (9 << 8) | (1 << 30) | (1 << 31);
+    r.w(CP_HQD_PQ_CONTROL, pq);
+    r.w(CP_HQD_IB_CONTROL, (r.r(CP_HQD_IB_CONTROL) & !((0x3 << 20) | (0x3 << 27))) | (3 << 20) | (3 << 27));
+    r.w(CP_HQD_EOP_BASE_ADDR, eop as u32);
+    r.w(CP_HQD_EOP_BASE_ADDR_HI, (eop >> 32) as u32);
+    r.w(CP_HQD_EOP_CONTROL, (r.r(CP_HQD_EOP_CONTROL) & !0x3f) | 9);
+    let mqd = mc(Q_MQD);
+    r.w(CP_MQD_BASE_ADDR, mqd as u32 & !3);
+    r.w(CP_MQD_BASE_ADDR_HI, (mqd >> 32) as u32);
+    r.w(CP_MQD_CONTROL, r.r(CP_MQD_CONTROL) & !0xf);
+    // Il puntatore di scrittura indica già tutti i comandi: la coda parte all'attivazione.
+    r.w(CP_HQD_PQ_WPTR, wptr);
+    r.w(CP_HQD_ACTIVE, 1);
+    let active = r.r(CP_HQD_ACTIVE);
+
+    let done = crate::drivers::mmio::wait_until(2_000_000, || vram_r32(&t, at(Q_FENCE + 8)) == 0x5678);
+    let f0 = vram_r32(&t, at(Q_FENCE));
+    let f1 = vram_r32(&t, at(Q_FENCE + 8));
+    let rptr_hw = r.r(CP_HQD_PQ_RPTR);
+    let err = r.r(CP_HQD_ERROR);
+    let good = (0..256u64).filter(|&i| vram_r32(&t, at(Q_OUTPUT + i * 4)) == 0x1000 + i as u32).count();
+    let first: Vec<String> = (0..4u64).map(|i| format!("{:#x}", vram_r32(&t, at(Q_OUTPUT + i * 4)))).collect();
+    let grbm = r.r(GRBM_STATUS);
+    deactivate_hqd(r);
+    srbm_select(r, 0, 0, 0, 0);
+    let msg = format!(
+        "coda {} (attiva {:#x}), {} comandi, fence di prova {:#x}, fence finale {:#x}, rptr {}/{} (memoria {}), errore {:#x}, GRBM_STATUS {:#010x}; risultati corretti {}/256 (primi: {})",
+        if was_clean { "pulita" } else { "non disattivata" },
+        active,
+        wptr,
+        f0,
+        f1,
+        rptr_hw,
+        wptr,
+        vram_r32(&t, at(Q_RPTR)),
+        err,
+        grbm,
+        good,
+        first.join(" ")
+    );
+    if done && good == 256 { Ok(format!("PROGRAMMA ESEGUITO SULLA GPU: {}", msg)) } else { Err(msg) }
+}

@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+# Driver GPU AMD (Polaris) di all.llm, comandato dalla rete passo per passo.
+#
+# Uso: tools/gpu-amd.sh http://IP firmware   invia i firmware AMD (da /lib/firmware/amdgpu,
+#                                            pacchetto linux-firmware: restano fuori da git)
+#      tools/gpu-amd.sh http://IP smc        avvia il firmware dello SMC
+#      tools/gpu-amd.sh http://IP carica     fa caricare allo SMC i firmware di RLC, CP, MEC, SDMA
+#      tools/gpu-amd.sh http://IP calcolo    prima coda di calcolo: un programma che scrive in VRAM
+#      tools/gpu-amd.sh http://IP stato      rapporto del driver
+#
+# Le richieste sono firmate con la chiave degli aggiornamenti (come aggiorna-ssd.sh).
+set -euo pipefail
+
+api="${1:?uso: gpu-amd.sh http://IP firmware|smc|carica|stato}"
+cmd="${2:?indica firmware, smc, carica o stato}"
+key_file="${ALLM_CHIAVE:-$HOME/.config/all.llm/chiave-aggiornamenti}"
+port="${ALLM_SERVE_PORT:-18000}"
+src="${ALLM_FIRMWARE_DIR:-/lib/firmware/amdgpu}"
+files=(polaris10_k_smc.bin polaris10_smc_sk.bin polaris10_rlc.bin polaris10_ce_2.bin polaris10_pfp_2.bin
+       polaris10_me_2.bin polaris10_mec_2.bin polaris10_sdma.bin polaris10_sdma1.bin)
+
+nonce() { curl -sf --max-time 5 "$api/api/sistema" | python3 -c "import json,sys; print(json.load(sys.stdin)['nonce'])"; }
+firma() {
+    python3 -c 'import hmac,hashlib,sys; print(hmac.new(bytes.fromhex(open(sys.argv[1]).read().strip()), sys.argv[2].encode(), hashlib.sha256).hexdigest())' \
+        "$key_file" "$1"
+}
+rapporto() { curl -sf --max-time 5 "$api/api/gpu"; }
+
+case "$cmd" in
+stato)
+    rapporto
+    ;;
+firmware)
+    dir=build/firmware
+    mkdir -p "$dir"
+    shas=()
+    for f in "${files[@]}"; do
+        if [ -f "$src/$f.zst" ]; then zstd -qdcf "$src/$f.zst" > "$dir/$f"; else cp "$src/$f" "$dir/$f"; fi
+        shas+=("$(sha256sum "$dir/$f" | cut -d' ' -f1)")
+    done
+    host_ip="${api#http://}"; host_ip="${host_ip%%[:/]*}"
+    bind="${ALLM_SERVE_BIND:-$(ip -4 route get "$host_ip" | sed -n 's/.* src \([0-9.]*\).*/\1/p')}"
+    url="http://${ALLM_SERVE_HOST:-$bind}:$port/"
+    python3 -m http.server "$port" --bind "$bind" --directory "$dir" >/dev/null 2>&1 &
+    web=$!
+    trap 'kill $web 2>/dev/null || true' EXIT
+    sleep 1
+    list=""
+    for i in "${!files[@]}"; do list="${list:+$list,}${files[$i]}:${shas[$i]}"; done
+    f=$(firma "gpu-firmware|$url|$list|$(nonce)")
+    body=$(python3 -c 'import json,sys; n=sys.argv[3].split(","); print(json.dumps({"url":sys.argv[1],"firma":sys.argv[2],"file":[x.split(":")[0] for x in n],"sha256":[x.split(":")[1] for x in n]}))' "$url" "$f" "$list")
+    r=$(curl -s --max-time 10 -X POST -d "$body" "$api/api/gpu/firmware")
+    grep -q '"ok":true' <<<"$r" || { echo "Rifiutato: $r" >&2; exit 1; }
+    for _ in $(seq 1 60); do
+        got=$(rapporto | sed -n 's/^firmware: //p')
+        n=0; for f in "${files[@]}"; do grep -q "$f" <<<"$got" && n=$((n + 1)); done
+        [ "$n" -eq "${#files[@]}" ] && break
+        sleep 0.5
+    done
+    echo "Firmware in all.llm: $got"
+    ;;
+smc|carica|calcolo)
+    before=$(rapporto | grep -c "^passo " || true)
+    f=$(firma "gpu-passo|$cmd|$(nonce)")
+    r=$(curl -s --max-time 10 -X POST -d "{\"passo\":\"$cmd\",\"firma\":\"$f\"}" "$api/api/gpu/passo")
+    grep -q '"ok":true' <<<"$r" || { echo "Rifiutato: $r" >&2; exit 1; }
+    for _ in $(seq 1 40); do
+        out=$(rapporto) || { sleep 0.5; continue; }
+        [ "$(grep -c "^passo " <<<"$out" || true)" -gt "$before" ] && break
+        sleep 0.5
+    done
+    grep "^passo " <<<"$out" | tail -1
+    ;;
+*)
+    echo "comando sconosciuto: $cmd" >&2
+    exit 2
+    ;;
+esac

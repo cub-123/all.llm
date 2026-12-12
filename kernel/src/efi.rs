@@ -283,6 +283,58 @@ pub const PCI_IO_GUID: Guid =
 pub struct PciIo {
     _before: [usize; 14],
     pub get_location: unsafe extern "efiapi" fn(*mut PciIo, *mut usize, *mut usize, *mut usize, *mut usize) -> Status,
+    _attributes: usize,
+    pub get_bar_attributes: unsafe extern "efiapi" fn(*mut PciIo, u8, *mut u64, *mut *mut u8) -> Status,
+    _set_bar_attributes: usize,
+    pub rom_size: u64,
+    pub rom_image: *const u8,
+}
+
+/// ROM d'espansione (per le GPU: il VBIOS) e dimensione dei BAR di un
+/// dispositivo PCI, come li conosce il firmware (nessuna scrittura nella
+/// configurazione PCI del dispositivo).
+pub fn pci_rom_and_bars(seg: u16, bus: u8, dev: u8, func: u8) -> Option<(Vec<u8>, [u64; 6])> {
+    let mut count = 0usize;
+    let mut handles: *mut Handle = null_mut();
+    let st = unsafe { (bs().locate_handle_buffer)(BY_PROTOCOL, &PCI_IO_GUID, null_mut(), &mut count, &mut handles) };
+    if is_error(st) || handles.is_null() {
+        return None;
+    }
+    let mut out = None;
+    for i in 0..count {
+        let h = unsafe { *handles.add(i) };
+        let Some(io) = handle_protocol::<PciIo>(h, &PCI_IO_GUID) else { continue };
+        let (mut s, mut b, mut d, mut f) = (0usize, 0usize, 0usize, 0usize);
+        if is_error(unsafe { ((*io).get_location)(io, &mut s, &mut b, &mut d, &mut f) }) {
+            continue;
+        }
+        if (s, b, d, f) != (seg as usize, bus as usize, dev as usize, func as usize) {
+            continue;
+        }
+        unsafe {
+            let rom = if (*io).rom_image.is_null() || (*io).rom_size == 0 || (*io).rom_size > (16 << 20) {
+                Vec::new()
+            } else {
+                core::slice::from_raw_parts((*io).rom_image, (*io).rom_size as usize).to_vec()
+            };
+            let mut lens = [0u64; 6];
+            for (bar, len) in lens.iter_mut().enumerate() {
+                let mut supports = 0u64;
+                let mut res: *mut u8 = null_mut();
+                if !is_error(((*io).get_bar_attributes)(io, bar as u8, &mut supports, &mut res)) && !res.is_null() {
+                    // Descrittore ACPI QWORD: lunghezza a +38.
+                    if *res == 0x8a {
+                        *len = core::ptr::read_unaligned(res.add(38) as *const u64);
+                    }
+                    (bs().free_pool)(res);
+                }
+            }
+            out = Some((rom, lens));
+        }
+        break;
+    }
+    unsafe { (bs().free_pool)(handles as *mut u8) };
+    out
 }
 
 const BY_PROTOCOL: u32 = 2;
@@ -911,6 +963,9 @@ const _: () = {
     assert!(offset_of!(BootServices, disconnect_controller) == 272);
     assert!(offset_of!(BootServices, locate_handle_buffer) == 312);
     assert!(offset_of!(PciIo, get_location) == 112);
+    assert!(offset_of!(PciIo, get_bar_attributes) == 128);
+    assert!(offset_of!(PciIo, rom_size) == 144);
+    assert!(offset_of!(PciIo, rom_image) == 152);
     assert!(offset_of!(RuntimeServices, reset_system) == 104);
     assert!(core::mem::size_of::<MemoryDescriptor>() == 40);
     assert!(core::mem::size_of::<Time>() == 16);

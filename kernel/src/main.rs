@@ -11,6 +11,7 @@ extern crate alloc;
 #[macro_use]
 mod console;
 mod acpi;
+mod amdgpu;
 mod disco;
 mod ai;
 mod arch;
@@ -443,6 +444,8 @@ pub extern "efiapi" fn efi_main(image: efi::Handle, st: *mut efi::SystemTable) -
     if let Some(k) = efi::read_boot_file("allm/chiave") {
         disco::set_key(&k);
     }
+    // GPU AMD: VBIOS e BAR dal firmware (servono dopo, al driver).
+    amdgpu::capture(&devices);
     let nvme_devs: Vec<pci::PciDevice> =
         devices.iter().filter(|d| d.class == 0x01 && d.subclass == 0x08 && d.prog_if == 0x02).copied().collect();
 
@@ -621,6 +624,10 @@ extern "sysv64" fn after_exit_boot_services() -> ! {
     if !boot.nvme_devs.is_empty() {
         section!("Dischi");
         disco::init_disks(&pci::Pci::new(&boot.ecam), &boot.nvme_devs);
+    }
+    if amdgpu::has_gpu() {
+        section!("GPU AMD");
+        amdgpu::explore(boot.fb_range);
     }
 
     section!("Rete");

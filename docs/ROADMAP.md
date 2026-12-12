@@ -132,12 +132,27 @@ Primo modello funzionante: **Qwen3-0.6B Q8_0 sul portatile, 75 token/s su
   ridistribuibili), comunicazione RPC con il GSP, canali di calcolo e DMA.
 - Kernel di calcolo scritti per ogni architettura (SASS).
 
-## Fase 6 — GPU AMD ⏳
+## Fase 6 — GPU AMD 🔨
 
-- Prima la scheda AMD disponibile per le prove.
-- Inizializzazione via PSP/SMU con il firmware di linux-firmware.
-- Kernel di calcolo compilati in anticipo con il backend AMDGPU di LLVM: l'ISA
-  AMD è documentata e il compilatore è libero, un vantaggio rispetto a NVIDIA.
+Prima scheda: Radeon RX 580 8 GB (Polaris, GCN 4, gfx803) del vecchio PC di prova.
+
+- ✅ Esplorazione: VBIOS (tabelle ATOM) e BAR dal firmware, registri del
+  controller di memoria e dei motori, stato dello SMC, prova della VRAM
+  attraverso la finestra BAR0 e dal lato GPU (MM_INDEX/MM_DATA).
+- ✅ SMC: firmware `polaris10_k_smc.bin` caricato e avviato in modalità protetta
+  (verificato dallo SMC stesso).
+- ✅ Motori: lo SMC carica RLC, CE, PFP, ME, MEC (con le tabelle di salto) e
+  SDMA dall'elenco (TOC) preparato in VRAM; MEC e RLC partono.
+- ✅ Prima coda di calcolo: registri HQD programmati direttamente, comandi PM4
+  (WRITE_DATA, SET_SH_REG, DISPATCH_DIRECT, RELEASE_MEM), programma GCN
+  assemblato con LLVM: 256 thread, risultati corretti (12/12/2026).
+- I passi si comandano dalla rete con richieste firmate (`tools/gpu-amd.sh`);
+  i firmware AMD (linux-firmware) non sono nel repository.
+- Da fare: clock (oggi quelli di avvio del VBIOS, 300 MHz) con le tabelle di
+  gestione dell'energia dello SMC; caricamento dei pesi nella VRAM (SDMA o
+  copia dalla RAM); kernel di calcolo per l'inferenza (Q4_K/Q8_0, attenzione)
+  compilati con il backend AMDGPU di LLVM; avvio automatico della GPU con i
+  firmware salvati sull'SSD.
 
 ## Fase 7 — Multi-GPU ⏳
 

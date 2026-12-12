@@ -1004,6 +1004,7 @@ pub fn run_job(job: crate::net::http::Action) {
                 }
             }
         }
+        Action::GpuStep(passo) => crate::amdgpu::step(&passo),
         Action::Reboot => {
             crate::ok!("Riavvio richiesto dalla rete");
             reboot_soon();

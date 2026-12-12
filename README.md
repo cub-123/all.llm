@@ -29,7 +29,10 @@ hardware diverso:
 > Q8_0, Q6_K, Q5_K_M, Q4_K_M; risultati confrontati con llama.cpp. Dalla pagina
 > web si sceglie il modello da **Hugging Face** o dal **registro Ollama** (HTTPS
 > con verifica dei certificati) vedendo subito quali sono compatibili con la
-> macchina. Le GPU arrivano nelle prossime fasi: vedi [docs/ROADMAP.md](docs/ROADMAP.md).
+> macchina. **Prima GPU al lavoro**: sulla Radeon RX 580 del PC di prova all.llm
+> avvia da solo il processore di gestione (SMC), carica i motori di calcolo e
+> esegue un programma GCN compilato con LLVM, senza driver AMD. L'inferenza sulla
+> GPU è la prossima tappa: vedi [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## Cosa fa oggi
 
@@ -137,5 +140,8 @@ Il font incorporato è *Terminus Font* (SIL Open Font License 1.1,
 [rustls](https://github.com/rustls/rustls) (Apache-2.0/MIT/ISC), la crittografia
 [RustCrypto](https://github.com/RustCrypto) tramite `rustls-rustcrypto`
 (Apache-2.0/MIT) e i certificati radice di Mozilla da `webpki-roots`
-(CDLA-Permissive-2.0). La licenza di all.llm sarà
+(CDLA-Permissive-2.0). Gli indirizzi dei registri delle GPU AMD vengono dai
+file di intestazione del driver amdgpu di Linux (licenza MIT); i firmware AMD
+(pacchetto linux-firmware) non sono nel repository: si inviano dalla rete
+(`tools/gpu-amd.sh`). La licenza di all.llm sarà
 scelta prima di rendere pubblico il repository.

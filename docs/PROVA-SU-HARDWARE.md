@@ -157,3 +157,20 @@ curl http://<ip>/api/registro              # registro completo dell'avvio in cor
 Se un kernel di prova si blocca basta premere reset: al riavvio torna quello
 definitivo. Tenendo premuto Esc all'avvio si usa il kernel di base della
 partizione EFI.
+
+## GPU AMD (Polaris): driver passo per passo
+
+Sul vecchio PC (RX 580) il driver si comanda dalla rete, con richieste firmate:
+
+```sh
+tools/gpu-amd.sh http://<ip> firmware   # invia i firmware AMD da /lib/firmware/amdgpu
+tools/gpu-amd.sh http://<ip> smc        # avvia lo SMC
+tools/gpu-amd.sh http://<ip> carica     # lo SMC carica RLC, CP, MEC, SDMA
+tools/gpu-amd.sh http://<ip> calcolo    # coda di calcolo e programma di prova
+tools/gpu-amd.sh http://<ip> stato      # rapporto (anche: curl http://<ip>/api/gpu)
+```
+
+Conviene provare con un kernel di prova (`make prova-ssd HOST=<ip> SECONDI=900`):
+se la GPU si blocca, alla fine del tempo il PC torna da solo al kernel buono.
+I programmi per la GPU sono in `kernel/src/gpu/*.s`; `tools/gpu-programmi.sh`
+li assembla con LLVM (backend AMDGPU).

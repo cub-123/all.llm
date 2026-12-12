@@ -87,6 +87,8 @@ enum Purpose {
     Reply { conn: usize, epoch: u64, kind: CatalogKind },
     /// Manifest Ollama: poi si scarica il GGUF.
     OllamaManifest { name: String, tag: String },
+    /// Firmware per il driver GPU AMD.
+    GpuFirmware { name: String, sha256: String },
     /// Kernel per la partizione sistema dell'SSD.
     SystemUpdate { sha256: String, slot: usize, prova: Option<u32>, version: String },
 }
@@ -262,6 +264,15 @@ impl Stack {
                         Err(e) => crate::disco::set_update_status(&format!("errore: {}", e)),
                     }
                 }
+                Action::GpuFirmware { url, files } => {
+                    for (name, sha256) in files {
+                        let full = format!("{}{}{}", url, if url.ends_with('/') { "" } else { "/" }, name);
+                        match Fetch::new(&full, "", Target::Memory { max: 4 << 20 }, t) {
+                            Ok(f) => self.tasks.push((f, Purpose::GpuFirmware { name, sha256 })),
+                            Err(e) => events.push(format!("  \x1b[93m[ !! ]\x1b[0m Firmware GPU {}: {}", name, e)),
+                        }
+                    }
+                }
                 Action::Catalog { conn, epoch, kind } => {
                     let url = match &kind {
                         CatalogKind::HfSearch(q) => catalogo::hf_search_url(q),
@@ -398,6 +409,20 @@ impl Stack {
                     Err(e) => http::json_response("502 Bad Gateway", &error_json(&e)),
                 };
                 self.http.respond(conn, epoch, resp);
+            }
+            Purpose::GpuFirmware { name, sha256 } => {
+                if !ok {
+                    events.push(format!("  \x1b[93m[ !! ]\x1b[0m Firmware GPU {}: {}", name, f.error));
+                    return;
+                }
+                let mut h = crate::sha256::Sha256::new();
+                h.update(&f.body);
+                if crate::sha256::hex(&h.finish()) != sha256.to_ascii_lowercase() {
+                    events.push(format!("  \x1b[93m[ !! ]\x1b[0m Firmware GPU {}: SHA-256 diverso", name));
+                    return;
+                }
+                events.push(format!("         Firmware GPU {} ricevuto ({} byte, SHA-256 verificato)", name, f.body.len()));
+                crate::amdgpu::set_firmware(&name, f.body);
             }
             Purpose::SystemUpdate { sha256, slot, prova, version } => {
                 if !ok {

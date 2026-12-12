@@ -84,6 +84,10 @@ pub enum Action {
     /// Scrittura del kernel scaricato (nel ciclo principale).
     WriteSlot { data: Vec<u8>, slot: usize, prova: Option<u32>, version: String },
     Reboot,
+    /// Firmware per il driver GPU AMD: (URL di base, [(nome, sha256)]).
+    GpuFirmware { url: String, files: Vec<(String, String)> },
+    /// Passo del driver GPU AMD (nel ciclo principale).
+    GpuStep(String),
     /// Carica un modello già scaricato (nome del file).
     Load(String),
     /// Richiesta di generazione: la risposta arriva più tardi su `conn`.
@@ -241,6 +245,27 @@ fn strip_ansi(s: &str) -> String {
     out
 }
 
+/// POST /api/gpu/firmware: {"url": base, "file": [...], "sha256": [...], "firma"}.
+/// Firma di "gpu-firmware|url|nome:sha,nome:sha,...|nonce".
+fn gpu_firmware(body: &[u8]) -> Result<Action, String> {
+    let j = crate::json::parse(core::str::from_utf8(body).map_err(|_| "corpo non UTF-8")?)?;
+    let url = String::from(j.get("url").and_then(|v| v.as_str()).unwrap_or(""));
+    let names: Vec<String> =
+        j.get("file").and_then(|v| v.as_arr()).unwrap_or(&[]).iter().filter_map(|v| v.as_str().map(String::from)).collect();
+    let shas: Vec<String> =
+        j.get("sha256").and_then(|v| v.as_arr()).unwrap_or(&[]).iter().filter_map(|v| v.as_str().map(String::from)).collect();
+    if !url.starts_with("http") || names.is_empty() || names.len() != shas.len() {
+        return Err(String::from("servono url, file e sha256"));
+    }
+    if names.iter().any(|n| n.contains('/') || n.contains("..")) {
+        return Err(String::from("nome di file non valido"));
+    }
+    let list: Vec<String> = names.iter().zip(&shas).map(|(n, s)| format!("{}:{}", n, s)).collect();
+    let firma = j.get("firma").and_then(|v| v.as_str()).unwrap_or("");
+    crate::disco::verify(&format!("gpu-firmware|{}|{}", url, list.join(",")), firma)?;
+    Ok(Action::GpuFirmware { url, files: names.into_iter().zip(shas).collect() })
+}
+
 /// POST /api/sistema/aggiorna: {"url","sha256","posto":"prova"|"definitivo","secondi","versione","firma"}.
 /// Firma: HMAC-SHA256(chiave, "aggiorna|posto|secondi|versione|sha256|nonce").
 fn system_update(body: &[u8]) -> Result<Action, String> {
@@ -394,6 +419,27 @@ fn handle(
             let log = crate::console::history().unwrap_or_default();
             response("200 OK", "text/plain; charset=utf-8", strip_ansi(&log).as_bytes())
         }
+        ("POST", "/api/gpu/firmware") => match gpu_firmware(body) {
+            Ok(a) => {
+                actions.push(a);
+                json_response("202 Accepted", "{\"ok\":true}")
+            }
+            Err(e) => json_response("403 Forbidden", &format!("{{\"ok\":false,\"errore\":\"{}\"}}", json_escape(&e))),
+        },
+        ("POST", "/api/gpu/passo") => {
+            let j = crate::json::parse(core::str::from_utf8(body).unwrap_or("")).ok();
+            let field = |k: &str| j.as_ref().and_then(|j| j.get(k)).and_then(|v| v.as_str()).map(String::from).unwrap_or_default();
+            let passo = field("passo");
+            match crate::disco::verify(&format!("gpu-passo|{}", passo), &field("firma")) {
+                Ok(()) => {
+                    actions.push(Action::GpuStep(passo));
+                    json_response("202 Accepted", "{\"ok\":true}")
+                }
+                Err(e) => json_response("403 Forbidden", &format!("{{\"ok\":false,\"errore\":\"{}\"}}", json_escape(&e))),
+            }
+        }
+        // Rapporto del driver GPU AMD (tappe di avvio della GPU).
+        ("GET", "/api/gpu") => response("200 OK", "text/plain; charset=utf-8", crate::amdgpu::report().as_bytes()),
         // --- Sistema installato: stato e aggiornamenti firmati ---
         ("GET", "/api/sistema") => json_response("200 OK", &crate::disco::status_json()),
         ("POST", "/api/sistema/aggiorna") => match system_update(body) {
