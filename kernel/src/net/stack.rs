@@ -423,6 +423,10 @@ impl Stack {
                 }
                 events.push(format!("         Firmware GPU {} ricevuto ({} byte, SHA-256 verificato)", name, f.body.len()));
                 crate::amdgpu::set_firmware(&name, f.body);
+                // Arrivati tutti: si salvano sull'SSD per l'avvio automatico della GPU.
+                if crate::disco::has_system() && !self.tasks.iter().any(|(_, p)| matches!(p, Purpose::GpuFirmware { .. })) {
+                    self.jobs.push(Action::GpuStep(String::from("salva")));
+                }
             }
             Purpose::SystemUpdate { sha256, slot, prova, version } => {
                 if !ok {

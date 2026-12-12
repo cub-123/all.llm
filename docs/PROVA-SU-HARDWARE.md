@@ -171,9 +171,16 @@ tools/gpu-amd.sh http://<ip> tabelle    # livelli PowerPlay e tensioni EVV (sola
 tools/gpu-amd.sh http://<ip> misura     # banda della VRAM e GFLOPS, temperatura
 tools/gpu-amd.sh http://<ip> clock      # motore al livello massimo (dopo "tabelle")
 tools/gpu-amd.sh http://<ip> clock-memoria   # memoria al livello massimo
+tools/gpu-amd.sh http://<ip> ventola    # ventola governata dalla temperatura (la attiva anche clock)
+tools/gpu-amd.sh http://<ip> carico     # 60 s di calcolo continuo: temperatura e ventola ogni 10 s
+tools/gpu-amd.sh http://<ip> salva      # firmware sull'SSD (automatico dopo "firmware" su un PC installato)
+tools/gpu-amd.sh http://<ip> dimentica  # toglie i firmware dall'SSD: niente avvio automatico della GPU
 tools/gpu-amd.sh http://<ip> stato      # rapporto (anche: curl http://<ip>/api/gpu)
 curl -o vbios.rom http://<ip>/api/gpu/vbios && tools/atom-dis.py vbios.rom 10 riferimenti/amdgpu
 ```
+
+Su un PC installato basta inviare i firmware una volta: si salvano sull'SSD e
+a ogni avvio la GPU si prepara da sola (registro: `curl http://<ip>/api/registro`).
 
 Conviene provare con un kernel di prova (`make prova-ssd HOST=<ip> SECONDI=900`):
 se la GPU si blocca, alla fine del tempo il PC torna da solo al kernel buono.

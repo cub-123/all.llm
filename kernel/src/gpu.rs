@@ -161,7 +161,7 @@ pub fn json(gpus: &[GpuInfo]) -> String {
                 g.vram,
                 g.integrated,
                 g.active,
-                g.note
+                crate::net::http::json_escape(&if g.vendor == 0x1002 { crate::amdgpu::summary() } else { None }.unwrap_or_else(|| String::from(g.note)))
             )
         })
         .collect();

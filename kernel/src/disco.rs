@@ -830,6 +830,11 @@ pub fn verify(msg: &str, firma: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// C'è un SSD con la partizione sistema di all.llm (anche se si è partiti dalla chiavetta).
+pub fn has_system() -> bool {
+    SYSTEM.lock().is_some()
+}
+
 fn with_system<R>(f: impl FnOnce(&mut SysDisk) -> Result<R, String>) -> Result<R, String> {
     let mut g = SYSTEM.lock();
     let sd = g.as_mut().ok_or_else(|| String::from("nessun SSD con all.llm installato"))?;
@@ -870,6 +875,15 @@ pub fn init_disks(pci: &crate::pci::Pci, devs: &[crate::pci::PciDevice]) {
             crate::ok!("Aggiornamenti dalla rete abilitati (firma con la chiave installata)");
         }
         *SYSTEM.lock() = Some(SysDisk { nvme: n, first: sys.first, blocks: sys.last - sys.first + 1, header });
+        match load_firmware() {
+            Ok(f) if !f.is_empty() => crate::ok!(
+                "Firmware salvati sull'SSD: {} ({} KiB, SHA-256 verificati)",
+                f.len(),
+                f.iter().map(|(_, d)| d.len()).sum::<usize>() >> 10
+            ),
+            Ok(_) => {}
+            Err(e) => crate::warn!("Firmware sull'SSD: {}", e),
+        }
         return;
     }
 }
@@ -923,6 +937,119 @@ pub fn write_slot(slot: usize, data: &[u8], version: &str, prova: Option<u32>) -
         sd.nvme.flush()?;
         sd.header = hdr;
         Ok(())
+    })
+}
+
+// Archivio dei firmware (per ora quelli della GPU AMD) nella partizione
+// sistema, dopo i due posti del kernel: intestazione di 4 KiB ("ALLMFW01",
+// numero, CRC32, voci da 80 byte: nome, posizione, lunghezza, SHA-256), poi i dati.
+pub const FW_OFFSET: u64 = 65 << 20;
+pub const FW_MAX: u64 = 16 << 20;
+const FW_MAGIC: &[u8; 8] = b"ALLMFW01";
+const FW_ENTRY: usize = 80;
+
+fn fw_check(sd: &SysDisk) -> Result<u64, String> {
+    let bs = sd.nvme.lba_size;
+    if (FW_OFFSET + FW_MAX) / bs > sd.blocks {
+        return Err(String::from("partizione sistema troppo piccola per i firmware"));
+    }
+    Ok(bs)
+}
+
+/// Salva i firmware sull'SSD (sostituisce quelli presenti). Restituisce i byte scritti.
+pub fn save_firmware(files: &[(String, Vec<u8>)]) -> Result<usize, String> {
+    if files.is_empty() || files.len() > (HEADER_SIZE - 16) / FW_ENTRY {
+        return Err(String::from("numero di firmware non valido"));
+    }
+    with_system(|sd| {
+        let bs = fw_check(sd)? as usize;
+        let mut img = vec![0u8; HEADER_SIZE];
+        img[0..8].copy_from_slice(FW_MAGIC);
+        img[8..12].copy_from_slice(&(files.len() as u32).to_le_bytes());
+        for (i, (name, data)) in files.iter().enumerate() {
+            if name.len() > 40 {
+                return Err(format!("nome troppo lungo: {}", name));
+            }
+            let off = img.len();
+            img.extend_from_slice(data);
+            img.resize(img.len().div_ceil(bs) * bs, 0);
+            let mut h = Sha256::new();
+            h.update(data);
+            let e = 16 + i * FW_ENTRY;
+            img[e..e + name.len()].copy_from_slice(name.as_bytes());
+            img[e + 40..e + 44].copy_from_slice(&(off as u32).to_le_bytes());
+            img[e + 44..e + 48].copy_from_slice(&(data.len() as u32).to_le_bytes());
+            img[e + 48..e + 80].copy_from_slice(&h.finish());
+        }
+        if img.len() as u64 > FW_MAX {
+            return Err(format!("firmware troppo grandi: {} KiB", img.len() >> 10));
+        }
+        let crc = crc32(&img[16..HEADER_SIZE]);
+        img[12..16].copy_from_slice(&crc.to_le_bytes());
+        // Prima i dati, l'intestazione per ultima.
+        let lba = sd.first + FW_OFFSET / bs as u64;
+        sd.nvme.write(lba + (HEADER_SIZE / bs) as u64, &img[HEADER_SIZE..])?;
+        sd.nvme.flush()?;
+        sd.nvme.write(lba, &img[..HEADER_SIZE])?;
+        sd.nvme.flush()?;
+        Ok(img.len())
+    })?;
+    // Rilettura: ogni file deve tornare identico.
+    let back = load_firmware()?;
+    if back.len() != files.len() || back.iter().zip(files).any(|(a, b)| a.0 != b.0 || a.1 != b.1) {
+        return Err(String::from("la rilettura dei firmware dall'SSD non corrisponde"));
+    }
+    Ok(back.iter().map(|(_, d)| d.len()).sum())
+}
+
+/// Firmware salvati sull'SSD (vuoto se non ce ne sono), con SHA-256 verificato.
+pub fn load_firmware() -> Result<Vec<(String, Vec<u8>)>, String> {
+    with_system(|sd| {
+        let bs = fw_check(sd)? as usize;
+        let lba = sd.first + FW_OFFSET / bs as u64;
+        let mut hdr = vec![0u8; HEADER_SIZE.max(bs)];
+        sd.nvme.read(lba, &mut hdr)?;
+        if &hdr[0..8] != FW_MAGIC {
+            return Ok(Vec::new());
+        }
+        if crc32(&hdr[16..HEADER_SIZE]) != le32(&hdr[12..16]) {
+            return Err(String::from("intestazione dei firmware danneggiata"));
+        }
+        let n = le32(&hdr[8..12]) as usize;
+        if n > (HEADER_SIZE - 16) / FW_ENTRY {
+            return Err(String::from("intestazione dei firmware non valida"));
+        }
+        let mut out = Vec::new();
+        for i in 0..n {
+            let e = &hdr[16 + i * FW_ENTRY..16 + (i + 1) * FW_ENTRY];
+            let name_len = e[..40].iter().position(|&c| c == 0).unwrap_or(40);
+            let name = String::from_utf8_lossy(&e[..name_len]).into_owned();
+            let off = le32(&e[40..44]) as u64;
+            let len = le32(&e[44..48]) as usize;
+            if off % bs as u64 != 0 || off + len as u64 > FW_MAX || off < HEADER_SIZE as u64 {
+                return Err(format!("{}: posizione non valida", name));
+            }
+            let mut buf = vec![0u8; len.div_ceil(bs) * bs];
+            sd.nvme.read(lba + off / bs as u64, &mut buf)?;
+            buf.truncate(len);
+            let mut h = Sha256::new();
+            h.update(&buf);
+            if h.finish()[..] != e[48..80] {
+                return Err(format!("{}: SHA-256 diverso", name));
+            }
+            out.push((name, buf));
+        }
+        Ok(out)
+    })
+}
+
+/// Toglie i firmware dall'SSD (l'avvio automatico della GPU si ferma).
+pub fn forget_firmware() -> Result<(), String> {
+    with_system(|sd| {
+        let bs = fw_check(sd)? as usize;
+        let zero = vec![0u8; HEADER_SIZE.max(bs)];
+        sd.nvme.write(sd.first + FW_OFFSET / bs as u64, &zero)?;
+        sd.nvme.flush()
     })
 }
 
@@ -1004,7 +1131,9 @@ pub fn run_job(job: crate::net::http::Action) {
                 }
             }
         }
-        Action::GpuStep(passo) => crate::amdgpu::step(&passo),
+        Action::GpuStep(passo) => {
+            crate::amdgpu::step(&passo);
+        }
         Action::Reboot => {
             crate::ok!("Riavvio richiesto dalla rete");
             reboot_soon();

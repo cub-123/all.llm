@@ -32,7 +32,9 @@ hardware diverso:
 > macchina. **Prima GPU al lavoro**: sulla Radeon RX 580 del PC di prova all.llm
 > avvia da solo il processore di gestione (SMC), carica i motori di calcolo e
 > esegue programmi GCN compilati con LLVM, senza driver AMD; con le tabelle del
-> VBIOS porta i clock al massimo: **6,2 TFLOPS e 203 GB/s** di banda della VRAM.
+> VBIOS porta i clock al massimo: **6,2 TFLOPS e 203 GB/s** di banda della VRAM,
+> con la ventola governata dalla temperatura; sul PC installato la GPU si
+> prepara da sola a ogni avvio.
 > L'inferenza sulla GPU è la prossima tappa: vedi [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## Cosa fa oggi

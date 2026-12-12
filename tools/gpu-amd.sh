@@ -6,6 +6,12 @@
 #      tools/gpu-amd.sh http://IP smc        avvia il firmware dello SMC
 #      tools/gpu-amd.sh http://IP carica     fa caricare allo SMC i firmware di RLC, CP, MEC, SDMA
 #      tools/gpu-amd.sh http://IP calcolo    prima coda di calcolo: un programma che scrive in VRAM
+#      tools/gpu-amd.sh http://IP tabelle|clock|clock-memoria|misura   livelli del VBIOS, clock massimi, misure
+#      tools/gpu-amd.sh http://IP ventola    la ventola segue la temperatura (lo fa anche clock)
+#      tools/gpu-amd.sh http://IP carico     60 s di calcolo continuo: temperatura e ventola ogni 10 s
+#      tools/gpu-amd.sh http://IP salva      firmware sull'SSD: all'avvio la GPU si prepara da sola
+#                                            (succede da solo dopo "firmware" su un PC installato)
+#      tools/gpu-amd.sh http://IP dimentica  toglie i firmware dall'SSD (niente avvio automatico)
 #      tools/gpu-amd.sh http://IP stato      rapporto del driver
 #
 # Le richieste sono firmate con la chiave degli aggiornamenti (come aggiorna-ssd.sh).
@@ -59,12 +65,13 @@ firmware)
     done
     echo "Firmware in all.llm: $got"
     ;;
-smc|carica|calcolo|tabelle|misura|clock|clock-memoria)
+smc|carica|calcolo|tabelle|misura|clock|clock-memoria|ventola|carico|salva|dimentica)
     before=$(rapporto | grep -c "^passo " || true)
     f=$(firma "gpu-passo|$cmd|$(nonce)")
     r=$(curl -s --max-time 10 -X POST -d "{\"passo\":\"$cmd\",\"firma\":\"$f\"}" "$api/api/gpu/passo")
     grep -q '"ok":true' <<<"$r" || { echo "Rifiutato: $r" >&2; exit 1; }
-    for _ in $(seq 1 40); do
+    attese=40; [ "$cmd" = carico ] && attese=160
+    for _ in $(seq 1 "$attese"); do
         out=$(rapporto) || { sleep 0.5; continue; }
         [ "$(grep -c "^passo " <<<"$out" || true)" -gt "$before" ] && break
         sleep 0.5

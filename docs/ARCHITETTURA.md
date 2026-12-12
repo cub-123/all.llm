@@ -72,6 +72,19 @@ SetEngineClock e SetMemoryClock (con l'addestramento della memoria) del VBIOS,
 prima di attivare la gestione dinamica dello SMC. `tools/atom-dis.py`
 disassembla le tabelle di un VBIOS (`GET /api/gpu/vbios`).
 
+Raffreddamento: senza la gestione dell'energia dello SMC la ventola resta al
+valore lasciato dal VBIOS. Il driver la mette in modalità statica (registri FDO
+come smu7_thermal.c) e una volta al secondo, dal ciclo principale, la regola
+con la curva del produttore (tabella della ventola PowerPlay) più un margine;
+sopra 90 °C il motore scende al livello più basso finché non si torna sotto
+75 °C. Il passo `clock` attiva sempre prima la ventola.
+
+Avvio automatico: i firmware ricevuti dalla rete (`POST /api/gpu/firmware`)
+si salvano nella partizione sistema dell'SSD, dopo i due posti del kernel
+(65 MiB, intestazione con nomi, lunghezze e SHA-256, poi i dati). A ogni avvio,
+se ci sono, il driver esegue da solo tabelle, smc, carica, calcolo, ventola,
+clock, clock-memoria e misura; un errore lascia l'inferenza sulla CPU.
+
 ## Rete e interfacce
 
 Un solo servizio HTTP espone:

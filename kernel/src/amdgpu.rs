@@ -320,9 +320,10 @@ pub fn explore(fb_range: Option<(u64, u64)>) {
 /// Rapporto dell'esplorazione e dei passi (per `GET /api/gpu`).
 pub fn report() -> String {
     format!(
-        "{}\nfirmware: {}\n{}",
+        "{}\nfirmware: {}\nraffreddamento: {}\n{}",
         REPORT.lock().clone().unwrap_or_default(),
         firmware_list(),
+        cooling_report(),
         steps_report()
     )
 }
@@ -616,8 +617,8 @@ fn step_load() -> Result<String, String> {
     if done { Ok(msg) } else { Err(msg) }
 }
 
-/// Passo comandato dalla rete (nel ciclo principale).
-pub fn step(name: &str) {
+/// Passo comandato dalla rete o dall'avvio automatico (nel ciclo principale).
+pub fn step(name: &str) -> bool {
     let res = match name {
         "smc" => step_smc(),
         "carica" => step_load(),
@@ -626,6 +627,10 @@ pub fn step(name: &str) {
         "misura" => step_measure(),
         "clock" => step_clock(false),
         "clock-memoria" => step_clock(true),
+        "ventola" => step_fan(),
+        "carico" => step_stress(60),
+        "salva" => step_save(),
+        "dimentica" => crate::disco::forget_firmware().map(|_| String::from("firmware tolti dall'SSD: al prossimo avvio la GPU resta spenta")),
         _ => Err(format!("passo sconosciuto: {}", name)),
     };
     let line = match &res {
@@ -638,7 +643,9 @@ pub fn step(name: &str) {
             format!("passo {}: ERRORE - {}", name, e)
         }
     };
+    let ok = res.is_ok();
     STEPS.lock().push(line);
+    ok
 }
 
 pub fn firmware_list() -> String {
@@ -891,10 +898,11 @@ fn step_compute() -> Result<String, String> {
 
 /// Temperatura (°C) e ventola (% del massimo) dal controllo termico.
 fn thermal(r: &Regs) -> (u32, u32) {
-    let t = (r.smc(0xc030_0014) >> 9) & 0x3ff;
+    let t = (r.smc(IX_CG_MULT_THERMAL_STATUS) >> 9) & 0x3ff;
+    // Bit 9: lettura non valida (come smu7_thermal_get_temperature: si considera il massimo).
     let temp = if t & 0x200 != 0 { 255 } else { t & 0x1ff };
-    let duty = (r.smc(0xc030_0008) >> 9) & 0xff;
-    let max = r.smc(0xc030_0068) & 0xff;
+    let duty = (r.smc(IX_CG_THERMAL_STATUS) >> 9) & 0xff;
+    let max = r.smc(IX_CG_FDO_CTRL1) & 0xff;
     (temp, if max != 0 { duty * 100 / max } else { 0 })
 }
 
@@ -936,14 +944,67 @@ fn step_measure() -> Result<String, String> {
     ))
 }
 
+/// Passo "carico": calcolo continuo per `secs` secondi, con ventola e
+/// protezione termica attive; temperatura e ventola ogni 10 s.
+fn step_stress(secs: u64) -> Result<String, String> {
+    let t = target()?;
+    if !COOLING.lock().on {
+        return Err(String::from("prima il passo ventola (o clock)"));
+    }
+    let out = t.fb_base + VRAM_BENCH_OUT;
+    let groups: u32 = 65536;
+    let flop_per = groups as f64 * 64.0 * 256.0 * 16.0 * 2.0;
+    let start = crate::arch::cpu::rdtsc();
+    let (t_start, _) = thermal(&t.regs);
+    let mut samples = Vec::new();
+    let (mut n, mut gpu_us, mut last_s) = (0u64, 0u64, 0u64);
+    loop {
+        let (us, _) = dispatch(
+            &t,
+            &Dispatch { program: PROGRAM_CALCOLO, user: &[out as u32, (out >> 32) as u32], groups, vgprs: 24, sgprs: 16, prefix: &[] },
+        )?;
+        n += 1;
+        gpu_us += us;
+        crate::net::poll();
+        let s = crate::arch::cpu::elapsed_us(start) / 1_000_000;
+        if s != last_s {
+            last_s = s;
+            tick();
+            if s % 10 == 0 {
+                let (temp, fan) = thermal(&t.regs);
+                samples.push(format!("{} s: {} °C, ventola {}% ({} giri/min)", s, temp, fan, fan_rpm(&t.regs)));
+            }
+            if s >= secs {
+                break;
+            }
+        }
+    }
+    let c = COOLING.lock();
+    Ok(format!(
+        "{} lanci in {} s, {:.0} GFLOPS medi; partenza {} °C, massima {} °C{}; {}",
+        n,
+        secs,
+        flop_per * n as f64 / gpu_us.max(1) as f64 / 1e3,
+        t_start,
+        c.peak,
+        if c.throttled { ", clock ridotto per la temperatura" } else { "" },
+        samples.join(", ")
+    ))
+}
+
 /// Passo "clock" / "clock-memoria": livello massimo della tabella PowerPlay
 /// con le tabelle di comando del VBIOS (SetVoltage, SetEngineClock, SetMemoryClock).
 fn step_clock(memory: bool) -> Result<String, String> {
     let t = target()?;
-    let (temp, fan) = thermal(&t.regs);
+    let (temp, _) = thermal(&t.regs);
     if temp > 75 {
         return Err(format!("temperatura troppo alta per aumentare i clock: {} °C", temp));
     }
+    // Mai clock alti senza la ventola governata dalla temperatura.
+    if !COOLING.lock().on {
+        step_fan()?;
+    }
+    let fan = thermal(&t.regs).1;
     let caps = CAPTURE.lock();
     let c = caps.first().ok_or("nessuna GPU AMD Polaris")?;
     let mut a = crate::atom::Atom::new(c.rom.clone())?;
@@ -964,6 +1025,7 @@ fn step_clock(memory: bool) -> Result<String, String> {
         let mut ps = [top.clock & 0xff_ffff, 0, 0, 0, 0, 0, 0, 0];
         a.execute(&mut card, 10, &mut ps)?;
         notes.push(format!("SCLK {} MHz ({} scritture{})", top.clock / 100, a.writes.len(), warn_list(&a)));
+        CLOCKS.lock().0 = top.clock;
     } else {
         let top = pp.mclk.iter().max_by_key(|l| l.clock).ok_or("nessun livello MCLK")?.clone();
         if top.vddci != 0 {
@@ -972,6 +1034,7 @@ fn step_clock(memory: bool) -> Result<String, String> {
         let mut ps = [top.clock & 0xff_ffff, 0, 0, 0, 0, 0, 0, 0];
         a.execute(&mut card, 11, &mut ps)?;
         notes.push(format!("MCLK {} MHz ({} scritture{})", top.clock / 100, a.writes.len(), warn_list(&a)));
+        CLOCKS.lock().1 = top.clock;
     }
     let (t1, _) = thermal(&t.regs);
     Ok(format!("{}; temperatura {} -> {} °C, ventola {}%", notes.join(", "), temp, t1, fan))
@@ -1019,7 +1082,25 @@ pub struct Level {
     pub mvdd: u16,
 }
 
+/// Curva della ventola del produttore (ATOM_Polaris_Fan_Table): temperature in °C, PWM in %.
+#[derive(Clone, Copy)]
+pub struct FanTable {
+    pub t_min: u32,
+    pub t_med: u32,
+    pub t_high: u32,
+    pub pwm_min: u32,
+    pub pwm_med: u32,
+    pub pwm_high: u32,
+    pub t_max: u32,
+    pub min_pwm_limit: u32,
+}
+
+/// Valori prudenti se il VBIOS non ha la tabella.
+const FAN_DEFAULT: FanTable =
+    FanTable { t_min: 40, t_med: 65, t_high: 85, pwm_min: 30, pwm_med: 40, pwm_high: 60, t_max: 105, min_pwm_limit: 30 };
+
 pub struct PowerPlay {
+    pub fan: Option<FanTable>,
     pub sclk: Vec<Level>,
     pub mclk: Vec<Level>,
     pub vddc_lookup: Vec<u16>,
@@ -1074,7 +1155,23 @@ fn read_powerplay(a: &crate::atom::Atom) -> Result<PowerPlay, String> {
             }
         })
         .collect();
-    Ok(PowerPlay { sclk, mclk, vddc_lookup, revision: b[pp + 4], caps: le32(b, pp + 19), voltage_time: le16(b, pp + 17) })
+    let fan = if le16(b, pp + 37) != 0 {
+        let f = off(37);
+        Some(FanTable {
+            t_min: le16(b, f + 2) as u32 / 100,
+            t_med: le16(b, f + 4) as u32 / 100,
+            t_high: le16(b, f + 6) as u32 / 100,
+            pwm_min: le16(b, f + 8) as u32 / 100,
+            pwm_med: le16(b, f + 10) as u32 / 100,
+            pwm_high: le16(b, f + 12) as u32 / 100,
+            t_max: le16(b, f + 14) as u32 / 100,
+            min_pwm_limit: b[f + 28] as u32,
+        })
+        .filter(|t| t.t_min < t.t_med && t.t_med < t.t_high && t.t_high < t.t_max && t.pwm_med <= 100)
+    } else {
+        None
+    };
+    Ok(PowerPlay { fan, sclk, mclk, vddc_lookup, revision: b[pp + 4], caps: le32(b, pp + 19), voltage_time: le16(b, pp + 17) })
 }
 
 /// Tensione EVV (specifica del chip) per un identificativo virtuale, alla frequenza data.
@@ -1122,13 +1219,21 @@ fn step_tables() -> Result<String, String> {
             .collect::<Vec<_>>()
             .join(", ")
     };
+    let fan = match &pp.fan {
+        Some(f) => format!(
+            "ventola del produttore {}% fino a {} °C, {}% a {} °C, {}% a {} °C, massimo {} °C (PWM minimo {}%)",
+            f.pwm_min, f.t_min, f.pwm_med, f.t_med, f.pwm_high, f.t_high, f.t_max, f.min_pwm_limit
+        ),
+        None => String::from("tabella della ventola assente"),
+    };
     let msg = format!(
-        "PowerPlay rev {} (caps {:#x}, tempo di tensione {} us); SCLK: {}; MCLK: {}; tensioni VDDC del VBIOS: {:x?}; scritture nei registri delle tabelle ATOM: {}{}",
+        "PowerPlay rev {} (caps {:#x}, tempo di tensione {} us); SCLK: {}; MCLK: {}; {}; tensioni VDDC del VBIOS: {:x?}; scritture nei registri delle tabelle ATOM: {}{}",
         pp.revision,
         pp.caps,
         pp.voltage_time,
         fmt(&pp.sclk, false),
         fmt(&pp.mclk, true),
+        fan,
         pp.vddc_lookup,
         writes,
         if evv_note.is_empty() { String::new() } else { format!("; note: {}", evv_note.join(" | ")) }
@@ -1138,3 +1243,274 @@ fn step_tables() -> Result<String, String> {
 }
 
 static POWERPLAY: Mutex<Option<PowerPlay>> = Mutex::new(None);
+
+// ---------------------------------------------------------------------------
+// Ventola e protezione termica
+// ---------------------------------------------------------------------------
+//
+// Senza la gestione dell'energia dello SMC la ventola resta al valore lasciato
+// dal VBIOS. Qui la governa il driver, una volta al secondo dal ciclo
+// principale: curva del produttore (tabella PowerPlay) con un margine, e sopra
+// 90 °C il clock del motore scende al livello più basso finché non si torna
+// sotto 75 °C. Registri come smu7_thermal.c (FDO in modalità statica).
+
+const IX_CG_THERMAL_STATUS: u32 = 0xc030_0008;
+const IX_CG_MULT_THERMAL_STATUS: u32 = 0xc030_0014;
+const IX_CG_FDO_CTRL0: u32 = 0xc030_0064;
+const IX_CG_FDO_CTRL1: u32 = 0xc030_0068;
+const IX_CG_FDO_CTRL2: u32 = 0xc030_006c;
+const IX_CG_TACH_STATUS: u32 = 0xc030_0074;
+const IX_CG_CLKPIN_CNTL: u32 = 0xc050_01a0;
+const FDO_PWM_MODE_STATIC: u32 = 1;
+const THROTTLE_AT: u32 = 90;
+const THROTTLE_END: u32 = 75;
+
+struct Cooling {
+    on: bool,
+    curve: FanTable,
+    /// Ventola impostata (%).
+    duty: u32,
+    throttled: bool,
+    peak: u32,
+    /// Registri FDO lasciati dal VBIOS.
+    vbios_ctrl: (u32, u32, u32),
+}
+
+static COOLING: Mutex<Cooling> = Mutex::new(Cooling {
+    on: false,
+    curve: FAN_DEFAULT,
+    duty: 0,
+    throttled: false,
+    peak: 0,
+    vbios_ctrl: (0, 0, 0),
+});
+/// Clock impostati dal driver (unità da 10 kHz; 0 = quelli del VBIOS).
+static CLOCKS: Mutex<(u32, u32)> = Mutex::new((0, 0));
+/// Riassunto per la pagina web (aggiornato dal ciclo principale).
+static SUMMARY: Mutex<String> = Mutex::new(String::new());
+
+/// Ventola (%) per una temperatura: curva del produttore con un margine
+/// (+10 punti a metà, 100% al punto alto), mai sotto il minimo utile.
+fn fan_curve(c: &FanTable, temp: u32) -> u32 {
+    let lo = c.pwm_min.max(c.min_pwm_limit).clamp(20, 60);
+    let med = (c.pwm_med + 10).clamp(lo, 100);
+    let lerp = |t0: u32, p0: u32, t1: u32, p1: u32| p0 + (temp - t0) * (p1 - p0) / (t1 - t0).max(1);
+    if temp >= 200 {
+        100 // lettura non valida
+    } else if temp <= c.t_min {
+        lo
+    } else if temp <= c.t_med {
+        lerp(c.t_min, lo, c.t_med, med)
+    } else if temp < c.t_high {
+        lerp(c.t_med, med, c.t_high, 100)
+    } else {
+        100
+    }
+}
+
+fn fan_set(r: &Regs, percent: u32) -> Result<(), String> {
+    let duty100 = r.smc(IX_CG_FDO_CTRL1) & 0xff;
+    if duty100 == 0 {
+        return Err(String::from("FMAX_DUTY100 = 0: ventola non governabile"));
+    }
+    let duty = percent.min(100) * duty100 / 100;
+    r.smc_w(IX_CG_FDO_CTRL0, (r.smc(IX_CG_FDO_CTRL0) & !0xff) | duty);
+    // Modalità statica, TMIN 0 (come smu7_fan_ctrl_set_static_mode).
+    r.smc_w(IX_CG_FDO_CTRL2, (r.smc(IX_CG_FDO_CTRL2) & !(0xff | (7 << 11))) | (FDO_PWM_MODE_STATIC << 11));
+    Ok(())
+}
+
+/// Giri al minuto dal tachimetro (0 se non disponibile).
+fn fan_rpm(r: &Regs) -> u32 {
+    let period = r.smc(IX_CG_TACH_STATUS);
+    if period == 0 || period == u32::MAX {
+        return 0;
+    }
+    // Clock di riferimento 100 MHz (FirmwareInfo), diviso 4 con XTALIN_DIVIDE (come vi_get_xclk).
+    let xclk: u64 = if r.smc(IX_CG_CLKPIN_CNTL) & 2 != 0 { 25_000_000 } else { 100_000_000 };
+    (60 * xclk / period as u64) as u32
+}
+
+/// Passo "ventola": la ventola segue la temperatura (lo fa anche il passo clock).
+fn step_fan() -> Result<String, String> {
+    let t = target()?;
+    let r = &t.regs;
+    let curve = POWERPLAY.lock().as_ref().and_then(|p| p.fan).unwrap_or(FAN_DEFAULT);
+    let (temp, before) = thermal(r);
+    let duty = fan_curve(&curve, temp);
+    let mut c = COOLING.lock();
+    if !c.on {
+        c.vbios_ctrl = (r.smc(IX_CG_FDO_CTRL0), r.smc(IX_CG_FDO_CTRL1), r.smc(IX_CG_FDO_CTRL2));
+    }
+    fan_set(r, duty)?;
+    c.on = true;
+    c.curve = curve;
+    c.duty = duty;
+    c.peak = c.peak.max(temp);
+    let vb = c.vbios_ctrl;
+    drop(c);
+    let rpm0 = fan_rpm(r);
+    crate::drivers::mmio::wait_until(1_000_000, || false);
+    Ok(format!(
+        "ventola governata dal driver: {} °C, {}% ({} giri/min) -> {}% ({} giri/min dopo 1 s); curva {}% fino a {} °C, {}% a {} °C, 100% da {} °C; \
+         clock ridotto sopra {} °C; registri del VBIOS FDO_CTRL0 {:#x} FDO_CTRL1 {:#x} FDO_CTRL2 {:#x}",
+        temp,
+        before,
+        rpm0,
+        duty,
+        fan_rpm(r),
+        fan_curve(&curve, 0),
+        curve.t_min,
+        fan_curve(&curve, curve.t_med),
+        curve.t_med,
+        curve.t_high,
+        THROTTLE_AT,
+        vb.0,
+        vb.1,
+        vb.2
+    ))
+}
+
+/// Clock del motore a un livello della tabella: per salire prima la tensione,
+/// per scendere prima la frequenza.
+fn set_engine_level(level: &Level, up: bool) -> Result<(), String> {
+    let caps = CAPTURE.lock();
+    let c = caps.first().ok_or("nessuna GPU AMD Polaris")?;
+    let mut a = crate::atom::Atom::new(c.rom.clone())?;
+    let mut card = MmioCard(c.dev.bars[5]);
+    drop(caps);
+    let volt = |a: &mut crate::atom::Atom, card: &mut MmioCard| -> Result<(), String> {
+        if level.vddc != 0 {
+            let mut ps = [1 | ((level.vddc as u32) << 16), 0, 0, 0];
+            a.execute(card, 67, &mut ps)?;
+        }
+        Ok(())
+    };
+    if up {
+        volt(&mut a, &mut card)?;
+    }
+    let mut ps = [level.clock & 0xff_ffff, 0, 0, 0, 0, 0, 0, 0];
+    a.execute(&mut card, 10, &mut ps)?;
+    if !up {
+        volt(&mut a, &mut card)?;
+    }
+    CLOCKS.lock().0 = level.clock;
+    Ok(())
+}
+
+/// Ogni secondo dal ciclo principale: ventola e protezione termica.
+pub fn tick() {
+    let Ok(t) = target() else { return };
+    let r = &t.regs;
+    let (temp, _) = thermal(r);
+    let mut c = COOLING.lock();
+    if !c.on {
+        return;
+    }
+    c.peak = c.peak.max(temp.min(199));
+    let want = fan_curve(&c.curve, temp);
+    // Sale subito, scende con 3 punti di isteresi.
+    if want > c.duty || want + 3 < c.duty {
+        if fan_set(r, want).is_ok() {
+            c.duty = want;
+        }
+    }
+    let throttle = !c.throttled && temp >= THROTTLE_AT && temp < 200;
+    let restore = c.throttled && temp <= THROTTLE_END;
+    let duty = c.duty;
+    drop(c);
+    if throttle || restore {
+        let levels = POWERPLAY.lock().as_ref().map(|p| p.sclk.clone()).unwrap_or_default();
+        let pick = if throttle { levels.iter().min_by_key(|l| l.clock) } else { levels.iter().filter(|l| l.vddc != 0).max_by_key(|l| l.clock) };
+        if let Some(l) = pick.cloned() {
+            match set_engine_level(&l, restore) {
+                Ok(()) => {
+                    COOLING.lock().throttled = throttle;
+                    if throttle {
+                        crate::warn!("GPU AMD a {} °C: clock del motore ridotto a {} MHz finché non scende sotto {} °C", temp, l.clock / 100, THROTTLE_END);
+                    } else {
+                        crate::ok!("GPU AMD a {} °C: clock del motore di nuovo a {} MHz", temp, l.clock / 100);
+                    }
+                }
+                Err(e) => crate::warn!("GPU AMD: cambio di clock per la temperatura non riuscito: {}", e),
+            }
+        }
+    }
+    let (sclk, mclk) = *CLOCKS.lock();
+    let clk = |v: u32| if v == 0 { String::from("avvio") } else { format!("{} MHz", v / 100) };
+    *SUMMARY.lock() = format!(
+        "{} °C, ventola {}%{}, motore {}, memoria {}",
+        temp,
+        duty,
+        if COOLING.lock().throttled { " (clock ridotto per la temperatura)" } else { "" },
+        clk(sclk),
+        clk(mclk)
+    );
+}
+
+/// Stato per la pagina web (vuoto se il driver non governa la scheda).
+pub fn summary() -> Option<String> {
+    let s = SUMMARY.lock();
+    if s.is_empty() { None } else { Some(format!("driver all.llm: {}", s)) }
+}
+
+fn cooling_report() -> String {
+    let Ok(t) = target() else { return String::from("nessuna GPU") };
+    let r = &t.regs;
+    let (temp, fan) = thermal(r);
+    let c = COOLING.lock();
+    format!(
+        "{} °C (massima {} °C), ventola {}% ({} giri/min), {}{}; FDO_CTRL0 {:#x} FDO_CTRL1 {:#x} FDO_CTRL2 {:#x}",
+        temp,
+        c.peak.max(temp.min(199)),
+        fan,
+        fan_rpm(r),
+        if c.on { "governata dal driver" } else { "valore del VBIOS" },
+        if c.throttled { ", clock ridotto per la temperatura" } else { "" },
+        r.smc(IX_CG_FDO_CTRL0),
+        r.smc(IX_CG_FDO_CTRL1),
+        r.smc(IX_CG_FDO_CTRL2)
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Avvio automatico con i firmware salvati sull'SSD
+// ---------------------------------------------------------------------------
+
+/// Passo "salva": firmware ricevuti dalla rete nella partizione sistema dell'SSD.
+fn step_save() -> Result<String, String> {
+    let files = FIRMWARE.lock().clone();
+    if files.is_empty() {
+        return Err(String::from("nessun firmware da salvare"));
+    }
+    let n = crate::disco::save_firmware(&files)?;
+    Ok(format!("{} firmware salvati sull'SSD ({} KiB): al prossimo avvio la GPU si prepara da sola", files.len(), n >> 10))
+}
+
+/// All'avvio: se l'SSD ha i firmware, SMC, motori, ventola e clock massimi.
+pub fn auto_start() {
+    let files = match crate::disco::load_firmware() {
+        Ok(f) if !f.is_empty() => f,
+        Ok(_) => {
+            crate::info!("Firmware GPU non salvati sull'SSD: GPU non preparata (tools/gpu-amd.sh http://IP firmware)");
+            return;
+        }
+        Err(e) => {
+            crate::warn!("Firmware GPU sull'SSD non leggibili: {}", e);
+            return;
+        }
+    };
+    crate::info!("Firmware GPU dall'SSD: {}", files.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", "));
+    for (n, d) in files {
+        set_firmware(&n, d);
+    }
+    let t0 = crate::arch::cpu::rdtsc();
+    for s in ["tabelle", "smc", "carica", "calcolo", "ventola", "clock", "clock-memoria", "misura"] {
+        if !step(s) {
+            crate::warn!("GPU AMD non pronta: passo {} non riuscito, l'inferenza usa la CPU", s);
+            return;
+        }
+    }
+    tick();
+    crate::ok!("GPU AMD pronta in {:.1} s", crate::arch::cpu::elapsed_us(t0) as f64 / 1e6);
+}

@@ -629,6 +629,9 @@ extern "sysv64" fn after_exit_boot_services() -> ! {
     if amdgpu::has_gpu() {
         section!("GPU AMD");
         amdgpu::explore(boot.fb_range);
+        if disco::has_system() {
+            amdgpu::auto_start();
+        }
     }
 
     section!("Rete");
@@ -683,6 +686,7 @@ extern "sysv64" fn after_exit_boot_services() -> ! {
                 boot_confirmed = true;
                 disco::confirm_boot();
             }
+            amdgpu::tick();
             let mut right = format!("attivo da {:02}:{:02}:{:02}", s / 3600, (s / 60) % 60, s % 60);
             if let Some(at) = reboot_at {
                 if s >= at {

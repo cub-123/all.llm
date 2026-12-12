@@ -154,12 +154,17 @@ Prima scheda: Radeon RX 580 8 GB (Polaris, GCN 4, gfx803) del vecchio PC di prov
   banda della VRAM da 31 a **203 GB/s** (la CPU i7-4790K ha 31,6 GB/s).
 - I passi si comandano dalla rete con richieste firmate (`tools/gpu-amd.sh`);
   i firmware AMD (linux-firmware) non sono nel repository.
-- Da fare: ventola e protezione termica (oggi la ventola resta al valore del
-  VBIOS); gestione dinamica dell'energia (DPM) con le tabelle dello SMC;
-  caricamento dei pesi nella VRAM (SDMA o
-  copia dalla RAM); kernel di calcolo per l'inferenza (Q4_K/Q8_0, attenzione)
-  compilati con il backend AMDGPU di LLVM; avvio automatico della GPU con i
-  firmware salvati sull'SSD.
+- ✅ Ventola governata dal driver con la curva del produttore (tabella
+  PowerPlay) più un margine, e protezione termica: sopra 90 °C il motore scende
+  a 300 MHz finché non torna sotto 75 °C. Prova di 60 s a pieno carico
+  (6277 GFLOPS): da 45 a 70 °C, ventola da 45% a 61% (2193 giri/min).
+- ✅ Avvio automatico: sui PC installati i firmware ricevuti dalla rete si
+  salvano nella partizione sistema dell'SSD; a ogni avvio la GPU si prepara da
+  sola (SMC, motori, ventola, clock massimi, prova e misura) in 1,3 s.
+- Da fare: gestione dinamica dell'energia (DPM) con le tabelle dello SMC;
+  caricamento dei pesi nella VRAM (SDMA o copia dalla RAM); kernel di calcolo
+  per l'inferenza (Q4_K/Q8_0, attenzione) compilati con il backend AMDGPU di
+  LLVM.
 
 ## Fase 7 — Multi-GPU ⏳
 
