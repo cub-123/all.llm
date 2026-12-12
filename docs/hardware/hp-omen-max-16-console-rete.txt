@@ -5,7 +5,7 @@ Fase 0: avvio UEFI, rilevamento hardware, presa in carico della macchina
 
 == Firmware ==
   [ ok ] UEFI 2.9 - INSYDE Corp. (rev. 0xf240000)
-         Data e ora: 12/12/2026 11:06:07
+         Data e ora: 12/12/2026 11:16:49
   [ ok ] Schermo 2560x1600 pixel, font 16x32
          Porta seriale COM1 assente
 
@@ -91,8 +91,8 @@ Fase 0: avvio UEFI, rilevamento hardware, presa in carico della macchina
     0x000063d3f000-0x000063fff000    2.8 MiB ACPI (recuperabile)
     0x000063fff000-0x000064000000      4 KiB dati boot services
     0x000100000000-0x000140000000    1.0 GiB libera
-    0x000140000000-0x00014003d000    244 KiB codice all.llm
-    0x00014003d000-0x001080000000   61.0 GiB libera
+    0x000140000000-0x000140040000    256 KiB codice all.llm
+    0x000140040000-0x001080000000   61.0 GiB libera
     0x0000000a0000-0x000000100000    384 KiB riservata
     0x000064000000-0x00006c000000  128.0 MiB riservata
     0x00006c000000-0x00006de00000   30.0 MiB riservata
@@ -165,8 +165,8 @@ Fase 0: avvio UEFI, rilevamento hardware, presa in carico della macchina
          La console di rete partirà dopo l'uscita dal firmware: ora l'IOMMU del firmware blocca il DMA
 
 == Prova di calcolo vettoriale (1 core) ==
-  [ ok ] SSE2        47.47 GFLOPS (risultato corretto)
-  [ ok ] AVX2+FMA    55.21 GFLOPS (risultato corretto)
+  [ ok ] SSE2        47.48 GFLOPS (risultato corretto)
+  [ ok ] AVX2+FMA    54.42 GFLOPS (risultato corretto)
 
 == Riepilogo ==
   [ ok ] CPU: 24 logiche - RAM: 63.3 GiB - GPU: 1 NVIDIA, 0 AMD - rete: 2 - NVMe: 2 - USB xHCI: 2
@@ -180,9 +180,16 @@ Fase 0: avvio UEFI, rilevamento hardware, presa in carico della macchina
   [ ok ] Servizi di boot chiusi - GDT, TSS e IDT di all.llm installate
 --- fine del registro accumulato, da qui in diretta ---
   [ ok ] Console di rete avviata dopo l'uscita dal firmware: scheda pronta (comando PCI 0x0406)
-  [ ok ] Memoria a disposizione di all.llm: 63.3 GiB
+
+== Processori ==
+  [ ok ] 24 CPU attive su 24 (APIC x2APIC, attesa MWAIT a basso consumo)
+         CPU ibrida: 8 core per le prestazioni (P), 16 per l'efficienza (E)
+  [ ok ] Calcolo in parallelo (AVX2+FMA): 660 GFLOPS totali (P 317, E 343)
+  [ ok ] Banda di memoria in lettura: 80.5 GB/s con tutte le CPU (25.5 GB/s con una sola)
+         Stima per l'inferenza: un modello da 4 GB può generare circa 20 token/s su CPU
+  [ ok ] Memoria a disposizione di all.llm: 62.3 GiB
          CPU Intel(R) Core(TM) Ultra 9 275HX - 24 logiche - calcolo AVX2+FMA
-  [ ok ] Avvio completato in 0.32 s
+  [ ok ] Avvio completato in 0.73 s
 
 all.llm è in esecuzione sull'hardware, senza sistema operativo.
 Prossime fasi: inferenza su CPU, rete e interfaccia web (vedi docs/ROADMAP.md).

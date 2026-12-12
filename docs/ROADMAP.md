@@ -36,8 +36,10 @@ Legenda: ✅ fatto · 🔨 in corso · ⏳ da fare
 - Tabelle delle pagine proprie: memoria in pagine da 1 GiB/2 MiB,
   framebuffer write-combining, MMIO non in cache.
 - Allocatore di pagine fisiche per grandi blocchi (pesi dei modelli, decine di GiB).
-- Multiprocessore: avvio di tutti i core (INIT-SIPI-SIPI), pile per core,
-  coda di lavori parallela.
+- ✅ Multiprocessore: avvio di tutti i core (INIT-SIPI-SIPI, xAPIC/x2APIC),
+  GDT/TSS e pila per core, lavoro in parallelo con attesa MWAIT a basso
+  consumo, riconoscimento dei core P/E. Sul portatile: 24/24 CPU,
+  660 GFLOPS in parallelo, 80,5 GB/s di banda di memoria.
 - Interrupt: APIC locale e IOAPIC/MSI, timer.
 - Tastiera: PS/2 e USB (driver xHCI + HID), shell locale minima.
 - File di configurazione `\allm\config.toml` sulla chiavetta.
