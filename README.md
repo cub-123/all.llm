@@ -8,7 +8,11 @@ driver del produttore, niente libc. Il PC si accende, carica all.llm da una
 chiavetta USB e da quel momento CPU, memoria, schede di rete e GPU sono gestite
 solo da all.llm.
 
-Obiettivi:
+all.llm esegue i modelli di linguaggio direttamente sull'hardware, senza
+sistema operativo. È un progetto
+indipendente, scritto da zero in Rust, con driver
+separati dal resto del sistema e codice portabile, così da supportare molto
+hardware diverso:
 
 - **molto hardware supportato**: qualsiasi PC x86-64 con UEFI, GPU NVIDIA *e* AMD;
 - **più GPU insieme** (anche di marche diverse) per i modelli più grandi;
@@ -19,8 +23,9 @@ Obiettivi:
 - **app create dall'AI** che girano dentro il sistema.
 
 > Stato: **fase 0 completata** (avvio, rilevamento hardware, presa in carico
-> della macchina). L'inferenza vera arriva con le fasi successive: vedi
-> [docs/ROADMAP.md](docs/ROADMAP.md).
+> della macchina), **fase 1 in corso** (console di rete e uso di tutti i core
+> già funzionanti su hardware reale). L'inferenza vera arriva con le fasi
+> successive: vedi [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## Cosa fa oggi
 
@@ -36,7 +41,10 @@ All'avvio all.llm:
    i risultati;
 5. salva un registro completo su `\allm\boot-log.txt` nella chiavetta;
 6. chiude i servizi del firmware (`ExitBootServices`) e installa le proprie
-   tabelle GDT/IDT: da qui gira da solo sull'hardware.
+   tabelle GDT/IDT: da qui gira da solo sull'hardware;
+7. avvia tutti i core della CPU e misura calcolo in parallelo e banda di memoria;
+8. invia il proprio registro in rete (UDP) con i driver Realtek RTL8125 e Intel
+   e1000/e1000e: dal PC di sviluppo lo si legge con `tools/console-rete.py`.
 
 ![Schermata in QEMU](docs/img/fase0-qemu.png)
 
