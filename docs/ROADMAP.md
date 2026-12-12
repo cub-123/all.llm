@@ -53,10 +53,14 @@ Primo modello funzionante: **Qwen3-0.6B Q8_0 sul portatile, 75 token/s su
 24 CPU**, testo identico a llama.cpp in 5 domande su 6 (libreria `llm/`).
 
 - ✅ Lettura dei file GGUF; F32, F16, BF16, Q8_0 (prodotto Q8_0 x Q8_0 AVX2).
+- ✅ Quantizzazioni K: Q4_K, Q5_K, Q6_K (file Q4_K_M, Q5_K_M, Q6_K), con
+  attivazioni Q8_K come llama.cpp; perplessità entro lo 0,5% di llama.cpp
+  (la stessa variazione che llama.cpp ha fra le sue opzioni di calcolo).
+  Qwen3-0.6B Q4_K_M sul portatile: 106,7 token/s.
 - ✅ Tokenizer BPE a livello di byte (Qwen, Llama 3), identico a llama.cpp.
 - ✅ Transformer Llama/Qwen3 con GQA, RoPE, cache KV f16, tutti i core.
 - ✅ Campionamento greedy, temperatura, top-k, top-p.
-- ⏳ Altre quantizzazioni (Q4_K, Q5_K, Q6_K, IQ*), altre architetture (MoE, Gemma).
+- ⏳ Altre quantizzazioni (Q2_K, Q3_K, Q4_0, IQ*), altre architetture (MoE, Gemma).
 - ⏳ Prompt elaborato a blocchi (oggi un token per volta), AVX-512/AVX-VNNI.
 
 - Lettura dei file GGUF (metadati, tensori, quantizzazioni).

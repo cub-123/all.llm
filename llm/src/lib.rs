@@ -52,22 +52,81 @@ impl Parallel for Serial {
     }
 }
 
-/// Su Linux: thread del sistema (per le prove).
+/// Su Linux: gruppo di thread sempre pronti (per le prove). I thread
+/// aspettano a una barriera; `run` pubblica il lavoro e aspetta la fine.
 #[cfg(any(feature = "std", test))]
-pub struct StdThreads(pub usize);
+pub struct StdThreads {
+    n: usize,
+    shared: std::sync::Arc<PoolShared>,
+}
+
+#[cfg(any(feature = "std", test))]
+struct PoolShared {
+    job: std::sync::Mutex<Option<(usize, usize)>>,
+    start: std::sync::Barrier,
+    end: std::sync::Barrier,
+}
+
+#[cfg(any(feature = "std", test))]
+impl StdThreads {
+    #[allow(non_snake_case)]
+    pub fn new(n: usize) -> Self {
+        let n = n.max(1);
+        let shared = std::sync::Arc::new(PoolShared {
+            job: std::sync::Mutex::new(None),
+            start: std::sync::Barrier::new(n),
+            end: std::sync::Barrier::new(n),
+        });
+        for i in 1..n {
+            let sh = shared.clone();
+            std::thread::spawn(move || loop {
+                sh.start.wait();
+                let job = *sh.job.lock().unwrap();
+                match job {
+                    Some((data, vtable)) => {
+                        // Ricostruisce il riferimento a `dyn Fn` pubblicato da `run`.
+                        let f: &(dyn Fn(usize) + Sync) = unsafe { core::mem::transmute((data, vtable)) };
+                        f(i);
+                    }
+                    None => return,
+                }
+                sh.end.wait();
+            });
+        }
+        StdThreads { n, shared }
+    }
+}
+
+#[cfg(any(feature = "std", test))]
+#[allow(non_snake_case)]
+pub fn StdThreads(n: usize) -> StdThreads {
+    StdThreads::new(n)
+}
 
 #[cfg(any(feature = "std", test))]
 impl Parallel for StdThreads {
     fn threads(&self) -> usize {
-        self.0
+        self.n
     }
     fn run(&self, f: &(dyn Fn(usize) + Sync)) {
-        std::thread::scope(|s| {
-            for i in 1..self.0 {
-                s.spawn(move || f(i));
-            }
-            f(0);
-        });
+        if self.n == 1 {
+            return f(0);
+        }
+        let raw: (usize, usize) = unsafe { core::mem::transmute(f) };
+        *self.shared.job.lock().unwrap() = Some(raw);
+        self.shared.start.wait();
+        f(0);
+        self.shared.end.wait();
+    }
+}
+
+#[cfg(any(feature = "std", test))]
+impl Drop for StdThreads {
+    fn drop(&mut self) {
+        if self.n > 1 {
+            *self.shared.job.lock().unwrap() = None;
+            self.shared.start.wait();
+        }
     }
 }
 
