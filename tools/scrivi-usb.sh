@@ -29,7 +29,8 @@ if [ "$tran" != "usb" ] || [ "$rm" != "1" ]; then
     echo "$dev non risulta una chiavetta USB rimovibile (trasporto=$tran, rimovibile=$rm): mi fermo per sicurezza." >&2
     exit 1
 fi
-if lsblk -n -o MOUNTPOINT "$dev" | grep -qE '^/(boot|home)?$'; then
+mounts=$(lsblk -n -o MOUNTPOINT "$dev")
+if grep -qE '^/(boot|home)?$' <<<"$mounts"; then
     echo "$dev contiene un file system di sistema montato: mi fermo." >&2
     exit 1
 fi
