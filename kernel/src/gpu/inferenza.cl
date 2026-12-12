@@ -445,3 +445,31 @@ __kernel void matvec_q6_k(__global const uint4 *w, __global const float4 *x, __g
         if (sub == 0 && row0 + r < rows) y[row0 + r] = v;
     }
 }
+
+// y = W x con W in F16 (formato GGUF, righe di half). 8 valori (16 byte) per
+// lettura, `lpr` thread per riga, 4 righe per thread con lo stesso pezzo di x.
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__kernel void matvec_f16(__global const uint4 *w, __global const float4 *x, __global float *y,
+                         uint rows, uint cols, uint lpr) {
+    uint lane = LID & 63;
+    uint rpw = 64 / lpr;
+    uint row0 = ((GRP * 4 + (LID >> 6)) * rpw + lane / lpr) * 4;
+    uint sub = lane & (lpr - 1);
+    uint nc = cols >> 3;
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (row0 < rows) {
+        uint nr = rows - row0 < 4 ? rows - row0 : 4;
+        for (uint u = sub; u < nc; u += lpr) {
+            float4 xa = x[2 * u], xb = x[2 * u + 1];
+            for (uint r = 0; r < nr; r++) {
+                uint4 h = w[(ulong)(row0 + r) * nc + u];
+                acc[r] += half_lo(h.x) * xa.x + half_hi(h.x) * xa.y + half_lo(h.y) * xa.z + half_hi(h.y) * xa.w +
+                          half_lo(h.z) * xb.x + half_hi(h.z) * xb.y + half_lo(h.w) * xb.z + half_hi(h.w) * xb.w;
+            }
+        }
+    }
+    for (uint r = 0; r < 4; r++) {
+        float v = seg_sum(acc[r], lpr);
+        if (sub == 0 && row0 + r < rows) y[row0 + r] = v;
+    }
+}

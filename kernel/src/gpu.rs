@@ -150,8 +150,10 @@ pub fn json(gpus: &[GpuInfo]) -> String {
     let items: Vec<String> = gpus
         .iter()
         .map(|g| {
+            // VRAM usata: nota solo per la GPU AMD governata dal driver di all.llm.
+            let used = if g.vendor == 0x1002 { crate::amdgpu::vram_used().unwrap_or((0, 0)) } else { (0, 0) };
             format!(
-                "{{\"nome\":\"{}\",\"famiglia\":\"{}\",\"pci\":\"{}\",\"id\":\"{:04x}:{:04x}\",\"vram_byte\":{},\"vram_usata_byte\":0,\
+                "{{\"nome\":\"{}\",\"famiglia\":\"{}\",\"pci\":\"{}\",\"id\":\"{:04x}:{:04x}\",\"vram_byte\":{},\"vram_usata_byte\":{},\"vram_modello_byte\":{},\
                  \"integrata\":{},\"attiva\":{},\"stato\":\"{}\"}}",
                 crate::net::http::json_escape(&g.name),
                 g.family,
@@ -159,6 +161,8 @@ pub fn json(gpus: &[GpuInfo]) -> String {
                 g.vendor,
                 g.device,
                 g.vram,
+                used.0,
+                used.1,
                 g.integrated,
                 g.active,
                 crate::net::http::json_escape(&if g.vendor == 0x1002 { crate::amdgpu::summary() } else { None }.unwrap_or_else(|| String::from(g.note)))

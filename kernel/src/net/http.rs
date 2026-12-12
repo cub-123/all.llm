@@ -86,6 +86,8 @@ pub enum Action {
     /// Scrittura del kernel scaricato (nel ciclo principale).
     WriteSlot { data: Vec<u8>, slot: usize, prova: Option<u32>, version: String },
     Reboot,
+    /// Spegnimento chiesto dalla pagina.
+    Shutdown,
     /// Firmware per il driver GPU AMD: (URL di base, [(nome, sha256)]).
     GpuFirmware { url: String, files: Vec<(String, String)> },
     /// Passo del driver GPU AMD (nel ciclo principale).
@@ -454,6 +456,14 @@ fn handle(
             }
             Err(e) => json_response("403 Forbidden", &format!("{{\"ok\":false,\"errore\":\"{}\"}}", json_escape(&e))),
         },
+        ("POST", "/api/spegni") => {
+            if crate::power::can_shutdown() {
+                actions.push(Action::Shutdown);
+                json_response("200 OK", "{\"ok\":true}")
+            } else {
+                json_response("501 Not Implemented", "{\"ok\":false,\"errore\":\"spegnimento ACPI non disponibile su questo PC\"}")
+            }
+        }
         ("POST", "/api/sistema/riavvia") => {
             let firma = crate::json::parse(core::str::from_utf8(body).unwrap_or(""))
                 .ok()

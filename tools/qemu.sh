@@ -144,6 +144,20 @@ show_log() {
     echo "--------------------------"
 }
 
+# Spegnimento dalla pagina: POST /api/spegni, poi QEMU deve terminare (ACPI S5).
+shutdown_checks() {
+    local log="$1" api="http://127.0.0.1:$http_port"
+    for _ in $(seq 1 60); do grep -q "Rete configurata via DHCP" "$log" && break; sleep 0.5; done
+    local r
+    r=$(curl -s --max-time 5 -X POST "$api/api/spegni")
+    grep -q '"ok":true' <<<"$r" || { shutdown_result="richiesta rifiutata: $r"; return; }
+    for _ in $(seq 1 30); do
+        pgrep -f "file:$log" >/dev/null || { shutdown_result=ok; return; }
+        sleep 0.5
+    done
+    shutdown_result="la macchina non si è spenta"
+}
+
 # Prova con un modello vero: download dal PC di sviluppo, caricamento, chat OpenAI.
 model_checks() {
     local log="$1" api="http://127.0.0.1:$http_port" name
@@ -237,6 +251,18 @@ test)
         exit 1
     fi
     echo "OK riavvio automatico: la macchina si è riavviata da sola dopo l'avvio"
+    # 4) Spegnimento chiesto dalla pagina web.
+    shutdown_result="non eseguita"
+    boot_and_wait "$img" "$build/serial-spegni.log" "$build/screen-spegni.png" "ALLM-BOOT-OK" \
+        "ERRORE FATALE|ECCEZIONE CPU" shutdown_checks
+    rm -f "$build/screen-spegni.png"
+    if [ "$shutdown_result" != ok ] || ! grep -q "Spegnimento richiesto dalla pagina" "$build/serial-spegni.log" ||
+        grep -q "Spegnimento non riuscito" "$build/serial-spegni.log"; then
+        show_log "$build/serial-spegni.log" 20
+        echo "PROVA FALLITA (spegnimento): $shutdown_result" >&2
+        exit 1
+    fi
+    echo "OK spegnimento: POST /api/spegni spegne la macchina (ACPI S5, $(sed -n 's/.*Spegnimento ACPI: //p' "$build/serial-spegni.log" | head -1 | tr -d '\r'))"
     echo "PROVA SUPERATA"
     ;;
 test-modello)

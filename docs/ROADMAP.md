@@ -45,7 +45,9 @@ Legenda: ✅ fatto · 🔨 in corso · ⏳ da fare
 - Tastiera: PS/2 e USB (driver xHCI + HID), shell locale minima.
 - File di configurazione `\allm\config.toml` sulla chiavetta.
 - Lettura dei file del modello dalla chiavetta/ESP prima di lasciare il firmware.
-- Spegnimento e riavvio via ACPI.
+- ✅ Spegnimento ACPI (S5: registri PM1 della FADT, SLP_TYP da `_S5_` del DSDT)
+  dal pulsante della pagina web (`POST /api/spegni`), provato in `make test`;
+  riavvio via ACPI, 0xCF9, 8042.
 
 ## Fase 2 — Inferenza su CPU 🔨
 
@@ -189,6 +191,8 @@ Prima scheda: Radeon RX 580 8 GB (Polaris, GCN 4, gfx803) del vecchio PC di prov
   embedding e primi strati, la GPU gli ultimi strati e l'uscita (lo stato
   passa dalla RAM). Divisione scelta in base alla VRAM libera. Qwen3-8B con 20
   strati su 36 sulla GPU: 10,9 token/s (sola CPU 5,7), testo identico alla CPU.
+  **qwen3:14b dal registro Ollama: 29 strati su 40 sulla GPU, 6,0 token/s
+  (sola CPU 2,4)**, testo identico alla CPU. Prodotto F16 (attn_v di Ollama).
 - Da fare: meno barriere e prodotti fusi (Q/K/V, gate/up), elaborazione della
   domanda a blocchi, Q5_K, gestione dinamica dell'energia (DPM) con le tabelle
   dello SMC.

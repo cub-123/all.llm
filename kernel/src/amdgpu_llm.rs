@@ -21,7 +21,7 @@ const CTL_ARGS: u64 = 243 << 20;
 const CTL_ARGS_MAX: u64 = 2 << 20;
 const CTL_PARAMS: u64 = 245 << 20;
 /// Pesi, cache KV e buffer: dalla fine delle zone di misura del driver.
-const VRAM_BASE: u64 = 768 << 20;
+pub const VRAM_BASE: u64 = 768 << 20;
 /// Buffer di appoggio nella RAM di sistema per le copie verso la VRAM.
 const STAGING: u64 = 64 << 20;
 const ARG_SLOT: usize = 128;
@@ -45,6 +45,8 @@ enum Kind {
     Q4K,
     /// Q6_K con blocchi allargati a 224 byte.
     Q6K,
+    /// F16 nel formato GGUF (righe di half).
+    F16,
 }
 
 /// Byte nella VRAM di una matrice del modello (per decidere il contesto).
@@ -54,6 +56,7 @@ fn vram_size(t: &Tensor) -> u64 {
         GgmlType::Q8_0 => n + n / 8,
         GgmlType::Q4K => n / 256 * 144,
         GgmlType::Q6K => n / 256 * 224,
+        GgmlType::F16 if t.cols % 8 == 0 => n * 2,
         _ => 0,
     }
 }
@@ -75,8 +78,12 @@ pub struct GpuModel {
     pub dispatches: usize,
 }
 
+/// VRAM occupata dal modello caricato (pesi, cache KV, buffer).
+pub static MODEL_VRAM: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 impl Drop for GpuModel {
     fn drop(&mut self) {
+        MODEL_VRAM.store(0, core::sync::atomic::Ordering::Relaxed);
         crate::phys::free(self.logits, (self.n_vocab as u64 * 4).div_ceil(4096) * 4096);
         crate::phys::free(self.sys_x, (self.n_embd as u64 * 4).div_ceil(4096) * 4096);
     }
@@ -206,15 +213,16 @@ impl Uploader<'_> {
     fn matrix(&mut self, alloc: &mut Alloc, t: &Tensor) -> Result<Q8, String> {
         match t.ty {
             GgmlType::Q8_0 => self.q8(alloc, t),
-            GgmlType::Q4K => self.q4k(alloc, t),
+            GgmlType::Q4K => self.raw(alloc, t, Kind::Q4K),
+            GgmlType::F16 if t.cols % 8 == 0 => self.raw(alloc, t, Kind::F16),
             GgmlType::Q6K => self.q6k(alloc, t),
-            other => Err(format!("formato {:?} non ancora supportato sulla GPU (Q8_0, Q4_K, Q6_K)", other)),
+            other => Err(format!("formato {:?} non ancora supportato sulla GPU (Q8_0, Q4_K, Q6_K, F16)", other)),
         }
     }
 
-    /// Q4_K: i blocchi da 144 byte sono già allineati a 16: la GPU li copia
+    /// Q4_K (blocchi da 144 byte) e F16: già allineati a 16, la GPU li copia
     /// direttamente dal file nella RAM, senza appoggio.
-    fn q4k(&mut self, alloc: &mut Alloc, t: &Tensor) -> Result<Q8, String> {
+    fn raw(&mut self, alloc: &mut Alloc, t: &Tensor, kind: Kind) -> Result<Q8, String> {
         let len = t.data.len() as u64;
         let at = alloc.take(len + 256)?;
         let src = t.data.as_ptr() as u64;
@@ -233,7 +241,7 @@ impl Uploader<'_> {
             }
             self.bytes += len;
         }
-        Ok(Q8 { kind: Kind::Q4K, qs: at, sc: 0, rows: t.rows as u32, cols: t.cols as u32 })
+        Ok(Q8 { kind, qs: at, sc: 0, rows: t.rows as u32, cols: t.cols as u32 })
     }
 
     /// Q6_K: blocchi da 210 byte allargati a 224 (letture allineate a 16).
@@ -404,7 +412,9 @@ pub fn load(m: &Model, ctx: usize) -> Result<GpuModel, String> {
     let res = build(m, ctx, &t, &mut alloc, staging, logits, first, if cpu_embed { Some(sys_x) } else { None });
     crate::phys::free(staging, STAGING);
     match res {
-        Ok((ib_dwords, dispatches)) => Ok(GpuModel {
+        Ok((ib_dwords, dispatches)) => {
+            MODEL_VRAM.store(alloc.next - VRAM_BASE, core::sync::atomic::Ordering::Relaxed);
+            Ok(GpuModel {
             ib_dwords,
             logits,
             sys_x,
@@ -417,7 +427,8 @@ pub fn load(m: &Model, ctx: usize) -> Result<GpuModel, String> {
             vram_bytes: alloc.next - VRAM_BASE,
             upload_ms: crate::arch::cpu::elapsed_us(t0) / 1000,
             dispatches,
-        }),
+            })
+        }
         Err(e) => {
             crate::phys::free(logits, logits_len);
             crate::phys::free(sys_x, x_len);
@@ -508,13 +519,19 @@ fn build(
                 Args::new().ptr(a(w.qs)).ptr(a(w.sc)).ptr(a(src)).ptr(dst_addr).u(w.rows).u(w.cols),
                 w.rows.div_ceil(4),
             ),
-            Kind::Q4K | Kind::Q6K => {
-                // Thread per riga: 4 per blocco, potenza di 2, al massimo una wave.
-                let lpr = (w.cols / 256 * 4).next_power_of_two().clamp(4, 64);
+            Kind::Q4K | Kind::Q6K | Kind::F16 => {
+                // Thread per riga (potenza di 2, al massimo una wave): 4 per blocco
+                // nei formati K, uno ogni 8 valori in F16.
+                let per_row = if w.kind == Kind::F16 { w.cols / 8 } else { w.cols / 256 * 4 };
+                let lpr = per_row.next_power_of_two().clamp(4, 64);
                 // 4 wave per gruppo, 64/lpr gruppi di thread per wave, 4 righe ciascuno.
                 let rows_per_group = 4 * (64 / lpr) * 4;
                 b.call(
-                    if w.kind == Kind::Q4K { "matvec_q4_k" } else { "matvec_q6_k" },
+                    match w.kind {
+                        Kind::Q4K => "matvec_q4_k",
+                        Kind::Q6K => "matvec_q6_k",
+                        _ => "matvec_f16",
+                    },
                     Args::new().ptr(a(w.qs)).ptr(a(src)).ptr(dst_addr).u(w.rows).u(w.cols).u(lpr),
                     w.rows.div_ceil(rows_per_group),
                 )
@@ -527,6 +544,7 @@ fn build(
             Kind::Q8 => b.call("embed_q8_0r", Args::new().ptr(a(tok.qs)).ptr(a(tok.sc)).ptr(a(x)).ptr(params).u(c.n_embd as u32), g256(c.n_embd))?,
             Kind::Q4K => b.call("embed_q4_k", Args::new().ptr(a(tok.qs)).ptr(a(x)).ptr(params).u(c.n_embd as u32), g256(c.n_embd))?,
             Kind::Q6K => b.call("embed_q6_k", Args::new().ptr(a(tok.qs)).ptr(a(x)).ptr(params).u(c.n_embd as u32), g256(c.n_embd))?,
+            Kind::F16 => return Err(String::from("embedding F16 sulla GPU non ancora supportato")),
         },
         // Stato residuo calcolato dalla CPU (embedding e primi strati), dalla RAM di sistema.
         (None, Some(sx)) => b.call("copia", Args::new().ptr(sx).ptr(a(x)).u((c.n_embd / 4) as u32), g256(c.n_embd / 4))?,

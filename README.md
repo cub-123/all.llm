@@ -36,7 +36,9 @@ hardware diverso:
 > con la ventola governata dalla temperatura; sul PC installato la GPU si
 > prepara da sola a ogni avvio. I programmi per la GPU sono scritti in OpenCL C
 > e compilati con LLVM: **Qwen3-8B Q4_K_M gira interamente sulla GPU a 28,5
-> token/s** (5,6 sulla CPU dello stesso PC) e Qwen3-0.6B a 149 token/s.
+> token/s** (5,6 sulla CPU dello stesso PC) e Qwen3-0.6B a 149 token/s; i modelli
+> più grandi della VRAM si dividono fra GPU e CPU (qwen3:14b a 6 token/s, 2,4 sulla
+> sola CPU).
 > L'inferenza sulla GPU è la prossima tappa: vedi [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## Cosa fa oggi
@@ -61,8 +63,9 @@ All'avvio all.llm:
    interfaccia web: **chat** con le risposte che compaiono man mano, **catalogo
    dei modelli** (Hugging Face, Ollama o un indirizzo qualsiasi) con la
    compatibilità calcolata sull'hardware (formato, architettura, memoria
-   libera, velocità stimata), modelli in memoria da caricare o eliminare,
-   stato del sistema con CPU, memoria, GPU e rete;
+   libera, velocità stimata), download con velocità e tempo mancante, modelli
+   in memoria da caricare o eliminare, stato del sistema con CPU, memoria, GPU
+   (VRAM usata, temperatura, ventola) e rete, pulsante per spegnere il PC;
 10. offre le API **compatibili OpenAI** (`http://<indirizzo>/v1`) e **Ollama**
     (`http://<indirizzo>:11434`), con risposte anche a flusso: funzionano i
     programmi che già parlano con questi servizi (Open WebUI, plugin per editor, ...).

@@ -33,6 +33,8 @@ pub struct AcpiInfo {
     pub ecam: Vec<EcamRegion>,
     pub fadt: Option<u64>,
     pub reset: Option<crate::power::AcpiReset>,
+    /// Spegnimento (stato S5): registri PM1 della FADT e SLP_TYP da `_S5_` del DSDT.
+    pub sleep: Option<crate::power::AcpiSleep>,
     /// Tabella DMAR (IOMMU Intel VT-d) e IVRS (IOMMU AMD-Vi), se presenti.
     pub dmar: Option<u64>,
     pub ivrs: Option<u64>,
@@ -159,6 +161,7 @@ fn parse_mcfg(addr: u64, info: &mut AcpiInfo) {
 }
 
 fn parse_fadt(addr: u64, info: &mut AcpiInfo) {
+    info.sleep = parse_sleep(addr);
     // Registro di reset (ACPI 2.0+): GAS a offset 116, valore a 128, flag RESET_REG_SUP (bit 10).
     if table_len(addr) < 129 {
         return;
@@ -169,4 +172,82 @@ fn parse_fadt(addr: u64, info: &mut AcpiInfo) {
     if flags & (1 << 10) != 0 && address != 0 && space <= 1 {
         info.reset = Some(crate::power::AcpiReset { space, address, value: rd::<u8>(addr + 128) });
     }
+}
+
+/// Registri e valori per lo spegnimento ACPI (S5).
+fn parse_sleep(fadt: u64) -> Option<crate::power::AcpiSleep> {
+    let len = table_len(fadt) as u64;
+    if len < 116 {
+        return None;
+    }
+    let x = |off: u64| if len >= off + 12 { rd::<u64>(fadt + off + 4) } else { 0 };
+    // PM1a/PM1b_CNT: porte a 32 bit (offset 64 e 68) o GAS estese (172 e 184), sempre di I/O.
+    let pm1a = match rd::<u32>(fadt + 64) as u64 {
+        0 => x(172),
+        p => p,
+    };
+    let pm1b = match rd::<u32>(fadt + 68) as u64 {
+        0 => x(184),
+        p => p,
+    };
+    if pm1a == 0 || pm1a > 0xffff || pm1b > 0xffff {
+        return None;
+    }
+    let dsdt = match x(136) {
+        0 => rd::<u32>(fadt + 40) as u64,
+        d => d,
+    };
+    let (a, b) = s5_from_dsdt(dsdt)?;
+    Some(crate::power::AcpiSleep {
+        pm1a: pm1a as u16,
+        pm1b: pm1b as u16,
+        smi_cmd: rd::<u32>(fadt + 48) as u16,
+        acpi_enable: rd::<u8>(fadt + 52),
+        slp_typ_a: a,
+        slp_typ_b: b,
+    })
+}
+
+/// Cerca nel bytecode AML del DSDT `Name(_S5_, Package(){a, b, ...})`.
+fn s5_from_dsdt(dsdt: u64) -> Option<(u8, u8)> {
+    if dsdt == 0 || &sig(dsdt) != b"DSDT" {
+        return None;
+    }
+    let len = (table_len(dsdt) as usize).min(4 << 20);
+    let aml = unsafe { core::slice::from_raw_parts(dsdt as *const u8, len) };
+    let mut i = 36;
+    while i + 8 < len {
+        if &aml[i..i + 4] == b"_S5_" && (aml[i - 1] == 0x08 || (aml[i - 1] == b'\\' && aml[i - 2] == 0x08)) && aml[i + 4] == 0x12 {
+            // PackageOp, PkgLength (1-4 byte), NumElements, poi gli elementi.
+            let mut p = i + 5;
+            p += 1 + (aml[p] >> 6) as usize;
+            p += 1;
+            let val = |p: &mut usize| -> Option<u8> {
+                let op = *aml.get(*p)?;
+                *p += 1;
+                match op {
+                    0x00 => Some(0),
+                    0x01 => Some(1),
+                    0x0a => {
+                        *p += 1;
+                        aml.get(*p - 1).copied()
+                    }
+                    0x0b => {
+                        *p += 2;
+                        aml.get(*p - 2).copied()
+                    }
+                    0x0c => {
+                        *p += 4;
+                        aml.get(*p - 4).copied()
+                    }
+                    _ => None,
+                }
+            };
+            let a = val(&mut p)?;
+            let b = val(&mut p).unwrap_or(a);
+            return Some((a & 7, b & 7));
+        }
+        i += 1;
+    }
+    None
 }

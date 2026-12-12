@@ -106,6 +106,12 @@ pub struct Fetch {
     last_activity: Instant,
     pub finished: Option<Instant>,
     pub error: String,
+    /// Velocità: byte e istante dell'ultimo campione, byte al secondo nell'ultimo secondo.
+    rate_at: Instant,
+    rate_bytes: u64,
+    rate: f64,
+    /// Primo byte del corpo ricevuto (per la velocità media).
+    body_at: Option<Instant>,
 }
 
 fn find(h: &[u8], needle: &[u8]) -> Option<usize> {
@@ -143,6 +149,10 @@ impl Fetch {
             last_activity: now,
             finished: None,
             error: String::new(),
+            rate_at: now,
+            rate_bytes: 0,
+            rate: 0.0,
+            body_at: None,
         })
     }
 
@@ -371,6 +381,20 @@ impl Fetch {
         if !self.active() {
             return;
         }
+        // Velocità del download: un campione al secondo.
+        if self.state == State::Body {
+            if self.body_at.is_none() {
+                self.body_at = Some(now);
+                self.rate_at = now;
+                self.rate_bytes = self.received;
+            }
+            let dt = (now - self.rate_at).total_millis();
+            if dt >= 1000 {
+                self.rate = (self.received - self.rate_bytes) as f64 * 1000.0 / dt as f64;
+                self.rate_at = now;
+                self.rate_bytes = self.received;
+            }
+        }
         if (now - self.last_activity).total_millis() > 30_000 {
             self.fail(sockets, String::from("nessuna risposta dal server per 30 secondi"));
             return;
@@ -532,14 +556,24 @@ impl Fetch {
             State::Done => "completato",
             State::Failed => "fallito",
         };
+        // Velocità media dal primo byte del corpo alla fine (o all'ultimo campione).
+        let end = self.finished.unwrap_or(self.rate_at);
+        let avg = match self.body_at {
+            Some(b) if (end - b).total_millis() > 0 => self.received as f64 * 1000.0 / (end - b).total_millis() as f64,
+            _ => 0.0,
+        };
+        let secs = self.body_at.map(|b| (end - b).total_millis() as f64 / 1000.0).unwrap_or(0.0);
         format!(
-            "{{\"url\":\"{}\",\"stato\":\"{}\",\"byte\":{},\"totale\":{},\"sha256\":\"{}\",\"errore\":\"{}\"}}",
+            "{{\"url\":\"{}\",\"stato\":\"{}\",\"byte\":{},\"totale\":{},\"sha256\":\"{}\",\"errore\":\"{}\",             \"velocita_bps\":{:.0},\"media_bps\":{:.0},\"secondi\":{:.1}}}",
             super::http::json_escape(&self.origin),
             stato,
             self.received,
             self.total.unwrap_or(0),
             self.sha_hex,
-            super::http::json_escape(&self.error)
+            super::http::json_escape(&self.error),
+            if self.active() { self.rate } else { avg },
+            avg,
+            secs
         )
     }
 }

@@ -1,4 +1,4 @@
-//! Riavvio della macchina.
+//! Riavvio e spegnimento della macchina.
 //!
 //! Si provano in ordine più metodi, perché non tutti funzionano su ogni PC:
 //! servizio UEFI ResetSystem (solo prima di ExitBootServices: sul firmware AMI
@@ -24,6 +24,57 @@ static ACPI_RESET: Once<AcpiReset> = Once::new();
 
 pub fn set_acpi_reset(r: AcpiReset) {
     ACPI_RESET.call_once(|| r);
+}
+
+/// Spegnimento ACPI (stato S5).
+#[derive(Clone, Copy)]
+pub struct AcpiSleep {
+    pub pm1a: u16,
+    pub pm1b: u16,
+    pub smi_cmd: u16,
+    pub acpi_enable: u8,
+    pub slp_typ_a: u8,
+    pub slp_typ_b: u8,
+}
+
+static ACPI_SLEEP: Once<AcpiSleep> = Once::new();
+
+pub fn set_acpi_sleep(s: AcpiSleep) {
+    ACPI_SLEEP.call_once(|| s);
+}
+
+pub fn can_shutdown() -> bool {
+    ACPI_SLEEP.get().is_some()
+}
+
+/// Spegne il PC (ACPI S5). Se non riesce si ferma con un messaggio.
+pub fn shutdown() -> ! {
+    use crate::arch::port::{inw, outw};
+    unsafe {
+        core::arch::asm!("cli", options(nomem, nostack));
+        if let Some(s) = ACPI_SLEEP.get() {
+            // Modalità ACPI: se il firmware non l'ha attivata (SCI_EN = 0) la si chiede allo SMI.
+            if inw(s.pm1a) & 1 == 0 && s.smi_cmd != 0 && s.acpi_enable != 0 {
+                outb(s.smi_cmd, s.acpi_enable);
+                for _ in 0..300 {
+                    if inw(s.pm1a) & 1 != 0 {
+                        break;
+                    }
+                    cpu::delay_us(10_000);
+                }
+            }
+            // SLP_TYP (bit 10-12) e SLP_EN (bit 13).
+            let v = (inw(s.pm1a) & !(7 << 10)) | ((s.slp_typ_a as u16) << 10) | (1 << 13);
+            outw(s.pm1a, v);
+            if s.pm1b != 0 {
+                let v = (inw(s.pm1b) & !(7 << 10)) | ((s.slp_typ_b as u16) << 10) | (1 << 13);
+                outw(s.pm1b, v);
+            }
+            cpu::delay_us(3_000_000);
+        }
+    }
+    crate::console::emergency(format_args!("\nSpegnimento non riuscito: spegni il PC con il pulsante di accensione.\n"));
+    crate::arch::halt_forever()
 }
 
 pub fn reboot() -> ! {

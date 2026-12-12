@@ -204,6 +204,18 @@ pub extern "efiapi" fn efi_main(image: efi::Handle, st: *mut efi::SystemTable) -
             for e in &a.ecam {
                 info!("PCIe ECAM: segmento {} bus {}-{} a {:#x}", e.segment, e.bus_start, e.bus_end, e.base);
             }
+            if let Some(s) = a.sleep {
+                power::set_acpi_sleep(s);
+                info!(
+                    "Spegnimento ACPI: PM1a {:#x}{}, SLP_TYP {}/{}",
+                    s.pm1a,
+                    if s.pm1b != 0 { format!(", PM1b {:#x}", s.pm1b) } else { String::new() },
+                    s.slp_typ_a,
+                    s.slp_typ_b
+                );
+            } else {
+                warn!("Spegnimento ACPI non disponibile (_S5_ non trovato nel DSDT)");
+            }
             if let Some(r) = a.reset {
                 power::set_acpi_reset(r);
                 info!(

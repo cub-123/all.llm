@@ -1134,6 +1134,17 @@ pub fn run_job(job: crate::net::http::Action) {
         Action::GpuStep(passo) => {
             crate::amdgpu::step(&passo);
         }
+        Action::Shutdown => {
+            crate::section!("Spegnimento");
+            crate::ok!("Spegnimento richiesto dalla pagina web");
+            let t0 = crate::arch::cpu::rdtsc();
+            while crate::arch::cpu::elapsed_us(t0) < 1_000_000 {
+                crate::net::poll();
+                core::hint::spin_loop();
+            }
+            crate::console::with_net(|n| n.drain(300_000));
+            crate::power::shutdown()
+        }
         Action::Reboot => {
             crate::ok!("Riavvio richiesto dalla rete");
             reboot_soon();

@@ -1716,6 +1716,17 @@ pub fn ready() -> bool {
     COOLING.lock().on && target().is_ok_and(|t| t.regs.r(CP_MEC_CNTL) & (1 << 30) == 0)
 }
 
+/// VRAM usata (byte totali, byte del modello): la zona riservata dal driver
+/// (framebuffer dello schermo, code, firmware, prove: i primi 768 MiB) più il
+/// modello. `None` se il driver non governa la scheda.
+pub fn vram_used() -> Option<(u64, u64)> {
+    if !COOLING.lock().on {
+        return None;
+    }
+    let model = llm::MODEL_VRAM.load(core::sync::atomic::Ordering::Relaxed);
+    Some((llm::VRAM_BASE + model, model))
+}
+
 /// VRAM a disposizione dei modelli (pesi e cache KV), se la GPU è pronta.
 pub fn model_vram() -> Option<u64> {
     if !ready() {
@@ -2055,11 +2066,26 @@ fn step_matvec_k() -> Result<String, String> {
     };
     let saved = *SH_MEM.lock();
     let mut out = Vec::new();
-    for (ty, rows, cols) in [(GgmlType::Q4K, 4096usize, 4096usize), (GgmlType::Q6K, 4096, 4096), (GgmlType::Q4K, 3072, 1024), (GgmlType::Q6K, 1024, 3072)] {
-        let (bb, gpu_bb) = if ty == GgmlType::Q4K { (144, 144) } else { (210, 224) };
+    for (ty, rows, cols) in [
+        (GgmlType::Q4K, 4096usize, 4096usize),
+        (GgmlType::Q6K, 4096, 4096),
+        (GgmlType::Q4K, 3072, 1024),
+        (GgmlType::Q6K, 1024, 3072),
+        (GgmlType::F16, 1024, 5120),
+    ] {
+        let (bb, gpu_bb) = match ty {
+            GgmlType::Q4K => (144, 144),
+            GgmlType::F16 => (512, 512),
+            _ => (210, 224),
+        };
         let nb = cols / 256;
         let mut w = vec![0u8; rows * nb * bb];
-        for blk in w.chunks_mut(bb) {
+        if ty == GgmlType::F16 {
+            for v in w.chunks_mut(2) {
+                v.copy_from_slice(&allm_llm::quant::f32_to_f16(((rnd() % 2001) as f32 / 1000.0 - 1.0) * 0.05).to_le_bytes());
+            }
+        }
+        for blk in w.chunks_mut(bb).filter(|_| ty != GgmlType::F16) {
             for v in blk.iter_mut() {
                 *v = rnd() as u8;
             }
@@ -2087,7 +2113,8 @@ fn step_matvec_k() -> Result<String, String> {
         vram_write(&t, w_off, &gpu_w);
         let xb: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
         vram_write(&t, x_off, &xb);
-        let lpr = ((nb * 4) as u32).next_power_of_two().clamp(4, 64);
+        let per_row = if ty == GgmlType::F16 { cols / 8 } else { nb * 4 };
+        let lpr = (per_row as u32).next_power_of_two().clamp(4, 64);
         let mut args = Vec::new();
         for off in [w_off, x_off, y_off] {
             args.extend_from_slice(&(t.fb_base + off).to_le_bytes());
@@ -2095,7 +2122,11 @@ fn step_matvec_k() -> Result<String, String> {
         for v in [rows as u32, cols as u32, lpr] {
             args.extend_from_slice(&v.to_le_bytes());
         }
-        let name = if ty == GgmlType::Q4K { "q4_k" } else { "q6_k" };
+        let name = match ty {
+            GgmlType::Q4K => "q4_k",
+            GgmlType::F16 => "f16",
+            _ => "q6_k",
+        };
         for (variant, rows_per_slot) in [("", 4u32)] {
             for i in 0..rows as u64 {
                 vram_w32(&t, y_off + i * 4, 0x7fc0_0000);
