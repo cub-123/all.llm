@@ -12,6 +12,7 @@ use crate::net::{LinkState, NetDevice};
 use crate::pci::{Pci, PciDevice};
 use alloc::format;
 use alloc::string::String;
+use alloc::vec::Vec;
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{Ordering, fence};
 
@@ -64,6 +65,14 @@ const MII_BMCR: u32 = 0;
 const BMCR_ANENABLE: u16 = 1 << 12;
 const BMCR_PDOWN: u16 = 1 << 11;
 const BMCR_ANRESTART: u16 = 1 << 9;
+const MII_ADVERTISE: u32 = 4;
+const MII_CTRL1000: u32 = 9;
+const ADV_10_100: u16 = 0x01e0; // 10 e 100 Mbit/s, half e full duplex
+const ADV_PAUSE: u16 = 0x0c00;
+const ADV_1000FULL: u16 = 0x0200;
+/// Annuncio 2,5 Gbit/s (registro MDIO_AN_10GBT_CTRL, pagina 0xa5d).
+const PHY_ADV_2500: u32 = 0xa5d4;
+const ADV_2500FULL: u16 = 0x0080;
 
 const NTX: usize = 64;
 // Anello RX ampio: a 2,5 Gbit/s 256 pacchetti si riempiono in poco più di 1 ms.
@@ -167,7 +176,14 @@ impl Rtl8125 {
     }
 
     fn phy_read(&self, reg: u32) -> Option<u16> {
-        let ocp = PHY_OCP_BASE + reg * 2;
+        self.phy_ocp_read(PHY_OCP_BASE + reg * 2)
+    }
+
+    fn phy_write(&self, reg: u32, data: u16) -> bool {
+        self.phy_ocp_write(PHY_OCP_BASE + reg * 2, data)
+    }
+
+    fn phy_ocp_read(&self, ocp: u32) -> Option<u16> {
         self.regs.w32(GPHY_OCP, ocp << 15);
         if wait_until(2_000, || self.regs.r32(GPHY_OCP) & OCP_FLAG != 0) {
             Some(self.regs.r32(GPHY_OCP) as u16)
@@ -176,8 +192,7 @@ impl Rtl8125 {
         }
     }
 
-    fn phy_write(&self, reg: u32, data: u16) -> bool {
-        let ocp = PHY_OCP_BASE + reg * 2;
+    fn phy_ocp_write(&self, ocp: u32, data: u16) -> bool {
         self.regs.w32(GPHY_OCP, OCP_FLAG | (ocp << 15) | data as u32);
         wait_until(2_000, || self.regs.r32(GPHY_OCP) & OCP_FLAG == 0)
     }
@@ -253,14 +268,41 @@ impl Rtl8125 {
             self.setup_rx();
         }
 
-        // 5) PHY: se è spento (Linux lo spegne allo shutdown) lo riaccende e rinegozia.
-        let bmcr = self.phy_read(MII_BMCR);
+        // 5) PHY. Velocità annunciate allo switch: sui PC il cui firmware non ha
+        //    un driver per la scheda (vecchie schede madri) il PHY può non
+        //    annunciare 1 e 2,5 Gbit/s e il collegamento resta a 100 Mbit/s.
         let mut phy_note = String::new();
-        if let Some(b) = bmcr {
-            if b & BMCR_PDOWN != 0 || r.r16(PHY_STATUS) & LINK_STATUS == 0 {
-                let ok = self.phy_write(MII_BMCR, (b & !BMCR_PDOWN) | BMCR_ANENABLE | BMCR_ANRESTART);
-                phy_note = format!(", PHY riacceso/rinegoziato ({})", if ok { "ok" } else { "timeout" });
+        let mut renegotiate = false;
+        let adv = [
+            (PHY_OCP_BASE + MII_ADVERTISE * 2, ADV_10_100 | ADV_PAUSE),
+            (PHY_OCP_BASE + MII_CTRL1000 * 2, ADV_1000FULL),
+            (PHY_ADV_2500, ADV_2500FULL),
+        ];
+        let mut adv_note: Vec<String> = Vec::new();
+        for (ocp, bits) in adv {
+            if let Some(v) = self.phy_ocp_read(ocp) {
+                adv_note.push(format!("{:#06x}", v));
+                if v & bits != bits && self.phy_ocp_write(ocp, v | bits) {
+                    renegotiate = true;
+                }
             }
+        }
+        // Se è spento (Linux lo spegne allo shutdown) lo riaccende e rinegozia.
+        let bmcr = self.phy_read(MII_BMCR);
+        if let Some(b) = bmcr {
+            if renegotiate || b & BMCR_PDOWN != 0 || r.r16(PHY_STATUS) & LINK_STATUS == 0 {
+                let ok = self.phy_write(MII_BMCR, (b & !BMCR_PDOWN) | BMCR_ANENABLE | BMCR_ANRESTART);
+                // Il collegamento vecchio cade subito dopo: si evita di leggerlo come ancora attivo.
+                cpu::delay_us(300_000);
+                phy_note = format!(
+                    ", PHY {} ({})",
+                    if renegotiate { "con velocità annunciate corrette, rinegoziazione" } else { "riacceso/rinegoziato" },
+                    if ok { "ok" } else { "timeout" }
+                );
+            }
+        }
+        if !adv_note.is_empty() {
+            phy_note.push_str(&format!(", annunci PHY {}", adv_note.join("/")));
         }
 
         self.diag = format!(
