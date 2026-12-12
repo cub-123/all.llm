@@ -146,10 +146,17 @@ Prima scheda: Radeon RX 580 8 GB (Polaris, GCN 4, gfx803) del vecchio PC di prov
 - ✅ Prima coda di calcolo: registri HQD programmati direttamente, comandi PM4
   (WRITE_DATA, SET_SH_REG, DISPATCH_DIRECT, RELEASE_MEM), programma GCN
   assemblato con LLVM: 256 thread, risultati corretti (12/12/2026).
+- ✅ Interprete delle tabelle di comando ATOM del VBIOS (`atom.rs`) e livelli
+  della tabella PowerPlay con le tensioni EVV specifiche del chip.
+- ✅ Clock con le tabelle del VBIOS (SetVoltage, SetEngineClock,
+  SetMemoryClock con addestramento della GDDR5): motore 1380 MHz a 1150 mV,
+  memoria 2000 MHz. Misure sulla RX 580: calcolo da 1353 a **6220 GFLOPS**,
+  banda della VRAM da 31 a **203 GB/s** (la CPU i7-4790K ha 31,6 GB/s).
 - I passi si comandano dalla rete con richieste firmate (`tools/gpu-amd.sh`);
   i firmware AMD (linux-firmware) non sono nel repository.
-- Da fare: clock (oggi quelli di avvio del VBIOS, 300 MHz) con le tabelle di
-  gestione dell'energia dello SMC; caricamento dei pesi nella VRAM (SDMA o
+- Da fare: ventola e protezione termica (oggi la ventola resta al valore del
+  VBIOS); gestione dinamica dell'energia (DPM) con le tabelle dello SMC;
+  caricamento dei pesi nella VRAM (SDMA o
   copia dalla RAM); kernel di calcolo per l'inferenza (Q4_K/Q8_0, attenzione)
   compilati con il backend AMDGPU di LLVM; avvio automatico della GPU con i
   firmware salvati sull'SSD.

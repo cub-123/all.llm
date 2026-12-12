@@ -31,8 +31,9 @@ hardware diverso:
 > con verifica dei certificati) vedendo subito quali sono compatibili con la
 > macchina. **Prima GPU al lavoro**: sulla Radeon RX 580 del PC di prova all.llm
 > avvia da solo il processore di gestione (SMC), carica i motori di calcolo e
-> esegue un programma GCN compilato con LLVM, senza driver AMD. L'inferenza sulla
-> GPU è la prossima tappa: vedi [docs/ROADMAP.md](docs/ROADMAP.md).
+> esegue programmi GCN compilati con LLVM, senza driver AMD; con le tabelle del
+> VBIOS porta i clock al massimo: **6,2 TFLOPS e 203 GB/s** di banda della VRAM.
+> L'inferenza sulla GPU è la prossima tappa: vedi [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## Cosa fa oggi
 

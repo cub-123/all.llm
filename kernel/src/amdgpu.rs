@@ -623,6 +623,9 @@ pub fn step(name: &str) {
         "carica" => step_load(),
         "calcolo" => step_compute(),
         "tabelle" => step_tables(),
+        "misura" => step_measure(),
+        "clock" => step_clock(false),
+        "clock-memoria" => step_clock(true),
         _ => Err(format!("passo sconosciuto: {}", name)),
     };
     let line = match &res {
@@ -739,38 +742,45 @@ fn deactivate_hqd(r: &Regs) -> bool {
     ok
 }
 
-fn step_compute() -> Result<String, String> {
-    let t = target()?;
+/// Programmi per la GPU (kernel/src/gpu/*.s, assemblati con LLVM per gfx803).
+static PROGRAM_BANDA: &[u8] = include_bytes!("gpu/banda.bin");
+static PROGRAM_CALCOLO: &[u8] = include_bytes!("gpu/calcolo.bin");
+
+/// Un lancio di programma sulla coda di calcolo.
+struct Dispatch<'a> {
+    program: &'a [u8],
+    user: &'a [u32],
+    groups: u32,
+    vgprs: u32,
+    sgprs: u32,
+    /// Comandi in testa (per esempio una scrittura di prova).
+    prefix: &'a [u32],
+}
+
+/// Esegue un programma: coda ME1/pipe 0/coda 0 programmata direttamente (come
+/// kgd_hqd_load), comandi PM4, attesa del fence. Restituisce i microsecondi
+/// dall'attivazione della coda al fence e una descrizione dello stato.
+fn dispatch(t: &Target, d: &Dispatch) -> Result<(u64, String), String> {
     let r = &t.regs;
     if r.r(CP_MEC_CNTL) & (1 << 30) != 0 {
         return Err(String::from("motore di calcolo (MEC1) fermo: prima i passi smc e carica"));
     }
     let mc = |off: u64| t.fb_base + VRAM_QUEUE + off;
     let at = |off: u64| VRAM_QUEUE + off;
-
     // Memoria per i programmi del contesto 0 (come gfx_v8_0_constants_init).
     srbm_select(r, 0, 0, 0, 0);
-    r.w(SH_MEM_CONFIG, (3 << 5) | (3 << 8) | (3 << 3)); // MTYPE UC, APE1 UC, accesso non allineato
+    r.w(SH_MEM_CONFIG, (3 << 5) | (3 << 8) | (3 << 3));
     r.w(SH_MEM_BASES, 0);
     r.w(SH_MEM_APE1_BASE, 1);
     r.w(SH_MEM_APE1_LIMIT, 0);
-
-    // Dati in VRAM: anello, fence, programma, buffer di uscita.
     for off in (0..0x5000u64).step_by(4) {
-        vram_w32(&t, at(off), 0);
+        vram_w32(t, at(off), 0);
     }
-    for i in 0..256u64 {
-        vram_w32(&t, at(Q_OUTPUT + i * 4), 0xdead_beef);
-    }
-    vram_write(&t, at(Q_PROGRAM), PROGRAM_PROVA);
-    let out_mc = mc(Q_OUTPUT);
+    vram_write(t, at(Q_PROGRAM), d.program);
     let pgm = mc(Q_PROGRAM);
-
-    // Comandi.
-    let mut ring: Vec<u32> = Vec::new();
-    let fence0 = mc(Q_FENCE);
     let fence1 = mc(Q_FENCE + 8);
-    ring.extend_from_slice(&[pkt3(PKT3_WRITE_DATA, 3), (5 << 8) | (1 << 20), fence0 as u32, (fence0 >> 32) as u32, 0x1234]);
+    let mut ring: Vec<u32> = Vec::new();
+    ring.extend_from_slice(d.prefix);
     let set_sh = |ring: &mut Vec<u32>, reg: u32, vals: &[u32]| {
         ring.push(pkt3(PKT3_SET_SH_REG, vals.len() as u32));
         ring.push(reg - SH_REG_START);
@@ -779,14 +789,16 @@ fn step_compute() -> Result<String, String> {
     set_sh(&mut ring, COMPUTE_START_X, &[0, 0, 0]);
     set_sh(&mut ring, COMPUTE_NUM_THREAD_X, &[64, 1, 1]);
     set_sh(&mut ring, COMPUTE_PGM_LO, &[(pgm >> 8) as u32, (pgm >> 40) as u32]);
-    // RSRC1: 4 VGPR, 16 SGPR, denormali, DX10_CLAMP. RSRC2: 2 SGPR utente, id del gruppo in X.
-    set_sh(&mut ring, COMPUTE_PGM_RSRC1, &[(1 << 6) | (0xc0 << 12) | (1 << 21), (2 << 1) | (1 << 7)]);
+    // RSRC1: VGPR e SGPR (granularità 4 e 8), denormali, DX10_CLAMP. RSRC2: SGPR utente, id del gruppo in X.
+    let rsrc1 = ((d.vgprs.max(1) - 1) / 4) | (((d.sgprs.max(1) - 1) / 8) << 6) | (0xc0 << 12) | (1 << 21);
+    let rsrc2 = ((d.user.len() as u32) << 1) | (1 << 7);
+    set_sh(&mut ring, COMPUTE_PGM_RSRC1, &[rsrc1, rsrc2]);
     set_sh(&mut ring, COMPUTE_RESOURCE_LIMITS, &[0]);
     set_sh(&mut ring, COMPUTE_STATIC_THREAD_MGMT_SE0, &[0xffff_ffff, 0xffff_ffff]);
     set_sh(&mut ring, COMPUTE_TMPRING_SIZE, &[0]);
     set_sh(&mut ring, COMPUTE_STATIC_THREAD_MGMT_SE2, &[0xffff_ffff, 0xffff_ffff]);
-    set_sh(&mut ring, COMPUTE_USER_DATA_0, &[out_mc as u32, (out_mc >> 32) as u32]);
-    ring.extend_from_slice(&[pkt3(PKT3_DISPATCH_DIRECT, 3), 4, 1, 1, 1]);
+    set_sh(&mut ring, COMPUTE_USER_DATA_0, d.user);
+    ring.extend_from_slice(&[pkt3(PKT3_DISPATCH_DIRECT, 3), d.groups, 1, 1, 1]);
     // Fine: svuotamento delle cache e scrittura del fence (come gfx_v8_0_ring_emit_fence_compute).
     ring.extend_from_slice(&[
         pkt3(PKT3_RELEASE_MEM, 5),
@@ -797,13 +809,15 @@ fn step_compute() -> Result<String, String> {
         0x5678,
         0,
     ]);
+    if ring.len() > 1000 {
+        return Err(String::from("troppi comandi per l'anello"));
+    }
     for (i, w) in ring.iter().enumerate() {
-        vram_w32(&t, at(Q_RING + i as u64 * 4), *w);
+        vram_w32(t, at(Q_RING + i as u64 * 4), *w);
     }
     let wptr = ring.len() as u32;
-    vram_w32(&t, at(Q_WPTR), wptr);
+    vram_w32(t, at(Q_WPTR), wptr);
 
-    // Coda ME1, pipe 0, coda 0 (come kgd_hqd_load / gfx_v8_0_mqd_commit).
     srbm_select(r, 1, 0, 0, 0);
     r.w(CP_PQ_WPTR_POLL_CNTL, r.r(CP_PQ_WPTR_POLL_CNTL) & !(1 << 31));
     let was_clean = deactivate_hqd(r);
@@ -821,7 +835,6 @@ fn step_compute() -> Result<String, String> {
     r.w(CP_HQD_PQ_WPTR_POLL_ADDR, wp as u32 & !3);
     r.w(CP_HQD_PQ_WPTR_POLL_ADDR_HI, (wp >> 32) as u32 & 0xffff);
     r.w(CP_HQD_PQ_DOORBELL_CONTROL, 0);
-    // Anello da 4 KiB (1024 dword): QUEUE_SIZE 9, blocchi di rptr da 4 KiB, coda privilegiata del kernel.
     let pq = (r.r(CP_HQD_PQ_CONTROL) & !(0x3f | (0x3f << 8) | (1 << 28) | (1 << 29))) | 9 | (9 << 8) | (1 << 30) | (1 << 31);
     r.w(CP_HQD_PQ_CONTROL, pq);
     r.w(CP_HQD_IB_CONTROL, (r.r(CP_HQD_IB_CONTROL) & !((0x3 << 20) | (0x3 << 27))) | (3 << 20) | (3 << 27));
@@ -834,35 +847,138 @@ fn step_compute() -> Result<String, String> {
     r.w(CP_MQD_CONTROL, r.r(CP_MQD_CONTROL) & !0xf);
     // Il puntatore di scrittura indica già tutti i comandi: la coda parte all'attivazione.
     r.w(CP_HQD_PQ_WPTR, wptr);
+    let t0 = crate::arch::cpu::rdtsc();
     r.w(CP_HQD_ACTIVE, 1);
-    let active = r.r(CP_HQD_ACTIVE);
-
-    let done = crate::drivers::mmio::wait_until(2_000_000, || vram_r32(&t, at(Q_FENCE + 8)) == 0x5678);
-    let f0 = vram_r32(&t, at(Q_FENCE));
-    let f1 = vram_r32(&t, at(Q_FENCE + 8));
-    let rptr_hw = r.r(CP_HQD_PQ_RPTR);
-    let err = r.r(CP_HQD_ERROR);
-    let good = (0..256u64).filter(|&i| vram_r32(&t, at(Q_OUTPUT + i * 4)) == 0x1000 + i as u32).count();
-    let first: Vec<String> = (0..4u64).map(|i| format!("{:#x}", vram_r32(&t, at(Q_OUTPUT + i * 4)))).collect();
-    let grbm = r.r(GRBM_STATUS);
+    let done = crate::drivers::mmio::wait_until(5_000_000, || vram_r32(t, at(Q_FENCE + 8)) == 0x5678);
+    let us = crate::arch::cpu::elapsed_us(t0);
+    let state = format!(
+        "coda {}, {} comandi, rptr {}/{}, errore {:#x}, GRBM_STATUS {:#010x}",
+        if was_clean { "pulita" } else { "non disattivata" },
+        wptr,
+        r.r(CP_HQD_PQ_RPTR),
+        wptr,
+        r.r(CP_HQD_ERROR),
+        r.r(GRBM_STATUS)
+    );
     deactivate_hqd(r);
     srbm_select(r, 0, 0, 0, 0);
+    if done { Ok((us, state)) } else { Err(format!("fence non arrivato entro 5 s: {}", state)) }
+}
+
+fn step_compute() -> Result<String, String> {
+    let t = target()?;
+    let at = |off: u64| VRAM_QUEUE + off;
+    for i in 0..256u64 {
+        vram_w32(&t, at(Q_OUTPUT + i * 4), 0xdead_beef);
+    }
+    let out_mc = t.fb_base + VRAM_QUEUE + Q_OUTPUT;
+    let fence0 = t.fb_base + VRAM_QUEUE + Q_FENCE;
+    let prefix = [pkt3(PKT3_WRITE_DATA, 3), (5 << 8) | (1 << 20), fence0 as u32, (fence0 >> 32) as u32, 0x1234];
+    let (us, state) = dispatch(
+        &t,
+        &Dispatch { program: PROGRAM_PROVA, user: &[out_mc as u32, (out_mc >> 32) as u32], groups: 4, vgprs: 4, sgprs: 16, prefix: &prefix },
+    )?;
+    let good = (0..256u64).filter(|&i| vram_r32(&t, at(Q_OUTPUT + i * 4)) == 0x1000 + i as u32).count();
     let msg = format!(
-        "coda {} (attiva {:#x}), {} comandi, fence di prova {:#x}, fence finale {:#x}, rptr {}/{} (memoria {}), errore {:#x}, GRBM_STATUS {:#010x}; risultati corretti {}/256 (primi: {})",
-        if was_clean { "pulita" } else { "non disattivata" },
-        active,
-        wptr,
-        f0,
-        f1,
-        rptr_hw,
-        wptr,
-        vram_r32(&t, at(Q_RPTR)),
-        err,
-        grbm,
-        good,
-        first.join(" ")
+        "{} us, fence di prova {:#x}, {}; risultati corretti {}/256",
+        us,
+        vram_r32(&t, at(Q_FENCE)),
+        state,
+        good
     );
-    if done && good == 256 { Ok(format!("PROGRAMMA ESEGUITO SULLA GPU: {}", msg)) } else { Err(msg) }
+    if good == 256 { Ok(format!("PROGRAMMA ESEGUITO SULLA GPU: {}", msg)) } else { Err(msg) }
+}
+
+/// Temperatura (°C) e ventola (% del massimo) dal controllo termico.
+fn thermal(r: &Regs) -> (u32, u32) {
+    let t = (r.smc(0xc030_0014) >> 9) & 0x3ff;
+    let temp = if t & 0x200 != 0 { 255 } else { t & 0x1ff };
+    let duty = (r.smc(0xc030_0008) >> 9) & 0xff;
+    let max = r.smc(0xc030_0068) & 0xff;
+    (temp, if max != 0 { duty * 100 / max } else { 0 })
+}
+
+// Zone di VRAM per le misure (oltre la finestra BAR0: le raggiunge solo la GPU).
+const VRAM_BENCH_SRC: u64 = 256 << 20;
+const VRAM_BENCH_LEN: u64 = 256 << 20;
+const VRAM_BENCH_OUT: u64 = 512 << 20;
+
+/// Passo "misura": banda della VRAM e potenza di calcolo, con la temperatura.
+fn step_measure() -> Result<String, String> {
+    let t = target()?;
+    let (t0, fan) = thermal(&t.regs);
+    let src = t.fb_base + VRAM_BENCH_SRC;
+    let out = t.fb_base + VRAM_BENCH_OUT;
+    let groups = (VRAM_BENCH_LEN / 4096) as u32;
+    let user = [src as u32, (src >> 32) as u32, out as u32, (out >> 32) as u32];
+    let (us_mem, _) =
+        dispatch(&t, &Dispatch { program: PROGRAM_BANDA, user: &user, groups, vgprs: 20, sgprs: 24, prefix: &[] })?;
+    let gbs = VRAM_BENCH_LEN as f64 / us_mem as f64 / 1e3;
+    let groups_alu: u32 = 16384;
+    let (us_alu, state) = dispatch(
+        &t,
+        &Dispatch { program: PROGRAM_CALCOLO, user: &[out as u32, (out >> 32) as u32], groups: groups_alu, vgprs: 24, sgprs: 16, prefix: &[] },
+    )?;
+    let flop = groups_alu as f64 * 64.0 * 256.0 * 16.0 * 2.0;
+    let gflops = flop / us_alu as f64 / 1e3;
+    let (t1, _) = thermal(&t.regs);
+    Ok(format!(
+        "banda VRAM {:.1} GB/s ({} MiB in {} us), calcolo {:.0} GFLOPS ({} us); temperatura {} -> {} °C, ventola {}%; {}",
+        gbs,
+        VRAM_BENCH_LEN >> 20,
+        us_mem,
+        gflops,
+        us_alu,
+        t0,
+        t1,
+        fan,
+        state
+    ))
+}
+
+/// Passo "clock" / "clock-memoria": livello massimo della tabella PowerPlay
+/// con le tabelle di comando del VBIOS (SetVoltage, SetEngineClock, SetMemoryClock).
+fn step_clock(memory: bool) -> Result<String, String> {
+    let t = target()?;
+    let (temp, fan) = thermal(&t.regs);
+    if temp > 75 {
+        return Err(format!("temperatura troppo alta per aumentare i clock: {} °C", temp));
+    }
+    let caps = CAPTURE.lock();
+    let c = caps.first().ok_or("nessuna GPU AMD Polaris")?;
+    let mut a = crate::atom::Atom::new(c.rom.clone())?;
+    let mut card = MmioCard(c.dev.bars[5]);
+    drop(caps);
+    let pp = POWERPLAY.lock();
+    let pp = pp.as_ref().ok_or("prima il passo tabelle")?;
+    let mut notes = Vec::new();
+    let set_voltage = |a: &mut crate::atom::Atom, card: &mut MmioCard, kind: u32, mv: u16| -> Result<String, String> {
+        // SET_VOLTAGE_PARAMETERS: tipo, modo 0 (imposta), livello in mV.
+        let mut ps = [kind | ((mv as u32) << 16), 0, 0, 0];
+        a.execute(card, 67, &mut ps)?;
+        Ok(format!("tensione tipo {} a {} mV ({} scritture{})", kind, mv, a.writes.len(), warn_list(a)))
+    };
+    if !memory {
+        let top = pp.sclk.iter().filter(|l| l.vddc != 0).max_by_key(|l| l.clock).ok_or("nessun livello SCLK")?.clone();
+        notes.push(set_voltage(&mut a, &mut card, 1, top.vddc)?);
+        let mut ps = [top.clock & 0xff_ffff, 0, 0, 0, 0, 0, 0, 0];
+        a.execute(&mut card, 10, &mut ps)?;
+        notes.push(format!("SCLK {} MHz ({} scritture{})", top.clock / 100, a.writes.len(), warn_list(&a)));
+    } else {
+        let top = pp.mclk.iter().max_by_key(|l| l.clock).ok_or("nessun livello MCLK")?.clone();
+        if top.vddci != 0 {
+            notes.push(set_voltage(&mut a, &mut card, 4, top.vddci)?);
+        }
+        let mut ps = [top.clock & 0xff_ffff, 0, 0, 0, 0, 0, 0, 0];
+        a.execute(&mut card, 11, &mut ps)?;
+        notes.push(format!("MCLK {} MHz ({} scritture{})", top.clock / 100, a.writes.len(), warn_list(&a)));
+    }
+    let (t1, _) = thermal(&t.regs);
+    Ok(format!("{}; temperatura {} -> {} °C, ventola {}%", notes.join(", "), temp, t1, fan))
+}
+
+fn warn_list(a: &crate::atom::Atom) -> String {
+    if a.warnings.is_empty() { String::new() } else { format!(", avvisi: {}", a.warnings.join(" | ")) }
 }
 
 // ---------------------------------------------------------------------------

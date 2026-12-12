@@ -64,6 +64,14 @@ dei registri, file di intestazione con licenza MIT):
 Le zone usate sono tutte in VRAM (indirizzi del controller di memoria nello
 spazio FB): per ora non serve la tabella delle pagine della GPU.
 
+Clock: `atom.rs` è un interprete delle tabelle di comando ATOM (bytecode del
+VBIOS, come atom.c di Linux). Il passo `tabelle` legge la tabella PowerPlay
+(livelli SCLK/MCLK) e calcola le tensioni EVV eseguendo GetVoltageInfo; i
+passi `clock` e `clock-memoria` eseguono SetVoltage (regolatore SVI2),
+SetEngineClock e SetMemoryClock (con l'addestramento della memoria) del VBIOS,
+prima di attivare la gestione dinamica dello SMC. `tools/atom-dis.py`
+disassembla le tabelle di un VBIOS (`GET /api/gpu/vbios`).
+
 ## Rete e interfacce
 
 Un solo servizio HTTP espone:

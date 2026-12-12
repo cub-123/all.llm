@@ -167,7 +167,12 @@ tools/gpu-amd.sh http://<ip> firmware   # invia i firmware AMD da /lib/firmware/
 tools/gpu-amd.sh http://<ip> smc        # avvia lo SMC
 tools/gpu-amd.sh http://<ip> carica     # lo SMC carica RLC, CP, MEC, SDMA
 tools/gpu-amd.sh http://<ip> calcolo    # coda di calcolo e programma di prova
+tools/gpu-amd.sh http://<ip> tabelle    # livelli PowerPlay e tensioni EVV (sola lettura)
+tools/gpu-amd.sh http://<ip> misura     # banda della VRAM e GFLOPS, temperatura
+tools/gpu-amd.sh http://<ip> clock      # motore al livello massimo (dopo "tabelle")
+tools/gpu-amd.sh http://<ip> clock-memoria   # memoria al livello massimo
 tools/gpu-amd.sh http://<ip> stato      # rapporto (anche: curl http://<ip>/api/gpu)
+curl -o vbios.rom http://<ip>/api/gpu/vbios && tools/atom-dis.py vbios.rom 10 riferimenti/amdgpu
 ```
 
 Conviene provare con un kernel di prova (`make prova-ssd HOST=<ip> SECONDI=900`):
