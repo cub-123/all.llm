@@ -651,6 +651,7 @@ pub fn step(name: &str) -> bool {
         "attenzione" => step_attention(),
         "riduci" => step_reduce(),
         "modello" => crate::ai::gpu_test(),
+        "modello-bias" => crate::ai::gpu_test_bias(),
         "salva" => step_save(),
         "dimentica" => crate::disco::forget_firmware().map(|_| String::from("firmware tolti dall'SSD: al prossimo avvio la GPU resta spenta")),
         _ => Err(format!("passo sconosciuto: {}", name)),

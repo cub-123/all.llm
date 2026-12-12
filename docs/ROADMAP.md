@@ -193,6 +193,10 @@ Prima scheda: Radeon RX 580 8 GB (Polaris, GCN 4, gfx803) del vecchio PC di prov
   strati su 36 sulla GPU: 10,9 token/s (sola CPU 5,7), testo identico alla CPU.
   **qwen3:14b dal registro Ollama: 29 strati su 40 sulla GPU, 6,0 token/s
   (sola CPU 2,4)**, testo identico alla CPU. Prodotto F16 (attn_v di Ollama).
+- ✅ Bias Q/K/V di Qwen2/Qwen2.5 (CPU e GPU): prima mancavano e Qwen2.5
+  rispondeva con testo senza senso. Formati Q4_0, Q4_1, Q5_0, Q5_1 sulla CPU
+  (percorso generico, lento: qwen2.5:0.5b ha tensori Q5_0 perché 896 non è
+  multiplo di 256).
 - Da fare: meno barriere e prodotti fusi (Q/K/V, gate/up), elaborazione della
   domanda a blocchi, Q5_K, gestione dinamica dell'energia (DPM) con le tabelle
   dello SMC.

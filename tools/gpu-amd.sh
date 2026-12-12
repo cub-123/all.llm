@@ -72,12 +72,12 @@ firmware)
     done
     echo "Firmware in all.llm: $got"
     ;;
-smc|carica|calcolo|tabelle|misura|clock|clock-memoria|ventola|carico|sistema|flat|matvec|matvec-k|attenzione|riduci|modello|salva|dimentica|strati-*)
+smc|carica|calcolo|tabelle|misura|clock|clock-memoria|ventola|carico|sistema|flat|matvec|matvec-k|attenzione|riduci|modello|modello-bias|salva|dimentica|strati-*)
     before=$(rapporto | grep -c "^passo " || true)
     f=$(firma "gpu-passo|$cmd|$(nonce)")
     r=$(curl -s --max-time 10 -X POST -d "{\"passo\":\"$cmd\",\"firma\":\"$f\"}" "$api/api/gpu/passo")
     grep -q '"ok":true' <<<"$r" || { echo "Rifiutato: $r" >&2; exit 1; }
-    attese=40; [ "$cmd" = carico ] || [ "$cmd" = modello ] && attese=240
+    attese=40; case "$cmd" in carico|modello|modello-bias) attese=360 ;; esac
     for _ in $(seq 1 "$attese"); do
         out=$(rapporto) || { sleep 0.5; continue; }
         [ "$(grep -c "^passo " <<<"$out" || true)" -gt "$before" ] && break

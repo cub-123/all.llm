@@ -327,7 +327,8 @@ fn layer_size(l: &allm_llm::model::Layer) -> Option<u64> {
         }
         n += s + 512;
     }
-    Some(n + ((l.attn_norm.len() + l.ffn_norm.len()) as u64 + 512) * 4 + 1024)
+    let bias: usize = [&l.q_bias, &l.k_bias, &l.v_bias].iter().map(|b| b.as_ref().map_or(0, |v| v.len() + 16)).sum();
+    Some(n + ((l.attn_norm.len() + l.ffn_norm.len() + bias) as u64 + 512) * 4 + 1024)
 }
 
 /// Carica i pesi nella VRAM e prepara il passo per token. Se il modello non ci sta
@@ -574,6 +575,13 @@ fn build(
         matvec(&mut b, &wq, xb, a(q))?;
         matvec(&mut b, &wk, xb, a(k))?;
         matvec(&mut b, &wv, xb, a(v))?;
+        // Bias di Q, K, V (Qwen2/Qwen2.5).
+        for (dst, bias) in [(q, &layer.q_bias), (k, &layer.k_bias), (v, &layer.v_bias)] {
+            if let Some(bv) = bias {
+                let at = vec_f32(alloc, &mut up, bv)?;
+                b.call("add", Args::new().ptr(a(dst)).ptr(a(at)).u(bv.len() as u32), g256(bv.len()))?;
+            }
+        }
         b.call(
             "qk_rope",
             Args::new()

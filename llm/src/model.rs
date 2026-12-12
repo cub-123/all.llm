@@ -43,6 +43,10 @@ pub struct Layer<'a> {
     pub wo: Tensor<'a>,
     pub q_norm: Option<Vec<f32>>,
     pub k_norm: Option<Vec<f32>>,
+    /// Bias delle proiezioni Q, K, V (Qwen2/Qwen2.5).
+    pub q_bias: Option<Vec<f32>>,
+    pub k_bias: Option<Vec<f32>>,
+    pub v_bias: Option<Vec<f32>>,
     pub ffn_norm: Vec<f32>,
     pub w_gate: Tensor<'a>,
     pub w_up: Tensor<'a>,
@@ -124,6 +128,9 @@ impl<'a> Model<'a> {
                 wo: tensor(g, &b("attn_output.weight"))?,
                 q_norm: vector(g, &b("attn_q_norm.weight")).ok(),
                 k_norm: vector(g, &b("attn_k_norm.weight")).ok(),
+                q_bias: vector(g, &b("attn_q.bias")).ok(),
+                k_bias: vector(g, &b("attn_k.bias")).ok(),
+                v_bias: vector(g, &b("attn_v.bias")).ok(),
                 ffn_norm: vector(g, &b("ffn_norm.weight"))?,
                 w_gate: tensor(g, &b("ffn_gate.weight"))?,
                 w_up: tensor(g, &b("ffn_up.weight"))?,
@@ -370,6 +377,13 @@ impl Model<'_> {
             quant::matvec(par, simd, &layer.wq, &st.xb[..c.n_embd], &mut st.q, &mut st.scratch);
             quant::matvec(par, simd, &layer.wk, &st.xb[..c.n_embd], &mut st.k, &mut st.scratch);
             quant::matvec(par, simd, &layer.wv, &st.xb[..c.n_embd], &mut st.v, &mut st.scratch);
+            for (out, bias) in [(&mut st.q, &layer.q_bias), (&mut st.k, &layer.k_bias), (&mut st.v, &layer.v_bias)] {
+                if let Some(b) = bias {
+                    for (o, b) in out.iter_mut().zip(b) {
+                        *o += b;
+                    }
+                }
+            }
             if let Some(qn) = &layer.q_norm {
                 for h in st.q.chunks_mut(c.head_dim) {
                     rmsnorm_inplace(h, qn, c.rms_eps);

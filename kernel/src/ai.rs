@@ -163,6 +163,41 @@ fn device(e: &Engine) -> String {
 pub fn gpu_test() -> Result<String, String> {
     let mut guard = ENGINE.lock();
     let e = guard.as_mut().ok_or("nessun modello caricato (POST /api/carica)")?;
+    gpu_test_inner(e)
+}
+
+/// Come `gpu_test`, ma con bias Q/K/V artificiali in tutti gli strati (prova del
+/// percorso dei bias di Qwen2.5 sulla GPU senza un modello Qwen2.5); poi li toglie.
+pub fn gpu_test_bias() -> Result<String, String> {
+    let mut guard = ENGINE.lock();
+    let e = guard.as_mut().ok_or("nessun modello caricato (POST /api/carica)")?;
+    let c = &e.model.cfg;
+    let (q_dim, kv_dim) = (c.n_head * c.head_dim, c.n_head_kv * c.head_dim);
+    // Valori pseudo-casuali in [-0.05, 0.05]: il modello resta utilizzabile.
+    let fake = |n: usize, k: f32| -> Option<Vec<f32>> {
+        Some((0..n).map(|i| ((((i as u32).wrapping_mul(2_654_435_761) ^ (k as u32 * 97)) % 1000) as f32 / 1000.0 - 0.5) * 0.1).collect())
+    };
+    for (l, layer) in e.model.layers.iter_mut().enumerate() {
+        layer.q_bias = fake(q_dim, l as f32);
+        layer.k_bias = fake(kv_dim, l as f32 + 1.0);
+        layer.v_bias = fake(kv_dim, l as f32 + 2.0);
+    }
+    e.gpu = None;
+    let res = crate::amdgpu::llm::load(&e.model, e.state.ctx).and_then(|g| {
+        e.gpu = Some(g);
+        gpu_test_inner(e)
+    });
+    for layer in e.model.layers.iter_mut() {
+        layer.q_bias = None;
+        layer.k_bias = None;
+        layer.v_bias = None;
+    }
+    e.gpu = None;
+    e.gpu = crate::amdgpu::llm::load(&e.model, e.state.ctx).ok();
+    res.map(|r| format!("con bias Q/K/V artificiali: {}", r))
+}
+
+fn gpu_test_inner(e: &mut Engine) -> Result<String, String> {
     let mut notes = Vec::new();
     if e.gpu.is_none() {
         let g = crate::amdgpu::llm::load(&e.model, e.state.ctx)?;

@@ -122,7 +122,17 @@ impl<'a> Tensor<'a> {
 pub fn supported(ty: GgmlType) -> bool {
     matches!(
         ty,
-        GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 | GgmlType::Q8_0 | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K
+        GgmlType::F32
+            | GgmlType::F16
+            | GgmlType::BF16
+            | GgmlType::Q8_0
+            | GgmlType::Q4_0
+            | GgmlType::Q4_1
+            | GgmlType::Q5_0
+            | GgmlType::Q5_1
+            | GgmlType::Q4K
+            | GgmlType::Q5K
+            | GgmlType::Q6K
     )
 }
 
@@ -153,6 +163,44 @@ pub fn dequant(ty: GgmlType, src: &[u8], out: &mut [f32]) {
                 let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
                 for (j, o) in chunk.iter_mut().enumerate() {
                     *o = d * (blk[2 + j] as i8) as f32;
+                }
+            }
+        }
+        // Formati "legacy" di ggml, blocchi da 32 valori: llama.cpp li usa anche nei
+        // modelli K quando la dimensione non è multipla di 256 (Qwen2.5-0.5B: 896).
+        GgmlType::Q4_0 | GgmlType::Q4_1 | GgmlType::Q5_0 | GgmlType::Q5_1 => {
+            let (bb, has_m, has_h) = match ty {
+                GgmlType::Q4_0 => (18, false, false),
+                GgmlType::Q4_1 => (20, true, false),
+                GgmlType::Q5_0 => (22, false, true),
+                _ => (24, true, true),
+            };
+            for (b, chunk) in out.chunks_mut(32).enumerate() {
+                let blk = &src[b * bb..b * bb + bb];
+                let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                let m = if has_m { f16_to_f32(u16::from_le_bytes([blk[2], blk[3]])) } else { 0.0 };
+                let mut p = if has_m { 4 } else { 2 };
+                let qh = if has_h {
+                    p += 4;
+                    u32::from_le_bytes([blk[p - 4], blk[p - 3], blk[p - 2], blk[p - 1]])
+                } else {
+                    0
+                };
+                let qs = &blk[p..p + 16];
+                for j in 0..16 {
+                    let (mut x0, mut x1) = ((qs[j] & 0x0f) as i32, (qs[j] >> 4) as i32);
+                    if has_h {
+                        x0 |= (((qh >> j) << 4) & 0x10) as i32;
+                        x1 |= ((qh >> (j + 12)) & 0x10) as i32;
+                    }
+                    if has_m {
+                        chunk[j] = x0 as f32 * d + m;
+                        chunk[j + 16] = x1 as f32 * d + m;
+                    } else {
+                        let off = if has_h { 16 } else { 8 };
+                        chunk[j] = (x0 - off) as f32 * d;
+                        chunk[j + 16] = (x1 - off) as f32 * d;
+                    }
                 }
             }
         }
