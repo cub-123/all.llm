@@ -705,6 +705,8 @@ fn start_cpus_and_measure(boot: &BootState) {
         let all = (chunk * online * 3) as f64 / (cpu::elapsed_us(t0) as f64 / 1e6) / 1e9;
         ok!("Banda di memoria in lettura: {:.1} GB/s con tutte le CPU ({:.1} GB/s con una sola)", all, one);
         sysinfo::update(|i| i.mem_bw_gbs = all);
+        // Il buffer della misura torna disponibile per i modelli.
+        phys::free(addr, len as u64);
         info!("Stima per l'inferenza: un modello da 4 GB può generare circa {:.0} token/s su CPU", all / 4.0);
     }
 }
