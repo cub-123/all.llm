@@ -93,6 +93,7 @@
     <dt>Collegamento</dt><dd id="link">-</dd>
     <dt>Indirizzo IP</dt><dd id="ip">-</dd>
     <dt>Firmware</dt><dd id="fw">-</dd>
+    <dt>Ora (UTC)</dt><dd id="ora">-</dd>
   </dl></section>
 </main>
 <script>
@@ -113,6 +114,7 @@ async function aggiorna() {
     $('ram').textContent = gib(s.ram_byte); $('free').textContent = gib(s.memoria_libera_byte);
     $('nic').textContent = s.rete; $('link').textContent = s.collegamento; $('ip').textContent = s.ip || 'in attesa del DHCP';
     $('fw').textContent = s.firmware;
+    $('ora').innerHTML = esc(s.ora.replace('T', ' ').replace('Z', '')) + ' <small>' + (s.ora_da_rete ? 'dalla rete (NTP)' : '<span class="warn">dal firmware</span>') + '</small>';
     const g = s.gpu_elenco || [];
     $('gpus').innerHTML = g.length ? g.map(x => {
       let mem;

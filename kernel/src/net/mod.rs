@@ -3,6 +3,7 @@
 pub mod console;
 pub mod frame;
 pub mod http;
+pub mod ntp;
 pub mod catalogo;
 pub mod fetch;
 pub mod stack;

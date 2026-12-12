@@ -109,6 +109,8 @@ Primo modello funzionante: **Qwen3-0.6B Q8_0 sul portatile, 75 token/s su
   dalla banda della memoria. Portatile: 609 MiB da Hugging Face in 6,3 s
   (102 MB/s, SHA-256 verificato); dalla rete locale 266 MB/s.
 - ✅ Caricamento ed eliminazione dei modelli dal browser.
+- ✅ Ora dalla rete (NTP) dopo il DHCP: con l'orologio del firmware sbagliato
+  (batteria della CMOS scarica) i certificati HTTPS risulterebbero non validi.
 - Driver NVMe e USB mass storage; partizione dati di all.llm per i modelli.
 - Ripresa dei download interrotti; modelli divisi in più file; certificati
   radice aggiornabili senza ricompilare.

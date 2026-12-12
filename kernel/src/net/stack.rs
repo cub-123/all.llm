@@ -1,6 +1,7 @@
 //! Stack TCP/IP (smoltcp) sopra i nostri driver: DHCP, server web, download.
 
 use super::catalogo;
+use super::ntp::Ntp;
 use super::fetch::{Fetch, Target};
 use super::http::{self, Action, CatalogKind};
 use super::{IPV4, NetDevice};
@@ -98,6 +99,8 @@ pub struct Stack {
     download: Option<Fetch>,
     /// Richieste brevi (catalogo, manifest).
     tasks: Vec<(Fetch, Purpose)>,
+    /// Ora dalla rete.
+    ntp: Ntp,
     start_tsc: u64,
     next_port: u16,
     pub config: Option<NetConfig>,
@@ -135,6 +138,7 @@ impl Stack {
         let mut sockets = SocketSet::new(Vec::new());
         let dhcp = sockets.add(dhcpv4::Socket::new());
         let dns = sockets.add(dns::Socket::new(&[], Vec::new()));
+        let ntp = Ntp::new(&mut sockets);
         // Porta 80: pagina web e API OpenAI; 11434: la porta abituale di Ollama.
         let http = http::Server::new(&mut sockets, &[(80, 8), (11434, 4)]);
         Stack {
@@ -145,6 +149,7 @@ impl Stack {
             http,
             download: None,
             tasks: Vec::new(),
+            ntp,
             start_tsc,
             next_port: 49152 + (seed % 8192) as u16,
             config: None,
@@ -241,6 +246,9 @@ impl Stack {
             }
         }
         let dns = self.dns;
+        if self.config.is_some() {
+            self.ntp.poll(&mut self.iface, &mut self.sockets, dns, t, events);
+        }
         if let Some(d) = self.download.as_mut() {
             let was_active = d.active();
             d.poll(&mut self.iface, &mut self.sockets, dns, &mut self.next_port, t, events);
@@ -276,7 +284,7 @@ impl Stack {
             "{{\"versione\":\"{}\",\"cpu\":\"{}\",\"cpu_logiche\":{},\"core_p\":{},\"core_e\":{},\"simd\":\"{}\",\
              \"ram_byte\":{},\"memoria_libera_byte\":{},\"memoria_blocco_max_byte\":{},\"gflops\":{:.0},\"banda_memoria_gbs\":{:.1},\
              \"rete\":\"{}\",\"collegamento\":\"{}\",\"ip\":\"{}\",\"gpu\":\"{}\",\"firmware\":\"{}\",\
-             \"attivo_da_s\":{},\"download\":{},\"file\":{},\"modello\":{},\"gpu_elenco\":{}}}",
+             \"attivo_da_s\":{},\"ora\":\"{}\",\"ora_da_rete\":{},\"download\":{},\"file\":{},\"modello\":{},\"gpu_elenco\":{}}}",
             crate::VERSION,
             http::json_escape(&info.cpu),
             info.cpus,
@@ -294,6 +302,8 @@ impl Stack {
             http::json_escape(&info.gpus),
             http::json_escape(&info.firmware),
             crate::sysinfo::uptime_s(),
+            crate::sysinfo::rfc3339(crate::sysinfo::unix_now()),
+            crate::sysinfo::TIME_FROM_NET.load(Ordering::Relaxed),
             dl,
             http::files_json(),
             http::MODEL_INFO.lock().clone().unwrap_or_else(|| String::from("null")),

@@ -71,8 +71,9 @@ latenza; 4 MiB bastano per circa 200 MB/s).
 `net/tls.rs` usa l'API "unbuffered" di rustls, l'unica disponibile senza
 `std`: i byte cifrati passano tra il socket TCP di smoltcp e rustls senza
 thread né I/O bloccante. I numeri casuali vengono da RDSEED/RDRAND (backend
-`custom` di `getrandom`), l'ora per la validità dei certificati dall'orologio
-del firmware più il TSC.
+`custom` di `getrandom`). L'ora per la validità dei certificati è quella del
+firmware più il TSC, corretta dopo il DHCP con un server NTP (`net/ntp.rs`):
+sui PC con l'orologio sbagliato le connessioni HTTPS aspettano l'NTP.
 
 `net/catalogo.rs` interroga l'API di Hugging Face (`/api/models` con
 l'architettura dal GGUF, `/api/models/<repo>/tree/main` per file, dimensioni e

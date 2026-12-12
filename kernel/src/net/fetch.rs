@@ -417,6 +417,11 @@ impl Fetch {
         let Some(h) = self.tcp else { return };
 
         if self.state == State::Connecting {
+            // HTTPS: i certificati si verificano con l'ora giusta, che può arrivare dalla rete.
+            if self.u.https && super::ntp::pending() {
+                self.last_activity = now;
+                return;
+            }
             let s = sockets.get_mut::<tcp::Socket>(h);
             if !s.is_open() {
                 return self.fail(sockets, format!("connessione a {}:{} non riuscita", self.u.host, self.u.port));

@@ -68,6 +68,16 @@ pub fn unix_now() -> u64 {
     if i.boot_unix == 0 { uptime_s() } else { i.boot_unix + uptime_s() }
 }
 
+/// L'ora viene dalla rete (NTP) e non solo dall'orologio del firmware.
+pub static TIME_FROM_NET: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Corregge l'ora di sistema (per esempio con l'ora letta via NTP).
+pub fn set_unix_now(now: u64) {
+    let up = uptime_s();
+    update(|i| i.boot_unix = now.saturating_sub(up));
+    TIME_FROM_NET.store(true, core::sync::atomic::Ordering::Relaxed);
+}
+
 /// Data e ora nel formato RFC 3339 (es. 2026-12-12T14:05:00Z).
 pub fn rfc3339(secs: u64) -> String {
     let (y, m, d) = civil_from_days((secs / 86_400) as i64);

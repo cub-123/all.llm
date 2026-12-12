@@ -163,7 +163,7 @@ impl Tls {
             let mut discard = status.discard;
             let mut again = false;
             match status.state {
-                Err(e) => *error = Some(format!("TLS: {:?}", e)),
+                Err(e) => *error = Some(describe(&e)),
                 Ok(ConnectionState::EncodeTlsData(mut s)) => {
                     let mut buf = vec![0u8; 4096];
                     loop {
@@ -222,6 +222,26 @@ impl Tls {
             }
         }
         incoming.drain(..done_bytes);
+    }
+}
+
+/// Errore TLS in italiano, con il suggerimento giusto per i casi comuni.
+fn describe(e: &rustls::Error) -> String {
+    use rustls::CertificateError as C;
+    match e {
+        rustls::Error::InvalidCertificate(C::Expired | C::ExpiredContext { .. } | C::NotValidYet | C::NotValidYetContext { .. }) => {
+            format!(
+                "certificato del server scaduto o non ancora valido secondo l'ora di sistema ({}): l'orologio è sbagliato?{}",
+                crate::sysinfo::rfc3339(crate::sysinfo::unix_now()),
+                if crate::sysinfo::TIME_FROM_NET.load(core::sync::atomic::Ordering::Relaxed) {
+                    ""
+                } else {
+                    " (ora presa dal firmware: correggila nel BIOS o lascia passare NTP, porta UDP 123)"
+                }
+            )
+        }
+        rustls::Error::InvalidCertificate(c) => format!("certificato del server non valido: {:?}", c),
+        other => format!("TLS: {:?}", other),
     }
 }
 
