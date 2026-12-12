@@ -21,7 +21,9 @@ mod paging;
 mod pci;
 mod phys;
 mod power;
+mod sha256;
 mod simd;
+mod sysinfo;
 
 use alloc::format;
 use alloc::string::String;
@@ -57,6 +59,8 @@ struct BootState {
     bw_buf: Option<(u64, usize)>,
     /// Framebuffer (inizio, fine), da mappare in write-combining.
     fb_range: Option<(u64, u64)>,
+    /// La console di rete parte dopo ExitBootServices (l'IOMMU del firmware blocca il DMA).
+    netconsole_deferred: bool,
 }
 
 unsafe impl Send for BootState {}
@@ -64,9 +68,6 @@ unsafe impl Sync for BootState {}
 
 static BOOT: Once<BootState> = Once::new();
 
-/// Scheda di rete pronta ma non ancora usata: il firmware blocca il DMA con
-/// l'IOMMU, quindi la console di rete parte dopo ExitBootServices.
-static PENDING_NET: spin::Mutex<Option<alloc::boxed::Box<dyn net::NetDevice>>> = spin::Mutex::new(None);
 
 #[unsafe(no_mangle)]
 pub extern "efiapi" fn efi_main(image: efi::Handle, st: *mut efi::SystemTable) -> efi::Status {
@@ -293,32 +294,39 @@ pub extern "efiapi" fn efi_main(image: efi::Handle, st: *mut efi::SystemTable) -
         let st = iommu::status(u);
         st.translation || st.protected_memory
     });
-    if dma_blocked {
-        if let Some(dev) = net_dev.take() {
-            info!("La console di rete partirà dopo l'uscita dal firmware: ora l'IOMMU del firmware blocca il DMA");
-            *PENDING_NET.lock() = Some(dev);
-        }
-    }
-    if let Some(dev) = net_dev {
-        let nc = net::console::NetConsole::new(dev);
-        let ip = nc.source_ip();
-        console::set_net(nc);
-        ok!(
-            "Console di rete attiva: UDP broadcast porta {} da {}.{}.{}.{}",
-            net::console::PORT,
-            ip[0],
-            ip[1],
-            ip[2],
-            ip[3]
-        );
-        let idle = console::with_net(|n| {
-            n.drain(200_000);
-            n.device().wait_tx_idle(200_000) && n.enabled
+    let mut netconsole_deferred = false;
+    if let Some(mut dev) = net_dev {
+        let mac = dev.mac();
+        let name = dev.name();
+        let link = dev.link();
+        sysinfo::update(|i| {
+            i.nic = name;
+            i.link = String::from(if link.up { link.speed } else { "nessun collegamento" });
         });
-        if idle == Some(true) {
-            ok!("Pacchetti trasmessi dalla scheda");
+        net::install(dev);
+        if dma_blocked {
+            info!("La console di rete partirà dopo l'uscita dal firmware: ora l'IOMMU del firmware blocca il DMA");
+            netconsole_deferred = true;
         } else {
-            warn!("La scheda non completa la trasmissione (DMA bloccato?)");
+            let nc = net::console::NetConsole::new(mac);
+            let ip = nc.source_ip();
+            console::set_net(nc);
+            ok!(
+                "Console di rete attiva: UDP broadcast porta {} da {}.{}.{}.{}",
+                net::console::PORT,
+                ip[0],
+                ip[1],
+                ip[2],
+                ip[3]
+            );
+            console::with_net(|n| n.drain(200_000));
+            let idle = net::with_dev(|d| d.wait_tx_idle(200_000)).unwrap_or(false)
+                && console::with_net(|n| n.enabled).unwrap_or(false);
+            if idle {
+                ok!("Pacchetti trasmessi dalla scheda");
+            } else {
+                warn!("La scheda non completa la trasmissione (DMA bloccato?)");
+            }
         }
     }
 
@@ -358,6 +366,20 @@ pub extern "efiapi" fn efi_main(image: efi::Handle, st: *mut efi::SystemTable) -
     );
     info!("Heap del kernel in uso: {}", mem::human(mem::heap_used() as u64));
 
+    sysinfo::update(|i| {
+        i.firmware = format!("UEFI {}.{} - {}", umaj, umin / 10, efi::firmware_vendor());
+        i.gpus = devices
+            .iter()
+            .filter(|d| d.class == 0x03)
+            .map(|d| match d.vendor {
+                0x10de => format!("NVIDIA {:04x} ({})", d.device, pci::nvidia_arch(d.device)),
+                0x1002 => format!("AMD {:04x} ({})", d.device, pci::amd_arch(d.device)),
+                0x8086 => format!("Intel {:04x} (integrata)", d.device),
+                v => format!("{} {:04x}", pci::vendor_name(v), d.device),
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+    });
     let status_left = format!(
         "all.llm {} | {} | {} CPU | {} RAM",
         VERSION,
@@ -404,7 +426,20 @@ pub extern "efiapi" fn efi_main(image: efi::Handle, st: *mut efi::SystemTable) -
     info!("Chiusura dei servizi di boot UEFI: da qui in poi l'hardware è gestito solo da all.llm");
 
     let exit_map = unsafe { efi::exit_boot_services() };
-    BOOT.call_once(|| BootState { boot_tsc, cpu: cpu_info, cpus, status_left, exit_map, test_exception, auto_reboot_s, vtd_units, apic_ids, bw_buf, fb_range });
+    BOOT.call_once(|| BootState {
+        boot_tsc,
+        cpu: cpu_info,
+        cpus,
+        status_left,
+        exit_map,
+        test_exception,
+        auto_reboot_s,
+        vtd_units,
+        apic_ids,
+        bw_buf,
+        fb_range,
+        netconsole_deferred,
+    });
     unsafe { switch_stack(stack_top, after_exit_boot_services) }
 }
 
@@ -441,10 +476,11 @@ extern "sysv64" fn after_exit_boot_services() -> ! {
             }
         }
     }
-    if let Some(mut dev) = PENDING_NET.lock().take() {
-        let msg = dev.resume();
-        console::set_net(net::console::NetConsole::new(dev));
-        ok!("Console di rete avviata dopo l'uscita dal firmware: {}", msg);
+    if boot.netconsole_deferred {
+        if let Some((msg, mac)) = net::with_dev(|d| (d.resume(), d.mac())) {
+            console::set_net(net::console::NetConsole::new(mac));
+            ok!("Console di rete avviata dopo l'uscita dal firmware: {}", msg);
+        }
     } else if let Some((msg, was_stopped)) = console::with_net(|n| n.resume()) {
         if was_stopped {
             console::replay_history_to_net();
@@ -508,6 +544,21 @@ extern "sysv64" fn after_exit_boot_services() -> ! {
     }
     let ms = mem::summarize(descs.iter().copied());
     ok!("Memoria a disposizione di all.llm: {}", mem::human(ms.usable));
+    sysinfo::update(|i| {
+        i.ram_bytes = ms.usable;
+        i.free_bytes = phys::stats().0;
+        i.boot_tsc = boot.boot_tsc;
+    });
+
+    section!("Rete");
+    if !sha256::self_test() {
+        warn!("SHA-256: prova di autoverifica fallita");
+    }
+    if net::start_stack() {
+        ok!("Ricezione attiva, stack TCP/IP avviato: richiesta DHCP in corso, server web sulla porta 80");
+    } else {
+        info!("Nessuna scheda di rete: stack TCP/IP non avviato");
+    }
     info!(
         "CPU {} - {} logiche - calcolo {}",
         if boot.cpu.brand.is_empty() { "?" } else { &boot.cpu.brand },
@@ -532,6 +583,7 @@ extern "sysv64" fn after_exit_boot_services() -> ! {
     }
     let mut last = u64::MAX;
     loop {
+        net::poll();
         let s = cpu::elapsed_us(boot.boot_tsc) / 1_000_000;
         if s != last {
             last = s;
@@ -544,9 +596,12 @@ extern "sysv64" fn after_exit_boot_services() -> ! {
                 }
                 right = format!("riavvio tra {} s | {}", at - s, right);
             }
+            if let Some(ip) = net::ipv4() {
+                right = format!("{}.{}.{}.{} | {}", ip[0], ip[1], ip[2], ip[3], right);
+            }
             console::with_fb(|fb| fb.set_status(&boot.status_left, &right));
         }
-        cpu::delay_us(50_000);
+        core::hint::spin_loop();
     }
 }
 
@@ -581,6 +636,11 @@ fn start_cpus_and_measure(boot: &BootState) {
 
     let online = arch::smp::online();
     let level = simd::best_level(&boot.cpu);
+    sysinfo::update(|i| {
+        i.cpus = online;
+        i.simd = level.name();
+        i.cpu = boot.cpu.brand.clone();
+    });
     let gflops: alloc::vec::Vec<AtomicU64> = (0..online).map(|_| AtomicU64::new(0)).collect();
     arch::smp::run_on_all(&|i| {
         let r = simd::bench(level);
@@ -590,8 +650,18 @@ fn start_cpus_and_measure(boot: &BootState) {
     let total: f64 = (0..online).map(g).sum();
     let sum_kind = |k: char| (0..online).filter(|&i| arch::smp::cpu_kind(i) == k).map(g).sum::<f64>();
     let (gp, ge) = (sum_kind('P'), sum_kind('E'));
+    sysinfo::update(|i| i.gflops = total);
     if gp + ge > 0.0 {
         ok!("Calcolo in parallelo ({}): {:.0} GFLOPS totali (P {:.0}, E {:.0})", level.name(), total, gp, ge);
+        let (cp, ce) = (0..online).fold((0, 0), |(p, e), i| match arch::smp::cpu_kind(i) {
+            'P' => (p + 1, e),
+            'E' => (p, e + 1),
+            _ => (p, e),
+        });
+        sysinfo::update(|i| {
+            i.cores_p = cp;
+            i.cores_e = ce;
+        });
     } else {
         ok!("Calcolo in parallelo ({}): {:.0} GFLOPS totali su {} CPU", level.name(), total, online);
     }
@@ -615,6 +685,7 @@ fn start_cpus_and_measure(boot: &BootState) {
         });
         let all = (chunk * online * 3) as f64 / (cpu::elapsed_us(t0) as f64 / 1e6) / 1e9;
         ok!("Banda di memoria in lettura: {:.1} GB/s con tutte le CPU ({:.1} GB/s con una sola)", all, one);
+        sysinfo::update(|i| i.mem_bw_gbs = all);
         info!("Stima per l'inferenza: un modello da 4 GB può generare circa {:.0} token/s su CPU", all / 4.0);
     }
 }

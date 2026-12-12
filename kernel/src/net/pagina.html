@@ -1,0 +1,83 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>all.llm</title>
+<style>
+  :root { color-scheme: light dark; --bg:#101216; --card:#181b21; --fg:#d7dbe0; --dim:#8a919b; --acc:#6ce4ec; --ok:#7ee08a; --warn:#ffd86b; }
+  @media (prefers-color-scheme: light) { :root { --bg:#f4f5f7; --card:#fff; --fg:#1d2127; --dim:#5d646e; --acc:#0b7d86; --ok:#1d7f35; --warn:#9a6a00; } }
+  * { box-sizing: border-box; }
+  body { margin:0; font: 15px/1.45 system-ui, sans-serif; background:var(--bg); color:var(--fg); }
+  header { padding:18px 24px; border-bottom:1px solid #8882; display:flex; align-items:baseline; gap:14px; flex-wrap:wrap; }
+  h1 { margin:0; font-size:22px; } h1 span { color:var(--acc); }
+  header p { margin:0; color:var(--dim); }
+  main { max-width:1100px; margin:0 auto; padding:20px 24px; display:grid; gap:16px; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); }
+  section { background:var(--card); border:1px solid #8882; border-radius:10px; padding:16px 18px; }
+  h2 { margin:0 0 10px; font-size:15px; text-transform:uppercase; letter-spacing:.04em; color:var(--dim); }
+  dl { display:grid; grid-template-columns: max-content 1fr; gap:4px 14px; margin:0; }
+  dt { color:var(--dim); } dd { margin:0; font-variant-numeric: tabular-nums; overflow-wrap:anywhere; }
+  .big { font-size:26px; font-weight:600; }
+  form { display:flex; gap:8px; } input { flex:1; padding:8px; border-radius:6px; border:1px solid #8885; background:transparent; color:inherit; }
+  button { padding:8px 14px; border-radius:6px; border:0; background:var(--acc); color:#000; font-weight:600; cursor:pointer; }
+  progress { width:100%; height:14px; } .ok { color:var(--ok); } .warn { color:var(--warn); } small { color:var(--dim); }
+  table { width:100%; border-collapse:collapse; } td { padding:3px 0; border-top:1px solid #8882; overflow-wrap:anywhere; }
+</style>
+</head>
+<body>
+<header><h1>all<span>.llm</span></h1><p>Sistema operativo AI senza sistema operativo &middot; versione <span id="ver">-</span> &middot; attivo da <span id="up">-</span></p></header>
+<main>
+  <section><h2>Processore</h2><dl>
+    <dt>CPU</dt><dd id="cpu">-</dd>
+    <dt>Core</dt><dd id="core">-</dd>
+    <dt>Calcolo</dt><dd id="gf">-</dd>
+    <dt>Banda memoria</dt><dd id="bw">-</dd>
+  </dl></section>
+  <section><h2>Memoria</h2><dl>
+    <dt>RAM</dt><dd id="ram">-</dd>
+    <dt>Libera per i modelli</dt><dd id="free" class="big">-</dd>
+  </dl></section>
+  <section><h2>Rete e dispositivi</h2><dl>
+    <dt>Scheda</dt><dd id="nic">-</dd>
+    <dt>Collegamento</dt><dd id="link">-</dd>
+    <dt>Indirizzo IP</dt><dd id="ip">-</dd>
+    <dt>GPU</dt><dd id="gpu">-</dd>
+    <dt>Firmware</dt><dd id="fw">-</dd>
+  </dl></section>
+  <section style="grid-column: 1 / -1"><h2>Modelli e file</h2>
+    <form id="dl"><input id="url" placeholder="http://indirizzo:porta/modello.gguf" required><button>Scarica</button></form>
+    <div id="dlst" style="margin-top:10px"></div>
+    <table id="files" style="margin-top:10px"></table>
+    <small>Per ora: indirizzi IP su HTTP (per esempio un PC della rete locale con <code>python3 -m http.server</code>). Hugging Face e Ollama arriveranno con HTTPS.</small>
+  </section>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const gib = b => (b / 1073741824).toFixed(1) + ' GiB';
+const mib = b => (b / 1048576).toFixed(0) + ' MiB';
+function dur(s) { const h = Math.floor(s/3600), m = Math.floor(s/60)%60; return (h ? h+' h ' : '') + m + ' min ' + (s%60) + ' s'; }
+async function aggiorna() {
+  try {
+    const s = await (await fetch('/api/stato')).json();
+    $('ver').textContent = s.versione; $('up').textContent = dur(s.attivo_da_s);
+    $('cpu').textContent = s.cpu;
+    $('core').textContent = s.cpu_logiche + ' logiche' + (s.core_p + s.core_e ? ' (' + s.core_p + ' P + ' + s.core_e + ' E)' : '') + ', ' + s.simd;
+    $('gf').textContent = s.gflops + ' GFLOPS'; $('bw').textContent = s.banda_memoria_gbs + ' GB/s';
+    $('ram').textContent = gib(s.ram_byte); $('free').textContent = gib(s.memoria_libera_byte);
+    $('nic').textContent = s.rete; $('link').textContent = s.collegamento; $('ip').textContent = s.ip || 'in attesa del DHCP';
+    $('gpu').textContent = s.gpu || 'nessuna'; $('fw').textContent = s.firmware;
+    const d = s.download;
+    if (d) {
+      const pct = d.totale ? (100 * d.byte / d.totale) : 0;
+      $('dlst').innerHTML = '<div>' + d.url + ' &mdash; <b class="' + (d.stato == 'fallito' ? 'warn' : 'ok') + '">' + d.stato + '</b> ' +
+        (d.totale ? mib(d.byte) + ' / ' + mib(d.totale) : '') + (d.errore ? ' &mdash; ' + d.errore : '') + '</div>' +
+        (d.stato == 'in corso' ? '<progress max="100" value="' + pct + '"></progress>' : '');
+    }
+    $('files').innerHTML = s.file.map(f => '<tr><td>' + f.nome + '</td><td>' + mib(f.byte) + '</td><td><small>' + f.sha256 + '</small></td></tr>').join('');
+  } catch (e) {}
+}
+$('dl').onsubmit = async e => { e.preventDefault(); await fetch('/api/scarica', {method:'POST', body: $('url').value}); aggiorna(); };
+aggiorna(); setInterval(aggiorna, 1000);
+</script>
+</body>
+</html>

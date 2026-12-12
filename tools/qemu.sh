@@ -47,7 +47,7 @@ args=(
     -device usb-storage,bus=xhci.0,drive=usbstick,bootindex=0
     -drive if=none,id=nvme0,format=raw,file="$build/nvme.img"
     -device nvme,serial=allm-test,drive=nvme0
-    -netdev user,id=net0 -device e1000e,netdev=net0
+    -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${ALLM_HTTP_PORT:-18080}-:80" -device e1000e,netdev=net0
     -netdev user,id=net1 -device virtio-net-pci,netdev=net1
     -device isa-debug-exit,iobase=0xf4,iosize=0x04
 )
@@ -57,9 +57,42 @@ run)
     exec qemu-system-x86_64 "${args[@]}" -serial stdio
     ;;
 test)
-    # boot_and_wait IMMAGINE LOG SCREENSHOT REGEX_SUCCESSO REGEX_FALLIMENTO
+    http_port="${ALLM_HTTP_PORT:-18080}"
+    web_port="${ALLM_WEB_PORT:-18000}"
+    # Prove di rete a sistema avviato: DHCP, pagina web, API, download con SHA-256.
+    net_checks() {
+        local log="$1" api="http://127.0.0.1:$http_port"
+        for _ in $(seq 1 60); do grep -q "Rete configurata via DHCP" "$log" && break; sleep 0.5; done
+        grep -q "Rete configurata via DHCP" "$log" || { net_result="DHCP non riuscito"; return; }
+        curl -sf --max-time 5 "$api/api/stato" > "$build/stato.json" || { net_result="API /api/stato non raggiungibile"; return; }
+        curl -sf --max-time 5 "$api/" | grep -q "all<span>.llm" || { net_result="pagina web non valida"; return; }
+        mkdir -p "$build/web"
+        [ -f "$build/web/prova.bin" ] || head -c $((64 * 1024 * 1024)) /dev/urandom > "$build/web/prova.bin"
+        local want; want=$(sha256sum "$build/web/prova.bin" | cut -d' ' -f1)
+        python3 -m http.server "$web_port" --bind 127.0.0.1 --directory "$build/web" >/dev/null 2>&1 &
+        local web=$!
+        sleep 1
+        curl -sf --max-time 5 -X POST --data "http://10.0.2.2:$web_port/prova.bin" "$api/api/scarica" >/dev/null \
+            || { kill $web; net_result="richiesta di download rifiutata"; return; }
+        local stato=""
+        for _ in $(seq 1 120); do
+            curl -sf --max-time 5 "$api/api/stato" > "$build/stato.json" || true
+            stato=$(python3 -c "import json,sys; d=json.load(open(sys.argv[1]))['download']; print(d['stato'] if d else '')" "$build/stato.json" 2>/dev/null)
+            [ "$stato" = "completato" ] || [ "$stato" = "fallito" ] && break
+            sleep 0.5
+        done
+        kill $web 2>/dev/null || true
+        local got; got=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['download']['sha256'])" "$build/stato.json" 2>/dev/null)
+        if [ "$stato" != "completato" ] || [ "$got" != "$want" ]; then
+            net_result="download: stato '$stato', SHA-256 '$got' invece di '$want'"
+            return
+        fi
+        net_result=ok
+    }
+
+    # boot_and_wait IMMAGINE LOG SCREENSHOT REGEX_SUCCESSO REGEX_FALLIMENTO [FUNZIONE_DOPO_AVVIO]
     boot_and_wait() {
-        local disk="$1" log="$2" shot="$3" ok_re="$4" fail_re="$5"
+        local disk="$1" log="$2" shot="$3" ok_re="$4" fail_re="$5" after="${6:-}"
         local mon="$build/monitor.sock"
         rm -f "$log" "$mon" "$shot" "${shot%.png}.ppm"
         local qargs=("${args[@]}")
@@ -76,6 +109,9 @@ test)
             kill -0 $qpid 2>/dev/null || { result=exited; break; }
             sleep 0.5
         done
+        if [ "$result" = ok ] && [ -n "$after" ]; then
+            "$after" "$log"
+        fi
         sleep 1.5 # lascia aggiornare lo schermo prima dello screenshot
         if [ -S "$mon" ]; then
             echo "screendump ${shot%.png}.ppm" | socat - "UNIX-CONNECT:$mon" >/dev/null 2>&1 || true
@@ -96,9 +132,12 @@ test)
     }
 
     # 1) Avvio normale.
-    boot_and_wait "$img" "$build/serial.log" "$build/screen.png" "ALLM-BOOT-OK" "ERRORE FATALE|ECCEZIONE CPU"
+    net_result="non eseguita"
+    boot_and_wait "$img" "$build/serial.log" "$build/screen.png" "ALLM-BOOT-OK" "ERRORE FATALE|ECCEZIONE CPU" net_checks
     show_log "$build/serial.log"
     [ "$result" = ok ] || { echo "PROVA FALLITA (avvio): $result" >&2; exit 1; }
+    [ "$net_result" = ok ] || { echo "PROVA FALLITA (rete): $net_result" >&2; exit 1; }
+    echo "OK rete: DHCP, pagina web, API e download di 64 MiB con SHA-256 corretto"
     # Il registro di avvio deve essere stato scritto sulla chiavetta.
     if ! mcopy -n -i "$img@@1M" ::/allm/boot-log.txt "$build/boot-log.txt" 2>/dev/null; then
         echo "PROVA FALLITA: boot-log.txt non trovato sulla chiavetta" >&2

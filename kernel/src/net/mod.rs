@@ -2,6 +2,8 @@
 
 pub mod console;
 pub mod frame;
+pub mod http;
+pub mod stack;
 
 use crate::drivers::{e1000, rtl8125};
 use crate::pci::{Pci, PciDevice};
@@ -9,6 +11,8 @@ use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU32, Ordering};
+use spin::Mutex;
 
 pub struct LinkState {
     pub up: bool,
@@ -27,6 +31,10 @@ pub trait NetDevice: Send {
     fn diagnostics(&self) -> String;
     /// Da chiamare dopo ExitBootServices.
     fn resume(&mut self) -> String;
+    /// Prepara e attiva la ricezione (anelli RX già allocati in `new`).
+    fn enable_rx(&mut self);
+    /// Se è arrivata una trama valida la passa a `f` (senza CRC) e restituisce true.
+    fn recv(&mut self, f: &mut dyn FnMut(&[u8])) -> bool;
 }
 
 pub fn mac_str(m: &[u8; 6]) -> String {
@@ -59,4 +67,62 @@ pub fn probe_all(pci: &Pci, devices: &[PciDevice]) -> Vec<Probe> {
         out.push(Probe { dev: *d, result, detached_from_firmware: detached });
     }
     out
+}
+
+// ---------------------------------------------------------------------------
+// Scheda di rete attiva e stack TCP/IP
+// ---------------------------------------------------------------------------
+
+pub struct Net {
+    pub dev: Box<dyn NetDevice>,
+    pub stack: Option<stack::Stack>,
+}
+
+/// La scheda in uso. Regola: chi tiene questo lock non stampa nulla (la
+/// console di rete userebbe lo stesso lock); i messaggi si stampano dopo.
+pub static NET: Mutex<Option<Net>> = Mutex::new(None);
+
+/// Indirizzo IPv4 attuale (0 = nessuno), per la console di rete.
+pub static IPV4: AtomicU32 = AtomicU32::new(0);
+
+pub fn ipv4() -> Option<[u8; 4]> {
+    let v = IPV4.load(Ordering::Relaxed);
+    if v == 0 { None } else { Some(v.to_be_bytes()) }
+}
+
+pub fn install(dev: Box<dyn NetDevice>) {
+    *NET.lock() = Some(Net { dev, stack: None });
+}
+
+/// Invia una trama già pronta. `None` se la scheda è occupata o assente.
+pub fn send_raw(frame: &[u8]) -> Option<bool> {
+    let mut g = NET.try_lock()?;
+    Some(g.as_mut()?.dev.send(frame))
+}
+
+pub fn with_dev<R>(f: impl FnOnce(&mut dyn NetDevice) -> R) -> Option<R> {
+    NET.lock().as_mut().map(|n| f(n.dev.as_mut()))
+}
+
+/// Avvia ricezione e stack TCP/IP (DHCP, server web). Dopo ExitBootServices.
+pub fn start_stack() -> bool {
+    let mut g = NET.lock();
+    let Some(n) = g.as_mut() else { return false };
+    n.dev.enable_rx();
+    n.stack = Some(stack::Stack::new(n.dev.as_mut()));
+    true
+}
+
+/// Fa avanzare la rete: da chiamare spesso. Stampa gli eventi dopo aver
+/// rilasciato il lock.
+pub fn poll() {
+    let mut events: Vec<String> = Vec::new();
+    {
+        let Some(mut g) = NET.try_lock() else { return };
+        let Some(Net { dev, stack: Some(st) }) = g.as_mut() else { return };
+        st.poll(dev.as_mut(), &mut events);
+    }
+    for e in events {
+        crate::kprintln!("{}", e);
+    }
 }

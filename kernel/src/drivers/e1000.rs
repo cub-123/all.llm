@@ -24,6 +24,12 @@ const TDBAH: u32 = 0x3804;
 const TDLEN: u32 = 0x3808;
 const TDH: u32 = 0x3810;
 const TDT: u32 = 0x3818;
+const RDBAL: u32 = 0x2800;
+const RDBAH: u32 = 0x2804;
+const RDLEN: u32 = 0x2808;
+const RDH: u32 = 0x2810;
+const RDT: u32 = 0x2818;
+const MTA: u32 = 0x5200;
 const RAL0: u32 = 0x5400;
 const RAH0: u32 = 0x5404;
 
@@ -39,8 +45,14 @@ const CMD_EOP: u8 = 0x01;
 const CMD_IFCS: u8 = 0x02;
 const CMD_RS: u8 = 0x08;
 const STA_DD: u8 = 0x01;
+const STA_EOP: u8 = 0x02;
+const RCTL_EN: u32 = 1 << 1;
+const RCTL_MPE: u32 = 1 << 4;
+const RCTL_BAM: u32 = 1 << 15;
+const RCTL_SECRC: u32 = 1 << 26;
 
 const NTX: usize = 64; // TDLEN deve essere multiplo di 128 byte: 64 * 16 = 1024
+const NRX: usize = 256;
 const BUF_SIZE: usize = 2048;
 
 #[repr(C)]
@@ -54,6 +66,16 @@ struct TxDesc {
     special: u16,
 }
 
+#[repr(C)]
+struct RxDesc {
+    addr: u64,
+    length: u16,
+    checksum: u16,
+    status: u8,
+    errors: u8,
+    special: u16,
+}
+
 pub struct E1000 {
     pci: Pci,
     dev: PciDevice,
@@ -64,6 +86,10 @@ pub struct E1000 {
     tail: usize,
     sent: u64,
     model: &'static str,
+    rx_ring: *mut RxDesc,
+    rx_bufs: *mut u8,
+    rx_cur: usize,
+    rx_enabled: bool,
 }
 
 unsafe impl Send for E1000 {}
@@ -77,6 +103,8 @@ impl E1000 {
         let base = dev.first_mem_bar().ok_or("nessun BAR di memoria")?;
         let ring = crate::efi::alloc_dma(NTX * core::mem::size_of::<TxDesc>()).ok_or("memoria DMA esaurita")?;
         let bufs = crate::efi::alloc_dma(NTX * BUF_SIZE).ok_or("memoria DMA esaurita")?;
+        let rx_ring = crate::efi::alloc_dma(NRX * core::mem::size_of::<RxDesc>()).ok_or("memoria DMA esaurita")?;
+        let rx_bufs = crate::efi::alloc_dma(NRX * BUF_SIZE).ok_or("memoria DMA esaurita")?;
         let mut nic = E1000 {
             pci: Pci::new(pci.ecam_regions()),
             dev: *dev,
@@ -87,6 +115,10 @@ impl E1000 {
             tail: 0,
             sent: 0,
             model: if dev.device == 0x10d3 { "Intel 82574L (e1000e)" } else { "Intel 8254x (e1000)" },
+            rx_ring: rx_ring as *mut RxDesc,
+            rx_bufs,
+            rx_cur: 0,
+            rx_enabled: false,
         };
         nic.init()?;
         Ok(nic)
@@ -143,10 +175,36 @@ impl E1000 {
         r.w32(TDH, 0);
         r.w32(TDT, 0);
         self.tail = 0;
-        r.w32(RCTL, 0); // ricezione spenta
+        r.w32(RCTL, 0); // ricezione spenta finché non serve
         r.w32(TCTL, TCTL_EN | TCTL_PSP | (0x0f << 4) | (0x40 << 12));
         r.w32(TIPG, 0x0060_200a);
+        if self.rx_enabled {
+            self.setup_rx();
+        }
         Ok(())
+    }
+
+    fn setup_rx(&mut self) {
+        let r = self.regs;
+        for i in 0..NRX {
+            unsafe {
+                let d = self.rx_ring.add(i);
+                write_volatile(&raw mut (*d).addr, self.rx_bufs.add(i * BUF_SIZE) as u64);
+                write_volatile(&raw mut (*d).status, 0);
+            }
+        }
+        for i in 0..128 {
+            r.w32(MTA + i * 4, 0);
+        }
+        let pa = self.rx_ring as u64;
+        r.w32(RDBAL, pa as u32);
+        r.w32(RDBAH, (pa >> 32) as u32);
+        r.w32(RDLEN, (NRX * 16) as u32);
+        r.w32(RDH, 0);
+        r.w32(RDT, (NRX - 1) as u32);
+        self.rx_cur = 0;
+        // Buffer da 2048 byte (BSIZE = 0), broadcast e multicast, CRC rimosso.
+        r.w32(RCTL, RCTL_EN | RCTL_BAM | RCTL_MPE | RCTL_SECRC);
     }
 }
 
@@ -199,6 +257,34 @@ impl NetDevice for E1000 {
 
     fn diagnostics(&self) -> String {
         format!("{}, MMIO {:#x}, STATUS {:#010x}", self.model, self.regs.0, self.regs.r32(STATUS))
+    }
+
+    fn enable_rx(&mut self) {
+        self.rx_enabled = true;
+        self.setup_rx();
+    }
+
+    fn recv(&mut self, f: &mut dyn FnMut(&[u8])) -> bool {
+        if !self.rx_enabled {
+            return false;
+        }
+        let i = self.rx_cur;
+        let d = unsafe { self.rx_ring.add(i) };
+        let status = unsafe { read_volatile(&raw const (*d).status) };
+        if status & STA_DD == 0 {
+            return false;
+        }
+        fence(Ordering::Acquire);
+        let len = unsafe { read_volatile(&raw const (*d).length) } as usize;
+        let errors = unsafe { read_volatile(&raw const (*d).errors) };
+        if status & STA_EOP != 0 && errors == 0 && len > 0 && len <= BUF_SIZE {
+            f(unsafe { core::slice::from_raw_parts(self.rx_bufs.add(i * BUF_SIZE), len) });
+        }
+        unsafe { write_volatile(&raw mut (*d).status, 0) };
+        fence(Ordering::Release);
+        self.regs.w32(RDT, i as u32);
+        self.rx_cur = (i + 1) % NRX;
+        true
     }
 
     fn resume(&mut self) -> String {

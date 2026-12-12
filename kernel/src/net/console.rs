@@ -2,16 +2,13 @@
 //! (porta 6666), così il PC di sviluppo vede anche cosa succede dopo
 //! l'uscita dal firmware. Per riceverla: `tools/console-rete.py`.
 
-use super::NetDevice;
 use super::frame::{self, UdpEndpoint};
-use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 pub const PORT: u16 = 6666;
 const MAX_PAYLOAD: usize = 1400;
 
 pub struct NetConsole {
-    dev: Box<dyn NetDevice>,
     src: UdpEndpoint,
     dst: UdpEndpoint,
     buf: Vec<u8>,
@@ -21,12 +18,10 @@ pub struct NetConsole {
 }
 
 impl NetConsole {
-    pub fn new(dev: Box<dyn NetDevice>) -> Self {
-        let mac = dev.mac();
+    pub fn new(mac: [u8; 6]) -> Self {
         NetConsole {
             src: UdpEndpoint { mac, ip: frame::link_local_ip(&mac), port: PORT },
             dst: UdpEndpoint { mac: frame::BROADCAST_MAC, ip: frame::BROADCAST_IP, port: PORT },
-            dev,
             buf: Vec::with_capacity(4096),
             ip_id: 0,
             failures: 0,
@@ -35,11 +30,7 @@ impl NetConsole {
     }
 
     pub fn source_ip(&self) -> [u8; 4] {
-        self.src.ip
-    }
-
-    pub fn device(&mut self) -> &mut dyn NetDevice {
-        self.dev.as_mut()
+        super::ipv4().unwrap_or(self.src.ip)
     }
 
     /// Aggiunge testo; i pacchetti partono con `flush`.
@@ -54,8 +45,14 @@ impl NetConsole {
 
     pub fn flush(&mut self) {
         if !self.enabled || self.buf.is_empty() {
-            self.buf.clear();
+            if !self.enabled {
+                self.buf.clear();
+            }
             return;
+        }
+        // Con DHCP usiamo l'indirizzo vero come mittente.
+        if let Some(ip) = super::ipv4() {
+            self.src.ip = ip;
         }
         let data = core::mem::take(&mut self.buf);
         let mut start = 0;
@@ -66,15 +63,25 @@ impl NetConsole {
                 end -= 1;
             }
             let pkt = frame::udp(&self.src, &self.dst, self.ip_id, &data[start..end]);
-            self.ip_id = self.ip_id.wrapping_add(1);
-            if self.dev.send(&pkt) {
-                self.failures = 0;
-            } else {
-                self.failures += 1;
-                if self.failures >= 3 {
-                    // Scheda bloccata: meglio smettere che rallentare tutto il sistema.
-                    self.enabled = false;
-                    break;
+            match super::send_raw(&pkt) {
+                Some(true) => {
+                    self.failures = 0;
+                    self.ip_id = self.ip_id.wrapping_add(1);
+                }
+                Some(false) => {
+                    self.failures += 1;
+                    if self.failures >= 3 {
+                        // Scheda bloccata: meglio smettere che rallentare tutto il sistema.
+                        self.enabled = false;
+                        break;
+                    }
+                }
+                None => {
+                    // Scheda occupata dallo stack TCP/IP: si riprova alla prossima stampa.
+                    if data.len() - start <= 256 * 1024 {
+                        self.buf = data[start..].to_vec();
+                    }
+                    return;
                 }
             }
             start = end;
@@ -87,7 +94,7 @@ impl NetConsole {
     /// Restituisce il messaggio del driver e `true` se la console era ferma
     /// (in quel caso conviene ritrasmettere il registro).
     pub fn resume(&mut self) -> (alloc::string::String, bool) {
-        let msg = self.dev.resume();
+        let msg = super::with_dev(|d| d.resume()).unwrap_or_default();
         let was_disabled = !self.enabled;
         self.enabled = true;
         self.failures = 0;
@@ -98,7 +105,7 @@ impl NetConsole {
     pub fn drain(&mut self, timeout_us: u64) {
         self.flush();
         if self.enabled {
-            self.dev.wait_tx_idle(timeout_us);
+            super::with_dev(|d| d.wait_tx_idle(timeout_us));
         }
     }
 }

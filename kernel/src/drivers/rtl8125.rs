@@ -17,6 +17,11 @@ use core::sync::atomic::{Ordering, fence};
 
 // Registri.
 const MAC0: u32 = 0x00;
+const MAR0: u32 = 0x08;
+const RX_CONFIG: u32 = 0x44;
+const RX_MAX_SIZE: u32 = 0xda;
+const RX_DESC_LO: u32 = 0xe4;
+const RX_DESC_HI: u32 = 0xe8;
 const TX_DESC_LO: u32 = 0x20;
 const TX_DESC_HI: u32 = 0x24;
 const INT_CFG0_8125: u32 = 0x34;
@@ -61,7 +66,14 @@ const BMCR_PDOWN: u16 = 1 << 11;
 const BMCR_ANRESTART: u16 = 1 << 9;
 
 const NTX: usize = 64;
+const NRX: usize = 256;
 const BUF_SIZE: usize = 2048;
+const RX_RES: u32 = 1 << 21; // errore in ricezione
+// RxConfig: accetta broadcast, multicast e il proprio MAC; burst DMA massimo.
+const RX_ACCEPT: u32 = 0x08 | 0x04 | 0x02;
+const RX_DMA_BURST: u32 = 7 << 8;
+const RX_FETCH_DFLT_8125: u32 = 8 << 27;
+const RX_PAUSE_SLOT_ON: u32 = 1 << 11;
 
 #[repr(C)]
 struct TxDesc {
@@ -69,6 +81,9 @@ struct TxDesc {
     opts2: u32,
     addr: u64,
 }
+
+/// I descrittori RX hanno lo stesso formato di quelli TX.
+type RxDesc = TxDesc;
 
 pub struct Rtl8125 {
     pci: Pci,
@@ -81,6 +96,10 @@ pub struct Rtl8125 {
     bufs: *mut u8,
     cur: usize,
     sent: u64,
+    rx_ring: *mut RxDesc,
+    rx_bufs: *mut u8,
+    rx_cur: usize,
+    rx_enabled: bool,
     pub diag: String,
 }
 
@@ -109,6 +128,8 @@ impl Rtl8125 {
         let base = dev.first_mem_bar().ok_or("nessun BAR di memoria")?;
         let ring = crate::efi::alloc_dma(NTX * core::mem::size_of::<TxDesc>()).ok_or("memoria DMA esaurita")?;
         let bufs = crate::efi::alloc_dma(NTX * BUF_SIZE).ok_or("memoria DMA esaurita")?;
+        let rx_ring = crate::efi::alloc_dma(NRX * core::mem::size_of::<RxDesc>()).ok_or("memoria DMA esaurita")?;
+        let rx_bufs = crate::efi::alloc_dma(NRX * BUF_SIZE).ok_or("memoria DMA esaurita")?;
         let mut nic = Rtl8125 {
             pci: Pci::new(pci.ecam_regions()),
             dev: *dev,
@@ -120,6 +141,10 @@ impl Rtl8125 {
             bufs,
             cur: 0,
             sent: 0,
+            rx_ring: rx_ring as *mut RxDesc,
+            rx_bufs,
+            rx_cur: 0,
+            rx_enabled: false,
             diag: String::new(),
         };
         nic.init()?;
@@ -220,9 +245,12 @@ impl Rtl8125 {
         self.setup_tx_ring();
         r.w8(CFG9346, 0x00);
         let _ = r.r8(CHIP_CMD);
-        r.w8(CHIP_CMD, CMD_TX_ENB); // solo trasmissione
+        r.w8(CHIP_CMD, CMD_TX_ENB); // per ora solo trasmissione
         r.w32(TX_CONFIG, (7 << 8) | (3 << 24) | (1 << 7)); // burst DMA massimo, IFG minimo, FIFO automatica
         r.w32(MISC, r.r32(MISC) & !MISC_RXDV_GATED);
+        if self.rx_enabled {
+            self.setup_rx();
+        }
 
         // 5) PHY: se è spento (Linux lo spegne allo shutdown) lo riaccende e rinegozia.
         let bmcr = self.phy_read(MII_BMCR);
@@ -262,6 +290,39 @@ impl Rtl8125 {
         let pa = self.ring as u64;
         self.regs.w32(TX_DESC_HI, (pa >> 32) as u32);
         self.regs.w32(TX_DESC_LO, pa as u32);
+    }
+}
+
+impl Rtl8125 {
+    /// Anello RX pronto e ricezione attivata. La ricezione si accende solo con
+    /// un anello valido: altrimenti la scheda scriverebbe in memoria a caso.
+    fn setup_rx(&mut self) {
+        let r = self.regs;
+        for i in 0..NRX {
+            unsafe {
+                let d = self.rx_ring.add(i);
+                write_volatile(&raw mut (*d).addr, self.rx_bufs.add(i * BUF_SIZE) as u64);
+                write_volatile(&raw mut (*d).opts2, 0);
+                let end = if i == NRX - 1 { RING_END } else { 0 };
+                write_volatile(&raw mut (*d).opts1, DESC_OWN | end | BUF_SIZE as u32);
+            }
+        }
+        self.rx_cur = 0;
+        fence(Ordering::SeqCst);
+        let pa = self.rx_ring as u64;
+        r.w8(CFG9346, 0xc0);
+        r.w32(RX_DESC_HI, (pa >> 32) as u32);
+        r.w32(RX_DESC_LO, pa as u32);
+        r.w16(RX_MAX_SIZE, BUF_SIZE as u16);
+        r.w32(MAR0, 0xffff_ffff); // tutti i gruppi multicast (mDNS, IPv6)
+        r.w32(MAR0 + 4, 0xffff_ffff);
+        r.w8(CFG9346, 0x00);
+        let mut cfg = RX_FETCH_DFLT_8125 | RX_DMA_BURST | RX_ACCEPT;
+        if !self.is_8125a() {
+            cfg |= RX_PAUSE_SLOT_ON;
+        }
+        r.w32(RX_CONFIG, cfg);
+        r.w8(CHIP_CMD, CMD_TX_ENB | CMD_RX_ENB);
     }
 }
 
@@ -331,6 +392,39 @@ impl NetDevice for Rtl8125 {
 
     fn diagnostics(&self) -> String {
         self.diag.clone()
+    }
+
+    fn enable_rx(&mut self) {
+        self.rx_enabled = true;
+        self.setup_rx();
+    }
+
+    fn recv(&mut self, f: &mut dyn FnMut(&[u8])) -> bool {
+        if !self.rx_enabled {
+            return false;
+        }
+        let i = self.rx_cur;
+        let d = unsafe { self.rx_ring.add(i) };
+        let status = unsafe { read_volatile(&raw const (*d).opts1) };
+        if status & DESC_OWN != 0 {
+            return false;
+        }
+        fence(Ordering::Acquire);
+        let len = (status & 0x3fff) as usize;
+        let whole = status & (FIRST_FRAG | LAST_FRAG) == FIRST_FRAG | LAST_FRAG;
+        if status & RX_RES == 0 && whole && len > 4 && len <= BUF_SIZE {
+            let data = unsafe { core::slice::from_raw_parts(self.rx_bufs.add(i * BUF_SIZE), len - 4) };
+            f(data);
+        }
+        // Restituisce il descrittore alla scheda.
+        unsafe {
+            write_volatile(&raw mut (*d).opts2, 0);
+            fence(Ordering::Release);
+            let end = if i == NRX - 1 { RING_END } else { 0 };
+            write_volatile(&raw mut (*d).opts1, DESC_OWN | end | BUF_SIZE as u32);
+        }
+        self.rx_cur = (i + 1) % NRX;
+        true
     }
 
     fn resume(&mut self) -> String {
