@@ -101,6 +101,16 @@ make prova-remota HOST=utente@indirizzo            # ritorno dopo 30 s
 make prova-remota HOST=utente@indirizzo SECONDI=60
 ```
 
+Per provare la chat dal browser per un po' di tempo:
+
+```sh
+make sessione HOST=utente@indirizzo MODELLO_REMOTO=build/modelli/Qwen3-8B-Q4_K_M.gguf MINUTI=20
+```
+
+Lo script mostra l'indirizzo di all.llm (`all.llm è raggiungibile a http://…/`):
+aprilo da qualsiasi dispositivo della rete. Allo scadere dei minuti il PC torna
+a Linux da solo.
+
 Per eliminare tutto dal PC di prova: `sudo allm-prova rimuovi`, poi
 `sudo rm /usr/local/sbin/allm-prova /etc/sudoers.d/allm-prova`.
 

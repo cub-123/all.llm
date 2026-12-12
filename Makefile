@@ -11,13 +11,15 @@
 #                   prova su un PC con Linux via SSH, senza chiavetta
 #                   (richiede allm-prova sul PC remoto, vedi docs/PROVA-SU-HARDWARE.md)
 #                   con MODELLO_REMOTO=build/modelli/x.gguf prova anche download e chat
+#   make sessione HOST=utente@host MODELLO_REMOTO=build/modelli/x.gguf [MINUTI=20]
+#                   come sopra, ma all.llm resta acceso MINUTI minuti per provare la chat dal browser
 #   make clean
 
 BUILD   := build
 EFI_OUT := kernel/target/x86_64-allm-uefi/release/allm.efi
 IMG     := $(BUILD)/allm.img
 
-.PHONY: all kernel image run test test-llm test-modello usb prova-remota clean
+.PHONY: all kernel image run test test-llm test-modello usb prova-remota sessione clean
 
 all: kernel
 
@@ -51,6 +53,11 @@ SECONDI ?= 30
 prova-remota: kernel
 	@test -n "$(HOST)" || { echo "Indica il PC: make prova-remota HOST=utente@indirizzo"; exit 1; }
 	ALLM_MODELLO=$(if $(MODELLO_REMOTO),$(abspath $(MODELLO_REMOTO)),) tools/prova-remota.sh $(HOST) $(SECONDI)
+
+MINUTI ?= 20
+sessione: kernel
+	@test -n "$(HOST)" && test -n "$(MODELLO_REMOTO)" || { echo "Uso: make sessione HOST=utente@indirizzo MODELLO_REMOTO=build/modelli/x.gguf [MINUTI=20]"; exit 1; }
+	ALLM_MODELLO=$(abspath $(MODELLO_REMOTO)) tools/prova-remota.sh $(HOST) $$(( $(MINUTI) * 60 ))
 
 clean:
 	cd kernel && cargo clean
