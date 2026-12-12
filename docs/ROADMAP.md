@@ -27,9 +27,12 @@ Legenda: ✅ fatto · 🔨 in corso · ⏳ da fare
 
 ## Fase 1 — Fondamenta del kernel ⏳
 
-- Console di rete: driver minimo Realtek RTL8125 (presente su entrambi i PC di
-  prova) che invia il registro via UDP al PC di sviluppo, così si vede anche
-  cosa succede dopo l'uscita dal firmware.
+- ✅ Console di rete: driver Realtek RTL8125 (provato sul portatile, 2,5 Gbit/s)
+  e Intel e1000/e1000e (QEMU), solo trasmissione; il registro completo arriva
+  in UDP al PC di sviluppo (`tools/console-rete.py`), anche dopo l'uscita dal
+  firmware ([esempio](hardware/hp-omen-max-16-console-rete.txt)).
+- ✅ IOMMU Intel VT-d: stato letto dalla tabella DMAR. Il firmware HP la tiene
+  attiva fino a ExitBootServices: la console di rete parte dopo.
 - Tabelle delle pagine proprie: memoria in pagine da 1 GiB/2 MiB,
   framebuffer write-combining, MMIO non in cache.
 - Allocatore di pagine fisiche per grandi blocchi (pesi dei modelli, decine di GiB).

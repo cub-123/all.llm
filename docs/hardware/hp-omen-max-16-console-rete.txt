@@ -1,0 +1,192 @@
+
+--- all.llm: registro dall'inizio dell'avvio ---
+all.llm 0.1.0 - sistema operativo AI senza sistema operativo
+Fase 0: avvio UEFI, rilevamento hardware, presa in carico della macchina
+
+== Firmware ==
+  [ ok ] UEFI 2.9 - INSYDE Corp. (rev. 0xf240000)
+         Data e ora: 12/12/2026 11:06:07
+  [ ok ] Schermo 2560x1600 pixel, font 16x32
+         Porta seriale COM1 assente
+
+== Processore ==
+  [ ok ] Intel(R) Core(TM) Ultra 9 275HX (GenuineIntel)
+         Famiglia 0x6, modello 0xc6, stepping 2 - indirizzi fisici a 42 bit
+         Frequenza TSC: 3072 MHz (invariante)
+         Funzioni: SSE4.2 AVX AVX2 FMA F16C AVX-VNNI pagine 1G x2APIC
+  [ ok ] Unità vettoriali attivate: AVX2+FMA
+
+== Memoria ==
+  [ ok ] RAM utilizzabile: 63.3 GiB (indirizzo massimo 0x1080000000)
+         libera 63.2 GiB - boot services 118.9 MiB - all.llm 128.2 MiB - runtime 32.4 MiB - ACPI 95.7 MiB
+         81 regioni nella mappa UEFI (dettaglio nel file di registro)
+
+  Mappa di memoria UEFI:
+    0x000000000000-0x000000087000    540 KiB libera
+    0x000000087000-0x000000088000      4 KiB dati boot services
+    0x000000088000-0x00000009f000     92 KiB libera
+    0x00000009f000-0x0000000a0000      4 KiB riservata
+    0x000000100000-0x000038740000  902.2 MiB libera
+    0x000038740000-0x0000387c0000    512 KiB dati boot services
+    0x0000387c0000-0x00003f1b7000  106.0 MiB libera
+    0x00003f1b7000-0x0000471b7000  128.0 MiB dati all.llm
+    0x0000471b7000-0x0000471b8000      4 KiB dati boot services
+    0x0000471b8000-0x0000471c8000     64 KiB libera
+    0x0000471c8000-0x00004af94000   61.8 MiB dati boot services
+    0x00004af94000-0x00004afaa000     88 KiB codice boot services
+    0x00004afaa000-0x00004afbb000     68 KiB dati boot services
+    0x00004afbb000-0x00004afbc000      4 KiB codice boot services
+    0x00004afbc000-0x00004afcd000     68 KiB dati boot services
+    0x00004afcd000-0x00004afce000      4 KiB codice boot services
+    0x00004afce000-0x00004afdf000     68 KiB dati boot services
+    0x00004afdf000-0x00004afe3000     16 KiB codice boot services
+    0x00004afe3000-0x00004aff7000     80 KiB dati boot services
+    0x00004aff7000-0x00004b00d000     88 KiB codice boot services
+    0x00004b00d000-0x00004b155000    1.3 MiB dati boot services
+    0x00004b155000-0x00004b156000      4 KiB codice boot services
+    0x00004b156000-0x00004b15b000     20 KiB dati boot services
+    0x00004b15b000-0x00004b15d000      8 KiB codice boot services
+    0x00004b15d000-0x00004b162000     20 KiB dati boot services
+    0x00004b162000-0x00004b167000     20 KiB codice boot services
+    0x00004b167000-0x00004b170000     36 KiB dati boot services
+    0x00004b170000-0x00004b172000      8 KiB codice boot services
+    0x00004b172000-0x00004b178000     24 KiB dati boot services
+    0x00004b178000-0x00004b17a000      8 KiB codice boot services
+    0x00004b17a000-0x00004b19e000    144 KiB dati boot services
+    0x00004b19e000-0x00004b1a3000     20 KiB codice boot services
+    0x00004b1a3000-0x00004b1ac000     36 KiB dati boot services
+    0x00004b1ac000-0x00004b1b1000     20 KiB codice boot services
+    0x00004b1b1000-0x00004b1b2000      4 KiB dati boot services
+    0x00004b1b2000-0x00004b1f7000    276 KiB codice boot services
+    0x00004b1f7000-0x00004b238000    260 KiB dati boot services
+    0x00004b238000-0x00004b272000    232 KiB codice boot services
+    0x00004b272000-0x00004b2a7000    212 KiB dati boot services
+    0x00004b2a7000-0x00004b2a8000      4 KiB codice boot services
+    0x00004b2a8000-0x00004b372000    808 KiB dati boot services
+    0x00004b372000-0x00004b37a000     32 KiB codice boot services
+    0x00004b37a000-0x00004b386000     48 KiB dati boot services
+    0x00004b386000-0x00004b38b000     20 KiB codice boot services
+    0x00004b38b000-0x00004ce42000   26.7 MiB dati boot services
+    0x00004ce42000-0x00004ce54000     72 KiB codice boot services
+    0x00004ce54000-0x00004ce74000    128 KiB dati boot services
+    0x00004ce74000-0x00004ce77000     12 KiB codice boot services
+    0x00004ce77000-0x00004ce8a000     76 KiB dati boot services
+    0x00004ce8a000-0x00004ce8c000      8 KiB codice boot services
+    0x00004ce8c000-0x00004ce9e000     72 KiB dati boot services
+    0x00004ce9e000-0x00004ceae000     64 KiB codice boot services
+    0x00004ceae000-0x00004cf21000    460 KiB dati boot services
+    0x00004cf21000-0x00004cf32000     68 KiB codice boot services
+    0x00004cf32000-0x00004cf53000    132 KiB dati boot services
+    0x00004cf53000-0x00004d001000    696 KiB codice boot services
+    0x00004d001000-0x00004d719000    7.1 MiB dati boot services
+    0x00004d719000-0x00004d720000     28 KiB codice boot services
+    0x00004d720000-0x00004d721000      4 KiB dati runtime
+    0x00004d721000-0x00004d73f000    120 KiB dati boot services
+    0x00004d73f000-0x000059e75000  199.2 MiB libera
+    0x000059e75000-0x00005af6f000   17.0 MiB codice boot services
+    0x00005af6f000-0x00005b33f000    3.8 MiB codice runtime
+    0x00005b33f000-0x00005cfdf000   28.6 MiB dati runtime
+    0x00005cfdf000-0x00005e04f000   16.4 MiB riservata
+    0x00005e04f000-0x000063d3f000   92.9 MiB ACPI NVS
+    0x000063d3f000-0x000063fff000    2.8 MiB ACPI (recuperabile)
+    0x000063fff000-0x000064000000      4 KiB dati boot services
+    0x000100000000-0x000140000000    1.0 GiB libera
+    0x000140000000-0x00014003d000    244 KiB codice all.llm
+    0x00014003d000-0x001080000000   61.0 GiB libera
+    0x0000000a0000-0x000000100000    384 KiB riservata
+    0x000064000000-0x00006c000000  128.0 MiB riservata
+    0x00006c000000-0x00006de00000   30.0 MiB riservata
+    0x00006de00000-0x00006e000000    2.0 MiB riservata
+    0x00006e000000-0x000070000000   32.0 MiB riservata
+    0x000070000000-0x000078800000  136.0 MiB riservata
+    0x0000c0000000-0x0000d0000000  256.0 MiB MMIO
+    0x0000fe010000-0x0000fe011000      4 KiB MMIO
+    0x0000fed20000-0x0000fed80000    384 KiB riservata
+    0x0000ff100000-0x000100000000   15.0 MiB MMIO
+
+== ACPI ==
+  [ ok ] ACPI rev. 2 - OEM "HPQOEM" - 48 tabelle
+         Tabelle: FACP UEFI SSDT SSDT SSDT SSDT SSDT SSDT SSDT SSDT SSDT SSDT SSDT DTPR SSDT SSDT SSDT SSDT SSDT MSDM SSDT NHLT HPET APIC MCFG SSDT SSDT SSDT SSDT LPIT WSMT SSDT SSDT DBGP DBG2 DMAR SSDT FPDT ABTT SSDT SSDT SSDT SSDT SSDT BGRT PHAT SDEV WPBT
+  [ ok ] 24 CPU logiche attive - APIC locale a 0xfee00000
+         IOAPIC 2 a 0xfec00000 (GSI da 0)
+         PCIe ECAM: segmento 0 bus 0-255 a 0xc0000000
+         Reset ACPI: porta 0xb2 <- 0xfb
+
+== Dispositivi PCI ==
+  [ ok ] 33 dispositivi trovati (accesso PCIe ECAM)
+    00:00.0 8086:7d1c host bridge                  Intel
+    00:01.0 8086:7ecc bridge PCI                   Intel
+    00:02.0 8086:7d67 scheda video (VGA)           Intel
+    00:04.0 8086:ad03 acquisizione segnali         Intel
+    00:06.0 8086:ae4d bridge PCI                   Intel
+    00:07.0 8086:7ec4 bridge PCI                   Intel
+    00:07.1 8086:7ec5 bridge PCI                   Intel
+    00:08.0 8086:ae4c periferica di sistema        Intel
+    00:0a.0 8086:ad0d acquisizione segnali         Intel
+    00:0b.0 8086:ad1d acceleratore di elaborazione Intel
+    00:0d.0 8086:7ec0 USB xHCI                     Intel
+               -> xHCI: tastiera USB e chiavette previste
+    00:0d.2 8086:7ec2 USB                          Intel
+    00:14.0 8086:ae7f memoria                      Intel
+    00:1f.0 8086:ae10 bridge ISA                   Intel
+    00:1f.5 8086:ae23 bus seriale                  Intel
+    01:00.0 1c5c:1069 controller NVMe              SK hynix
+               -> NVMe: driver previsto (archivio modelli)
+    02:00.0 10de:2c59 scheda video (VGA)           NVIDIA - Blackwell (RTX 50xx)
+               -> GPU NVIDIA: driver previsto nella fase GPU
+    02:00.1 10de:22e9 audio HD                     NVIDIA
+    80:14.0 8086:7f6e USB xHCI                     Intel
+               -> xHCI: tastiera USB e chiavette previste
+    80:14.3 8086:7f70 scheda di rete (Wi-Fi o altro) Intel
+    80:14.5 8086:7f2f altro                        Intel
+    80:16.0 8086:7f68 comunicazione                Intel
+    80:19.0 8086:7f7a bus seriale                  Intel
+    80:19.1 8086:7f7b bus seriale                  Intel
+    80:1c.0 8086:7f38 bridge PCI                   Intel
+    80:1c.6 8086:7f3e bridge PCI                   Intel
+    80:1e.0 8086:7f28 comunicazione                Intel
+    80:1f.0 8086:7f0c bridge ISA                   Intel
+    80:1f.3 8086:7f50 multimedia                   Intel
+    80:1f.4 8086:7f23 SMBus                        Intel
+    80:1f.5 8086:7f24 bus seriale                  Intel
+    81:00.0 144d:a80a controller NVMe              Samsung
+               -> NVMe: driver previsto (archivio modelli)
+    82:00.0 10ec:8125 scheda di rete Ethernet      Realtek
+               -> rete Realtek RTL8125: driver attivo (console di rete)
+
+== IOMMU ==
+         Intel VT-d a 0xfc800000 (segmento 0): traslazione ATTIVA, regioni protette spente
+         Intel VT-d a 0xfc810000 (segmento 0): traslazione ATTIVA, regioni protette spente
+
+== Rete ==
+  [ ok ] 82:00.0 Realtek RTL8125B - MAC 24:fb:e3:xx:xx:xx (staccata dal driver del firmware)
+         RTL8125B (XID 0x641), MMIO 0xb8000000, comando PCI 0x0406, FIFO vuote sì, link-list ok/ok, BMCR 0x1040
+  [ ok ] Collegamento attivo a 2,5 Gbit/s (dopo 0 ms)
+         La console di rete partirà dopo l'uscita dal firmware: ora l'IOMMU del firmware blocca il DMA
+
+== Prova di calcolo vettoriale (1 core) ==
+  [ ok ] SSE2        47.47 GFLOPS (risultato corretto)
+  [ ok ] AVX2+FMA    55.21 GFLOPS (risultato corretto)
+
+== Riepilogo ==
+  [ ok ] CPU: 24 logiche - RAM: 63.3 GiB - GPU: 1 NVIDIA, 0 AMD - rete: 2 - NVMe: 2 - USB xHCI: 2
+         Heap del kernel in uso: 15.8 MiB
+
+== Uscita dal firmware ==
+  [ !! ] Modalità prova: riavvio automatico 30 s dopo l'avvio (file \allm\riavvio-automatico)
+         Salvataggio del registro di avvio in \allm\boot-log.txt ...
+  [ ok ] Registro salvato sulla chiavetta (9843 byte)
+         Chiusura dei servizi di boot UEFI: da qui in poi l'hardware è gestito solo da all.llm
+  [ ok ] Servizi di boot chiusi - GDT, TSS e IDT di all.llm installate
+--- fine del registro accumulato, da qui in diretta ---
+  [ ok ] Console di rete avviata dopo l'uscita dal firmware: scheda pronta (comando PCI 0x0406)
+  [ ok ] Memoria a disposizione di all.llm: 63.3 GiB
+         CPU Intel(R) Core(TM) Ultra 9 275HX - 24 logiche - calcolo AVX2+FMA
+  [ ok ] Avvio completato in 0.32 s
+
+all.llm è in esecuzione sull'hardware, senza sistema operativo.
+Prossime fasi: inferenza su CPU, rete e interfaccia web (vedi docs/ROADMAP.md).
+Per tornare a Linux premi il tasto reset o tieni premuto il pulsante di accensione.
+[ALLM-BOOT-OK]
+Modalità prova: riavvio automatico tra 30 s.
+Riavvio in corso (modalità prova)...
