@@ -171,3 +171,52 @@ pub fn reference_value() -> f32 {
     }
     r as f32
 }
+
+// --- Lettura della memoria (misura della banda) ---
+
+/// Legge `len` byte da `p` (allineato a 32) il più velocemente possibile.
+/// Restituisce una somma per impedire al compilatore di eliminare le letture.
+pub fn read_memory(level: Level, p: *const u8, len: usize) -> u64 {
+    match level {
+        Level::Sse2 => unsafe { read_sse2(p, len) },
+        Level::Avx2 | Level::Avx512 => unsafe { read_avx2(p, len) },
+    }
+}
+
+unsafe fn read_sse2(p: *const u8, len: usize) -> u64 {
+    unsafe {
+        let mut a = _mm_setzero_si128();
+        let mut b = _mm_setzero_si128();
+        let mut i = 0;
+        while i + 32 <= len {
+            a = _mm_add_epi64(a, _mm_load_si128(p.add(i) as *const __m128i));
+            b = _mm_add_epi64(b, _mm_load_si128(p.add(i + 16) as *const __m128i));
+            i += 32;
+        }
+        let mut t = [0u64; 2];
+        _mm_storeu_si128(t.as_mut_ptr() as *mut __m128i, _mm_add_epi64(a, b));
+        t[0].wrapping_add(t[1])
+    }
+}
+
+#[target_feature(enable = "avx2")]
+unsafe fn read_avx2(p: *const u8, len: usize) -> u64 {
+    unsafe {
+        let mut a = _mm256_setzero_si256();
+        let mut b = _mm256_setzero_si256();
+        let mut c = _mm256_setzero_si256();
+        let mut d = _mm256_setzero_si256();
+        let mut i = 0;
+        while i + 128 <= len {
+            a = _mm256_add_epi64(a, _mm256_load_si256(p.add(i) as *const __m256i));
+            b = _mm256_add_epi64(b, _mm256_load_si256(p.add(i + 32) as *const __m256i));
+            c = _mm256_add_epi64(c, _mm256_load_si256(p.add(i + 64) as *const __m256i));
+            d = _mm256_add_epi64(d, _mm256_load_si256(p.add(i + 96) as *const __m256i));
+            i += 128;
+        }
+        let s = _mm256_add_epi64(_mm256_add_epi64(a, b), _mm256_add_epi64(c, d));
+        let mut t = [0u64; 4];
+        _mm256_storeu_si256(t.as_mut_ptr() as *mut __m256i, s);
+        t.iter().fold(0u64, |x, y| x.wrapping_add(*y))
+    }
+}

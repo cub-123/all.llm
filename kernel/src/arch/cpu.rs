@@ -205,3 +205,62 @@ pub fn delay_us(us: u64) {
         core::hint::spin_loop();
     }
 }
+
+// --- Registri di modello (MSR) e altre istruzioni privilegiate ---
+
+pub fn rdmsr(msr: u32) -> u64 {
+    let (lo, hi): (u32, u32);
+    unsafe { asm!("rdmsr", in("ecx") msr, out("eax") lo, out("edx") hi, options(nomem, nostack)) };
+    ((hi as u64) << 32) | lo as u64
+}
+
+pub fn wrmsr(msr: u32, v: u64) {
+    unsafe { asm!("wrmsr", in("ecx") msr, in("eax") v as u32, in("edx") (v >> 32) as u32, options(nomem, nostack)) };
+}
+
+pub fn read_cr0() -> u64 {
+    let v: u64;
+    unsafe { asm!("mov {}, cr0", out(reg) v, options(nomem, nostack)) };
+    v
+}
+
+pub fn read_cr3() -> u64 {
+    let v: u64;
+    unsafe { asm!("mov {}, cr3", out(reg) v, options(nomem, nostack)) };
+    v
+}
+
+pub fn read_cr4() -> u64 {
+    let v: u64;
+    unsafe { asm!("mov {}, cr4", out(reg) v, options(nomem, nostack)) };
+    v
+}
+
+/// ID APIC (x2APIC se disponibile) della CPU che esegue.
+pub fn apic_id() -> u32 {
+    let (max, _, _, _) = cpuid(0, 0);
+    if max >= 0xb {
+        let (_, b, _, d) = cpuid(0xb, 0);
+        if b != 0 {
+            return d;
+        }
+    }
+    cpuid(1, 0).1 >> 24
+}
+
+/// Tipo di core sulle CPU Intel ibride: 'P' (prestazioni), 'E' (efficienza), ' ' se non ibrida.
+pub fn core_kind() -> char {
+    let (max, _, _, _) = cpuid(0, 0);
+    if max < 0x1a || cpuid(7, 0).3 & (1 << 15) == 0 {
+        return ' ';
+    }
+    match cpuid(0x1a, 0).0 >> 24 {
+        0x40 => 'P',
+        0x20 => 'E',
+        _ => ' ',
+    }
+}
+
+pub fn has_mwait() -> bool {
+    cpuid(1, 0).2 & (1 << 3) != 0
+}

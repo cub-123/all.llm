@@ -1,8 +1,10 @@
 //! Codice specifico dell'architettura x86-64.
 
 pub mod cpu;
+pub mod apic;
 pub mod idt;
 pub mod port;
+pub mod smp;
 
 /// Ferma la CPU per sempre (interrupt disabilitati).
 pub fn halt_forever() -> ! {

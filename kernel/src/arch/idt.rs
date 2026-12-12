@@ -84,24 +84,14 @@ unsafe extern "C" {
     fn allm_isr_unexpected();
 }
 
-/// Installa GDT, TSS e IDT sulla CPU corrente.
-///
-/// # Safety
-/// Da chiamare dopo ExitBootServices, con interrupt disabilitati.
-pub unsafe fn init() {
+/// Carica una GDT con il suo TSS e ricarica i registri di segmento.
+unsafe fn load_gdt_tss(gdt: *mut [u64; 5], tss: *mut Tss) {
     unsafe {
-        // Maschera tutte le linee dei due 8259 legacy: un loro interrupt residuo
-        // arriverebbe su un vettore inatteso.
-        super::port::outb(0x21, 0xff);
-        super::port::outb(0xa1, 0xff);
-
-        let tss = &raw mut TSS;
-        (*tss).ist[0] = (&raw const DOUBLE_FAULT_STACK as u64) + size_of::<Stack<32768>>() as u64;
-        (*tss).ist[1] = (&raw const NMI_STACK as u64) + size_of::<Stack<16384>>() as u64;
-
         let base = tss as u64;
         let limit = (size_of::<Tss>() - 1) as u64;
-        let gdt = &raw mut GDT;
+        (*gdt)[0] = 0;
+        (*gdt)[1] = 0x00af_9a00_0000_ffff;
+        (*gdt)[2] = 0x00cf_9200_0000_ffff;
         (*gdt)[3] = (limit & 0xffff)
             | ((base & 0xff_ffff) << 16)
             | (0x89 << 40)
@@ -131,6 +121,31 @@ pub unsafe fn init() {
             tss = in(reg) TSS_SEL as u64,
             tmp = out(reg) _,
         );
+    }
+}
+
+unsafe fn load_idt() {
+    unsafe {
+        let idtr = DescriptorPointer { limit: (size_of::<[IdtEntry; 256]>() - 1) as u16, base: &raw const IDT as u64 };
+        asm!("lidt [{}]", in(reg) &idtr, options(readonly, nostack));
+    }
+}
+
+/// Installa GDT, TSS e IDT sulla CPU principale (BSP).
+///
+/// # Safety
+/// Da chiamare dopo ExitBootServices, con interrupt disabilitati.
+pub unsafe fn init() {
+    unsafe {
+        // Maschera tutte le linee dei due 8259 legacy: un loro interrupt residuo
+        // arriverebbe su un vettore inatteso.
+        super::port::outb(0x21, 0xff);
+        super::port::outb(0xa1, 0xff);
+
+        let tss = &raw mut TSS;
+        (*tss).ist[0] = (&raw const DOUBLE_FAULT_STACK as u64) + size_of::<Stack<32768>>() as u64;
+        (*tss).ist[1] = (&raw const NMI_STACK as u64) + size_of::<Stack<16384>>() as u64;
+        load_gdt_tss(&raw mut GDT, tss);
 
         let idt = &raw mut IDT;
         let table = &raw const allm_isr_table;
@@ -146,8 +161,34 @@ pub unsafe fn init() {
         for v in 32..256 {
             (*idt)[v] = IdtEntry::new(allm_isr_unexpected as *const () as u64, 0);
         }
-        let idtr = DescriptorPointer { limit: (size_of::<[IdtEntry; 256]>() - 1) as u16, base: idt as u64 };
-        asm!("lidt [{}]", in(reg) &idtr, options(readonly, nostack));
+        load_idt();
+    }
+}
+
+/// Installa GDT e TSS propri (con pile IST proprie) e l'IDT comune su un
+/// processore secondario. Ogni CPU ha bisogno del suo TSS: un TSS caricato
+/// risulta "occupato" e non può essere caricato da un'altra CPU.
+///
+/// # Safety
+/// Da chiamare una volta per CPU secondaria, dopo `init()` sulla principale.
+pub unsafe fn init_ap() {
+    unsafe {
+        let gdt = alloc::boxed::Box::leak(alloc::boxed::Box::new([0u64; 5]));
+        let tss = alloc::boxed::Box::leak(alloc::boxed::Box::new(Tss {
+            _reserved0: 0,
+            rsp: [0; 3],
+            _reserved1: 0,
+            ist: [0; 7],
+            _reserved2: 0,
+            _reserved3: 0,
+            iomap_base: size_of::<Tss>() as u16,
+        }));
+        let df = alloc::boxed::Box::leak(alloc::boxed::Box::new(Stack::<16384>([0; 16384])));
+        let nmi = alloc::boxed::Box::leak(alloc::boxed::Box::new(Stack::<16384>([0; 16384])));
+        tss.ist[0] = df as *mut _ as u64 + 16384;
+        tss.ist[1] = nmi as *mut _ as u64 + 16384;
+        load_gdt_tss(gdt, tss);
+        load_idt();
     }
 }
 

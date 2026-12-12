@@ -49,6 +49,10 @@ struct BootState {
     auto_reboot_s: Option<u64>,
     /// Unità IOMMU Intel VT-d, da disattivare dopo ExitBootServices se attive.
     vtd_units: Vec<iommu::VtdUnit>,
+    /// ID APIC delle CPU (dalla MADT), per avviare i processori secondari.
+    apic_ids: Vec<u32>,
+    /// Buffer per misurare la banda di memoria (indirizzo, byte).
+    bw_buf: Option<(u64, usize)>,
 }
 
 unsafe impl Send for BootState {}
@@ -372,6 +376,17 @@ pub extern "efiapi" fn efi_main(image: efi::Handle, st: *mut efi::SystemTable) -
     if let Some(t) = auto_reboot_s {
         warn!("Modalità prova: riavvio automatico {} s dopo l'avvio (file \\allm\\riavvio-automatico)", t);
     }
+    if !arch::smp::prepare() {
+        warn!("Nessuna pagina libera sotto 1 MiB: userò una sola CPU");
+    }
+    // Buffer per la misura della banda di memoria: 1/8 della RAM, al massimo 1 GiB.
+    let bw_len = ((ms.usable / 8).min(1 << 30) as usize) & !((2 << 20) - 1);
+    let bw_buf = if bw_len >= (64 << 20) {
+        efi::allocate_pages(bw_len / 4096).map(|p| (p as u64, bw_len))
+    } else {
+        None
+    };
+    let apic_ids = acpi_info.as_ref().map(|a| a.cpu_apic_ids.clone()).unwrap_or_default();
     let stack = efi::allocate_pages(KERNEL_STACK_SIZE / 4096).expect("impossibile riservare lo stack del kernel");
     let stack_top = stack as u64 + KERNEL_STACK_SIZE as u64;
     info!("Salvataggio del registro di avvio in \\allm\\boot-log.txt ...");
@@ -384,7 +399,7 @@ pub extern "efiapi" fn efi_main(image: efi::Handle, st: *mut efi::SystemTable) -
     info!("Chiusura dei servizi di boot UEFI: da qui in poi l'hardware è gestito solo da all.llm");
 
     let exit_map = unsafe { efi::exit_boot_services() };
-    BOOT.call_once(|| BootState { boot_tsc, cpu: cpu_info, cpus, status_left, exit_map, test_exception, auto_reboot_s, vtd_units });
+    BOOT.call_once(|| BootState { boot_tsc, cpu: cpu_info, cpus, status_left, exit_map, test_exception, auto_reboot_s, vtd_units, apic_ids, bw_buf });
     unsafe { switch_stack(stack_top, after_exit_boot_services) }
 }
 
@@ -432,6 +447,8 @@ extern "sysv64" fn after_exit_boot_services() -> ! {
         ok!("Rete dopo l'uscita dal firmware: {}", msg);
     }
 
+    start_cpus_and_measure(boot);
+
     let (map_ptr, n, dsize) = boot.exit_map;
     let descs = (0..n).map(|i| unsafe {
         core::ptr::read_unaligned(map_ptr.add(i * dsize) as *const efi::MemoryDescriptor)
@@ -477,6 +494,75 @@ extern "sysv64" fn after_exit_boot_services() -> ! {
             console::with_fb(|fb| fb.set_status(&boot.status_left, &right));
         }
         cpu::delay_us(50_000);
+    }
+}
+
+/// Avvia i processori secondari e misura calcolo e banda di memoria.
+fn start_cpus_and_measure(boot: &BootState) {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    section!("Processori");
+    match arch::smp::start_aps(&boot.apic_ids, &boot.cpu) {
+        Ok(r) => {
+            let online = arch::smp::online();
+            ok!(
+                "{} CPU attive su {} (APIC {}, attesa {})",
+                online,
+                boot.apic_ids.len().max(1),
+                if r.x2apic { "x2APIC" } else { "xAPIC" },
+                if r.mwait { "MWAIT a basso consumo" } else { "attiva" }
+            );
+            if !r.failed.is_empty() {
+                warn!("CPU che non hanno risposto (ID APIC): {:?}", r.failed);
+            }
+            let (p, e) = (0..online).fold((0, 0), |(p, e), i| match arch::smp::cpu_kind(i) {
+                'P' => (p + 1, e),
+                'E' => (p, e + 1),
+                _ => (p, e),
+            });
+            if p + e > 0 {
+                info!("CPU ibrida: {} core per le prestazioni (P), {} per l'efficienza (E)", p, e);
+            }
+        }
+        Err(e) => warn!("Processori secondari non avviati: {}", e),
+    }
+
+    let online = arch::smp::online();
+    let level = simd::best_level(&boot.cpu);
+    let gflops: alloc::vec::Vec<AtomicU64> = (0..online).map(|_| AtomicU64::new(0)).collect();
+    arch::smp::run_on_all(&|i| {
+        let r = simd::bench(level);
+        gflops[i].store((r.gflops * 1000.0) as u64, Ordering::Relaxed);
+    });
+    let g = |i: usize| gflops[i].load(Ordering::Relaxed) as f64 / 1000.0;
+    let total: f64 = (0..online).map(g).sum();
+    let sum_kind = |k: char| (0..online).filter(|&i| arch::smp::cpu_kind(i) == k).map(g).sum::<f64>();
+    let (gp, ge) = (sum_kind('P'), sum_kind('E'));
+    if gp + ge > 0.0 {
+        ok!("Calcolo in parallelo ({}): {:.0} GFLOPS totali (P {:.0}, E {:.0})", level.name(), total, gp, ge);
+    } else {
+        ok!("Calcolo in parallelo ({}): {:.0} GFLOPS totali su {} CPU", level.name(), total, online);
+    }
+
+    if let Some((addr, len)) = boot.bw_buf {
+        // Prima si scrive il buffer: la memoria mai toccata (soprattutto in
+        // macchina virtuale) può non essere davvero allocata e falsare la misura.
+        let chunk = (len / online) & !127;
+        arch::smp::run_on_all(&|i| unsafe {
+            core::ptr::write_bytes((addr as usize + i * chunk) as *mut u8, 0x5a ^ i as u8, chunk);
+        });
+        // Una CPU sola, poi tutte insieme (ognuna legge la sua parte, 3 passaggi).
+        let t0 = cpu::rdtsc();
+        core::hint::black_box(simd::read_memory(level, addr as *const u8, len));
+        let one = len as f64 / (cpu::elapsed_us(t0) as f64 / 1e6) / 1e9;
+        let t0 = cpu::rdtsc();
+        arch::smp::run_on_all(&|i| {
+            for _ in 0..3 {
+                core::hint::black_box(simd::read_memory(level, (addr as usize + i * chunk) as *const u8, chunk));
+            }
+        });
+        let all = (chunk * online * 3) as f64 / (cpu::elapsed_us(t0) as f64 / 1e6) / 1e9;
+        ok!("Banda di memoria in lettura: {:.1} GB/s con tutte le CPU ({:.1} GB/s con una sola)", all, one);
+        info!("Stima per l'inferenza: un modello da 4 GB può generare circa {:.0} token/s su CPU", all / 4.0);
     }
 }
 

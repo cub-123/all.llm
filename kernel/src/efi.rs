@@ -442,6 +442,14 @@ pub fn allocate_pages(pages: usize) -> Option<*mut u8> {
     if is_error(st) { None } else { Some(addr as *mut u8) }
 }
 
+/// Alloca pagine con indirizzo finale non oltre `max_addr` (per esempio sotto
+/// 1 MiB, dove devono stare le istruzioni di avvio dei processori secondari).
+pub fn allocate_pages_below(pages: usize, max_addr: u64, mem_type: u32) -> Option<*mut u8> {
+    let mut addr: u64 = max_addr;
+    let st = unsafe { (bs().allocate_pages)(1 /* AllocateMaxAddress */, mem_type, pages, &mut addr) };
+    if is_error(st) { None } else { Some(addr as *mut u8) }
+}
+
 pub fn locate_protocol<T>(guid: &Guid) -> Option<*mut T> {
     let mut iface: *mut c_void = null_mut();
     let st = unsafe { (bs().locate_protocol)(guid, null_mut(), &mut iface) };

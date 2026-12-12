@@ -111,7 +111,8 @@ test)
     # La console di rete (e1000e) deve aver trasmesso anche dopo l'uscita dal firmware.
     python3 "$(dirname "$0")/console-rete.py" --pcap "$build/serial.pcap" --silenzioso --file "$build/console-rete.txt.tmp"
     mv "$build/console-rete.txt.tmp" "$build/console-rete.txt"
-    for needle in "Console di rete attiva" "dopo l'uscita dal firmware:" "ALLM-BOOT-OK"; do
+    cpus="${ALLM_QEMU_CPUS:-4}"
+    for needle in "Console di rete attiva" "dopo l'uscita dal firmware:" "$cpus CPU attive su $cpus" "Calcolo in parallelo" "ALLM-BOOT-OK"; do
         grep -q "$needle" "$build/console-rete.txt" || {
             echo "PROVA FALLITA: console di rete senza '$needle' ($build/console-rete.txt)" >&2
             exit 1
