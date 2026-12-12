@@ -115,7 +115,10 @@ Primo modello funzionante: **Qwen3-0.6B Q8_0 sul portatile, 75 token/s su
   partizioni EFI, «all.llm sistema» (posti A/B per il kernel) e «all.llm dati»;
   voce di avvio del firmware. Aggiornamenti dalla rete firmati (`make prova-ssd`,
   `make aggiorna-ssd`), scritti con un driver NVMe proprio; il kernel di prova si
-  avvia una volta sola. Provato in QEMU (`make test-ssd`, anche nella CI).
+  avvia una volta sola. Provato in QEMU (`make test-ssd`, anche nella CI) e sul
+  vecchio PC di prova (i7-4790K, Samsung 980 PRO): installazione, avvio
+  dall'SSD, aggiornamento di prova dalla rete. Registro dell'avvio via rete
+  (`GET /api/registro`).
 - Partizione dati per l'archivio dei modelli; driver USB mass storage.
 - Ripresa dei download interrotti; modelli divisi in più file; certificati
   radice aggiornabili senza ricompilare.

@@ -151,6 +151,7 @@ make prova-ssd HOST=<ip> [SECONDI=150]   # avviato una volta sola, poi torna il 
 make aggiorna-ssd HOST=<ip>              # diventa il kernel definitivo
 tools/aggiorna-ssd.sh http://<ip> stato  # posti, versioni, kernel in uso
 tools/aggiorna-ssd.sh http://<ip> riavvia
+curl http://<ip>/api/registro              # registro completo dell'avvio in corso
 ```
 
 Se un kernel di prova si blocca basta premere reset: al riavvio torna quello

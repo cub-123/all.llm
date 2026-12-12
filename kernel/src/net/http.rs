@@ -220,6 +220,27 @@ fn download_action(body: &[u8]) -> Result<Action, String> {
     }
 }
 
+/// Toglie le sequenze di colore ANSI.
+fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        if c == '\x1b' {
+            if it.peek() == Some(&'[') {
+                it.next();
+                for d in it.by_ref() {
+                    if d.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// POST /api/sistema/aggiorna: {"url","sha256","posto":"prova"|"definitivo","secondi","versione","firma"}.
 /// Firma: HMAC-SHA256(chiave, "aggiorna|posto|secondi|versione|sha256|nonce").
 fn system_update(body: &[u8]) -> Result<Action, String> {
@@ -367,6 +388,11 @@ fn handle(
             } else {
                 json_response("404 Not Found", "{\"ok\":false,\"errore\":\"file non trovato\"}")
             }
+        }
+        // Registro dell'avvio in corso (senza chiavetta non c'è altro modo di leggerlo).
+        ("GET", "/api/registro") => {
+            let log = crate::console::history().unwrap_or_default();
+            response("200 OK", "text/plain; charset=utf-8", strip_ansi(&log).as_bytes())
         }
         // --- Sistema installato: stato e aggiornamenti firmati ---
         ("GET", "/api/sistema") => json_response("200 OK", &crate::disco::status_json()),
