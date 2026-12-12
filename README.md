@@ -76,7 +76,6 @@ poi si avvia il PC dalla chiavetta, con il boot UEFI e Secure Boot disattivato.
 | `kernel/src/simd.rs` | primitive di calcolo SSE2/AVX2/AVX-512 |
 | `tools/` | creazione dell'immagine, QEMU, scrittura della chiavetta |
 | `docs/` | roadmap, architettura, guida alle prove |
-| `README.txt` | i requisiti iniziali del progetto |
 
 ## Licenze
 
