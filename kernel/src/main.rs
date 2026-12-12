@@ -17,7 +17,9 @@ mod efi;
 mod iommu;
 mod mem;
 mod net;
+mod paging;
 mod pci;
+mod phys;
 mod power;
 mod simd;
 
@@ -53,6 +55,8 @@ struct BootState {
     apic_ids: Vec<u32>,
     /// Buffer per misurare la banda di memoria (indirizzo, byte).
     bw_buf: Option<(u64, usize)>,
+    /// Framebuffer (inizio, fine), da mappare in write-combining.
+    fb_range: Option<(u64, u64)>,
 }
 
 unsafe impl Send for BootState {}
@@ -73,6 +77,7 @@ pub extern "efiapi" fn efi_main(image: efi::Handle, st: *mut efi::SystemTable) -
     mem::init_heap();
     console::start_capture();
     let screen = setup_framebuffer();
+    let fb_range = screen.map(|s| s.4);
 
     kprintln!("\x1b[1;97mall.llm {}\x1b[0m - sistema operativo AI senza sistema operativo", VERSION);
     kprintln!("\x1b[90mFase 0: avvio UEFI, rilevamento hardware, presa in carico della macchina\x1b[0m");
@@ -85,7 +90,7 @@ pub extern "efiapi" fn efi_main(image: efi::Handle, st: *mut efi::SystemTable) -
         info!("Data e ora: {:02}/{:02}/{} {:02}:{:02}:{:02}", t.day, t.month, t.year, t.hour, t.minute, t.second);
     }
     match screen {
-        Some((w, h, fw, fh)) => ok!("Schermo {}x{} pixel, font {}x{}", w, h, fw, fh),
+        Some((w, h, fw, fh, _)) => ok!("Schermo {}x{} pixel, font {}x{}", w, h, fw, fh),
         None => warn!("Nessun framebuffer grafico: uso solo la seriale"),
     }
     if has_serial {
@@ -399,7 +404,7 @@ pub extern "efiapi" fn efi_main(image: efi::Handle, st: *mut efi::SystemTable) -
     info!("Chiusura dei servizi di boot UEFI: da qui in poi l'hardware è gestito solo da all.llm");
 
     let exit_map = unsafe { efi::exit_boot_services() };
-    BOOT.call_once(|| BootState { boot_tsc, cpu: cpu_info, cpus, status_left, exit_map, test_exception, auto_reboot_s, vtd_units, apic_ids, bw_buf });
+    BOOT.call_once(|| BootState { boot_tsc, cpu: cpu_info, cpus, status_left, exit_map, test_exception, auto_reboot_s, vtd_units, apic_ids, bw_buf, fb_range });
     unsafe { switch_stack(stack_top, after_exit_boot_services) }
 }
 
@@ -447,13 +452,61 @@ extern "sysv64" fn after_exit_boot_services() -> ! {
         ok!("Rete dopo l'uscita dal firmware: {}", msg);
     }
 
+    // Memoria: tabelle delle pagine proprie, poi i processori secondari (che le
+    // ereditano), infine il recupero della memoria del firmware.
+    let (map_ptr, n, dsize) = boot.exit_map;
+    let descs: Vec<efi::MemoryDescriptor> = (0..n)
+        .map(|i| unsafe { core::ptr::read_unaligned(map_ptr.add(i * dsize) as *const efi::MemoryDescriptor) })
+        .collect();
+    section!("Memoria");
+    phys::init(descs.iter().copied());
+    let paging_ok = match paging::init(&descs, boot.cpu.phys_addr_bits, boot.cpu.features.page1gb, boot.fb_range) {
+        Ok(r) => {
+            ok!(
+                "Tabelle delle pagine di all.llm attive: {} mappati ({} pagine da 1 GiB, {} da 2 MiB, tabelle {}{})",
+                mem::human(r.mapped),
+                r.pages_1g,
+                r.pages_2m,
+                mem::human(r.table_bytes),
+                if r.five_level { ", 5 livelli" } else { "" }
+            );
+            info!("RAM in cache (write-back), dispositivi fuori cache, framebuffer in write-combining");
+            true
+        }
+        Err(e) => {
+            warn!("Tabelle delle pagine non create ({}): restano quelle del firmware", e);
+            false
+        }
+    };
+
     start_cpus_and_measure(boot);
 
-    let (map_ptr, n, dsize) = boot.exit_map;
-    let descs = (0..n).map(|i| unsafe {
-        core::ptr::read_unaligned(map_ptr.add(i * dsize) as *const efi::MemoryDescriptor)
-    });
-    let ms = mem::summarize(descs);
+    if paging_ok {
+        phys::reclaim_boot_services(descs.iter().copied());
+    }
+    let (free, largest) = phys::stats();
+    ok!("Memoria libera per i modelli: {} (blocco contiguo più grande {})", mem::human(free), mem::human(largest));
+    // Prova: un blocco grande (metà del più grande, massimo 4 GiB), scritto ai bordi e liberato.
+    let test_len = (largest / 2).min(4 << 30) & !((2 << 20) - 1);
+    if test_len > 0 {
+        match phys::alloc(test_len, 2 << 20, None) {
+            Some(p) => unsafe {
+                let first = p as *mut u64;
+                let last = (p + test_len - 8) as *mut u64;
+                core::ptr::write_volatile(first, 0xa11_11a);
+                core::ptr::write_volatile(last, 0x11a_a11);
+                let good = core::ptr::read_volatile(first) == 0xa11_11a && core::ptr::read_volatile(last) == 0x11a_a11;
+                phys::free(p, test_len);
+                if good {
+                    ok!("Prova di allocazione: blocco da {} a {:#x} scritto e liberato", mem::human(test_len), p);
+                } else {
+                    warn!("Prova di allocazione: lettura diversa dalla scrittura a {:#x}", p);
+                }
+            },
+            None => warn!("Prova di allocazione da {} non riuscita", mem::human(test_len)),
+        }
+    }
+    let ms = mem::summarize(descs.iter().copied());
     ok!("Memoria a disposizione di all.llm: {}", mem::human(ms.usable));
     info!(
         "CPU {} - {} logiche - calcolo {}",
@@ -567,8 +620,8 @@ fn start_cpus_and_measure(boot: &BootState) {
 }
 
 /// Imposta la console grafica sul framebuffer del firmware (GOP).
-/// Restituisce (larghezza, altezza, larghezza font, altezza font).
-fn setup_framebuffer() -> Option<(usize, usize, usize, usize)> {
+/// Restituisce (larghezza, altezza, larghezza font, altezza font, (inizio, fine) in memoria).
+fn setup_framebuffer() -> Option<(usize, usize, usize, usize, (u64, u64))> {
     let gop: *mut efi::GraphicsOutput = efi::locate_protocol(&efi::GOP_GUID)?;
     let mode = unsafe { &*(*gop).mode };
     let mi = unsafe { &*mode.info };
@@ -596,7 +649,8 @@ fn setup_framebuffer() -> Option<(usize, usize, usize, usize)> {
     let f = Font::parse(data)?;
     let (fw, fh) = (f.width, f.height);
     console::set_framebuffer(FbConsole::new(info, f));
-    Some((info.width, info.height, fw, fh))
+    let end = info.base + (info.stride * info.height * 4) as u64;
+    Some((info.width, info.height, fw, fh, (info.base, end)))
 }
 
 /// Mappa di memoria completa solo nel file di registro (a schermo sarebbe troppo lunga).

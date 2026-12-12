@@ -165,6 +165,7 @@ pub fn start_aps(apic_ids: &[u32], info: &cpu::CpuInfo) -> Result<StartReport, &
 extern "sysv64" fn ap_main(index: u64) -> ! {
     let index = index as usize;
     unsafe { super::idt::init_ap() };
+    crate::paging::set_pat(); // stessa PAT (con write-combining) su ogni CPU
     if let Some(info) = SIMD_INFO.get() {
         let mut i = info.clone();
         cpu::enable_simd(&mut i);
