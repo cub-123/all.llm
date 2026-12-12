@@ -438,6 +438,8 @@ fn handle(
                 Err(e) => json_response("403 Forbidden", &format!("{{\"ok\":false,\"errore\":\"{}\"}}", json_escape(&e))),
             }
         }
+        // VBIOS della GPU AMD (per analizzarne le tabelle ATOM sul PC di sviluppo).
+        ("GET", "/api/gpu/vbios") => response("200 OK", "application/octet-stream", &crate::amdgpu::vbios()),
         // Rapporto del driver GPU AMD (tappe di avvio della GPU).
         ("GET", "/api/gpu") => response("200 OK", "text/plain; charset=utf-8", crate::amdgpu::report().as_bytes()),
         // --- Sistema installato: stato e aggiornamenti firmati ---

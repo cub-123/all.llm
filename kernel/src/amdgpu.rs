@@ -74,6 +74,11 @@ pub fn capture(devices: &[PciDevice]) {
     *CAPTURE.lock() = out;
 }
 
+/// VBIOS della prima GPU AMD (vuoto se assente).
+pub fn vbios() -> Vec<u8> {
+    CAPTURE.lock().first().map(|c| c.rom.clone()).unwrap_or_default()
+}
+
 pub fn has_gpu() -> bool {
     !CAPTURE.lock().is_empty()
 }
@@ -617,6 +622,7 @@ pub fn step(name: &str) {
         "smc" => step_smc(),
         "carica" => step_load(),
         "calcolo" => step_compute(),
+        "tabelle" => step_tables(),
         _ => Err(format!("passo sconosciuto: {}", name)),
     };
     let line = match &res {
@@ -858,3 +864,161 @@ fn step_compute() -> Result<String, String> {
     );
     if done && good == 256 { Ok(format!("PROGRAMMA ESEGUITO SULLA GPU: {}", msg)) } else { Err(msg) }
 }
+
+// ---------------------------------------------------------------------------
+// Clock: tabelle PowerPlay del VBIOS e tensioni EVV (interprete ATOM)
+// ---------------------------------------------------------------------------
+
+/// Registri per l'interprete ATOM: diretti nel BAR dei registri, oltre con MM_INDEX/MM_DATA.
+struct MmioCard(u64);
+
+impl crate::atom::Card for MmioCard {
+    fn reg_read(&mut self, idx: u32) -> u32 {
+        let r = Regs(self.0);
+        if (idx as u64) * 4 < 256 * 1024 {
+            r.r(idx)
+        } else {
+            r.w(MM_INDEX, idx * 4);
+            r.r(MM_DATA)
+        }
+    }
+    fn reg_write(&mut self, idx: u32, v: u32) {
+        let r = Regs(self.0);
+        if (idx as u64) * 4 < 256 * 1024 {
+            r.w(idx, v)
+        } else {
+            r.w(MM_INDEX, idx * 4);
+            r.w(MM_DATA, v)
+        }
+    }
+}
+
+/// Livello DPM del VBIOS: clock in unità da 10 kHz, tensione in mV.
+#[derive(Clone, Default)]
+pub struct Level {
+    pub clock: u32,
+    pub vddc: u16,
+    pub vddc_id: u16,
+    pub vddci: u16,
+    pub mvdd: u16,
+}
+
+pub struct PowerPlay {
+    pub sclk: Vec<Level>,
+    pub mclk: Vec<Level>,
+    pub vddc_lookup: Vec<u16>,
+    pub revision: u8,
+    pub caps: u32,
+    pub voltage_time: u16,
+}
+
+fn le16(b: &[u8], o: usize) -> u16 {
+    u16::from_le_bytes([b[o], b[o + 1]])
+}
+fn le32(b: &[u8], o: usize) -> u32 {
+    u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
+}
+
+/// Tabella PowerPlay v1 (Tonga/Polaris, pptable_v1_0.h).
+fn read_powerplay(a: &crate::atom::Atom) -> Result<PowerPlay, String> {
+    let (pp, frev, _crev) = a.data_table(crate::atom::data::POWERPLAY_INFO).ok_or("tabella PowerPlay assente")?;
+    let b = a.bios();
+    if frev < 7 {
+        return Err(format!("tabella PowerPlay di formato {} non gestito", frev));
+    }
+    let off = |o: usize| pp + le16(b, pp + o) as usize;
+    let vddc_tab = off(47);
+    let n = b[vddc_tab + 1] as usize;
+    let vddc_lookup: Vec<u16> = (0..n).map(|i| le16(b, vddc_tab + 2 + i * 8)).collect();
+    let sclk_tab = off(45);
+    let polaris = b[sclk_tab] >= 1;
+    let rec = if polaris { 15 } else { 11 };
+    let n = b[sclk_tab + 1] as usize;
+    let sclk = (0..n)
+        .map(|i| {
+            let r = sclk_tab + 2 + i * rec;
+            let id = b[r] as usize;
+            let v = vddc_lookup.get(id).copied().unwrap_or(0);
+            Level { clock: le32(b, r + 3), vddc_id: v, vddc: if v >= 0xff00 { 0 } else { v }, ..Default::default() }
+        })
+        .collect();
+    let mclk_tab = off(43);
+    let n = b[mclk_tab + 1] as usize;
+    let mclk = (0..n)
+        .map(|i| {
+            let r = mclk_tab + 2 + i * 13;
+            let id = b[r] as usize;
+            let v = vddc_lookup.get(id).copied().unwrap_or(0);
+            Level {
+                clock: le32(b, r + 7),
+                vddc_id: v,
+                vddc: if v >= 0xff00 { 0 } else { v },
+                vddci: le16(b, r + 1),
+                mvdd: le16(b, r + 5),
+            }
+        })
+        .collect();
+    Ok(PowerPlay { sclk, mclk, vddc_lookup, revision: b[pp + 4], caps: le32(b, pp + 19), voltage_time: le16(b, pp + 17) })
+}
+
+/// Tensione EVV (specifica del chip) per un identificativo virtuale, alla frequenza data.
+fn evv_voltage(a: &mut crate::atom::Atom, card: &mut MmioCard, sclk: u32, vv_id: u16) -> Result<u16, String> {
+    // GET_VOLTAGE_INFO_INPUT_PARAMETER_V1_3: tipo VDDC (1), modo EVV (9), livello = id, SCLK.
+    let mut ps = [1 | (9 << 8) | ((vv_id as u32) << 16), sclk, 0, 0, 0];
+    a.execute(card, crate::atom::cmd::GET_VOLTAGE_INFO, &mut ps)?;
+    let mv = ps[0] / 100;
+    if mv == 0 || mv >= 2000 || mv == vv_id as u32 {
+        return Err(format!("tensione EVV non valida ({})", ps[0]));
+    }
+    Ok(mv as u16)
+}
+
+/// Passo "tabelle": livelli DPM del VBIOS con le tensioni reali (sola lettura).
+fn step_tables() -> Result<String, String> {
+    let caps = CAPTURE.lock();
+    let c = caps.first().ok_or("nessuna GPU AMD Polaris")?;
+    let mut a = crate::atom::Atom::new(c.rom.clone())?;
+    let mut card = MmioCard(c.dev.bars[5]);
+    drop(caps);
+    let mut pp = read_powerplay(&a)?;
+    let mut evv_note = Vec::new();
+    let mut writes = 0usize;
+    for l in pp.sclk.iter_mut() {
+        if l.vddc_id >= 0xff01 && l.vddc_id <= 0xff08 {
+            match evv_voltage(&mut a, &mut card, l.clock, l.vddc_id) {
+                Ok(v) => l.vddc = v,
+                Err(e) => evv_note.push(format!("{} MHz: {}", l.clock / 100, e)),
+            }
+            writes += a.writes.len();
+            evv_note.extend(a.warnings.iter().cloned());
+        }
+    }
+    let fmt = |ls: &[Level], mem: bool| -> String {
+        ls.iter()
+            .map(|l| {
+                let v = if l.vddc != 0 { format!("{} mV", l.vddc) } else { format!("id {:#x}", l.vddc_id) };
+                if mem {
+                    format!("{} MHz ({}, VDDCI {} mV, MVDD {} mV)", l.clock / 100, v, l.vddci, l.mvdd)
+                } else {
+                    format!("{} MHz ({})", l.clock / 100, v)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let msg = format!(
+        "PowerPlay rev {} (caps {:#x}, tempo di tensione {} us); SCLK: {}; MCLK: {}; tensioni VDDC del VBIOS: {:x?}; scritture nei registri delle tabelle ATOM: {}{}",
+        pp.revision,
+        pp.caps,
+        pp.voltage_time,
+        fmt(&pp.sclk, false),
+        fmt(&pp.mclk, true),
+        pp.vddc_lookup,
+        writes,
+        if evv_note.is_empty() { String::new() } else { format!("; note: {}", evv_note.join(" | ")) }
+    );
+    *POWERPLAY.lock() = Some(pp);
+    Ok(msg)
+}
+
+static POWERPLAY: Mutex<Option<PowerPlay>> = Mutex::new(None);

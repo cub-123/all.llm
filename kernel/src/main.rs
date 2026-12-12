@@ -12,6 +12,7 @@ extern crate alloc;
 mod console;
 mod acpi;
 mod amdgpu;
+mod atom;
 mod disco;
 mod ai;
 mod arch;
