@@ -64,7 +64,9 @@ test)
         rm -f "$log" "$mon" "$shot" "${shot%.png}.ppm"
         local qargs=("${args[@]}")
         qargs=("${qargs[@]/file=$img/file=$disk}")
+        rm -f "${log%.log}.pcap"
         qemu-system-x86_64 "${qargs[@]}" -display none -vga std -serial "file:$log" \
+            -object "filter-dump,id=dump0,netdev=net0,file=${log%.log}.pcap" \
             -monitor "unix:$mon,server,nowait" -no-reboot &
         local qpid=$!
         result=timeout
@@ -106,6 +108,16 @@ test)
         grep -q "$needle" "$build/boot-log.txt" || { echo "PROVA FALLITA: manca '$needle' nel registro" >&2; exit 1; }
     done
     echo "OK avvio: registro salvato ($build/boot-log.txt), schermata in $build/screen.png"
+    # La console di rete (e1000e) deve aver trasmesso anche dopo l'uscita dal firmware.
+    python3 "$(dirname "$0")/console-rete.py" --pcap "$build/serial.pcap" --silenzioso --file "$build/console-rete.txt.tmp"
+    mv "$build/console-rete.txt.tmp" "$build/console-rete.txt"
+    for needle in "Console di rete attiva" "Rete dopo l'uscita dal firmware" "ALLM-BOOT-OK"; do
+        grep -q "$needle" "$build/console-rete.txt" || {
+            echo "PROVA FALLITA: console di rete senza '$needle' ($build/console-rete.txt)" >&2
+            exit 1
+        }
+    done
+    echo "OK console di rete: $(wc -l < "$build/console-rete.txt") righe ricevute via UDP, anche dopo l'uscita dal firmware"
 
     # 2) Gestore delle eccezioni: con il file segnale il kernel esegue ud2 dopo l'avvio.
     cp "$img" "$build/test-eccezione.img"

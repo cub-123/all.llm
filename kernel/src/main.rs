@@ -14,7 +14,9 @@ mod acpi;
 mod arch;
 mod drivers;
 mod efi;
+mod iommu;
 mod mem;
+mod net;
 mod pci;
 mod power;
 mod simd;
@@ -45,6 +47,8 @@ struct BootState {
     test_exception: bool,
     /// Modalità prova: secondi dopo i quali riavviare (file `\allm\riavvio-automatico`).
     auto_reboot_s: Option<u64>,
+    /// Unità IOMMU Intel VT-d, da disattivare dopo ExitBootServices se attive.
+    vtd_units: Vec<iommu::VtdUnit>,
 }
 
 unsafe impl Send for BootState {}
@@ -213,6 +217,88 @@ pub extern "efiapi" fn efi_main(image: efi::Handle, st: *mut efi::SystemTable) -
     let nvme = count(&|d| d.class == 0x01 && d.subclass == 0x08);
     let xhci = count(&|d| d.class == 0x0c && d.subclass == 0x03 && d.prog_if == 0x30);
 
+    // --- IOMMU ---
+    let vtd_units = acpi_info.as_ref().and_then(|a| a.dmar).map(iommu::parse_dmar).unwrap_or_default();
+    if !vtd_units.is_empty() || acpi_info.as_ref().is_some_and(|a| a.ivrs.is_some()) {
+        section!("IOMMU");
+        for u in &vtd_units {
+            let st = iommu::status(u);
+            info!(
+                "Intel VT-d a {:#x} (segmento {}): traslazione {}, regioni protette {}",
+                u.base,
+                u.segment,
+                if st.translation { "ATTIVA" } else { "spenta" },
+                if st.protected_memory { "ATTIVE" } else { "spente" }
+            );
+        }
+        if acpi_info.as_ref().is_some_and(|a| a.ivrs.is_some()) {
+            info!("AMD-Vi presente (tabella IVRS): stato non ancora letto");
+        }
+    }
+
+    // --- Rete ---
+    section!("Rete");
+    let mut net_dev: Option<alloc::boxed::Box<dyn net::NetDevice>> = None;
+    let probes = net::probe_all(&bus, &devices);
+    if probes.is_empty() {
+        info!("Nessuna scheda di rete supportata (per ora: Realtek RTL8125/8126, Intel e1000/e1000e)");
+    }
+    for p in probes {
+        let d = p.dev;
+        match p.result {
+            Ok(mut dev) => {
+                ok!(
+                    "{:02x}:{:02x}.{} {} - MAC {}{}",
+                    d.bus,
+                    d.dev,
+                    d.func,
+                    dev.name(),
+                    net::mac_str(&dev.mac()),
+                    if p.detached_from_firmware { " (staccata dal driver del firmware)" } else { "" }
+                );
+                info!("{}", dev.diagnostics());
+                if net_dev.is_none() {
+                    // Attende il collegamento (dopo un riavvio la negoziazione richiede qualche secondo).
+                    let t0 = cpu::rdtsc();
+                    let mut link = dev.link();
+                    while !link.up && cpu::elapsed_us(t0) < 6_000_000 {
+                        cpu::delay_us(10_000);
+                        link = dev.link();
+                    }
+                    if link.up {
+                        ok!("Collegamento attivo a {} (dopo {} ms)", link.speed, cpu::elapsed_us(t0) / 1000);
+                    } else {
+                        warn!("Nessun collegamento: cavo scollegato o negoziazione non riuscita");
+                    }
+                    net_dev = Some(dev);
+                }
+            }
+            Err(e) => warn!("{:02x}:{:02x}.{} non avviata: {}", d.bus, d.dev, d.func, e),
+        }
+    }
+    if let Some(dev) = net_dev {
+        let nc = net::console::NetConsole::new(dev);
+        let ip = nc.source_ip();
+        console::set_net(nc);
+        ok!(
+            "Console di rete attiva: UDP broadcast porta {} da {}.{}.{}.{}",
+            net::console::PORT,
+            ip[0],
+            ip[1],
+            ip[2],
+            ip[3]
+        );
+        let idle = console::with_net(|n| {
+            n.drain(200_000);
+            n.device().wait_tx_idle(200_000) && n.enabled
+        });
+        if idle == Some(true) {
+            ok!("Pacchetti trasmessi dalla scheda");
+        } else {
+            warn!("La scheda non completa la trasmissione (DMA bloccato?)");
+        }
+    }
+
     // --- Prova di calcolo ---
     section!("Prova di calcolo vettoriale (1 core)");
     let expected = simd::reference_value();
@@ -284,7 +370,7 @@ pub extern "efiapi" fn efi_main(image: efi::Handle, st: *mut efi::SystemTable) -
     info!("Chiusura dei servizi di boot UEFI: da qui in poi l'hardware è gestito solo da all.llm");
 
     let exit_map = unsafe { efi::exit_boot_services() };
-    BOOT.call_once(|| BootState { boot_tsc, cpu: cpu_info, cpus, status_left, exit_map, test_exception, auto_reboot_s });
+    BOOT.call_once(|| BootState { boot_tsc, cpu: cpu_info, cpus, status_left, exit_map, test_exception, auto_reboot_s, vtd_units });
     unsafe { switch_stack(stack_top, after_exit_boot_services) }
 }
 
@@ -310,6 +396,20 @@ extern "sysv64" fn after_exit_boot_services() -> ! {
     unsafe { arch::idt::init() };
     let boot = BOOT.get().expect("stato di avvio mancante");
     ok!("Servizi di boot chiusi - GDT, TSS e IDT di all.llm installate");
+    for u in &boot.vtd_units {
+        let st = iommu::status(u);
+        if st.translation || st.protected_memory {
+            let done = iommu::disable(u);
+            if done {
+                ok!("IOMMU VT-d a {:#x} lasciata attiva dal firmware: disattivata", u.base);
+            } else {
+                warn!("IOMMU VT-d a {:#x}: disattivazione non riuscita", u.base);
+            }
+        }
+    }
+    if let Some(msg) = console::with_net(|n| n.resume()) {
+        ok!("Rete dopo l'uscita dal firmware: {}", msg);
+    }
 
     let (map_ptr, n, dsize) = boot.exit_map;
     let descs = (0..n).map(|i| unsafe {
@@ -348,6 +448,7 @@ extern "sysv64" fn after_exit_boot_services() -> ! {
             if let Some(at) = reboot_at {
                 if s >= at {
                     kprintln!("Riavvio in corso (modalità prova)...");
+                    console::with_net(|n| n.drain(300_000));
                     power::reboot();
                 }
                 right = format!("riavvio tra {} s | {}", at - s, right);

@@ -24,6 +24,12 @@ rssh 'command -v allm-prova >/dev/null || test -x /usr/local/sbin/allm-prova' ||
 rssh 'sudo -n /usr/local/sbin/allm-prova stato >/dev/null' ||
     { echo "Su $host manca l'autorizzazione sudo senza password per allm-prova" >&2; exit 1; }
 
+# Ricevitore della console di rete: registra tutto quello che all.llm trasmette.
+rm -f "$out/console-rete.txt"
+python3 "$(dirname "$0")/console-rete.py" --silenzioso --file "$out/console-rete.txt" &
+listener=$!
+trap 'kill $listener 2>/dev/null || true' EXIT
+
 boot_id=$(rssh 'cat /proc/sys/kernel/random/boot_id')
 rssh 'mkdir -p ~/allm-prova'
 scp -q "${ssh_opts[@]}" "$efi" "$host:allm-prova/allm.efi"
@@ -56,6 +62,16 @@ while :; do
     sleep 5
 done
 echo "Di nuovo su Linux dopo $(($(date +%s) - t0)) s."
+kill $listener 2>/dev/null || true
+trap - EXIT
+if [ -s "$out/console-rete.txt" ]; then
+    echo "Console di rete: $(wc -l < "$out/console-rete.txt") righe ricevute ($out/console-rete.txt). Dopo l'uscita dal firmware:"
+    echo "------------------------------------------------------------"
+    sed -n '/Servizi di boot chiusi/,$p' "$out/console-rete.txt"
+    echo "------------------------------------------------------------"
+else
+    echo "Console di rete: nessun messaggio ricevuto."
+fi
 
 if ! rssh 'sudo -n /usr/local/sbin/allm-prova registro' > "$out/boot-log.txt" 2>/dev/null || [ ! -s "$out/boot-log.txt" ]; then
     echo "PROVA FALLITA: registro di avvio assente (all.llm non è partito? il firmware ha ignorato BootNext?)" >&2
@@ -71,4 +87,8 @@ for needle in "Processore" "Dispositivi PCI" "GFLOPS (risultato corretto)" "Moda
 done
 if grep -q "risultato ERRATO" "$out/boot-log.txt"; then missing=1; fi
 [ "$missing" -eq 0 ] || { echo "PROVA FALLITA: registro incompleto o con errori" >&2; exit 1; }
-echo "PROVA REMOTA SUPERATA: avvio, rilevamento, uscita dal firmware e riavvio automatico riusciti."
+if grep -q "ALLM-BOOT-OK" "$out/console-rete.txt" 2>/dev/null; then
+    echo "PROVA REMOTA SUPERATA: avvio, rilevamento, uscita dal firmware, console di rete e riavvio automatico riusciti."
+else
+    echo "PROVA REMOTA SUPERATA (senza console di rete): avvio, rilevamento, uscita dal firmware e riavvio automatico riusciti."
+fi

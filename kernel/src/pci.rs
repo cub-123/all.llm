@@ -25,6 +25,8 @@ pub struct PciDevice {
     pub subsys_id: u16,
     /// BAR decodificati (indirizzo base, senza dimensione: misurarla richiede scritture).
     pub bars: [u64; 6],
+    /// Bit i = 1 se il BAR i è uno spazio di porte di I/O.
+    pub bar_io: u8,
 }
 
 enum Access {
@@ -39,6 +41,13 @@ pub struct Pci {
 impl Pci {
     pub fn new(ecam: &[EcamRegion]) -> Self {
         if ecam.is_empty() { Pci { access: Access::Legacy } } else { Pci { access: Access::Ecam(ecam.to_vec()) } }
+    }
+
+    pub fn ecam_regions(&self) -> &[EcamRegion] {
+        match &self.access {
+            Access::Ecam(r) => r,
+            Access::Legacy => &[],
+        }
     }
 
     pub fn uses_ecam(&self) -> bool {
@@ -75,6 +84,48 @@ impl Pci {
                 }
             }
         }
+    }
+
+    pub fn write32(&self, seg: u16, bus: u8, dev: u8, func: u8, off: u16, value: u32) {
+        match &self.access {
+            Access::Ecam(regions) => {
+                for r in regions {
+                    if r.segment == seg && bus >= r.bus_start && bus <= r.bus_end {
+                        let addr = r.base
+                            + ((bus as u64) << 20)
+                            + ((dev as u64) << 15)
+                            + ((func as u64) << 12)
+                            + (off as u64 & 0xffc);
+                        unsafe { core::ptr::write_volatile(addr as *mut u32, value) };
+                        return;
+                    }
+                }
+            }
+            Access::Legacy => {
+                if seg != 0 || off >= 256 {
+                    return;
+                }
+                let addr = 0x8000_0000u32
+                    | ((bus as u32) << 16)
+                    | ((dev as u32) << 11)
+                    | ((func as u32) << 8)
+                    | (off as u32 & 0xfc);
+                unsafe {
+                    outl(0xcf8, addr);
+                    outl(0xcfc, value);
+                }
+            }
+        }
+    }
+
+    /// Abilita la decodifica della memoria e il bus mastering (DMA) di un
+    /// dispositivo, e ne disabilita gli interrupt INTx (lavoriamo a polling).
+    pub fn enable_dma(&self, d: &PciDevice) -> u16 {
+        let cmd_status = self.read32(d.segment, d.bus, d.dev, d.func, 0x04);
+        let cmd = (cmd_status as u16) | (1 << 1) | (1 << 2) | (1 << 10);
+        // Lo stato (16 bit alti) ha bit "scrivi 1 per azzerare": scriviamo 0 lì.
+        self.write32(d.segment, d.bus, d.dev, d.func, 0x04, cmd as u32);
+        self.read32(d.segment, d.bus, d.dev, d.func, 0x04) as u16
     }
 
     fn bus_ranges(&self) -> Vec<(u16, u8, u8)> {
@@ -125,6 +176,7 @@ impl Pci {
             subsys_vendor: 0,
             subsys_id: 0,
             bars: [0; 6],
+            bar_io: 0,
         };
         if header == 0 {
             let ss = self.read32(seg, bus, dev, func, 0x2c);
@@ -135,6 +187,7 @@ impl Pci {
                 let lo = self.read32(seg, bus, dev, func, 0x10 + i as u16 * 4);
                 if lo & 1 == 1 {
                     d.bars[i] = (lo & !0x3) as u64; // porta di I/O
+                    d.bar_io |= 1 << i;
                     i += 1;
                 } else if (lo >> 1) & 3 == 2 && i < 5 {
                     let hi = self.read32(seg, bus, dev, func, 0x14 + i as u16 * 4);
@@ -147,6 +200,14 @@ impl Pci {
             }
         }
         d
+    }
+}
+
+impl PciDevice {
+    /// Indirizzo del primo BAR di memoria (non I/O).
+    pub fn first_mem_bar(&self) -> Option<u64> {
+        // Per i BAR a 64 bit la parte alta occupa lo slot successivo, che resta a zero.
+        (0..6).find(|&i| self.bar_io & (1 << i) == 0 && self.bars[i] != 0).map(|i| self.bars[i])
     }
 }
 
@@ -252,14 +313,14 @@ pub fn support_note(d: &PciDevice) -> Option<&'static str> {
     match (d.vendor, d.device, d.class, d.subclass) {
         (0x10de, _, 0x03, _) => Some("GPU NVIDIA: driver previsto nella fase GPU"),
         (0x1002, _, 0x03, _) => Some("GPU AMD: driver previsto nella fase GPU"),
-        (0x1af4, 0x1000 | 0x1041, _, _) => Some("rete virtio: driver previsto (fase 2)"),
-        (0x8086, 0x100e | 0x100f | 0x10d3 | 0x153a | 0x15b8 | 0x15bc | 0x15f9 | 0x0d4f, _, _) => {
-            Some("rete Intel e1000/e1000e: driver previsto (fase 2)")
-        }
+        (0x1af4, 0x1000 | 0x1041, _, _) => Some("rete virtio: driver previsto (fase 3)"),
+        (0x8086, 0x100e | 0x100f | 0x10d3, _, _) => Some("rete Intel e1000/e1000e: driver attivo (console di rete)"),
+        (0x8086, 0x153a | 0x15b8 | 0x15bc | 0x15f9 | 0x0d4f, _, _) => Some("rete Intel e1000e: driver previsto (fase 3)"),
         (0x8086, 0x1533 | 0x1539 | 0x157b | 0x15f2 | 0x15f3 | 0x125b | 0x125c | 0x125d, _, _) => {
-            Some("rete Intel igb/igc: driver previsto (fase 2)")
+            Some("rete Intel igb/igc: driver previsto (fase 3)")
         }
-        (0x10ec, 0x8125 | 0x8126 | 0x8168 | 0x8161 | 0x8136, _, _) => Some("rete Realtek r8169/r8125: driver previsto (fase 2)"),
+        (0x10ec, 0x8125 | 0x8126 | 0x8127 | 0x3000 | 0x5000, _, _) => Some("rete Realtek RTL8125: driver attivo (console di rete)"),
+        (0x10ec, 0x8168 | 0x8161 | 0x8136, _, _) => Some("rete Realtek r8169: driver previsto (fase 3)"),
         (_, _, 0x01, 0x08) => Some("NVMe: driver previsto (archivio modelli)"),
         (_, _, 0x0c, 0x03) if d.prog_if == 0x30 => Some("xHCI: tastiera USB e chiavette previste"),
         _ => None,

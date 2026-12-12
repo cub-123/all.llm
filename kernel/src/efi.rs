@@ -161,12 +161,13 @@ pub struct BootServices {
     pub stall: unsafe extern "efiapi" fn(usize) -> Status,
     pub set_watchdog_timer: unsafe extern "efiapi" fn(usize, u64, usize, *const u16) -> Status,
     _connect_controller: usize,
-    _disconnect_controller: usize,
+    pub disconnect_controller: unsafe extern "efiapi" fn(Handle, Handle, Handle) -> Status,
     _open_protocol: usize,
     _close_protocol: usize,
     _open_protocol_information: usize,
     _protocols_per_handle: usize,
-    _locate_handle_buffer: usize,
+    pub locate_handle_buffer:
+        unsafe extern "efiapi" fn(u32, *const Guid, *mut c_void, *mut usize, *mut *mut Handle) -> Status,
     pub locate_protocol: unsafe extern "efiapi" fn(*const Guid, *mut c_void, *mut *mut c_void) -> Status,
     _install_multiple_protocol_interfaces: usize,
     _uninstall_multiple_protocol_interfaces: usize,
@@ -250,6 +251,56 @@ pub struct GopModeInfo {
     pub mask_blue: u32,
     pub mask_reserved: u32,
     pub pixels_per_scan_line: u32,
+}
+
+// --- PCI I/O (solo per individuare il dispositivo e staccarlo dal firmware) ---
+
+pub const PCI_IO_GUID: Guid =
+    Guid::new(0x4cf5b200, 0x68b8, 0x4ca5, [0x9e, 0xec, 0xb2, 0x3e, 0x3f, 0x50, 0x02, 0x9a]);
+
+#[repr(C)]
+pub struct PciIo {
+    _before: [usize; 14],
+    pub get_location: unsafe extern "efiapi" fn(*mut PciIo, *mut usize, *mut usize, *mut usize, *mut usize) -> Status,
+}
+
+const BY_PROTOCOL: u32 = 2;
+
+/// Stacca i driver del firmware da un dispositivo PCI (per esempio il driver
+/// di rete UEFI), così non interferiscono con il nostro né lo spengono
+/// durante ExitBootServices. Restituisce true se il dispositivo è stato trovato.
+pub fn disconnect_pci_device(seg: u16, bus: u8, dev: u8, func: u8) -> bool {
+    let mut count = 0usize;
+    let mut handles: *mut Handle = null_mut();
+    let st = unsafe { (bs().locate_handle_buffer)(BY_PROTOCOL, &PCI_IO_GUID, null_mut(), &mut count, &mut handles) };
+    if is_error(st) || handles.is_null() {
+        return false;
+    }
+    let mut found = false;
+    for i in 0..count {
+        let h = unsafe { *handles.add(i) };
+        let Some(io) = handle_protocol::<PciIo>(h, &PCI_IO_GUID) else { continue };
+        let (mut s, mut b, mut d, mut f) = (0usize, 0usize, 0usize, 0usize);
+        if is_error(unsafe { ((*io).get_location)(io, &mut s, &mut b, &mut d, &mut f) }) {
+            continue;
+        }
+        if s == seg as usize && b == bus as usize && d == dev as usize && f == func as usize {
+            unsafe { (bs().disconnect_controller)(h, null_mut(), null_mut()) };
+            found = true;
+            break;
+        }
+    }
+    unsafe { (bs().free_pool)(handles as *mut u8) };
+    found
+}
+
+/// Memoria per il DMA dei dispositivi: pagine fisiche contigue, azzerate.
+/// Con la mappatura identità l'indirizzo fisico coincide con il puntatore.
+pub fn alloc_dma(bytes: usize) -> Option<*mut u8> {
+    let pages = bytes.div_ceil(4096);
+    let p = allocate_pages(pages)?;
+    unsafe { core::ptr::write_bytes(p, 0, pages * 4096) };
+    Some(p)
 }
 
 // --- Immagine caricata e file system ---
@@ -578,6 +629,9 @@ const _: () = {
     assert!(offset_of!(BootServices, stall) == 248);
     assert!(offset_of!(BootServices, set_watchdog_timer) == 256);
     assert!(offset_of!(BootServices, locate_protocol) == 320);
+    assert!(offset_of!(BootServices, disconnect_controller) == 272);
+    assert!(offset_of!(BootServices, locate_handle_buffer) == 312);
+    assert!(offset_of!(PciIo, get_location) == 112);
     assert!(offset_of!(RuntimeServices, reset_system) == 104);
     assert!(core::mem::size_of::<MemoryDescriptor>() == 40);
     assert!(core::mem::size_of::<Time>() == 16);

@@ -33,6 +33,9 @@ pub struct AcpiInfo {
     pub ecam: Vec<EcamRegion>,
     pub fadt: Option<u64>,
     pub reset: Option<crate::power::AcpiReset>,
+    /// Tabella DMAR (IOMMU Intel VT-d) e IVRS (IOMMU AMD-Vi), se presenti.
+    pub dmar: Option<u64>,
+    pub ivrs: Option<u64>,
 }
 
 fn sum(addr: u64, len: usize) -> u8 {
@@ -87,6 +90,8 @@ pub fn parse(rsdp: u64) -> Result<AcpiInfo, &'static str> {
         match &s {
             b"APIC" => parse_madt(addr, &mut info),
             b"MCFG" => parse_mcfg(addr, &mut info),
+            b"DMAR" => info.dmar = Some(addr),
+            b"IVRS" => info.ivrs = Some(addr),
             b"FACP" => {
                 info.fadt = Some(addr);
                 parse_fadt(addr, &mut info);

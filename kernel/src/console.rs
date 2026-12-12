@@ -3,6 +3,7 @@
 
 use crate::drivers::framebuffer::FbConsole;
 use crate::drivers::serial::Serial;
+use crate::net::console::NetConsole;
 use alloc::string::String;
 use core::fmt::{self, Write};
 use spin::Mutex;
@@ -11,6 +12,7 @@ pub struct Console {
     serial: Option<Serial>,
     fb: Option<FbConsole>,
     capture: Option<String>,
+    net: Option<NetConsole>,
 }
 
 impl Console {
@@ -20,6 +22,9 @@ impl Console {
         }
         if let Some(fb) = self.fb.as_mut() {
             fb.write_str(s);
+        }
+        if let Some(net) = self.net.as_mut() {
+            net.push(s);
         }
         if let Some(cap) = self.capture.as_mut() {
             // Nel file niente sequenze di colore ANSI.
@@ -46,7 +51,7 @@ impl Write for Console {
     }
 }
 
-pub static CONSOLE: Mutex<Console> = Mutex::new(Console { serial: None, fb: None, capture: None });
+pub static CONSOLE: Mutex<Console> = Mutex::new(Console { serial: None, fb: None, capture: None, net: None });
 
 pub fn init_serial() -> bool {
     let s = Serial::probe();
@@ -57,6 +62,22 @@ pub fn init_serial() -> bool {
 
 pub fn set_framebuffer(fb: FbConsole) {
     CONSOLE.lock().fb = Some(fb);
+}
+
+/// Attiva la console di rete, inviando prima il registro accumulato dall'avvio.
+pub fn set_net(mut net: NetConsole) {
+    let mut c = CONSOLE.lock();
+    if let Some(cap) = c.capture.as_ref() {
+        net.push("\n--- all.llm: registro dall'inizio dell'avvio ---\n");
+        net.push(cap);
+        net.push("--- fine del registro accumulato, da qui in diretta ---\n");
+        net.flush();
+    }
+    c.net = Some(net);
+}
+
+pub fn with_net<R>(f: impl FnOnce(&mut NetConsole) -> R) -> Option<R> {
+    CONSOLE.lock().net.as_mut().map(f)
 }
 
 pub fn start_capture() {
@@ -88,6 +109,9 @@ pub fn _print(args: fmt::Arguments) {
     let _ = c.write_fmt(args);
     if let Some(fb) = c.fb.as_mut() {
         fb.flush();
+    }
+    if let Some(net) = c.net.as_mut() {
+        net.flush();
     }
 }
 
