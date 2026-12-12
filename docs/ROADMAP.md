@@ -20,7 +20,10 @@ Legenda: ✅ fatto · 🔨 in corso · ⏳ da fare
 - ✅ Prova automatica in QEMU + CI su GitHub (avvio, eccezioni, riavvio).
 - ✅ Riavvio (UEFI, ACPI, 0xCF9, 8042) e modalità prova con ritorno automatico.
 - ✅ Prova a distanza via SSH su un PC con Linux, senza chiavetta.
-- ⏳ Verifica su hardware reale (PC fisso, portatile, secondo PC).
+- ✅ Verifica su hardware reale: portatile HP OMEN MAX 16 (Core Ultra 9 275HX,
+  firmware INSYDE), prova a distanza riuscita il 12/12/2026
+  ([registro](hardware/hp-omen-max-16-fase0.txt)).
+- ⏳ Verifica sul PC fisso (Ryzen 9 5950X, firmware AMI) e sul secondo PC.
 
 ## Fase 1 — Fondamenta del kernel ⏳
 
