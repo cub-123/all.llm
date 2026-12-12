@@ -90,6 +90,11 @@ unsafe extern "C" {
 /// Da chiamare dopo ExitBootServices, con interrupt disabilitati.
 pub unsafe fn init() {
     unsafe {
+        // Maschera tutte le linee dei due 8259 legacy: un loro interrupt residuo
+        // arriverebbe su un vettore inatteso.
+        super::port::outb(0x21, 0xff);
+        super::port::outb(0xa1, 0xff);
+
         let tss = &raw mut TSS;
         (*tss).ist[0] = (&raw const DOUBLE_FAULT_STACK as u64) + size_of::<Stack<32768>>() as u64;
         (*tss).ist[1] = (&raw const NMI_STACK as u64) + size_of::<Stack<16384>>() as u64;

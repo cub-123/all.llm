@@ -57,38 +57,46 @@ run)
     exec qemu-system-x86_64 "${args[@]}" -serial stdio
     ;;
 test)
-    log="$build/serial.log"
-    mon="$build/monitor.sock"
-    rm -f "$log" "$mon" "$build/screen.ppm" "$build/screen.png"
-    qemu-system-x86_64 "${args[@]}" -display none -vga std -serial "file:$log" \
-        -monitor "unix:$mon,server,nowait" -no-reboot &
-    qpid=$!
-    trap 'kill $qpid 2>/dev/null || true' EXIT
-    result=timeout
-    for _ in $(seq 1 $((timeout_s * 2))); do
-        if grep -q "ALLM-BOOT-OK" "$log" 2>/dev/null; then result=ok; break; fi
-        if grep -qE "ERRORE FATALE|ECCEZIONE CPU" "$log" 2>/dev/null; then result=crash; break; fi
-        kill -0 $qpid 2>/dev/null || { result=exited; break; }
-        sleep 0.5
-    done
-    sleep 1.5 # lascia aggiornare la barra di stato prima dello screenshot
-    if [ -S "$mon" ]; then
-        echo "screendump $build/screen.ppm" | socat - "UNIX-CONNECT:$mon" >/dev/null 2>&1 || true
-        sleep 0.5
-        echo "quit" | socat - "UNIX-CONNECT:$mon" >/dev/null 2>&1 || true
-    fi
-    wait $qpid 2>/dev/null || true
-    trap - EXIT
-    if [ -f "$build/screen.ppm" ] && command -v pnmtopng >/dev/null; then
-        pnmtopng "$build/screen.ppm" > "$build/screen.png" 2>/dev/null && rm -f "$build/screen.ppm"
-    fi
-    echo "----- uscita seriale -----"
-    sed 's/\x1b\[[0-9;]*m//g' "$log" | tr -d '\r' | grep -v '^$' | tail -n 80
-    echo "--------------------------"
-    if [ "$result" != ok ]; then
-        echo "PROVA FALLITA: $result" >&2
-        exit 1
-    fi
+    # boot_and_wait IMMAGINE LOG SCREENSHOT REGEX_SUCCESSO REGEX_FALLIMENTO
+    boot_and_wait() {
+        local disk="$1" log="$2" shot="$3" ok_re="$4" fail_re="$5"
+        local mon="$build/monitor.sock"
+        rm -f "$log" "$mon" "$shot" "${shot%.png}.ppm"
+        local qargs=("${args[@]}")
+        qargs=("${qargs[@]/file=$img/file=$disk}")
+        qemu-system-x86_64 "${qargs[@]}" -display none -vga std -serial "file:$log" \
+            -monitor "unix:$mon,server,nowait" -no-reboot &
+        local qpid=$!
+        result=timeout
+        for _ in $(seq 1 $((timeout_s * 2))); do
+            if grep -qE "$ok_re" "$log" 2>/dev/null; then result=ok; break; fi
+            if grep -qE "$fail_re" "$log" 2>/dev/null; then result=crash; break; fi
+            kill -0 $qpid 2>/dev/null || { result=exited; break; }
+            sleep 0.5
+        done
+        sleep 1.5 # lascia aggiornare lo schermo prima dello screenshot
+        if [ -S "$mon" ]; then
+            echo "screendump ${shot%.png}.ppm" | socat - "UNIX-CONNECT:$mon" >/dev/null 2>&1 || true
+            sleep 0.5
+            echo "quit" | socat - "UNIX-CONNECT:$mon" >/dev/null 2>&1 || true
+        fi
+        sleep 1
+        kill $qpid 2>/dev/null || true
+        wait $qpid 2>/dev/null || true
+        if [ -f "${shot%.png}.ppm" ] && command -v pnmtopng >/dev/null; then
+            pnmtopng "${shot%.png}.ppm" > "$shot" 2>/dev/null && rm -f "${shot%.png}.ppm"
+        fi
+    }
+    show_log() {
+        echo "----- uscita seriale ($1) -----"
+        sed 's/\x1b\[[0-9;]*m//g' "$1" | tr -d '\r' | grep -v '^$' | tail -n "${2:-80}"
+        echo "--------------------------"
+    }
+
+    # 1) Avvio normale.
+    boot_and_wait "$img" "$build/serial.log" "$build/screen.png" "ALLM-BOOT-OK" "ERRORE FATALE|ECCEZIONE CPU"
+    show_log "$build/serial.log"
+    [ "$result" = ok ] || { echo "PROVA FALLITA (avvio): $result" >&2; exit 1; }
     # Il registro di avvio deve essere stato scritto sulla chiavetta.
     if ! mcopy -n -i "$img@@1M" ::/allm/boot-log.txt "$build/boot-log.txt" 2>/dev/null; then
         echo "PROVA FALLITA: boot-log.txt non trovato sulla chiavetta" >&2
@@ -97,7 +105,24 @@ test)
     for needle in "Processore" "Dispositivi PCI" "Mappa di memoria UEFI" "GFLOPS (risultato corretto)"; do
         grep -q "$needle" "$build/boot-log.txt" || { echo "PROVA FALLITA: manca '$needle' nel registro" >&2; exit 1; }
     done
-    echo "PROVA SUPERATA: avvio completo, registro salvato ($build/boot-log.txt), schermata in $build/screen.png"
+    echo "OK avvio: registro salvato ($build/boot-log.txt), schermata in $build/screen.png"
+
+    # 2) Gestore delle eccezioni: con il file segnale il kernel esegue ud2 dopo l'avvio.
+    cp "$img" "$build/test-eccezione.img"
+    echo "prova" > "$build/test-eccezione.tmp"
+    mcopy -o -i "$build/test-eccezione.img@@1M" "$build/test-eccezione.tmp" ::/allm/test-eccezione
+    rm -f "$build/test-eccezione.tmp"
+    boot_and_wait "$build/test-eccezione.img" "$build/serial-eccezione.log" "$build/screen-eccezione.png" \
+        "Sistema fermo" "ERRORE FATALE"
+    rm -f "$build/test-eccezione.img"
+    if [ "$result" != ok ] || ! grep -q "ECCEZIONE CPU: istruzione non valida (#UD)" "$build/serial-eccezione.log"; then
+        show_log "$build/serial-eccezione.log" 30
+        echo "PROVA FALLITA (gestore eccezioni): $result" >&2
+        exit 1
+    fi
+    show_log "$build/serial-eccezione.log" 12
+    echo "OK eccezioni: #UD intercettata dalla IDT di all.llm (schermata in $build/screen-eccezione.png)"
+    echo "PROVA SUPERATA"
     ;;
 *)
     echo "modalità sconosciuta: $mode" >&2

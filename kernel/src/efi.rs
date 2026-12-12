@@ -583,3 +583,33 @@ const _: () = {
     assert!(offset_of!(LoadedImage, image_base) == 64);
     assert!(offset_of!(FileProtocol, flush) == 80);
 };
+
+/// Legge un file dal volume di avvio. `None` se non esiste o non è leggibile.
+pub fn read_boot_file(path: &str) -> Option<Vec<u8>> {
+    let root = boot_volume_root()?;
+    unsafe {
+        let mut f: *mut FileProtocol = null_mut();
+        let name = utf16z(path);
+        let st = ((*root).open)(root, &mut f, name.as_ptr(), FILE_MODE_READ, 0);
+        ((*root).close)(root);
+        if is_error(st) || f.is_null() {
+            return None;
+        }
+        let mut out = Vec::new();
+        let mut chunk = alloc::vec![0u8; 1 << 20];
+        loop {
+            let mut len = chunk.len();
+            let st = ((*f).read)(f, &mut len, chunk.as_mut_ptr() as *mut c_void);
+            if is_error(st) {
+                ((*f).close)(f);
+                return None;
+            }
+            if len == 0 {
+                break;
+            }
+            out.extend_from_slice(&chunk[..len]);
+        }
+        ((*f).close)(f);
+        Some(out)
+    }
+}

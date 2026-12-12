@@ -40,6 +40,8 @@ struct BootState {
     cpus: usize,
     status_left: String,
     exit_map: (*const u8, usize, usize),
+    /// Prova del gestore eccezioni (file `\allm\test-eccezione` sulla chiavetta).
+    test_exception: bool,
 }
 
 unsafe impl Send for BootState {}
@@ -255,10 +257,14 @@ pub extern "efiapi" fn efi_main(image: efi::Handle, st: *mut efi::SystemTable) -
             Err(e) => warn!("Registro non salvato (errore UEFI {:#x}): volume in sola lettura?", e),
         }
     }
+    let test_exception = efi::read_boot_file("allm/test-eccezione").is_some();
+    if test_exception {
+        warn!("Trovato \\allm\\test-eccezione: dopo l'avvio verrà provocata un'eccezione di prova");
+    }
     info!("Chiusura dei servizi di boot UEFI: da qui in poi l'hardware è gestito solo da all.llm");
 
     let exit_map = unsafe { efi::exit_boot_services() };
-    BOOT.call_once(|| BootState { boot_tsc, cpu: cpu_info, cpus, status_left, exit_map });
+    BOOT.call_once(|| BootState { boot_tsc, cpu: cpu_info, cpus, status_left, exit_map, test_exception });
     unsafe { switch_stack(stack_top, after_exit_boot_services) }
 }
 
@@ -266,6 +272,9 @@ pub extern "efiapi" fn efi_main(image: efi::Handle, st: *mut efi::SystemTable) -
 unsafe fn switch_stack(top: u64, entry: extern "sysv64" fn() -> !) -> ! {
     unsafe {
         core::arch::asm!(
+            // Il firmware può aver lasciato gli interrupt abilitati: li spegniamo
+            // prima di toccare pila e IDT (finora si lavora a polling).
+            "cli",
             "mov rsp, {top}",
             "xor ebp, ebp",
             "call {entry}",
@@ -300,6 +309,10 @@ extern "sysv64" fn after_exit_boot_services() -> ! {
     kprintln!("Prossime fasi: inferenza su CPU, rete e interfaccia web (vedi docs/ROADMAP.md).");
     kprintln!("Per tornare a Linux premi il tasto reset o tieni premuto il pulsante di accensione.");
     kprintln!("\x1b[90m[ALLM-BOOT-OK]\x1b[0m");
+    if boot.test_exception {
+        kprintln!("Prova del gestore eccezioni: eseguo un'istruzione non valida (ud2)...");
+        unsafe { core::arch::asm!("ud2") };
+    }
 
     // Ciclo di attesa: aggiorna l'orologio di sistema nella barra di stato.
     let mut last = u64::MAX;

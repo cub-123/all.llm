@@ -11,7 +11,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Pacchetti di sistema
         run: |
@@ -29,7 +29,7 @@ jobs:
           channel=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)
           rustup toolchain install "$channel" --profile minimal --component rust-src
 
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -42,7 +42,7 @@ jobs:
 
       - name: Pubblica immagine e risultati
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: allm-${{ github.sha }}
           path: |
@@ -51,4 +51,6 @@ jobs:
             build/screen.png
             build/boot-log.txt
             build/serial.log
+            build/serial-eccezione.log
+            build/screen-eccezione.png
           if-no-files-found: ignore
