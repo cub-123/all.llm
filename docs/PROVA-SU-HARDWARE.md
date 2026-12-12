@@ -126,3 +126,33 @@ Per eliminare tutto dal PC di prova: `sudo allm-prova rimuovi`, poi
   115200 baud.
 - Se `boot-log.txt` è stato scritto, l'avvio è arrivato almeno fino all'uscita
   dal firmware.
+
+## PC senza sistema operativo: installazione sull'SSD
+
+Per un PC dedicato alle prove (come il vecchio PC con la RX 580) all.llm si
+installa sul disco interno: poi si accende da solo e si aggiorna dalla rete.
+
+1. `make usb-installa DEV=/dev/sdX`: crea (la prima volta) la chiave degli
+   aggiornamenti in `~/.config/all.llm/chiave-aggiornamenti` e scrive la
+   chiavetta di installazione. Se la chiavetta è montata, il suo registro
+   dell'ultimo avvio viene prima salvato in `build/registri/`.
+2. Avvio del PC dalla chiavetta (F11 sulle schede MSI, voce «UEFI: ...»).
+   all.llm elenca i dischi interni visti dal firmware e chiede conferma con
+   **S**: tutto il contenuto del disco viene cancellato.
+3. A installazione finita togli la chiavetta: il PC si riavvia dall'SSD.
+
+Se l'SSD NVMe non compare nell'elenco, il firmware non ha il driver NVMe: sulle
+schede del 2014 (Intel serie 9) serve un BIOS aggiornato con il supporto NVMe.
+
+Aggiornamenti dal PC di sviluppo:
+
+```sh
+make prova-ssd HOST=<ip> [SECONDI=150]   # avviato una volta sola, poi torna il kernel buono
+make aggiorna-ssd HOST=<ip>              # diventa il kernel definitivo
+tools/aggiorna-ssd.sh http://<ip> stato  # posti, versioni, kernel in uso
+tools/aggiorna-ssd.sh http://<ip> riavvia
+```
+
+Se un kernel di prova si blocca basta premere reset: al riavvio torna quello
+definitivo. Tenendo premuto Esc all'avvio si usa il kernel di base della
+partizione EFI.

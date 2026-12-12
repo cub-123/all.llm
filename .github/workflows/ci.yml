@@ -44,6 +44,9 @@ jobs:
       - name: Compila e prova
         run: make test
 
+      - name: Installazione sull'SSD e aggiornamenti dalla rete
+        run: make test-ssd
+
       - name: Pubblica immagine e risultati
         if: always()
         uses: actions/upload-artifact@v7
@@ -57,4 +60,5 @@ jobs:
             build/serial.log
             build/serial-eccezione.log
             build/screen-eccezione.png
+            build/ssd-*.log
           if-no-files-found: ignore

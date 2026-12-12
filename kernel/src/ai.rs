@@ -232,7 +232,7 @@ pub fn run_job(job: http::Action) {
                 crate::kprintln!("         File {} eliminato: {} MiB liberati", name, f.len >> 20);
             }
         }
-        _ => {} // download e catalogo: gestiti dallo stack di rete
+        other => crate::disco::run_job(other), // aggiornamenti del sistema installato
     }
 }
 

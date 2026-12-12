@@ -48,6 +48,14 @@ if grep -qE '^/(boot|home)?$' <<<"$mounts"; then
     exit 1
 fi
 
+# Prima di cancellarla si salva il registro dell'ultimo avvio, se la chiavetta è montata.
+while read -r mp; do
+    [ -n "$mp" ] && [ -f "$mp/allm/boot-log.txt" ] || continue
+    mkdir -p build/registri
+    copia="build/registri/boot-log-$(date +%Y%m%d-%H%M%S).txt"
+    cp "$mp/allm/boot-log.txt" "$copia" && echo "Registro dell'ultimo avvio salvato in $copia"
+done < <(lsblk -n -l -o MOUNTPOINT "$dev")
+
 echo "Chiavetta: $dev - $size - $model"
 echo "TUTTI I DATI SU $dev VERRANNO CANCELLATI."
 read -r -p "Per confermare scrivi il nome del dispositivo ($dev): " answer

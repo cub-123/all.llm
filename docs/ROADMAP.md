@@ -111,7 +111,12 @@ Primo modello funzionante: **Qwen3-0.6B Q8_0 sul portatile, 75 token/s su
 - ✅ Caricamento ed eliminazione dei modelli dal browser.
 - ✅ Ora dalla rete (NTP) dopo il DHCP: con l'orologio del firmware sbagliato
   (batteria della CMOS scarica) i certificati HTTPS risulterebbero non validi.
-- Driver NVMe e USB mass storage; partizione dati di all.llm per i modelli.
+- ✅ Installazione sul disco interno dalla chiavetta (`make usb-installa`):
+  partizioni EFI, «all.llm sistema» (posti A/B per il kernel) e «all.llm dati»;
+  voce di avvio del firmware. Aggiornamenti dalla rete firmati (`make prova-ssd`,
+  `make aggiorna-ssd`), scritti con un driver NVMe proprio; il kernel di prova si
+  avvia una volta sola. Provato in QEMU (`make test-ssd`, anche nella CI).
+- Partizione dati per l'archivio dei modelli; driver USB mass storage.
 - Ripresa dei download interrotti; modelli divisi in più file; certificati
   radice aggiornabili senza ricompilare.
 - Altre architetture (Qwen3.5/3.8, Gemma 3, Phi, MoE) e tokenizer SentencePiece:

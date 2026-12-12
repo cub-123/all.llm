@@ -49,6 +49,13 @@ pub const LOADED_IMAGE_GUID: Guid =
     Guid::new(0x5b1b31a1, 0x9562, 0x11d2, [0x8e, 0x3f, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b]);
 pub const SIMPLE_FS_GUID: Guid =
     Guid::new(0x964e5b22, 0x6459, 0x11d2, [0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b]);
+pub const BLOCK_IO_GUID: Guid =
+    Guid::new(0x964e5b21, 0x6459, 0x11d2, [0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b]);
+pub const DEVICE_PATH_GUID: Guid =
+    Guid::new(0x09576e91, 0x6d3f, 0x11d2, [0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b]);
+/// Variabili globali UEFI (Boot####, BootOrder, ...).
+pub const GLOBAL_VARIABLE_GUID: Guid =
+    Guid::new(0x8be4df61, 0x93ca, 0x11d2, [0xaa, 0x0d, 0x00, 0xe0, 0x98, 0x03, 0x2b, 0x8c]);
 pub const FILE_INFO_GUID: Guid =
     Guid::new(0x09576e92, 0x6d3f, 0x11d2, [0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b]);
 
@@ -67,7 +74,7 @@ pub struct SystemTable {
     pub firmware_vendor: *const u16,
     pub firmware_revision: u32,
     pub console_in_handle: Handle,
-    pub con_in: *mut c_void,
+    pub con_in: *mut SimpleTextInput,
     pub console_out_handle: Handle,
     pub con_out: *mut SimpleTextOutput,
     pub stderr_handle: Handle,
@@ -82,6 +89,20 @@ pub struct SystemTable {
 pub struct ConfigurationTable {
     pub vendor_guid: Guid,
     pub vendor_table: *mut c_void,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct InputKey {
+    pub scan_code: u16,
+    pub unicode_char: u16,
+}
+
+#[repr(C)]
+pub struct SimpleTextInput {
+    pub reset: unsafe extern "efiapi" fn(*mut SimpleTextInput, u8) -> Status,
+    pub read_key_stroke: unsafe extern "efiapi" fn(*mut SimpleTextInput, *mut InputKey) -> Status,
+    pub wait_for_key: *mut c_void,
 }
 
 #[repr(C)]
@@ -152,15 +173,15 @@ pub struct BootServices {
     _locate_handle: usize,
     _locate_device_path: usize,
     _install_configuration_table: usize,
-    _load_image: usize,
-    _start_image: usize,
+    pub load_image: unsafe extern "efiapi" fn(u8, Handle, *mut c_void, *mut c_void, usize, *mut Handle) -> Status,
+    pub start_image: unsafe extern "efiapi" fn(Handle, *mut usize, *mut *mut u16) -> Status,
     _exit: usize,
     _unload_image: usize,
     pub exit_boot_services: unsafe extern "efiapi" fn(Handle, usize) -> Status,
     _get_next_monotonic_count: usize,
     pub stall: unsafe extern "efiapi" fn(usize) -> Status,
     pub set_watchdog_timer: unsafe extern "efiapi" fn(usize, u64, usize, *const u16) -> Status,
-    _connect_controller: usize,
+    pub connect_controller: unsafe extern "efiapi" fn(Handle, *mut Handle, *mut c_void, u8) -> Status,
     pub disconnect_controller: unsafe extern "efiapi" fn(Handle, Handle, Handle) -> Status,
     _open_protocol: usize,
     _close_protocol: usize,
@@ -205,9 +226,9 @@ pub struct RuntimeServices {
     _set_wakeup_time: usize,
     _set_virtual_address_map: usize,
     _convert_pointer: usize,
-    _get_variable: usize,
+    pub get_variable: unsafe extern "efiapi" fn(*const u16, *const Guid, *mut u32, *mut usize, *mut c_void) -> Status,
     _get_next_variable_name: usize,
-    _set_variable: usize,
+    pub set_variable: unsafe extern "efiapi" fn(*const u16, *const Guid, u32, usize, *const c_void) -> Status,
     _get_next_high_monotonic_count: usize,
     // Per specifica non ritorna; lo dichiariamo senza `!` per poter provare
     // altri metodi se un firmware difettoso ritornasse comunque.
@@ -444,6 +465,10 @@ pub fn allocate_pages(pages: usize) -> Option<*mut u8> {
 
 /// Alloca pagine con indirizzo finale non oltre `max_addr` (per esempio sotto
 /// 1 MiB, dove devono stare le istruzioni di avvio dei processori secondari).
+pub fn free_pages(p: *mut u8, pages: usize) {
+    unsafe { (bs().free_pages)(p as u64, pages) };
+}
+
 pub fn allocate_pages_below(pages: usize, max_addr: u64, mem_type: u32) -> Option<*mut u8> {
     let mut addr: u64 = max_addr;
     let st = unsafe { (bs().allocate_pages)(1 /* AllocateMaxAddress */, mem_type, pages, &mut addr) };
@@ -625,6 +650,252 @@ pub fn write_boot_file(path: &str, data: &[u8]) -> Result<(), Status> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Dischi (Block I/O), percorsi dei dispositivi, tastiera, variabili
+// ---------------------------------------------------------------------------
+
+#[repr(C)]
+pub struct BlockIoMedia {
+    pub media_id: u32,
+    pub removable_media: u8,
+    pub media_present: u8,
+    pub logical_partition: u8,
+    pub read_only: u8,
+    pub write_caching: u8,
+    pub block_size: u32,
+    pub io_align: u32,
+    pub last_block: u64,
+}
+
+#[repr(C)]
+pub struct BlockIo {
+    pub revision: u64,
+    pub media: *mut BlockIoMedia,
+    pub reset: unsafe extern "efiapi" fn(*mut BlockIo, u8) -> Status,
+    pub read_blocks: unsafe extern "efiapi" fn(*mut BlockIo, u32, u64, usize, *mut c_void) -> Status,
+    pub write_blocks: unsafe extern "efiapi" fn(*mut BlockIo, u32, u64, usize, *const c_void) -> Status,
+    pub flush_blocks: unsafe extern "efiapi" fn(*mut BlockIo) -> Status,
+}
+
+/// Un disco o una partizione visti dal firmware.
+#[derive(Clone, Copy)]
+pub struct Block {
+    pub handle: Handle,
+    pub io: *mut BlockIo,
+}
+
+impl Block {
+    fn media(&self) -> &BlockIoMedia {
+        unsafe { &*(*self.io).media }
+    }
+    pub fn block_size(&self) -> u64 {
+        self.media().block_size as u64
+    }
+    pub fn blocks(&self) -> u64 {
+        self.media().last_block + 1
+    }
+    pub fn bytes(&self) -> u64 {
+        self.blocks() * self.block_size()
+    }
+    pub fn removable(&self) -> bool {
+        self.media().removable_media != 0
+    }
+    pub fn present(&self) -> bool {
+        self.media().media_present != 0
+    }
+    pub fn is_partition(&self) -> bool {
+        self.media().logical_partition != 0
+    }
+    pub fn read_only(&self) -> bool {
+        self.media().read_only != 0
+    }
+    /// Legge `buf.len()` byte (multiplo del blocco) a partire dal blocco `lba`.
+    pub fn read(&self, lba: u64, buf: &mut [u8]) -> Result<(), Status> {
+        let st = unsafe { ((*self.io).read_blocks)(self.io, self.media().media_id, lba, buf.len(), buf.as_mut_ptr() as *mut c_void) };
+        if is_error(st) { Err(st) } else { Ok(()) }
+    }
+    pub fn write(&self, lba: u64, buf: &[u8]) -> Result<(), Status> {
+        let st = unsafe { ((*self.io).write_blocks)(self.io, self.media().media_id, lba, buf.len(), buf.as_ptr() as *const c_void) };
+        if is_error(st) { Err(st) } else { Ok(()) }
+    }
+    pub fn flush(&self) -> Result<(), Status> {
+        let st = unsafe { ((*self.io).flush_blocks)(self.io) };
+        if is_error(st) { Err(st) } else { Ok(()) }
+    }
+    /// Percorso del dispositivo (nodi grezzi, senza il nodo finale).
+    pub fn device_path(&self) -> Vec<u8> {
+        device_path(self.handle).unwrap_or_default()
+    }
+}
+
+/// Tutti i dispositivi a blocchi (dischi interi e partizioni).
+pub fn block_devices() -> Vec<Block> {
+    let mut out = Vec::new();
+    let mut count = 0usize;
+    let mut handles: *mut Handle = null_mut();
+    let st = unsafe { (bs().locate_handle_buffer)(BY_PROTOCOL, &BLOCK_IO_GUID, null_mut(), &mut count, &mut handles) };
+    if is_error(st) || handles.is_null() {
+        return out;
+    }
+    for i in 0..count {
+        let h = unsafe { *handles.add(i) };
+        if let Some(io) = handle_protocol::<BlockIo>(h, &BLOCK_IO_GUID) {
+            if !unsafe { (*io).media }.is_null() {
+                out.push(Block { handle: h, io });
+            }
+        }
+    }
+    unsafe { (bs().free_pool)(handles as *mut u8) };
+    out
+}
+
+/// Collega tutti i driver a tutti i dispositivi (come `connect -r` della shell
+/// UEFI): con l'avvio rapido il firmware collega solo il disco di avvio.
+pub fn connect_all() {
+    const ALL_HANDLES: u32 = 0;
+    let mut count = 0usize;
+    let mut handles: *mut Handle = null_mut();
+    let st = unsafe { (bs().locate_handle_buffer)(ALL_HANDLES, null(), null_mut(), &mut count, &mut handles) };
+    if is_error(st) || handles.is_null() {
+        return;
+    }
+    for i in 0..count {
+        unsafe { (bs().connect_controller)(*handles.add(i), null_mut(), null_mut(), 1) };
+    }
+    unsafe { (bs().free_pool)(handles as *mut u8) };
+}
+
+/// Nodi del percorso del dispositivo `h`, senza il nodo di fine.
+pub fn device_path(h: Handle) -> Option<Vec<u8>> {
+    let p: *mut u8 = handle_protocol(h, &DEVICE_PATH_GUID)?;
+    let mut out = Vec::new();
+    let mut off = 0usize;
+    unsafe {
+        loop {
+            let ty = *p.add(off);
+            let len = u16::from_le_bytes([*p.add(off + 2), *p.add(off + 3)]) as usize;
+            if ty == 0x7f || len < 4 || off > 4096 {
+                break;
+            }
+            out.extend_from_slice(core::slice::from_raw_parts(p.add(off), len));
+            off += len;
+        }
+    }
+    Some(out)
+}
+
+/// Nodi di un percorso: (tipo, sottotipo, dati).
+pub fn path_nodes(path: &[u8]) -> Vec<(u8, u8, &[u8])> {
+    let mut out = Vec::new();
+    let mut off = 0;
+    while off + 4 <= path.len() {
+        let len = u16::from_le_bytes([path[off + 2], path[off + 3]]) as usize;
+        if len < 4 || off + len > path.len() {
+            break;
+        }
+        out.push((path[off], path[off + 1], &path[off + 4..off + len]));
+        off += len;
+    }
+    out
+}
+
+/// Dispositivo (partizione) da cui è stata caricata questa immagine.
+pub fn boot_device_handle() -> Handle {
+    match handle_protocol::<LoadedImage>(image_handle(), &LOADED_IMAGE_GUID) {
+        Some(li) => unsafe { (*li).device_handle },
+        None => null_mut(),
+    }
+}
+
+/// Opzioni di caricamento di questa immagine (testo UTF-16).
+pub fn load_options() -> alloc::string::String {
+    let Some(li) = handle_protocol::<LoadedImage>(image_handle(), &LOADED_IMAGE_GUID) else {
+        return alloc::string::String::new();
+    };
+    unsafe {
+        let n = (*li).load_options_size as usize / 2;
+        let p = (*li).load_options as *const u16;
+        if p.is_null() || n == 0 {
+            return alloc::string::String::new();
+        }
+        let v: Vec<u16> = core::slice::from_raw_parts(p, n).iter().copied().take_while(|&c| c != 0).collect();
+        alloc::string::String::from_utf16_lossy(&v)
+    }
+}
+
+/// Tasto premuto (carattere), se c'è.
+pub fn read_key() -> Option<char> {
+    let ci = system_table().con_in;
+    if ci.is_null() {
+        return None;
+    }
+    let mut k = InputKey::default();
+    let st = unsafe { ((*ci).read_key_stroke)(ci, &mut k) };
+    if is_error(st) {
+        return None;
+    }
+    if k.scan_code == 0x17 {
+        return Some('\x1b'); // Esc
+    }
+    char::from_u32(k.unicode_char as u32)
+}
+
+/// Svuota i tasti già premuti.
+pub fn flush_keys() {
+    while read_key().is_some() {}
+}
+
+pub const VAR_NON_VOLATILE: u32 = 1;
+pub const VAR_BOOTSERVICE_ACCESS: u32 = 2;
+pub const VAR_RUNTIME_ACCESS: u32 = 4;
+
+pub fn get_variable(name: &str, guid: &Guid) -> Option<Vec<u8>> {
+    let n = utf16z(name);
+    let rt = runtime_services();
+    let mut size = 0usize;
+    let mut attrs = 0u32;
+    let st = unsafe { (rt.get_variable)(n.as_ptr(), guid, &mut attrs, &mut size, null_mut()) };
+    if st != BUFFER_TOO_SMALL {
+        return if st == SUCCESS { Some(Vec::new()) } else { None };
+    }
+    let mut buf = alloc::vec![0u8; size];
+    let st = unsafe { (rt.get_variable)(n.as_ptr(), guid, &mut attrs, &mut size, buf.as_mut_ptr() as *mut c_void) };
+    if is_error(st) {
+        return None;
+    }
+    buf.truncate(size);
+    Some(buf)
+}
+
+pub fn set_variable(name: &str, guid: &Guid, attrs: u32, data: &[u8]) -> Result<(), Status> {
+    let n = utf16z(name);
+    let st = unsafe { (runtime_services().set_variable)(n.as_ptr(), guid, attrs, data.len(), data.as_ptr() as *const c_void) };
+    if is_error(st) { Err(st) } else { Ok(()) }
+}
+
+/// Carica un'immagine UEFI dalla memoria e la avvia, passandole le opzioni
+/// e il dispositivo di avvio. Ritorna solo se l'avvio non riesce.
+pub fn start_image_from_memory(image: &[u8], options: &str, device: Handle) -> Status {
+    unsafe {
+        let mut child: Handle = null_mut();
+        let st = (bs().load_image)(0, image_handle(), null_mut(), image.as_ptr() as *mut c_void, image.len(), &mut child);
+        if is_error(st) {
+            return st;
+        }
+        let opts: &'static mut Vec<u16> = alloc::boxed::Box::leak(alloc::boxed::Box::new(utf16z(options)));
+        if let Some(li) = handle_protocol::<LoadedImage>(child, &LOADED_IMAGE_GUID) {
+            (*li).load_options = opts.as_mut_ptr() as *mut c_void;
+            (*li).load_options_size = (opts.len() * 2) as u32;
+            if (*li).device_handle.is_null() {
+                (*li).device_handle = device;
+            }
+        }
+        let mut exit_size = 0usize;
+        let mut exit_data: *mut u16 = null_mut();
+        (bs().start_image)(child, &mut exit_size, &mut exit_data)
+    }
+}
+
 // Controlli a tempo di compilazione sugli offset delle tabelle (specifica UEFI, x86-64).
 const _: () = {
     use core::mem::offset_of;
@@ -646,6 +917,15 @@ const _: () = {
     assert!(offset_of!(LoadedImage, device_handle) == 24);
     assert!(offset_of!(LoadedImage, image_base) == 64);
     assert!(offset_of!(FileProtocol, flush) == 80);
+    assert!(offset_of!(BootServices, load_image) == 200);
+    assert!(offset_of!(BootServices, connect_controller) == 264);
+    assert!(offset_of!(BootServices, start_image) == 208);
+    assert!(offset_of!(RuntimeServices, get_variable) == 72);
+    assert!(offset_of!(RuntimeServices, set_variable) == 88);
+    assert!(offset_of!(BlockIoMedia, block_size) == 12);
+    assert!(offset_of!(BlockIoMedia, last_block) == 24);
+    assert!(offset_of!(BlockIo, flush_blocks) == 40);
+    assert!(offset_of!(SystemTable, con_in) == 48);
 };
 
 /// Legge un file dal volume di avvio. `None` se non esiste o non è leggibile.

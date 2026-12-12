@@ -87,6 +87,8 @@ enum Purpose {
     Reply { conn: usize, epoch: u64, kind: CatalogKind },
     /// Manifest Ollama: poi si scarica il GGUF.
     OllamaManifest { name: String, tag: String },
+    /// Kernel per la partizione sistema dell'SSD.
+    SystemUpdate { sha256: String, slot: usize, prova: Option<u32>, version: String },
 }
 
 pub struct Stack {
@@ -101,6 +103,9 @@ pub struct Stack {
     tasks: Vec<(Fetch, Purpose)>,
     /// Ora dalla rete.
     ntp: Ntp,
+    /// Ultimo controllo e ultimo stato del collegamento (si aggiorna dal vivo).
+    link_checked: Instant,
+    link: (bool, &'static str),
     start_tsc: u64,
     next_port: u16,
     pub config: Option<NetConfig>,
@@ -150,6 +155,8 @@ impl Stack {
             download: None,
             tasks: Vec::new(),
             ntp,
+            link_checked: Instant::from_millis(0),
+            link: (false, ""),
             start_tsc,
             next_port: 49152 + (seed % 8192) as u16,
             config: None,
@@ -159,6 +166,19 @@ impl Stack {
 
     pub fn poll(&mut self, dev: &mut dyn NetDevice, events: &mut Vec<String>) {
         let t = now(self.start_tsc);
+        // Collegamento: un cambio (cavo, switch) si vede subito nella pagina e nella console.
+        if (t - self.link_checked).total_millis() >= 1000 {
+            self.link_checked = t;
+            let l = dev.link();
+            let cur = (l.up, if l.up { l.speed } else { "nessun collegamento" });
+            if cur != self.link {
+                if !self.link.1.is_empty() {
+                    events.push(format!("         Collegamento di rete: {}", cur.1));
+                }
+                self.link = cur;
+                crate::sysinfo::update(|i| i.link = String::from(cur.1));
+            }
+        }
         self.iface.poll(t, &mut SmolDev { dev }, &mut self.sockets);
 
         // DHCP
@@ -230,6 +250,16 @@ impl Stack {
                             self.tasks.push((f, Purpose::OllamaManifest { name, tag }));
                         }
                         Err(e) => events.push(format!("  \x1b[93m[ !! ]\x1b[0m Ollama: {}", e)),
+                    }
+                }
+                Action::SystemUpdate { url, sha256, slot, prova, version } => {
+                    match Fetch::new(&url, "", Target::Memory { max: crate::disco::SLOT_MAX as usize }, t) {
+                        Ok(f) => {
+                            crate::disco::set_update_status("scaricamento del kernel");
+                            events.push(format!("         Aggiornamento: scaricamento del kernel {} da {}", version, url));
+                            self.tasks.push((f, Purpose::SystemUpdate { sha256, slot, prova, version }));
+                        }
+                        Err(e) => crate::disco::set_update_status(&format!("errore: {}", e)),
                     }
                 }
                 Action::Catalog { conn, epoch, kind } => {
@@ -368,6 +398,22 @@ impl Stack {
                     Err(e) => http::json_response("502 Bad Gateway", &error_json(&e)),
                 };
                 self.http.respond(conn, epoch, resp);
+            }
+            Purpose::SystemUpdate { sha256, slot, prova, version } => {
+                if !ok {
+                    crate::disco::set_update_status(&format!("errore: {}", f.error));
+                    events.push(format!("  \x1b[93m[ !! ]\x1b[0m Aggiornamento: download non riuscito: {}", f.error));
+                    return;
+                }
+                let mut h = crate::sha256::Sha256::new();
+                h.update(&f.body);
+                let got = crate::sha256::hex(&h.finish());
+                if got != sha256 {
+                    crate::disco::set_update_status("errore: SHA-256 del kernel scaricato diverso");
+                    events.push(String::from("  \x1b[93m[ !! ]\x1b[0m Aggiornamento: SHA-256 del kernel scaricato diverso"));
+                    return;
+                }
+                self.jobs.push(Action::WriteSlot { data: f.body, slot, prova, version });
             }
             Purpose::OllamaManifest { name, tag } => {
                 if !ok {

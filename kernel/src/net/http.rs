@@ -79,6 +79,11 @@ pub enum Action {
     Catalog { conn: usize, epoch: u64, kind: CatalogKind },
     /// Toglie un file dalla memoria (scaricando il modello se è in uso).
     Delete(String),
+    /// Aggiornamento del kernel installato: scarica, verifica, scrive in un posto.
+    SystemUpdate { url: String, sha256: String, slot: usize, prova: Option<u32>, version: String },
+    /// Scrittura del kernel scaricato (nel ciclo principale).
+    WriteSlot { data: Vec<u8>, slot: usize, prova: Option<u32>, version: String },
+    Reboot,
     /// Carica un modello già scaricato (nome del file).
     Load(String),
     /// Richiesta di generazione: la risposta arriva più tardi su `conn`.
@@ -215,6 +220,25 @@ fn download_action(body: &[u8]) -> Result<Action, String> {
     }
 }
 
+/// POST /api/sistema/aggiorna: {"url","sha256","posto":"prova"|"definitivo","secondi","versione","firma"}.
+/// Firma: HMAC-SHA256(chiave, "aggiorna|posto|secondi|versione|sha256|nonce").
+fn system_update(body: &[u8]) -> Result<Action, String> {
+    let j = crate::json::parse(core::str::from_utf8(body).map_err(|_| "corpo non UTF-8")?)?;
+    let field = |k: &str| j.get(k).and_then(|v| v.as_str()).map(String::from).unwrap_or_default();
+    let (url, sha, posto, version, firma) = (field("url"), field("sha256").to_ascii_lowercase(), field("posto"), field("versione"), field("firma"));
+    let secs = j.get("secondi").and_then(|v| v.as_f64()).unwrap_or(0.0) as u32;
+    if !(url.starts_with("http://") || url.starts_with("https://")) || sha.len() != 64 {
+        return Err(String::from("servono url e sha256"));
+    }
+    let (slot, prova) = match posto.as_str() {
+        "prova" => (1, Some(secs.clamp(30, 3600))),
+        "definitivo" => (0, None),
+        _ => return Err(String::from("posto: prova o definitivo")),
+    };
+    crate::disco::verify(&format!("aggiorna|{}|{}|{}|{}", posto, secs, version, sha), &firma)?;
+    Ok(Action::SystemUpdate { url, sha256: sha, slot, prova, version })
+}
+
 /// Richiesta completa? Restituisce (metodo, percorso, query, corpo).
 fn parse(req: &[u8]) -> Option<(String, String, String, Vec<u8>)> {
     let end = find(req, b"\r\n\r\n")?;
@@ -342,6 +366,29 @@ fn handle(
                 json_response("202 Accepted", "{\"ok\":true}")
             } else {
                 json_response("404 Not Found", "{\"ok\":false,\"errore\":\"file non trovato\"}")
+            }
+        }
+        // --- Sistema installato: stato e aggiornamenti firmati ---
+        ("GET", "/api/sistema") => json_response("200 OK", &crate::disco::status_json()),
+        ("POST", "/api/sistema/aggiorna") => match system_update(body) {
+            Ok(a) => {
+                crate::disco::set_update_status("richiesta accettata");
+                actions.push(a);
+                json_response("202 Accepted", "{\"ok\":true}")
+            }
+            Err(e) => json_response("403 Forbidden", &format!("{{\"ok\":false,\"errore\":\"{}\"}}", json_escape(&e))),
+        },
+        ("POST", "/api/sistema/riavvia") => {
+            let firma = crate::json::parse(core::str::from_utf8(body).unwrap_or(""))
+                .ok()
+                .and_then(|j| j.get("firma").and_then(|v| v.as_str()).map(String::from))
+                .unwrap_or_default();
+            match crate::disco::verify("riavvia", &firma) {
+                Ok(()) => {
+                    actions.push(Action::Reboot);
+                    json_response("202 Accepted", "{\"ok\":true}")
+                }
+                Err(e) => json_response("403 Forbidden", &format!("{{\"ok\":false,\"errore\":\"{}\"}}", json_escape(&e))),
             }
         }
         // --- Catalogo dei modelli ---

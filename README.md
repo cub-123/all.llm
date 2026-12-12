@@ -59,6 +59,23 @@ All'avvio all.llm:
     (`http://<indirizzo>:11434`), con risposte anche a flusso: funzionano i
     programmi che già parlano con questi servizi (Open WebUI, plugin per editor, ...).
 
+### Installazione sull'SSD e aggiornamenti dalla rete
+
+Un PC dedicato può tenere all.llm sul disco interno, senza chiavetta:
+
+```sh
+make usb-installa DEV=/dev/sdX     # chiavetta di installazione (con la chiave degli aggiornamenti)
+# avvio del PC dalla chiavetta: all.llm elenca i dischi e chiede conferma (tasto S)
+make prova-ssd HOST=<ip>           # kernel nuovo, avviato una volta sola: se si blocca torna quello buono
+make aggiorna-ssd HOST=<ip>        # kernel nuovo come definitivo
+```
+
+Sul disco: partizione EFI (kernel di base), partizione «all.llm sistema» con due
+posti per il kernel (definitivo e prova) e partizione «all.llm dati» per i
+modelli. Gli aggiornamenti sono firmati (HMAC-SHA256 con una chiave creata sul
+PC di sviluppo e scritta sulla chiavetta di installazione); all.llm li scrive
+sull'SSD con un proprio driver NVMe e li verifica prima di riavviarsi.
+
 Esempio, dal PC di sviluppo:
 
 ```sh

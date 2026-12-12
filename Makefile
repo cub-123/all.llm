@@ -7,6 +7,10 @@
 #   make test-llm   prove del motore di inferenza su Linux
 #   make test-modello MODELLO=build/modelli/x.gguf [QEMU_MEM=12G]   prova in QEMU con un modello vero
 #   make usb DEV=/dev/sdX   scrive l'immagine su una chiavetta USB (chiede conferma)
+#   make usb-installa DEV=/dev/sdX   chiavetta che installa all.llm sul disco interno (conferma con S)
+#   make prova-ssd HOST=ip [SECONDI=150]   kernel di prova su un PC installato (poi torna quello buono)
+#   make aggiorna-ssd HOST=ip   kernel definitivo su un PC installato
+#   make test-ssd   prova in QEMU di installazione e aggiornamenti
 #   make prova-remota HOST=utente@host [SECONDI=30] [HTTPS=1]
 #                   prova su un PC con Linux via SSH, senza chiavetta
 #                   (richiede allm-prova sul PC remoto, vedi docs/PROVA-SU-HARDWARE.md)
@@ -19,7 +23,7 @@ BUILD   := build
 EFI_OUT := kernel/target/x86_64-allm-uefi/release/allm.efi
 IMG     := $(BUILD)/allm.img
 
-.PHONY: all kernel image run test test-llm test-modello usb prova-remota sessione clean
+.PHONY: all kernel image run test test-llm test-modello test-ssd usb usb-installa prova-ssd aggiorna-ssd prova-remota sessione clean
 
 all: kernel
 
@@ -46,8 +50,27 @@ test-modello: image
 test-llm:
 	cd llm && cargo test --release
 
+# Installazione sull'SSD e aggiornamenti dalla rete, in QEMU.
+test-ssd: kernel
+	tools/prova-ssd-qemu.sh
+
 usb: image
 	tools/scrivi-usb.sh $(IMG) $(DEV)
+
+# Chiavetta di installazione sull'SSD, con la chiave per gli aggiornamenti dalla rete.
+CHIAVE := $(HOME)/.config/all.llm/chiave-aggiornamenti
+usb-installa: kernel
+	@test -f $(CHIAVE) || { mkdir -p $(dir $(CHIAVE)) && umask 077 && head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > $(CHIAVE) && echo "Chiave per gli aggiornamenti creata: $(CHIAVE)"; }
+	ALLM_INSTALLA=1 ALLM_CHIAVE=$(CHIAVE) tools/mkimage.sh $(BUILD)/allm.efi $(BUILD)/allm-installa.img
+	tools/scrivi-usb.sh $(BUILD)/allm-installa.img $(DEV)
+
+# PC con all.llm sull'SSD: kernel di prova (una volta sola, poi torna quello buono) o definitivo.
+prova-ssd: kernel
+	@test -n "$(HOST)" || { echo "Uso: make prova-ssd HOST=indirizzo [SECONDI=150]"; exit 1; }
+	tools/aggiorna-ssd.sh http://$(HOST) prova $(if $(filter 30,$(SECONDI)),150,$(SECONDI))
+aggiorna-ssd: kernel
+	@test -n "$(HOST)" || { echo "Uso: make aggiorna-ssd HOST=indirizzo"; exit 1; }
+	tools/aggiorna-ssd.sh http://$(HOST) definitivo
 
 SECONDI ?= 30
 prova-remota: kernel

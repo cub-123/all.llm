@@ -1,0 +1,268 @@
+//! Driver NVMe minimo, a polling (dopo ExitBootServices).
+//!
+//! Una coda di amministrazione e una coda di I/O, senza interrupt. Basta per
+//! leggere la tabella delle partizioni e scrivere i kernel aggiornati nella
+//! partizione sistema; i trasferimenti passano da un buffer DMA da 128 KiB.
+
+use super::mmio::{Mmio, wait_until};
+use crate::pci::{Pci, PciDevice};
+use alloc::format;
+use alloc::string::String;
+use core::ptr::{read_volatile, write_volatile};
+use core::sync::atomic::{Ordering, fence};
+
+const CAP: u32 = 0x00;
+const CC: u32 = 0x14;
+const CSTS: u32 = 0x1c;
+const AQA: u32 = 0x24;
+const ASQ: u32 = 0x28;
+const ACQ: u32 = 0x30;
+
+const QSIZE: u16 = 64;
+const BOUNCE: usize = 128 * 1024;
+
+const OPC_FLUSH: u8 = 0x00;
+const OPC_WRITE: u8 = 0x01;
+const OPC_READ: u8 = 0x02;
+const ADM_CREATE_SQ: u8 = 0x01;
+const ADM_CREATE_CQ: u8 = 0x05;
+const ADM_IDENTIFY: u8 = 0x06;
+
+struct Queue {
+    size: u16,
+    sq: *mut [u32; 16],
+    cq: *mut [u32; 4],
+    tail: u16,
+    head: u16,
+    phase: u32,
+    sq_db: u32,
+    cq_db: u32,
+}
+
+pub struct Nvme {
+    regs: Mmio,
+    timeout_us: u64,
+    admin: Queue,
+    io: Queue,
+    cid: u16,
+    bounce: u64,
+    prp_list: *mut u64,
+    max_transfer: usize,
+    pub lba_size: u64,
+    pub blocks: u64,
+    pub model: String,
+    pub pci: String,
+}
+
+unsafe impl Send for Nvme {}
+
+fn dma_alloc(bytes: usize) -> Result<u64, String> {
+    let p = crate::phys::alloc(bytes as u64, 4096, None).ok_or("memoria DMA esaurita")?;
+    unsafe { core::ptr::write_bytes(p as *mut u8, 0, bytes) };
+    Ok(p)
+}
+
+/// Spegne il controller (dopo l'uscita dal firmware le sue code stanno in
+/// memoria che verrà riutilizzata).
+pub fn disable(dev: &PciDevice) {
+    let Some(base) = dev.first_mem_bar() else { return };
+    let r = Mmio(base);
+    if r.r32(CSTS) == 0xffff_ffff {
+        return;
+    }
+    let cc = r.r32(CC);
+    if cc & 1 != 0 {
+        r.w32(CC, cc & !1);
+        wait_until(2_000_000, || r.r32(CSTS) & 1 == 0);
+    }
+}
+
+impl Nvme {
+    pub fn new(pci: &Pci, dev: &PciDevice) -> Result<Nvme, String> {
+        let base = dev.first_mem_bar().ok_or("nessun BAR di memoria")?;
+        pci.enable_dma(dev);
+        let r = Mmio(base);
+        let cap = r.r32(CAP) as u64 | ((r.r32(CAP + 4) as u64) << 32);
+        if cap == u64::MAX {
+            return Err(String::from("il controller non risponde"));
+        }
+        let mqes = (cap & 0xffff) as u16 + 1;
+        let qsize = QSIZE.min(mqes);
+        let dstrd = ((cap >> 32) & 0xf) as u32;
+        let timeout_us = (((cap >> 24) & 0xff).max(1)) * 500_000;
+        let stride = 4u32 << dstrd;
+
+        // Spegnimento e configurazione delle code di amministrazione.
+        if r.r32(CC) & 1 != 0 {
+            r.w32(CC, r.r32(CC) & !1);
+        }
+        if !wait_until(timeout_us, || r.r32(CSTS) & 1 == 0) {
+            return Err(String::from("il controller non si spegne"));
+        }
+        let mk_queue = |qid: u32| -> Result<Queue, String> {
+            Ok(Queue {
+                size: qsize,
+                sq: dma_alloc(4096)? as *mut [u32; 16],
+                cq: dma_alloc(4096)? as *mut [u32; 4],
+                tail: 0,
+                head: 0,
+                phase: 1,
+                sq_db: 0x1000 + (2 * qid) * stride,
+                cq_db: 0x1000 + (2 * qid + 1) * stride,
+            })
+        };
+        let admin = mk_queue(0)?;
+        let io = mk_queue(1)?;
+        r.w32(AQA, ((qsize as u32 - 1) << 16) | (qsize as u32 - 1));
+        r.w32(ASQ, admin.sq as u64 as u32);
+        r.w32(ASQ + 4, (admin.sq as u64 >> 32) as u32);
+        r.w32(ACQ, admin.cq as u64 as u32);
+        r.w32(ACQ + 4, (admin.cq as u64 >> 32) as u32);
+        // Code da 64 e 16 byte (IOSQES=6, IOCQES=4), pagine da 4 KiB, comandi NVM.
+        r.w32(CC, (6 << 16) | (4 << 20) | 1);
+        if !wait_until(timeout_us, || r.r32(CSTS) & 3 != 0) || r.r32(CSTS) & 2 != 0 {
+            return Err(format!("il controller non si accende (CSTS {:#x})", r.r32(CSTS)));
+        }
+        let bounce = dma_alloc(BOUNCE)?;
+        let prp_list = dma_alloc(4096)? as *mut u64;
+        let mut n = Nvme {
+            regs: r,
+            timeout_us: timeout_us.max(5_000_000),
+            admin,
+            io,
+            cid: 0,
+            bounce,
+            prp_list,
+            max_transfer: BOUNCE,
+            lba_size: 512,
+            blocks: 0,
+            model: String::new(),
+            pci: format!("{:02x}:{:02x}.{}", dev.bus, dev.dev, dev.func),
+        };
+
+        // Identificazione del controller (modello, massimo trasferimento).
+        n.admin_cmd(ADM_IDENTIFY, 0, bounce, [1, 0, 0, 0, 0, 0])?;
+        let id = unsafe { core::slice::from_raw_parts(bounce as *const u8, 4096) };
+        n.model = String::from_utf8_lossy(&id[24..64]).trim().into();
+        let mdts = id[77];
+        if mdts != 0 {
+            let mpsmin = 4096usize << ((cap >> 48) & 0xf);
+            n.max_transfer = n.max_transfer.min(mpsmin << mdts);
+        }
+        // Namespace 1: dimensione e blocco.
+        n.admin_cmd(ADM_IDENTIFY, 1, bounce, [0, 0, 0, 0, 0, 0])?;
+        let ns = unsafe { core::slice::from_raw_parts(bounce as *const u8, 4096) };
+        n.blocks = u64::from_le_bytes(ns[0..8].try_into().unwrap());
+        let flbas = (ns[26] & 0xf) as usize;
+        let lbaf = u32::from_le_bytes(ns[128 + 4 * flbas..132 + 4 * flbas].try_into().unwrap());
+        n.lba_size = 1u64 << ((lbaf >> 16) & 0xff);
+        if n.blocks == 0 || !(512..=4096).contains(&n.lba_size) {
+            return Err(format!("namespace 1 non utilizzabile ({} blocchi da {} byte)", n.blocks, n.lba_size));
+        }
+        // Coda di I/O 1 (fisicamente contigua, senza interrupt).
+        let (cq, sq) = (n.io.cq as u64, n.io.sq as u64);
+        n.admin_cmd(ADM_CREATE_CQ, 0, cq, [((qsize as u32 - 1) << 16) | 1, 1, 0, 0, 0, 0])?;
+        n.admin_cmd(ADM_CREATE_SQ, 0, sq, [((qsize as u32 - 1) << 16) | 1, (1 << 16) | 1, 0, 0, 0, 0])?;
+        Ok(n)
+    }
+
+    fn submit(&mut self, admin: bool, opc: u8, nsid: u32, prp1: u64, prp2: u64, cdw: [u32; 6]) -> Result<u32, String> {
+        self.cid = self.cid.wrapping_add(1);
+        let cid = self.cid;
+        let regs = self.regs;
+        let timeout = self.timeout_us;
+        let q = if admin { &mut self.admin } else { &mut self.io };
+        let mut cmd = [0u32; 16];
+        cmd[0] = opc as u32 | ((cid as u32) << 16);
+        cmd[1] = nsid;
+        cmd[6] = prp1 as u32;
+        cmd[7] = (prp1 >> 32) as u32;
+        cmd[8] = prp2 as u32;
+        cmd[9] = (prp2 >> 32) as u32;
+        cmd[10..16].copy_from_slice(&cdw);
+        unsafe { write_volatile(q.sq.add(q.tail as usize), cmd) };
+        q.tail = (q.tail + 1) % q.size;
+        fence(Ordering::SeqCst);
+        regs.w32(q.sq_db, q.tail as u32);
+        let entry = unsafe { q.cq.add(q.head as usize) };
+        let phase = q.phase;
+        let done = wait_until(timeout, || unsafe { (read_volatile(&raw const (*entry)[3]) >> 16) & 1 == phase });
+        if !done {
+            return Err(format!("comando {:#04x} senza risposta", opc));
+        }
+        fence(Ordering::Acquire);
+        let e = unsafe { read_volatile(entry) };
+        q.head = (q.head + 1) % q.size;
+        if q.head == 0 {
+            q.phase ^= 1;
+        }
+        regs.w32(q.cq_db, q.head as u32);
+        let status = (e[3] >> 17) & 0x7fff;
+        if status != 0 {
+            return Err(format!("comando {:#04x} fallito (stato {:#x})", opc, status));
+        }
+        Ok(e[0])
+    }
+
+    fn admin_cmd(&mut self, opc: u8, nsid: u32, prp1: u64, cdw: [u32; 6]) -> Result<u32, String> {
+        self.submit(true, opc, nsid, prp1, 0, cdw)
+    }
+
+    /// Un trasferimento dal/al buffer DMA (al massimo `max_transfer` byte).
+    fn rw(&mut self, write: bool, lba: u64, bytes: usize) -> Result<(), String> {
+        let pages = bytes.div_ceil(4096);
+        let prp2 = match pages {
+            0 | 1 => 0,
+            2 => self.bounce + 4096,
+            _ => {
+                for i in 1..pages {
+                    unsafe { write_volatile(self.prp_list.add(i - 1), self.bounce + (i as u64) * 4096) };
+                }
+                self.prp_list as u64
+            }
+        };
+        let nlb = (bytes as u64 / self.lba_size) as u32 - 1;
+        let opc = if write { OPC_WRITE } else { OPC_READ };
+        self.submit(false, opc, 1, self.bounce, prp2, [lba as u32, (lba >> 32) as u32, nlb, 0, 0, 0]).map(|_| ())
+    }
+
+    fn check(&self, lba: u64, len: usize) -> Result<(), String> {
+        if len as u64 % self.lba_size != 0 {
+            return Err(format!("lunghezza {} non multipla del blocco", len));
+        }
+        if lba + len as u64 / self.lba_size > self.blocks {
+            return Err(String::from("oltre la fine del disco"));
+        }
+        Ok(())
+    }
+
+    pub fn read(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), String> {
+        self.check(lba, buf.len())?;
+        let step = self.max_transfer;
+        let mut off = 0;
+        while off < buf.len() {
+            let n = (buf.len() - off).min(step);
+            self.rw(false, lba + off as u64 / self.lba_size, n)?;
+            unsafe { core::ptr::copy_nonoverlapping(self.bounce as *const u8, buf[off..].as_mut_ptr(), n) };
+            off += n;
+        }
+        Ok(())
+    }
+
+    pub fn write(&mut self, lba: u64, buf: &[u8]) -> Result<(), String> {
+        self.check(lba, buf.len())?;
+        let step = self.max_transfer;
+        let mut off = 0;
+        while off < buf.len() {
+            let n = (buf.len() - off).min(step);
+            unsafe { core::ptr::copy_nonoverlapping(buf[off..].as_ptr(), self.bounce as *mut u8, n) };
+            self.rw(true, lba + off as u64 / self.lba_size, n)?;
+            off += n;
+        }
+        Ok(())
+    }
+
+    pub fn flush(&mut self) -> Result<(), String> {
+        self.submit(false, OPC_FLUSH, 1, 0, 0, [0; 6]).map(|_| ())
+    }
+}

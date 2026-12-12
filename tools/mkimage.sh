@@ -34,4 +34,14 @@ Questa cartella contiene i file di all.llm:
 EOF
 mcopy -i "$out@@1M" "$out.leggimi.tmp" ::/allm/LEGGIMI.txt
 rm -f "$out.leggimi.tmp"
+# Chiavetta di installazione: all.llm si copia sul disco interno (chiede conferma).
+if [ -n "${ALLM_INSTALLA:-}" ]; then
+    echo "installa" > "$out.installa.tmp"
+    mcopy -i "$out@@1M" "$out.installa.tmp" ::/allm/installa
+    rm -f "$out.installa.tmp"
+fi
+# Chiave per gli aggiornamenti dalla rete (resta sul disco installato).
+if [ -n "${ALLM_CHIAVE:-}" ]; then
+    mcopy -i "$out@@1M" "$ALLM_CHIAVE" ::/allm/chiave
+fi
 echo "Immagine creata: $out (${size_mib} MiB, partizione EFI FAT32 di $((sectors / 2048)) MiB)"

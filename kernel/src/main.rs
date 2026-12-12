@@ -11,6 +11,7 @@ extern crate alloc;
 #[macro_use]
 mod console;
 mod acpi;
+mod disco;
 mod ai;
 mod arch;
 mod drivers;
@@ -64,6 +65,9 @@ struct BootState {
     fb_range: Option<(u64, u64)>,
     /// La console di rete parte dopo ExitBootServices (l'IOMMU del firmware blocca il DMA).
     netconsole_deferred: bool,
+    /// Controller NVMe e accesso PCI, per il driver dopo l'uscita dal firmware.
+    nvme_devs: Vec<pci::PciDevice>,
+    ecam: Vec<acpi::EcamRegion>,
 }
 
 unsafe impl Send for BootState {}
@@ -105,6 +109,18 @@ pub extern "efiapi" fn efi_main(image: efi::Handle, st: *mut efi::SystemTable) -
     } else {
         info!("Porta seriale COM1 assente");
     }
+    // Installato su SSD: eventuale kernel aggiornato nei posti della partizione sistema.
+    let boot_info = disco::chain_boot();
+    match boot_info.slot {
+        Some(s) => ok!(
+            "Kernel avviato dal posto {} dell'SSD{}",
+            ["A (definitivo)", "B (prova)"][s],
+            boot_info.prova_secondi.map(|t| format!(", riavvio automatico dopo {} s", t)).unwrap_or_default()
+        ),
+        None if boot_info.installed => ok!("Kernel di base dell'SSD"),
+        None => {}
+    }
+    disco::set_boot_info(boot_info.clone());
 
     // --- CPU ---
     section!("Processore");
@@ -418,11 +434,24 @@ pub extern "efiapi" fn efi_main(image: efi::Handle, st: *mut efi::SystemTable) -
     );
     console::with_fb(|fb| fb.set_status(&status_left, "avvio"));
 
+    // --- Installazione sull'SSD (file \allm\installa sulla chiavetta) ---
+    if efi::read_boot_file("allm/installa").is_some() {
+        disco::install();
+    }
+
+    // Chiave degli aggiornamenti dalla rete (sul disco installato).
+    if let Some(k) = efi::read_boot_file("allm/chiave") {
+        disco::set_key(&k);
+    }
+    let nvme_devs: Vec<pci::PciDevice> =
+        devices.iter().filter(|d| d.class == 0x01 && d.subclass == 0x08 && d.prog_if == 0x02).copied().collect();
+
     // --- File di controllo sulla chiavetta ---
     let test_exception = efi::read_boot_file("allm/test-eccezione").is_some();
     let auto_reboot_s = efi::read_boot_file("allm/riavvio-automatico")
         .and_then(|d| core::str::from_utf8(&d).ok().and_then(|t| t.trim().parse::<u64>().ok()))
-        .map(|t| t.clamp(1, 3600));
+        .map(|t| t.clamp(1, 3600))
+        .or(boot_info.prova_secondi);
 
     // --- Registro su file ---
     section!("Uscita dal firmware");
@@ -430,7 +459,7 @@ pub extern "efiapi" fn efi_main(image: efi::Handle, st: *mut efi::SystemTable) -
         warn!("Trovato \\allm\\test-eccezione: dopo l'avvio verrà provocata un'eccezione di prova");
     }
     if let Some(t) = auto_reboot_s {
-        warn!("Modalità prova: riavvio automatico {} s dopo l'avvio (file \\allm\\riavvio-automatico)", t);
+        warn!("Modalità prova: riavvio automatico {} s dopo l'avvio", t);
     }
     if !arch::smp::prepare() {
         warn!("Nessuna pagina libera sotto 1 MiB: userò una sola CPU");
@@ -448,7 +477,7 @@ pub extern "efiapi" fn efi_main(image: efi::Handle, st: *mut efi::SystemTable) -
     info!("Salvataggio del registro di avvio in \\allm\\boot-log.txt ...");
     if let Some(log) = console::history() {
         match efi::write_boot_file("allm/boot-log.txt", log.as_bytes()) {
-            Ok(()) => ok!("Registro salvato sulla chiavetta ({} byte)", log.len()),
+            Ok(()) => ok!("Registro salvato sul disco di avvio ({} byte)", log.len()),
             Err(e) => warn!("Registro non salvato (errore UEFI {:#x}): volume in sola lettura?", e),
         }
     }
@@ -468,6 +497,8 @@ pub extern "efiapi" fn efi_main(image: efi::Handle, st: *mut efi::SystemTable) -
         bw_buf,
         fb_range,
         netconsole_deferred,
+        nvme_devs,
+        ecam: ecam.clone(),
     });
     unsafe { switch_stack(stack_top, after_exit_boot_services) }
 }
@@ -504,6 +535,10 @@ extern "sysv64" fn after_exit_boot_services() -> ! {
                 warn!("IOMMU VT-d a {:#x}: disattivazione non riuscita", u.base);
             }
         }
+    }
+    // I controller NVMe lavorano con code nella memoria del firmware, che verrà riutilizzata: si spengono.
+    for d in &boot.nvme_devs {
+        drivers::nvme::disable(d);
     }
     if boot.netconsole_deferred {
         if let Some((msg, mac)) = net::with_dev(|d| (d.resume(), d.mac())) {
@@ -582,6 +617,11 @@ extern "sysv64" fn after_exit_boot_services() -> ! {
         i.free_bytes = phys::stats().0;
         i.boot_tsc = boot.boot_tsc;
     });
+
+    if !boot.nvme_devs.is_empty() {
+        section!("Dischi");
+        disco::init_disks(&pci::Pci::new(&boot.ecam), &boot.nvme_devs);
+    }
 
     section!("Rete");
     match sha256::self_test() {

@@ -82,6 +82,30 @@ macchina: architettura e formato supportati dal motore, memoria (file + cache
 KV + margine) rispetto al blocco libero più grande, velocità stimata dalla banda
 di memoria misurata all'avvio.
 
+### Installazione sull'SSD e aggiornamenti
+
+`disco.rs` gestisce un disco interno dedicato ad all.llm (GPT con tre
+partizioni: EFI con il kernel di base, «all.llm sistema» con un'intestazione e
+due posti da 32 MiB per il kernel, «all.llm dati»).
+
+- **Installazione** (prima di ExitBootServices, con i servizi Block I/O del
+  firmware): parte se sulla chiavetta c'è `\allm\installa`; collega tutti i
+  driver del firmware (con l'avvio rapido l'NVMe può non essere collegato),
+  elenca i dischi, chiede conferma da tastiera, copia la partizione EFI della
+  chiavetta e la verifica con SHA-256, scrive la GPT e una voce di avvio
+  `Boot####` «all.llm» in cima a `BootOrder`.
+- **Avvio**: il kernel di base legge l'intestazione della partizione sistema;
+  se è chiesto un kernel di prova toglie il flag e avvia il posto B (una volta
+  sola), altrimenti avvia il posto A se c'è, dopo averne verificato lo SHA-256
+  (`LoadImage` dalla memoria, con l'opzione `allm-catena`). Esc durante l'avvio
+  forza il kernel di base.
+- **Aggiornamento** (dopo ExitBootServices): `POST /api/sistema/aggiorna` con
+  firma HMAC-SHA256 di `aggiorna|posto|secondi|versione|sha256|nonce` (chiave
+  in `\allm\chiave`, numero monouso da `GET /api/sistema`). all.llm scarica il
+  kernel, ne verifica lo SHA-256, lo scrive con il driver NVMe
+  (`drivers/nvme.rs`, a polling, una coda di I/O), lo rilegge, aggiorna
+  l'intestazione e si riavvia.
+
 ## Sicurezza
 
 Il sistema gira tutto in ring 0 e i driver usano il DMA. Per questo:

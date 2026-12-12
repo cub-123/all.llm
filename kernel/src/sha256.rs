@@ -120,7 +120,37 @@ pub fn hex(d: &[u8]) -> alloc::string::String {
 
 /// Verifica con i vettori di prova ufficiali (stringa vuota, "abc", 1 MB di 'a').
 /// `None` se tutto torna, altrimenti i valori calcolati.
+/// HMAC-SHA256 (RFC 2104): firma degli aggiornamenti dalla rete.
+pub fn hmac(key: &[u8], msg: &[u8]) -> [u8; 32] {
+    let mut k = [0u8; 64];
+    if key.len() > 64 {
+        let mut h = Sha256::new();
+        h.update(key);
+        k[..32].copy_from_slice(&h.finish());
+    } else {
+        k[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..64 {
+        ipad[i] ^= k[i];
+        opad[i] ^= k[i];
+    }
+    let mut h = Sha256::new();
+    h.update(&ipad);
+    h.update(msg);
+    let inner = h.finish();
+    let mut h = Sha256::new();
+    h.update(&opad);
+    h.update(&inner);
+    h.finish()
+}
+
 pub fn self_test() -> Option<alloc::string::String> {
+    let mac = hex(&hmac(b"Jefe", b"what do ya want for nothing?"));
+    if mac != "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843" {
+        return Some(alloc::format!("HMAC-SHA256 errato: {}", mac));
+    }
     let empty = hex(&Sha256::new().finish());
     let mut h = Sha256::new();
     h.update(b"abc");
