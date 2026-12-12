@@ -60,7 +60,11 @@ net_checks() {
     for _ in $(seq 1 60); do grep -q "Rete configurata via DHCP" "$log" && break; sleep 0.5; done
     grep -q "Rete configurata via DHCP" "$log" || { net_result="DHCP non riuscito"; return; }
     curl -sf --max-time 5 "$api/api/stato" > "$build/stato.json" || { net_result="API /api/stato non raggiungibile"; return; }
-    curl -sf --max-time 5 "$api/" | grep -q "all<span>.llm" || { net_result="pagina web non valida"; return; }
+    # Prima si salva la pagina, poi la si controlla: con "curl | grep -q" e
+    # pipefail, grep può chiudere il canale mentre curl scrive ancora.
+    local page
+    page=$(curl -sf --max-time 5 "$api/") || { net_result="pagina web non raggiungibile"; return; }
+    grep -q "all<span>.llm" <<<"$page" || { net_result="pagina web non valida"; return; }
     mkdir -p "$build/web"
     [ -f "$build/web/prova.bin" ] || head -c $((64 * 1024 * 1024)) /dev/urandom > "$build/web/prova.bin"
     local want; want=$(sha256sum "$build/web/prova.bin" | cut -d' ' -f1)
