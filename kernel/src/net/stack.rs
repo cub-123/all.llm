@@ -126,6 +126,7 @@ fn random_seed() -> u64 {
 impl Stack {
     pub fn new(dev: &mut dyn NetDevice) -> Self {
         let mac = dev.mac();
+        super::RX_WINDOW.store(super::rx_window(dev.rx_ring()), Ordering::Relaxed);
         let start_tsc = crate::arch::cpu::rdtsc();
         let mut cfg = Config::new(HardwareAddress::Ethernet(EthernetAddress(mac)));
         let seed = if crate::arch::cpu::detect().features.rdrand { random_seed() } else { start_tsc };

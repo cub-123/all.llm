@@ -156,8 +156,10 @@ impl Tls {
     /// Fa avanzare la sessione con i dati disponibili.
     pub fn process(&mut self) {
         let Tls { conn, incoming, outgoing, app_out, plain_in, ready, closed, error } = self;
+        // I byte già elaborati si tolgono dal buffer una volta sola, alla fine.
+        let mut done_bytes = 0;
         while error.is_none() {
-            let status = conn.process_tls_records(incoming);
+            let status = conn.process_tls_records(&mut incoming[done_bytes..]);
             let mut discard = status.discard;
             let mut again = false;
             match status.state {
@@ -214,11 +216,12 @@ impl Tls {
                 Ok(ConnectionState::PeerClosed) | Ok(ConnectionState::Closed) => *closed = true,
                 Ok(_) => {} // BlockedHandshake: servono altri dati dalla rete
             }
-            incoming.drain(..discard);
+            done_bytes += discard;
             if !again {
                 break;
             }
         }
+        incoming.drain(..done_bytes);
     }
 }
 

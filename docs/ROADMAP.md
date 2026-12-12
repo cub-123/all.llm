@@ -106,7 +106,8 @@ Primo modello funzionante: **Qwen3-0.6B Q8_0 sul portatile, 75 token/s su
   del **registro Ollama** (manifest → blob GGUF, SHA-256 dal digest), più un
   indirizzo qualsiasi. Per ogni modello: compatibile o no, e perché (formato,
   architettura, memoria libera in un blocco unico), con la velocità stimata
-  dalla banda della memoria. In QEMU: 609 MiB da Hugging Face in 12,9 s.
+  dalla banda della memoria. Portatile: 609 MiB da Hugging Face in 6,3 s
+  (102 MB/s, SHA-256 verificato); dalla rete locale 266 MB/s.
 - ✅ Caricamento ed eliminazione dei modelli dal browser.
 - Driver NVMe e USB mass storage; partizione dati di all.llm per i modelli.
 - Ripresa dei download interrotti; modelli divisi in più file; certificati

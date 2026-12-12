@@ -400,8 +400,9 @@ impl Fetch {
                 }
             }
             if let Some(ip) = self.ip {
-                // Finestra contenuta per i file (deve stare nell'anello RX della scheda).
-                let rx = if self.is_file() { 512 * 1024 } else { 128 * 1024 };
+                // La finestra per i file dipende dall'anello RX della scheda (vedi net::rx_window).
+                let max = super::RX_WINDOW.load(core::sync::atomic::Ordering::Relaxed);
+                let rx = if self.is_file() { max } else { max.min(128 * 1024) };
                 let mut s = tcp::Socket::new(tcp::SocketBuffer::new(vec![0u8; rx]), tcp::SocketBuffer::new(vec![0u8; 32 * 1024]));
                 *local_port = if *local_port >= 65000 { 49152 } else { *local_port + 1 };
                 if let Err(e) = s.connect(iface.context(), (ip, self.u.port), *local_port) {
@@ -450,7 +451,7 @@ impl Fetch {
         let mut incoming: Vec<u8> = Vec::new();
         {
             let s = sockets.get_mut::<tcp::Socket>(h);
-            while s.can_recv() && incoming.len() < 256 * 1024 {
+            while s.can_recv() && incoming.len() < 1 << 20 {
                 let _ = s.recv(|b| {
                     incoming.extend_from_slice(b);
                     (b.len(), ())

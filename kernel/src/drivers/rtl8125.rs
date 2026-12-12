@@ -67,7 +67,7 @@ const BMCR_ANRESTART: u16 = 1 << 9;
 
 const NTX: usize = 64;
 // Anello RX ampio: a 2,5 Gbit/s 256 pacchetti si riempiono in poco più di 1 ms.
-const NRX: usize = 1024;
+const NRX: usize = 4096;
 const BUF_SIZE: usize = 2048;
 const RX_RES: u32 = 1 << 21; // errore in ricezione
 // RxConfig: accetta broadcast, multicast e il proprio MAC; burst DMA massimo.
@@ -398,6 +398,10 @@ impl NetDevice for Rtl8125 {
     fn enable_rx(&mut self) {
         self.rx_enabled = true;
         self.setup_rx();
+    }
+
+    fn rx_ring(&self) -> usize {
+        NRX
     }
 
     fn recv(&mut self, f: &mut dyn FnMut(&[u8])) -> bool {

@@ -62,7 +62,11 @@ fase 1, una shell con la tastiera.
 intestazioni → corpo) fatta avanzare dal ciclo di rete, con redirect (Hugging
 Face e Ollama rimandano ai loro CDN) e codifica chunked. Il corpo va in memoria
 (risposte delle API) oppure direttamente nella memoria per i modelli, con
-SHA-256 calcolato durante il download e confrontato con quello atteso.
+SHA-256 calcolato durante il download e confrontato con quello atteso. La
+finestra TCP dei download dipende dall'anello di ricezione della scheda (una
+trama per descrittore: RTL8125 4096, Intel 1024): non deve superarlo, ma con i
+20 ms di latenza verso i CDN serve grande (velocità massima = finestra /
+latenza; 4 MiB bastano per circa 200 MB/s).
 
 `net/tls.rs` usa l'API "unbuffered" di rustls, l'unica disponibile senza
 `std`: i byte cifrati passano tra il socket TCP di smoltcp e rustls senza

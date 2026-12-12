@@ -52,7 +52,7 @@ const RCTL_BAM: u32 = 1 << 15;
 const RCTL_SECRC: u32 = 1 << 26;
 
 const NTX: usize = 64; // TDLEN deve essere multiplo di 128 byte: 64 * 16 = 1024
-const NRX: usize = 256;
+const NRX: usize = 1024;
 const BUF_SIZE: usize = 2048;
 
 #[repr(C)]
@@ -262,6 +262,10 @@ impl NetDevice for E1000 {
     fn enable_rx(&mut self) {
         self.rx_enabled = true;
         self.setup_rx();
+    }
+
+    fn rx_ring(&self) -> usize {
+        NRX
     }
 
     fn recv(&mut self, f: &mut dyn FnMut(&[u8])) -> bool {

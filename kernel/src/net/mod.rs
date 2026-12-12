@@ -38,7 +38,20 @@ pub trait NetDevice: Send {
     fn enable_rx(&mut self);
     /// Se è arrivata una trama valida la passa a `f` (senza CRC) e restituisce true.
     fn recv(&mut self, f: &mut dyn FnMut(&[u8])) -> bool;
+    /// Numero di descrittori dell'anello di ricezione.
+    fn rx_ring(&self) -> usize;
 }
+
+/// Finestra TCP massima per i download: deve stare nell'anello di ricezione
+/// della scheda (una trama per descrittore), altrimenti i pacchetti in
+/// eccesso si perdono. Con Internet (20 ms di latenza) la velocità massima è
+/// finestra / latenza: 4 MiB bastano per circa 200 MB/s.
+pub fn rx_window(ring: usize) -> usize {
+    (ring * 1460 * 3 / 4).clamp(64 * 1024, 4 << 20)
+}
+
+/// Finestra per i download con la scheda in uso (impostata all'avvio dello stack).
+pub static RX_WINDOW: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(256 * 1024);
 
 pub fn mac_str(m: &[u8; 6]) -> String {
     format!("{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}", m[0], m[1], m[2], m[3], m[4], m[5])
