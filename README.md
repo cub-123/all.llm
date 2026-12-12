@@ -5,8 +5,8 @@
 all.llm è un sistema per l'inferenza AI che si avvia direttamente dal firmware
 UEFI della scheda madre: niente Linux, niente Windows, niente CUDA, niente
 driver del produttore, niente libc. Il PC si accende, carica all.llm da una
-chiavetta USB e da quel momento CPU, memoria, schede di rete e GPU sono gestite
-solo da all.llm.
+chiavetta USB o dal proprio disco interno e da quel momento CPU, memoria, dischi,
+schede di rete e GPU sono gestiti solo da all.llm.
 
 all.llm esegue i modelli di linguaggio direttamente sull'hardware, senza
 sistema operativo. È un progetto
@@ -22,24 +22,25 @@ hardware diverso:
 - **un'unica interfaccia web** sia per la chat sia per la configurazione;
 - **app create dall'AI** che girano dentro il sistema.
 
-> Stato: **i modelli girano senza sistema operativo.** Sul portatile di prova
-> all.llm scarica un modello GGUF dalla rete locale (Qwen3-8B Q4_K_M, 4,8 GB,
-> in 18 s), lo carica e risponde tramite un'API compatibile OpenAI:
-> **Qwen3-8B a 13,5 token/s, Qwen3-0.6B a 107 token/s su 24 CPU**. Formati
-> Q8_0, Q6_K, Q5_K_M, Q4_K_M; risultati confrontati con llama.cpp. Dalla pagina
-> web si sceglie il modello da **Hugging Face** o dal **registro Ollama** (HTTPS
-> con verifica dei certificati) vedendo subito quali sono compatibili con la
-> macchina. **Prima GPU al lavoro**: sulla Radeon RX 580 del PC di prova all.llm
-> avvia da solo il processore di gestione (SMC), carica i motori di calcolo e
-> esegue programmi GCN compilati con LLVM, senza driver AMD; con le tabelle del
-> VBIOS porta i clock al massimo: **6,2 TFLOPS e 203 GB/s** di banda della VRAM,
-> con la ventola governata dalla temperatura; sul PC installato la GPU si
-> prepara da sola a ogni avvio. I programmi per la GPU sono scritti in OpenCL C
-> e compilati con LLVM: **Qwen3-8B Q4_K_M gira interamente sulla GPU a 28,5
-> token/s** (5,6 sulla CPU dello stesso PC) e Qwen3-0.6B a 149 token/s; i modelli
-> più grandi della VRAM si dividono fra GPU e CPU (qwen3:14b a 6 token/s, 2,4 sulla
-> sola CPU).
-> L'inferenza sulla GPU è la prossima tappa: vedi [docs/ROADMAP.md](docs/ROADMAP.md).
+> **Stato (dicembre 2026): i modelli girano senza sistema operativo, su CPU e su GPU AMD.**
+>
+> - **CPU**: sul portatile di prova (24 CPU) Qwen3-8B Q4_K_M a 13,5 token/s e
+>   Qwen3-0.6B a 107 token/s, con risultati confrontati con llama.cpp.
+> - **GPU AMD senza driver AMD**: sulla Radeon RX 580 del PC di prova all.llm
+>   avvia da solo il processore di gestione (SMC) e i motori di calcolo, porta i
+>   clock al massimo con le tabelle del VBIOS (6,2 TFLOPS, 203 GB/s) e governa la
+>   ventola. I programmi di calcolo sono scritti in OpenCL C e compilati con LLVM.
+>   **Qwen3-8B Q4_K_M gira sulla GPU a 28,5 token/s** (5,6 sulla CPU dello stesso
+>   PC), Qwen3-0.6B a 149 token/s; i modelli più grandi della VRAM si dividono fra
+>   GPU e CPU (qwen3:14b a 6 token/s, 2,4 sulla sola CPU).
+> - **Modelli**: dalla pagina web si sceglie il modello da **Hugging Face** o dal
+>   **registro Ollama** (HTTPS con verifica dei certificati), vedendo prima se è
+>   compatibile con la macchina e quanto andrà veloce. Formati: Q4_K, Q5_K, Q6_K,
+>   Q8_0, Q4_0/Q4_1/Q5_0/Q5_1, F16, BF16 sulla CPU; Q4_K, Q6_K, Q8_0, F16 sulla GPU.
+>   Architetture: Llama, Qwen2/Qwen2.5, Qwen3.
+>
+> Prossime tappe (GPU NVIDIA, più GPU insieme, archivio dei modelli su disco,
+> nuove architetture, app create dall'AI): vedi [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## Cosa fa oggi
 
@@ -53,22 +54,43 @@ All'avvio all.llm:
    schede di rete, NVMe e USB;
 4. misura la velocità di calcolo di un core (SSE2, AVX2, AVX-512) e ne verifica
    i risultati;
-5. salva un registro completo su `\allm\boot-log.txt` nella chiavetta;
+5. salva un registro completo su `\allm\boot-log.txt` nel disco di avvio
+   (chiavetta o partizione EFI dell'SSD; leggibile anche con `GET /api/registro`);
 6. chiude i servizi del firmware (`ExitBootServices`) e installa le proprie
    tabelle GDT/IDT: da qui gira da solo sull'hardware;
 7. avvia tutti i core della CPU e misura calcolo in parallelo e banda di memoria;
-8. invia il proprio registro in rete (UDP) con i driver Realtek RTL8125 e Intel
-   e1000/e1000e: dal PC di sviluppo lo si legge con `tools/console-rete.py`;
-9. ottiene un indirizzo via DHCP e pubblica su `http://<indirizzo>/` la sua
-   interfaccia web: **chat** con le risposte che compaiono man mano, **catalogo
-   dei modelli** (Hugging Face, Ollama o un indirizzo qualsiasi) con la
-   compatibilità calcolata sull'hardware (formato, architettura, memoria
-   libera, velocità stimata), download con velocità e tempo mancante, modelli
-   in memoria da caricare o eliminare, stato del sistema con CPU, memoria, GPU
-   (VRAM usata, temperatura, ventola) e rete, pulsante per spegnere il PC;
-10. offre le API **compatibili OpenAI** (`http://<indirizzo>/v1`) e **Ollama**
+8. se è installato sul disco interno, lo legge con il proprio driver NVMe;
+9. prepara la GPU AMD (Polaris), se c'è e se i firmware sono stati salvati sul
+   disco: processore di gestione, motori di calcolo, ventola, clock;
+10. invia il proprio registro in rete (UDP) con i driver Realtek RTL8125 e Intel
+    e1000/e1000e: dal PC di sviluppo lo si legge con `tools/console-rete.py`;
+11. ottiene un indirizzo via DHCP e l'ora esatta via NTP, e pubblica su
+    `http://<indirizzo>/` la sua interfaccia web: **chat** con le risposte che
+    compaiono man mano, **catalogo dei modelli** (Hugging Face, Ollama o un
+    indirizzo qualsiasi) con la compatibilità calcolata sull'hardware (formato,
+    architettura, memoria libera, velocità stimata), download con velocità e
+    tempo mancante, modelli in memoria da caricare o eliminare, stato del sistema
+    con CPU, memoria, GPU (VRAM usata, temperatura, ventola) e rete, pulsante per
+    spegnere il PC;
+12. offre le API **compatibili OpenAI** (`http://<indirizzo>/v1`) e **Ollama**
     (`http://<indirizzo>:11434`), con risposte anche a flusso: funzionano i
     programmi che già parlano con questi servizi (Open WebUI, plugin per editor, ...).
+    I modelli girano sulla GPU AMD quando c'è, altrimenti sulla CPU.
+
+### Modelli e API, dal PC di sviluppo
+
+```sh
+# da Hugging Face (con verifica SHA-256), dal registro Ollama o da un PC della rete locale
+curl -X POST -d '{"fonte":"hf","repo":"Qwen/Qwen3-0.6B-GGUF","file":"Qwen3-0.6B-Q8_0.gguf"}' http://<ip-allm>/api/scarica
+curl -X POST -d '{"fonte":"ollama","modello":"qwen3","tag":"0.6b"}' http://<ip-allm>/api/scarica
+tools/modello-remoto.sh http://<ip-allm> build/modelli/Qwen3-0.6B-Q8_0.gguf   # file locale, scaricato e caricato
+curl -X POST --data "Qwen3-0.6B-Q8_0.gguf" http://<ip-allm>/api/carica
+curl http://<ip-allm>/v1/chat/completions -d '{"messages":[{"role":"user","content":"Ciao!"}]}'
+curl http://<ip-allm>:11434/api/chat -d '{"model":"Qwen3-0.6B-Q8_0","messages":[{"role":"user","content":"Ciao!"}]}'
+```
+
+I modelli scaricati restano nella RAM: dopo un riavvio vanno scaricati di nuovo
+(l'archivio su disco è una delle prossime tappe).
 
 ### Installazione sull'SSD e aggiornamenti dalla rete
 
@@ -82,22 +104,17 @@ make aggiorna-ssd HOST=<ip>        # kernel nuovo come definitivo
 ```
 
 Sul disco: partizione EFI (kernel di base), partizione «all.llm sistema» con due
-posti per il kernel (definitivo e prova) e partizione «all.llm dati» per i
-modelli. Gli aggiornamenti sono firmati (HMAC-SHA256 con una chiave creata sul
-PC di sviluppo e scritta sulla chiavetta di installazione); all.llm li scrive
-sull'SSD con un proprio driver NVMe e li verifica prima di riavviarsi.
+posti per il kernel (definitivo e prova) e i firmware della GPU, e partizione
+«all.llm dati» riservata all'archivio dei modelli (non ancora usata). Gli
+aggiornamenti sono firmati (HMAC-SHA256 con una chiave creata sul PC di
+sviluppo e scritta sulla chiavetta di installazione); all.llm li scrive sull'SSD
+con un proprio driver NVMe e li verifica prima di riavviarsi. Se il kernel di
+prova si blocca, al riavvio torna quello buono.
 
-Esempio, dal PC di sviluppo:
-
-```sh
-# da Hugging Face (con verifica SHA-256), dal registro Ollama o da un PC della rete locale
-curl -X POST -d '{"fonte":"hf","repo":"Qwen/Qwen3-0.6B-GGUF","file":"Qwen3-0.6B-Q8_0.gguf"}' http://<ip-allm>/api/scarica
-curl -X POST -d '{"fonte":"ollama","modello":"qwen3","tag":"0.6b"}' http://<ip-allm>/api/scarica
-curl -X POST --data "http://<ip-pc>:8000/Qwen3-0.6B-Q8_0.gguf" http://<ip-allm>/api/scarica
-curl -X POST --data "Qwen3-0.6B-Q8_0.gguf" http://<ip-allm>/api/carica
-curl http://<ip-allm>/v1/chat/completions -d '{"messages":[{"role":"user","content":"Ciao!"}]}'
-curl http://<ip-allm>:11434/api/chat -d '{"model":"Qwen3-0.6B-Q8_0","messages":[{"role":"user","content":"Ciao!"}]}'
-```
+La GPU AMD si prepara la prima volta dalla rete (`tools/gpu-amd.sh http://<ip>
+firmware`: i firmware AMD vengono dal pacchetto linux-firmware del PC di
+sviluppo); su un PC installato restano sul disco e la GPU si prepara da sola a
+ogni avvio.
 
 ![Schermata in QEMU](docs/img/fase0-qemu.png)
 
@@ -112,8 +129,13 @@ La versione di Rust (nightly fissata) viene scaricata da sola grazie a
 make            # compila build/allm.efi
 make image      # crea l'immagine avviabile build/allm.img
 make run        # avvia in una macchina virtuale con finestra
-make test       # prova automatica in QEMU (la stessa della CI)
+make test       # prova automatica in QEMU: avvio, rete, API, eccezioni, riavvio, spegnimento
+make test-llm   # prove del motore di inferenza su Linux
+make test-ssd   # QEMU: installazione sull'SSD e aggiornamenti firmati
 ```
+
+I programmi per la GPU (`kernel/src/gpu/`) sono già compilati nel repository;
+per rigenerarli servono `llvm-mc` e `clang` (LLVM 20): `tools/gpu-programmi.sh`.
 
 ## Provarlo su un PC vero
 
@@ -132,13 +154,16 @@ poi si avvia il PC dalla chiavetta, con il boot UEFI e Secure Boot disattivato.
 | `kernel/` | il sistema (Rust `no_std`, target UEFI personalizzato) |
 | `kernel/src/efi.rs` | interfacce UEFI usate solo durante l'avvio |
 | `kernel/src/arch/` | CPU, porte I/O, GDT/IDT ed eccezioni |
-| `kernel/src/acpi.rs`, `pci.rs` | tabelle ACPI ed enumerazione PCI Express |
-| `kernel/src/drivers/` | seriale, framebuffer, font |
+| `kernel/src/acpi.rs`, `pci.rs`, `power.rs` | tabelle ACPI, enumerazione PCI Express, riavvio e spegnimento |
+| `kernel/src/drivers/` | seriale, framebuffer, font, rete (RTL8125, e1000/e1000e), NVMe |
+| `kernel/src/disco.rs` | installazione sull'SSD, posti del kernel, aggiornamenti firmati |
 | `kernel/src/simd.rs` | primitive di calcolo SSE2/AVX2/AVX-512 |
-| `kernel/src/net/` | driver di rete in uso, TCP/IP, DHCP, server e client HTTP |
-| `kernel/src/ai.rs` | inferenza nel kernel e API OpenAI |
+| `kernel/src/net/` | TCP/IP, DHCP, DNS, NTP, server HTTP con la pagina web e le API, client HTTP/HTTPS, catalogo |
+| `kernel/src/ai.rs` | inferenza nel kernel (CPU o GPU) |
+| `kernel/src/amdgpu.rs`, `atom.rs` | driver GPU AMD Polaris, interprete delle tabelle ATOM del VBIOS |
+| `kernel/src/amdgpu_llm.rs`, `gpu/` | inferenza sulla GPU AMD, programmi OpenCL e GCN |
 | `llm/` | motore di inferenza (GGUF, tokenizer, transformer), provabile su Linux |
-| `tools/` | creazione dell'immagine, QEMU, scrittura della chiavetta |
+| `tools/` | immagine, QEMU, chiavetta, prove remote, aggiornamenti, GPU, modelli |
 | `docs/` | roadmap, architettura, guida alle prove |
 
 ## Licenze
@@ -151,5 +176,7 @@ Il font incorporato è *Terminus Font* (SIL Open Font License 1.1,
 (CDLA-Permissive-2.0). Gli indirizzi dei registri delle GPU AMD vengono dai
 file di intestazione del driver amdgpu di Linux (licenza MIT); i firmware AMD
 (pacchetto linux-firmware) non sono nel repository: si inviano dalla rete
-(`tools/gpu-amd.sh`). La licenza di all.llm sarà
-scelta prima di rendere pubblico il repository.
+(`tools/gpu-amd.sh`) e restano sul disco del PC installato. I programmi per la
+GPU si compilano con LLVM (Apache-2.0 con eccezione LLVM), usato solo come
+strumento. La licenza di all.llm sarà scelta prima di rendere pubblico il
+repository.
