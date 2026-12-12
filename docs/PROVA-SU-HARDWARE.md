@@ -99,7 +99,12 @@ comunque, se conosce la tua password di sudo).
 ```sh
 make prova-remota HOST=utente@indirizzo            # ritorno dopo 30 s
 make prova-remota HOST=utente@indirizzo SECONDI=60
+make prova-remota HOST=utente@indirizzo HTTPS=1    # scarica anche Qwen3-0.6B da Hugging Face
 ```
+
+Mentre all.llm è acceso, la prova interroga il catalogo dei modelli (HTTPS
+verso Hugging Face: DNS, TLS e verifica dei certificati sull'hardware vero);
+con `HTTPS=1` scarica anche un modello da Hugging Face e ne verifica lo SHA-256.
 
 Per provare la chat dal browser per un po' di tempo:
 

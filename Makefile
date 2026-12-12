@@ -7,7 +7,7 @@
 #   make test-llm   prove del motore di inferenza su Linux
 #   make test-modello MODELLO=build/modelli/x.gguf [QEMU_MEM=12G]   prova in QEMU con un modello vero
 #   make usb DEV=/dev/sdX   scrive l'immagine su una chiavetta USB (chiede conferma)
-#   make prova-remota HOST=utente@host [SECONDI=30]
+#   make prova-remota HOST=utente@host [SECONDI=30] [HTTPS=1]
 #                   prova su un PC con Linux via SSH, senza chiavetta
 #                   (richiede allm-prova sul PC remoto, vedi docs/PROVA-SU-HARDWARE.md)
 #                   con MODELLO_REMOTO=build/modelli/x.gguf prova anche download e chat
@@ -52,7 +52,7 @@ usb: image
 SECONDI ?= 30
 prova-remota: kernel
 	@test -n "$(HOST)" || { echo "Indica il PC: make prova-remota HOST=utente@indirizzo"; exit 1; }
-	ALLM_MODELLO=$(if $(MODELLO_REMOTO),$(abspath $(MODELLO_REMOTO)),) tools/prova-remota.sh $(HOST) $(SECONDI)
+	ALLM_HTTPS_DOWNLOAD=$(HTTPS) ALLM_MODELLO=$(if $(MODELLO_REMOTO),$(abspath $(MODELLO_REMOTO)),) tools/prova-remota.sh $(HOST) $(SECONDI)
 
 MINUTI ?= 20
 sessione: kernel

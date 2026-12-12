@@ -7,14 +7,17 @@
 #
 # Uso: tools/prova-remota.sh utente@host [secondi]
 #
-# Con ALLM_MODELLO=percorso/modello.gguf, mentre all.llm è in esecuzione il PC
-# di sviluppo gli fa scaricare il modello, lo fa caricare e gli pone una
-# domanda tramite l'API compatibile OpenAI.
+# Mentre all.llm è in esecuzione il PC di sviluppo prova il catalogo dei modelli
+# (HTTPS verso Hugging Face). Con ALLM_HTTPS_DOWNLOAD=1 gli fa anche scaricare
+# Qwen3-0.6B Q8_0 da Hugging Face, con verifica SHA-256.
+#
+# Con ALLM_MODELLO=percorso/modello.gguf gli fa scaricare il modello dal PC di
+# sviluppo, lo fa caricare e gli pone una domanda tramite l'API compatibile OpenAI.
 set -euo pipefail
 
 host="${1:?uso: prova-remota.sh utente@host [secondi]}"
 secs="${2:-30}"
-if [ -n "${ALLM_MODELLO:-}" ] && [ "$secs" -lt 150 ]; then
+if { [ -n "${ALLM_MODELLO:-}" ] || [ -n "${ALLM_HTTPS_DOWNLOAD:-}" ]; } && [ "$secs" -lt 150 ]; then
     secs=150 # tempo per download, caricamento e risposta
 fi
 efi="build/allm.efi"
@@ -50,18 +53,44 @@ fi
 t0=$(date +%s)
 echo "Il PC remoto si riavvia in all.llm (ritorno automatico dopo $secs s)..."
 
+# Indirizzo di all.llm, letto dalla console di rete.
+aip=""
+wait_ip() {
+    for _ in $(seq 1 120); do
+        aip=$(sed -n 's/.*Rete configurata via DHCP: indirizzo IP \([0-9.]*\).*/\1/p' "$out/console-rete.txt" 2>/dev/null | tail -1)
+        [ -n "$aip" ] && return 0
+        sleep 1
+    done
+    echo "all.llm non ha ottenuto un indirizzo DHCP"
+    return 1
+}
+
+# HTTPS: catalogo di Hugging Face e, a richiesta, download con SHA-256.
+https_test() {
+    local r stato
+    if r=$(curl -sf --max-time 60 "http://$aip/api/catalogo/hf?q=qwen3"); then
+        echo "HTTPS: catalogo Hugging Face OK ($(grep -o '"repo"' <<<"$r" | wc -l) repository)"
+    else
+        echo "HTTPS: catalogo Hugging Face NON riuscito: $(curl -s --max-time 60 "http://$aip/api/catalogo/hf?q=qwen3")"
+    fi
+    [ -n "${ALLM_HTTPS_DOWNLOAD:-}" ] || return 0
+    curl -sf --max-time 5 -X POST -d '{"fonte":"hf","repo":"Qwen/Qwen3-0.6B-GGUF","file":"Qwen3-0.6B-Q8_0.gguf","sha256":"9465e63a22add5354d9bb4b99e90117043c7124007664907259bd16d043bb031"}' \
+        "http://$aip/api/scarica" >/dev/null || true
+    for _ in $(seq 1 240); do
+        stato=$(curl -sf --max-time 5 "http://$aip/api/stato" | python3 -c "import json,sys; d=json.load(sys.stdin)['download']; print(d['stato'] if d else '')" 2>/dev/null || true)
+        [ "$stato" = "completato" ] || [ "$stato" = "fallito" ] && break
+        sleep 0.5
+    done
+    echo "HTTPS: download da Hugging Face: ${stato:-nessuna risposta}"
+    grep -E "Scaricato Qwen3|Download fallito" "$out/console-rete.txt" | tail -1 || true
+}
+
 # Prova del modello mentre all.llm è in esecuzione.
 model_test() {
-    local remote_ip="${host#*@}" myip name dir web aip stato
+    local remote_ip="${host#*@}" myip name dir web stato
     myip=$(ip -4 route get "$remote_ip" | sed -n 's/.* src \([0-9.]*\).*/\1/p')
     name=$(basename "$ALLM_MODELLO")
     dir=$(cd "$(dirname "$ALLM_MODELLO")" && pwd)
-    for _ in $(seq 1 120); do
-        aip=$(sed -n 's/.*Rete configurata via DHCP: indirizzo IP \([0-9.]*\).*/\1/p' "$out/console-rete.txt" 2>/dev/null | tail -1)
-        [ -n "$aip" ] && break
-        sleep 1
-    done
-    [ -n "$aip" ] || { echo "Modello: all.llm non ha ottenuto un indirizzo DHCP"; return 0; }
     echo "all.llm è raggiungibile a http://$aip/ - invio del modello $name da $myip"
     python3 -m http.server 18000 --bind "$myip" --directory "$dir" >/dev/null 2>&1 &
     web=$!
@@ -80,8 +109,12 @@ model_test() {
     python3 "$(dirname "$0")/verifica-api.py" --openai "http://$aip" --ollama "http://$aip:11434" \
         --modello "${name%.gguf}" 2>&1 | tee "$out/verifica-api.txt" || true
 }
-if [ -n "${ALLM_MODELLO:-}" ]; then
-    model_test
+if wait_ip; then
+    echo "all.llm è raggiungibile a http://$aip/"
+    https_test
+    if [ -n "${ALLM_MODELLO:-}" ]; then
+        model_test
+    fi
 fi
 
 # Attende lo spegnimento...
