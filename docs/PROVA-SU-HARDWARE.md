@@ -5,6 +5,15 @@ riavvio successivo senza chiavetta, il PC torna al suo sistema operativo.
 In questa fase non scrive sui dischi interni e non tocca la GPU (la scansione
 PCI è in sola lettura).
 
+## PC di prova del progetto
+
+| PC | CPU | RAM | GPU | Rete |
+|---|---|---|---|---|
+| PC fisso | AMD Ryzen 9 5950X (16 core / 32 thread, AVX2) | 128 GB | NVIDIA RTX 2080 8 GB (Turing) | Realtek RTL8125, Intel I211 |
+| Portatile HP OMEN MAX 16 | Intel Core Ultra 9 275HX (8P + 16E, AVX2, AVX-VNNI) | 64 GB | NVIDIA RTX 5080 Laptop 16 GB (Blackwell) + Intel Arc integrata | Realtek RTL8125, Wi-Fi Intel |
+| Secondo PC | da definire | | | |
+| GPU AMD | da definire | | | |
+
 ## 1. Preparare la chiavetta
 
 Serve una chiavetta USB da almeno 256 MB, **il cui contenuto verrà cancellato**.
@@ -52,6 +61,48 @@ Mandalo insieme a una foto dello schermo, soprattutto se:
 - compare una schermata rossa "ECCEZIONE CPU" o "ERRORE FATALE";
 - lo schermo resta nero;
 - qualche dispositivo non viene riconosciuto.
+
+## Prova a distanza, senza chiavetta (PC con Linux)
+
+Se il PC di prova ha già Linux ed è raggiungibile via SSH dal PC di sviluppo,
+all.llm si può avviare direttamente dal suo disco, **una sola volta**:
+
+1. `allm-prova` copia all.llm nella partizione EFI di Linux (`/boot/efi/EFI/allm`)
+   e crea una voce di avvio "all.llm" **senza cambiare l'ordine di avvio**;
+2. imposta all.llm come *prossimo* avvio (variabile UEFI `BootNext`, che il
+   firmware usa una volta sola) e riavvia;
+3. all.llm fa le sue verifiche, salva il registro e dopo N secondi riavvia da solo:
+   il PC torna a Linux e il PC di sviluppo scarica il registro via SSH.
+
+Se all.llm si blocca, basta spegnere il PC tenendo premuto il pulsante di
+accensione: al riavvio successivo parte Linux, come sempre.
+
+### Installazione sul PC di prova (una volta sola)
+
+Dal PC di sviluppo si copia lo script (`scp tools/allm-prova utente@host:allm-prova/`),
+poi **sul PC di prova** si esegue:
+
+```sh
+sudo install -m 0755 ~/allm-prova/allm-prova /usr/local/sbin/allm-prova
+echo "$USER ALL=(root) NOPASSWD: /usr/local/sbin/allm-prova" | sudo tee /etc/sudoers.d/allm-prova
+sudo chmod 0440 /etc/sudoers.d/allm-prova && sudo visudo -c
+```
+
+L'autorizzazione senza password vale solo per `allm-prova`, che è di root e non
+modificabile dall'utente. Avvia però il file `~/allm-prova/allm.efi`, che invece
+l'utente può cambiare: chi entra nel tuo account può far partire un programma
+EFI a sua scelta al riavvio successivo (con Secure Boot spento lo potrebbe fare
+comunque, se conosce la tua password di sudo).
+
+### Uso
+
+```sh
+make prova-remota HOST=utente@indirizzo            # ritorno dopo 30 s
+make prova-remota HOST=utente@indirizzo SECONDI=60
+```
+
+Per eliminare tutto dal PC di prova: `sudo allm-prova rimuovi`, poi
+`sudo rm /usr/local/sbin/allm-prova /etc/sudoers.d/allm-prova`.
 
 ## Se lo schermo resta nero
 

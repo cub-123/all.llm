@@ -16,6 +16,7 @@ mod drivers;
 mod efi;
 mod mem;
 mod pci;
+mod power;
 mod simd;
 
 use alloc::format;
@@ -42,6 +43,8 @@ struct BootState {
     exit_map: (*const u8, usize, usize),
     /// Prova del gestore eccezioni (file `\allm\test-eccezione` sulla chiavetta).
     test_exception: bool,
+    /// Modalità prova: secondi dopo i quali riavviare (file `\allm\riavvio-automatico`).
+    auto_reboot_s: Option<u64>,
 }
 
 unsafe impl Send for BootState {}
@@ -152,6 +155,15 @@ pub extern "efiapi" fn efi_main(image: efi::Handle, st: *mut efi::SystemTable) -
             for e in &a.ecam {
                 info!("PCIe ECAM: segmento {} bus {}-{} a {:#x}", e.segment, e.bus_start, e.bus_end, e.base);
             }
+            if let Some(r) = a.reset {
+                power::set_acpi_reset(r);
+                info!(
+                    "Reset ACPI: {} {:#x} <- {:#x}",
+                    if r.space == 1 { "porta" } else { "memoria" },
+                    r.address,
+                    r.value
+                );
+            }
             Some(a)
         }
         Some(Err(e)) => {
@@ -246,8 +258,20 @@ pub extern "efiapi" fn efi_main(image: efi::Handle, st: *mut efi::SystemTable) -
     );
     console::with_fb(|fb| fb.set_status(&status_left, "avvio"));
 
+    // --- File di controllo sulla chiavetta ---
+    let test_exception = efi::read_boot_file("allm/test-eccezione").is_some();
+    let auto_reboot_s = efi::read_boot_file("allm/riavvio-automatico")
+        .and_then(|d| core::str::from_utf8(&d).ok().and_then(|t| t.trim().parse::<u64>().ok()))
+        .map(|t| t.clamp(1, 3600));
+
     // --- Registro su file ---
     section!("Uscita dal firmware");
+    if test_exception {
+        warn!("Trovato \\allm\\test-eccezione: dopo l'avvio verrà provocata un'eccezione di prova");
+    }
+    if let Some(t) = auto_reboot_s {
+        warn!("Modalità prova: riavvio automatico {} s dopo l'avvio (file \\allm\\riavvio-automatico)", t);
+    }
     let stack = efi::allocate_pages(KERNEL_STACK_SIZE / 4096).expect("impossibile riservare lo stack del kernel");
     let stack_top = stack as u64 + KERNEL_STACK_SIZE as u64;
     info!("Salvataggio del registro di avvio in \\allm\\boot-log.txt ...");
@@ -257,14 +281,10 @@ pub extern "efiapi" fn efi_main(image: efi::Handle, st: *mut efi::SystemTable) -
             Err(e) => warn!("Registro non salvato (errore UEFI {:#x}): volume in sola lettura?", e),
         }
     }
-    let test_exception = efi::read_boot_file("allm/test-eccezione").is_some();
-    if test_exception {
-        warn!("Trovato \\allm\\test-eccezione: dopo l'avvio verrà provocata un'eccezione di prova");
-    }
     info!("Chiusura dei servizi di boot UEFI: da qui in poi l'hardware è gestito solo da all.llm");
 
     let exit_map = unsafe { efi::exit_boot_services() };
-    BOOT.call_once(|| BootState { boot_tsc, cpu: cpu_info, cpus, status_left, exit_map, test_exception });
+    BOOT.call_once(|| BootState { boot_tsc, cpu: cpu_info, cpus, status_left, exit_map, test_exception, auto_reboot_s });
     unsafe { switch_stack(stack_top, after_exit_boot_services) }
 }
 
@@ -315,12 +335,23 @@ extern "sysv64" fn after_exit_boot_services() -> ! {
     }
 
     // Ciclo di attesa: aggiorna l'orologio di sistema nella barra di stato.
+    let reboot_at = boot.auto_reboot_s.map(|t| cpu::elapsed_us(boot.boot_tsc) / 1_000_000 + t);
+    if let Some(t) = boot.auto_reboot_s {
+        kprintln!("\x1b[93mModalità prova: riavvio automatico tra {} s.\x1b[0m", t);
+    }
     let mut last = u64::MAX;
     loop {
         let s = cpu::elapsed_us(boot.boot_tsc) / 1_000_000;
         if s != last {
             last = s;
-            let right = format!("attivo da {:02}:{:02}:{:02}", s / 3600, (s / 60) % 60, s % 60);
+            let mut right = format!("attivo da {:02}:{:02}:{:02}", s / 3600, (s / 60) % 60, s % 60);
+            if let Some(at) = reboot_at {
+                if s >= at {
+                    kprintln!("Riavvio in corso (modalità prova)...");
+                    power::reboot();
+                }
+                right = format!("riavvio tra {} s | {}", at - s, right);
+            }
             console::with_fb(|fb| fb.set_status(&boot.status_left, &right));
         }
         cpu::delay_us(50_000);

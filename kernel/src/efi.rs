@@ -208,7 +208,9 @@ pub struct RuntimeServices {
     _get_next_variable_name: usize,
     _set_variable: usize,
     _get_next_high_monotonic_count: usize,
-    pub reset_system: unsafe extern "efiapi" fn(u32, Status, usize, *const c_void) -> !,
+    // Per specifica non ritorna; lo dichiariamo senza `!` per poter provare
+    // altri metodi se un firmware difettoso ritornasse comunque.
+    pub reset_system: unsafe extern "efiapi" fn(u32, Status, usize, *const c_void),
 }
 
 // --- Grafica (GOP) ---

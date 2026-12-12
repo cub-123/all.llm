@@ -122,6 +122,22 @@ test)
     fi
     show_log "$build/serial-eccezione.log" 12
     echo "OK eccezioni: #UD intercettata dalla IDT di all.llm (schermata in $build/screen-eccezione.png)"
+
+    # 3) Modalità prova: con \allm\riavvio-automatico il sistema si riavvia da solo.
+    #    QEMU gira con -no-reboot, quindi al riavvio termina.
+    cp "$img" "$build/test-riavvio.img"
+    echo 2 > "$build/test-riavvio.tmp"
+    mcopy -o -i "$build/test-riavvio.img@@1M" "$build/test-riavvio.tmp" ::/allm/riavvio-automatico
+    rm -f "$build/test-riavvio.tmp"
+    boot_and_wait "$build/test-riavvio.img" "$build/serial-riavvio.log" "$build/screen-riavvio.png" \
+        "CONDIZIONE-MAI-VERA" "ERRORE FATALE|ECCEZIONE CPU"
+    rm -f "$build/test-riavvio.img" "$build/screen-riavvio.png"
+    if [ "$result" != exited ] || ! grep -q "Riavvio in corso" "$build/serial-riavvio.log"; then
+        show_log "$build/serial-riavvio.log" 20
+        echo "PROVA FALLITA (riavvio automatico): $result" >&2
+        exit 1
+    fi
+    echo "OK riavvio automatico: la macchina si è riavviata da sola dopo l'avvio"
     echo "PROVA SUPERATA"
     ;;
 *)

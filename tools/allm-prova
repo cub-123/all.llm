@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+# allm-prova - avvia UNA SOLA VOLTA all.llm dal disco di questo PC, senza chiavetta.
+#
+# Va installato sul PC di prova (con Linux) in /usr/local/sbin, di proprietà di
+# root, e autorizzato in sudoers senza password solo per questo comando: così il
+# PC di sviluppo può lanciare le prove a distanza via SSH.
+#
+#   sudo allm-prova avvia [secondi]   copia ~/allm-prova/allm.efi sulla ESP,
+#                                     imposta all.llm come prossimo avvio (una sola
+#                                     volta, l'ordine di avvio non cambia) e riavvia.
+#                                     all.llm torna da solo a Linux dopo [secondi].
+#   sudo allm-prova registro          stampa il registro dell'ultimo avvio di all.llm
+#   sudo allm-prova rimuovi           elimina la voce di avvio e i file dalla ESP
+#   allm-prova stato                  mostra voce di avvio e file presenti
+#
+# Se all.llm si blocca, basta spegnere il PC tenendo premuto il pulsante di
+# accensione: al successivo avvio parte il sistema di sempre.
+set -euo pipefail
+
+label="all.llm"
+loader='\EFI\allm\allm.efi'
+
+esp=$(findmnt -no TARGET /boot/efi 2>/dev/null || true)
+[ -n "$esp" ] || { echo "ESP non montata in /boot/efi" >&2; exit 1; }
+esp_dev=$(findmnt -no SOURCE "$esp")
+
+entry_id() {
+    efibootmgr | grep -oP "^Boot\K[0-9A-Fa-f]{4}(?=\*? ${label//./\\.}\b)" | head -n1 || true
+}
+
+need_root() {
+    [ "$(id -u)" -eq 0 ] || { echo "Serve sudo: sudo allm-prova $*" >&2; exit 1; }
+}
+
+cmd="${1:-stato}"
+case "$cmd" in
+avvia)
+    need_root avvia
+    secs="${2:-30}"
+    [[ "$secs" =~ ^[0-9]{1,4}$ ]] && [ "$secs" -ge 5 ] && [ "$secs" -le 3600 ] ||
+        { echo "Secondi non validi (5-3600): $secs" >&2; exit 1; }
+    home=$(getent passwd "${SUDO_USER:?usa sudo da un utente normale}" | cut -d: -f6)
+    src="$home/allm-prova/allm.efi"
+    [ -f "$src" ] || { echo "Manca $src" >&2; exit 1; }
+    [ "$(head -c 2 "$src")" = "MZ" ] || { echo "$src non è un eseguibile EFI" >&2; exit 1; }
+    [ "$(stat -c %s "$src")" -lt $((64 * 1024 * 1024)) ] || { echo "$src troppo grande" >&2; exit 1; }
+
+    install -D -m 0644 "$src" "$esp/EFI/allm/allm.efi"
+    mkdir -p "$esp/allm"
+    printf '%s\n' "$secs" > "$esp/allm/riavvio-automatico"
+    rm -f "$esp/allm/boot-log.txt" "$esp/allm/test-eccezione"
+    sync
+
+    id=$(entry_id)
+    if [ -z "$id" ]; then
+        disk="/dev/$(lsblk -no PKNAME "$esp_dev")"
+        part=$(cat "/sys/class/block/$(basename "$esp_dev")/partition")
+        # -C: crea la voce senza aggiungerla all'ordine di avvio.
+        efibootmgr -C -d "$disk" -p "$part" -L "$label" -l "$loader" >/dev/null
+        id=$(entry_id)
+        [ -n "$id" ] || { echo "Voce di avvio non creata" >&2; exit 1; }
+    fi
+    efibootmgr -n "$id" >/dev/null
+    echo "Prossimo avvio (una sola volta): Boot$id $label - riavvio automatico dopo $secs s."
+    systemd-run --quiet --on-active=2 --unit="allm-prova-riavvio-$$" /usr/bin/systemctl reboot
+    echo "Riavvio tra 2 secondi."
+    ;;
+registro)
+    need_root registro
+    cat "$esp/allm/boot-log.txt"
+    ;;
+rimuovi)
+    need_root rimuovi
+    id=$(entry_id)
+    if [ -n "$id" ]; then
+        efibootmgr | grep -q "^BootNext: $id" && efibootmgr -N >/dev/null
+        efibootmgr -b "$id" -B >/dev/null
+        echo "Voce di avvio Boot$id rimossa."
+    fi
+    rm -rf "$esp/EFI/allm" "$esp/allm"
+    echo "File di all.llm rimossi dalla ESP."
+    ;;
+stato)
+    efibootmgr | grep -E "^(BootCurrent|BootNext|BootOrder)|$label" || true
+    ls -la "$esp/allm" 2>/dev/null || echo "Nessun file di all.llm sulla ESP."
+    ;;
+*)
+    sed -n '2,20p' "$0"
+    exit 2
+    ;;
+esac

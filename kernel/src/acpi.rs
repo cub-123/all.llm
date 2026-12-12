@@ -32,6 +32,7 @@ pub struct AcpiInfo {
     pub io_apics: Vec<IoApic>,
     pub ecam: Vec<EcamRegion>,
     pub fadt: Option<u64>,
+    pub reset: Option<crate::power::AcpiReset>,
 }
 
 fn sum(addr: u64, len: usize) -> u8 {
@@ -86,7 +87,10 @@ pub fn parse(rsdp: u64) -> Result<AcpiInfo, &'static str> {
         match &s {
             b"APIC" => parse_madt(addr, &mut info),
             b"MCFG" => parse_mcfg(addr, &mut info),
-            b"FACP" => info.fadt = Some(addr),
+            b"FACP" => {
+                info.fadt = Some(addr);
+                parse_fadt(addr, &mut info);
+            }
             _ => {}
         }
     }
@@ -146,5 +150,18 @@ fn parse_mcfg(addr: u64, info: &mut AcpiInfo) {
             bus_end: rd::<u8>(p + 11),
         });
         p += 16;
+    }
+}
+
+fn parse_fadt(addr: u64, info: &mut AcpiInfo) {
+    // Registro di reset (ACPI 2.0+): GAS a offset 116, valore a 128, flag RESET_REG_SUP (bit 10).
+    if table_len(addr) < 129 {
+        return;
+    }
+    let flags = rd::<u32>(addr + 112);
+    let space = rd::<u8>(addr + 116);
+    let address = rd::<u64>(addr + 120);
+    if flags & (1 << 10) != 0 && address != 0 && space <= 1 {
+        info.reset = Some(crate::power::AcpiReset { space, address, value: rd::<u8>(addr + 128) });
     }
 }

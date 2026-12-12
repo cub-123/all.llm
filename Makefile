@@ -5,13 +5,16 @@
 #   make run        avvia in QEMU con finestra grafica
 #   make test       prova automatica in QEMU (usata anche dalla CI)
 #   make usb DEV=/dev/sdX   scrive l'immagine su una chiavetta USB (chiede conferma)
+#   make prova-remota HOST=utente@host [SECONDI=30]
+#                   prova su un PC con Linux via SSH, senza chiavetta
+#                   (richiede allm-prova sul PC remoto, vedi docs/PROVA-SU-HARDWARE.md)
 #   make clean
 
 BUILD   := build
 EFI_OUT := kernel/target/x86_64-allm-uefi/release/allm.efi
 IMG     := $(BUILD)/allm.img
 
-.PHONY: all kernel image run test usb clean
+.PHONY: all kernel image run test usb prova-remota clean
 
 all: kernel
 
@@ -32,6 +35,11 @@ test: image
 
 usb: image
 	tools/scrivi-usb.sh $(IMG) $(DEV)
+
+SECONDI ?= 30
+prova-remota: kernel
+	@test -n "$(HOST)" || { echo "Indica il PC: make prova-remota HOST=utente@indirizzo"; exit 1; }
+	tools/prova-remota.sh $(HOST) $(SECONDI)
 
 clean:
 	cd kernel && cargo clean

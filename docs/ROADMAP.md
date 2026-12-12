@@ -17,11 +17,16 @@ Legenda: ✅ fatto · 🔨 in corso · ⏳ da fare
 - ✅ PCI Express: enumerazione, riconoscimento GPU NVIDIA/AMD, rete, NVMe, USB.
 - ✅ Prova di calcolo SIMD con verifica del risultato.
 - ✅ ExitBootServices, GDT/TSS/IDT proprie, gestione delle eccezioni.
-- ✅ Prova automatica in QEMU + CI su GitHub.
-- ⏳ Verifica su hardware reale (PC di sviluppo e secondo PC).
+- ✅ Prova automatica in QEMU + CI su GitHub (avvio, eccezioni, riavvio).
+- ✅ Riavvio (UEFI, ACPI, 0xCF9, 8042) e modalità prova con ritorno automatico.
+- ✅ Prova a distanza via SSH su un PC con Linux, senza chiavetta.
+- ⏳ Verifica su hardware reale (PC fisso, portatile, secondo PC).
 
 ## Fase 1 — Fondamenta del kernel ⏳
 
+- Console di rete: driver minimo Realtek RTL8125 (presente su entrambi i PC di
+  prova) che invia il registro via UDP al PC di sviluppo, così si vede anche
+  cosa succede dopo l'uscita dal firmware.
 - Tabelle delle pagine proprie: memoria in pagine da 1 GiB/2 MiB,
   framebuffer write-combining, MMIO non in cache.
 - Allocatore di pagine fisiche per grandi blocchi (pesi dei modelli, decine di GiB).
