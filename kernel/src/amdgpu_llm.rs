@@ -25,6 +25,7 @@ const VRAM_BASE: u64 = 768 << 20;
 /// Buffer di appoggio nella RAM di sistema per le copie verso la VRAM.
 const STAGING: u64 = 64 << 20;
 const ARG_SLOT: usize = 128;
+static LAST_TICK: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// Matrice Q8_0 riordinata nella VRAM (offset nella VRAM).
 #[derive(Clone, Copy)]
@@ -431,6 +432,14 @@ impl GpuModel {
             return Err(String::from("contesto pieno"));
         }
         let t = target()?;
+        // Durante una generazione lunga il ciclo principale è fermo: ventola e
+        // protezione termica da qui, una volta al secondo.
+        let now = crate::arch::cpu::rdtsc();
+        let last = LAST_TICK.load(core::sync::atomic::Ordering::Relaxed);
+        if crate::arch::cpu::elapsed_us(last) >= 1_000_000 || last == 0 {
+            LAST_TICK.store(now, core::sync::atomic::Ordering::Relaxed);
+            tick();
+        }
         vram_w32(&t, CTL_PARAMS, pos as u32);
         vram_w32(&t, CTL_PARAMS + 4, token);
         let ib = t.fb_base + CTL_IB;

@@ -58,7 +58,7 @@ fn publish_info(e: &Engine, tps: f64) {
     let c = &e.model.cfg;
     *http::MODEL_INFO.lock() = Some(format!(
         "{{\"nome\":\"{}\",\"file\":\"{}\",\"architettura\":\"{}\",\"strati\":{},\"dimensione\":{},\"vocabolario\":{},\
-         \"contesto\":{},\"pesi_byte\":{},\"cache_kv_byte\":{},\"token_al_secondo\":{:.1}}}",
+         \"contesto\":{},\"pesi_byte\":{},\"cache_kv_byte\":{},\"token_al_secondo\":{:.1},\"dispositivo\":\"{}\"}}",
         http::json_escape(&e.name),
         http::json_escape(&e.file),
         c.arch,
@@ -68,7 +68,8 @@ fn publish_info(e: &Engine, tps: f64) {
         e.state.ctx,
         e.model.weight_bytes(),
         e.state.kv_bytes(),
-        tps
+        tps,
+        if e.gpu.is_some() { "GPU AMD" } else { "CPU" }
     ));
     *http::MODEL_NAME.lock() = Some(e.name.clone());
 }
@@ -98,7 +99,19 @@ pub fn load(file_name: &str) -> Result<String, String> {
         ctx,
         state.kv_bytes() >> 20
     );
-    let e = Engine { name, file: String::from(file_name), model, tok, state, gpu: None };
+    // Il modello precedente (e la sua copia nella VRAM) va liberato prima.
+    *ENGINE.lock() = None;
+    let mut e = Engine { name, file: String::from(file_name), model, tok, state, gpu: None };
+    let mut summary = summary;
+    if crate::amdgpu::ready() {
+        match crate::amdgpu::llm::load(&e.model, e.state.ctx) {
+            Ok(g) => {
+                summary = format!("{}; sulla GPU AMD: {} MiB nella VRAM in {} ms", summary, g.vram_bytes >> 20, g.upload_ms);
+                e.gpu = Some(g);
+            }
+            Err(err) => summary = format!("{}; GPU non usata: {}", summary, err),
+        }
+    }
     publish_info(&e, 0.0);
     *ENGINE.lock() = Some(e);
     Ok(summary)
@@ -225,8 +238,27 @@ pub fn chat(
     let simd = simd();
     e.state.pos = 0;
     let t_prompt = cpu::rdtsc();
+    // Un passo del modello: sulla GPU se c'è (i logit restano nella RAM di sistema),
+    // altrimenti sulla CPU. Un errore della GPU la toglie: si riprova sulla CPU.
+    let step = |e: &mut Engine, t: u32, pos: usize| -> Result<(), String> {
+        if let Some(g) = &e.gpu {
+            match g.forward(t, pos) {
+                Ok(lg) => {
+                    e.state.logits.copy_from_slice(lg);
+                    e.state.pos = pos + 1;
+                    return Ok(());
+                }
+                Err(err) => {
+                    crate::warn!("GPU: {}; si continua sulla CPU", err);
+                    e.gpu = None;
+                    return Err(format!("errore della GPU ({}): riprova, ora risponde la CPU", err));
+                }
+            }
+        }
+        e.model.forward(&mut e.state, t, &par, simd)
+    };
     for (i, &t) in ids.iter().enumerate() {
-        e.model.forward(&mut e.state, t, &par, simd)?;
+        step(e, t, i)?;
         if i % 16 == 0 {
             net::poll();
         }
@@ -263,7 +295,8 @@ pub fn chat(
                 break;
             }
         }
-        e.model.forward(&mut e.state, next, &par, simd)?;
+        let pos = e.state.pos;
+        step(e, next, pos)?;
         net::poll();
     }
     let gen_us = cpu::elapsed_us(t0);

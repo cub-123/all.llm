@@ -175,8 +175,12 @@ Prima scheda: Radeon RX 580 8 GB (Polaris, GCN 4, gfx803) del vecchio PC di prov
   come 395 programmi OpenCL in un indirect buffer, logit scritti nella RAM di
   sistema. **137 token/s** contro i 39,7 della CPU i7-4790K; 32 token greedy
   identici alla CPU.
-- Da fare: chat dalla pagina web e API sulla GPU; Q4_K/Q6_K (modelli più
-  grandi); programmi più veloci (meno barriere, prodotti fusi); gestione
+- ✅ Chat dalla pagina web e API OpenAI/Ollama sulla GPU: al caricamento di un
+  modello Q8_0, se la GPU è pronta, i pesi vanno anche nella VRAM
+  (`tools/verifica-api.py` superata). Risposte lunghe: 74–99 token/s di media
+  (l'attenzione rallenta con la lunghezza).
+- Da fare: attenzione parallela sulle posizioni (oggi un gruppo per testa);
+  Q4_K/Q6_K (modelli più grandi); meno barriere e prodotti fusi; gestione
   dinamica dell'energia (DPM) con le tabelle dello SMC.
 
 ## Fase 7 — Multi-GPU ⏳

@@ -128,7 +128,7 @@ async function aggiorna() {
     const host = location.hostname;
     $('ep1').textContent = 'http://' + host + '/v1'; $('ep2').textContent = 'http://' + host + ':11434';
     loaded = s.modello;
-    $('mod').textContent = loaded ? loaded.nome + ' · contesto ' + loaded.contesto + (loaded.token_al_secondo ? ' · ' + loaded.token_al_secondo + ' token/s' : '') : 'nessun modello caricato: scaricalo e caricalo qui sotto';
+    $('mod').textContent = loaded ? loaded.nome + ' · contesto ' + loaded.contesto + (loaded.dispositivo ? ' · su ' + loaded.dispositivo : '') + (loaded.token_al_secondo ? ' · ' + loaded.token_al_secondo + ' token/s' : '') : 'nessun modello caricato: scaricalo e caricalo qui sotto';
     $('fit').textContent = 'memoria libera ' + gib(s.memoria_libera_byte) +
       (s.memoria_blocco_max_byte < 0.9 * s.memoria_libera_byte ? ' (blocco più grande ' + gib(s.memoria_blocco_max_byte) + ')' : '') + ' · banda ' + s.banda_memoria_gbs + ' GB/s';
     const d = s.download;

@@ -182,6 +182,14 @@ tools/gpu-amd.sh http://<ip> stato      # rapporto (anche: curl http://<ip>/api/
 curl -o vbios.rom http://<ip>/api/gpu/vbios && tools/atom-dis.py vbios.rom 10 riferimenti/amdgpu
 ```
 
+Per provare un modello su un PC installato (download in rete locale e
+caricamento, anche sulla GPU se pronta):
+
+```sh
+tools/modello-remoto.sh http://<ip> build/modelli/Qwen3-0.6B-Q8_0.gguf
+tools/verifica-api.py --openai http://<ip> --ollama http://<ip>:11434
+```
+
 Su un PC installato basta inviare i firmware una volta: si salvano sull'SSD e
 a ogni avvio la GPU si prepara da sola (registro: `curl http://<ip>/api/registro`).
 

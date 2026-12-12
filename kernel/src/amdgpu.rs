@@ -1698,6 +1698,11 @@ pub fn tick() {
     );
 }
 
+/// GPU pronta per l'inferenza: motore di calcolo attivo e ventola governata dal driver.
+pub fn ready() -> bool {
+    COOLING.lock().on && target().is_ok_and(|t| t.regs.r(CP_MEC_CNTL) & (1 << 30) == 0)
+}
+
 /// Stato per la pagina web (vuoto se il driver non governa la scheda).
 pub fn summary() -> Option<String> {
     let s = SUMMARY.lock();
