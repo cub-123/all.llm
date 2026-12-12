@@ -109,7 +109,7 @@ impl<'a> Model<'a> {
             rope,
             arch,
         };
-        if cfg.n_head % cfg.n_head_kv != 0 || cfg.head_dim % 2 != 0 {
+        if cfg.n_head % cfg.n_head_kv != 0 || cfg.head_dim % 2 != 0 || cfg.head_dim > 512 {
             return Err(String::from("dimensioni delle teste di attenzione non valide"));
         }
         let mut layers = Vec::with_capacity(cfg.n_layer);
@@ -150,8 +150,9 @@ impl<'a> Model<'a> {
 pub struct State {
     pub ctx: usize,
     pub pos: usize,
-    k_cache: Vec<f32>,
-    v_cache: Vec<f32>,
+    /// Cache KV in f16, come llama.cpp: metà memoria, stessi arrotondamenti.
+    k_cache: Vec<u16>,
+    v_cache: Vec<u16>,
     x: Vec<f32>,
     xb: Vec<f32>,
     q: Vec<f32>,
@@ -170,11 +171,12 @@ impl State {
         let kv = cfg.n_head_kv * cfg.head_dim;
         let qd = cfg.n_head * cfg.head_dim;
         let max_cols = cfg.n_embd.max(cfg.n_ff).max(qd);
+        quant::init_f16_table();
         State {
             ctx,
             pos: 0,
-            k_cache: vec![0.0; cfg.n_layer * ctx * kv],
-            v_cache: vec![0.0; cfg.n_layer * ctx * kv],
+            k_cache: vec![0; cfg.n_layer * ctx * kv],
+            v_cache: vec![0; cfg.n_layer * ctx * kv],
             x: vec![0.0; cfg.n_embd],
             xb: vec![0.0; cfg.n_embd.max(qd)],
             q: vec![0.0; qd],
@@ -191,7 +193,7 @@ impl State {
 
     /// Byte usati dalla cache KV.
     pub fn kv_bytes(&self) -> usize {
-        (self.k_cache.len() + self.v_cache.len()) * 4
+        (self.k_cache.len() + self.v_cache.len()) * 2
     }
 }
 
@@ -359,8 +361,10 @@ impl Model<'_> {
             rope(&mut st.k, c.n_head_kv, c.head_dim, pos, c.rope_theta, c.rope);
 
             let base = l * st.ctx * kv_dim;
-            st.k_cache[base + pos * kv_dim..base + (pos + 1) * kv_dim].copy_from_slice(&st.k);
-            st.v_cache[base + pos * kv_dim..base + (pos + 1) * kv_dim].copy_from_slice(&st.v);
+            for i in 0..kv_dim {
+                st.k_cache[base + pos * kv_dim + i] = quant::f32_to_f16(st.k[i]);
+                st.v_cache[base + pos * kv_dim + i] = quant::f32_to_f16(st.v[i]);
+            }
 
             // Attenzione: una testa per volta, teste divise fra i thread.
             let group = c.n_head / c.n_head_kv;
@@ -383,7 +387,7 @@ impl Model<'_> {
                         let kh = &kc[ko..ko + c.head_dim];
                         let mut s = 0.0;
                         for d in 0..c.head_dim {
-                            s += qh[d] * kh[d];
+                            s += qh[d] * quant::f16_fast(kh[d]);
                         }
                         *at = s * scale;
                         max = max.max(*at);
@@ -399,7 +403,7 @@ impl Model<'_> {
                         let w = at / sum;
                         let vo = base + ti * kv_dim + kvh * c.head_dim;
                         for d in 0..c.head_dim {
-                            o[d] += w * vc[vo + d];
+                            o[d] += w * quant::f16_fast(vc[vo + d]);
                         }
                     }
                 }

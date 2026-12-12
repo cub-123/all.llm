@@ -294,6 +294,36 @@ impl Tokenizer {
     }
 }
 
+/// Conversazione (ruolo, testo) nel formato del modello (per ora ChatML e Llama 3).
+pub fn chat_prompt_messages(arch: &str, messages: &[(&str, &str)]) -> String {
+    let mut p = String::new();
+    if arch.starts_with("llama") {
+        p.push_str("<|begin_of_text|>");
+        for (role, content) in messages {
+            p.push_str("<|start_header_id|>");
+            p.push_str(role);
+            p.push_str("<|end_header_id|>\n\n");
+            p.push_str(content);
+            p.push_str("<|eot_id|>");
+        }
+        p.push_str("<|start_header_id|>assistant<|end_header_id|>\n\n");
+    } else {
+        for (role, content) in messages {
+            p.push_str("<|im_start|>");
+            p.push_str(role);
+            p.push('\n');
+            p.push_str(content);
+            p.push_str("<|im_end|>\n");
+        }
+        p.push_str("<|im_start|>assistant\n");
+        if arch == "qwen3" {
+            // Risposta diretta, senza la fase di "ragionamento".
+            p.push_str("<think>\n\n</think>\n\n");
+        }
+    }
+    p
+}
+
 /// Prompt di chat nel formato del modello (per ora ChatML e Llama 3).
 pub fn chat_prompt(arch: &str, system: Option<&str>, user: &str) -> String {
     let mut p = String::new();

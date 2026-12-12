@@ -87,6 +87,8 @@ pub struct Stack {
     start_tsc: u64,
     next_port: u16,
     pub config: Option<NetConfig>,
+    /// Lavori pesanti per il ciclo principale (caricamento modelli, chat).
+    pub jobs: Vec<Action>,
 }
 
 fn now(start_tsc: u64) -> Instant {
@@ -127,6 +129,7 @@ impl Stack {
             start_tsc,
             next_port: 49152 + (seed % 8192) as u16,
             config: None,
+            jobs: Vec::new(),
         }
     }
 
@@ -190,6 +193,7 @@ impl Stack {
                         Err(e) => events.push(format!("  \x1b[93m[ !! ]\x1b[0m Download non avviato ({}): {}", url, e)),
                     }
                 }
+                other => self.jobs.push(other),
             }
         }
         if let Some(d) = self.download.as_mut() {
@@ -205,7 +209,7 @@ impl Stack {
             "{{\"versione\":\"{}\",\"cpu\":\"{}\",\"cpu_logiche\":{},\"core_p\":{},\"core_e\":{},\"simd\":\"{}\",\
              \"ram_byte\":{},\"memoria_libera_byte\":{},\"gflops\":{:.0},\"banda_memoria_gbs\":{:.1},\
              \"rete\":\"{}\",\"collegamento\":\"{}\",\"ip\":\"{}\",\"gpu\":\"{}\",\"firmware\":\"{}\",\
-             \"attivo_da_s\":{},\"download\":{},\"file\":{}}}",
+             \"attivo_da_s\":{},\"download\":{},\"file\":{},\"modello\":{}}}",
             crate::VERSION,
             http::json_escape(&info.cpu),
             info.cpus,
@@ -223,7 +227,14 @@ impl Stack {
             http::json_escape(&info.firmware),
             crate::sysinfo::uptime_s(),
             dl,
-            http::files_json()
+            http::files_json(),
+            http::MODEL_INFO.lock().clone().unwrap_or_else(|| String::from("null"))
         )
+    }
+}
+
+impl Stack {
+    pub fn respond(&mut self, conn: usize, epoch: u64, resp: Vec<u8>) {
+        self.http.respond(conn, epoch, resp);
     }
 }

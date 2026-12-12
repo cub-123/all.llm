@@ -5,6 +5,7 @@
 #   make run        avvia in QEMU con finestra grafica
 #   make test       prova automatica in QEMU (usata anche dalla CI)
 #   make test-llm   prove del motore di inferenza su Linux
+#   make test-modello MODELLO=build/modelli/x.gguf   prova in QEMU con un modello vero
 #   make usb DEV=/dev/sdX   scrive l'immagine su una chiavetta USB (chiede conferma)
 #   make prova-remota HOST=utente@host [SECONDI=30]
 #                   prova su un PC con Linux via SSH, senza chiavetta
@@ -15,7 +16,7 @@ BUILD   := build
 EFI_OUT := kernel/target/x86_64-allm-uefi/release/allm.efi
 IMG     := $(BUILD)/allm.img
 
-.PHONY: all kernel image run test test-llm usb prova-remota clean
+.PHONY: all kernel image run test test-llm test-modello usb prova-remota clean
 
 all: kernel
 
@@ -33,6 +34,10 @@ run: image
 
 test: image
 	tools/qemu.sh test $(IMG)
+
+MODELLO ?= build/modelli/Qwen3-0.6B-Q8_0.gguf
+test-modello: image
+	ALLM_MODEL=$(abspath $(MODELLO)) ALLM_QEMU_MEM=6G ALLM_TEST_TIMEOUT=600 tools/qemu.sh test-modello $(IMG)
 
 test-llm:
 	cd llm && cargo test --release

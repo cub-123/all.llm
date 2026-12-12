@@ -52,85 +52,117 @@ args=(
     -device isa-debug-exit,iobase=0xf4,iosize=0x04
 )
 
+http_port="${ALLM_HTTP_PORT:-18080}"
+web_port="${ALLM_WEB_PORT:-18000}"
+# Prove di rete a sistema avviato: DHCP, pagina web, API, download con SHA-256.
+net_checks() {
+    local log="$1" api="http://127.0.0.1:$http_port"
+    for _ in $(seq 1 60); do grep -q "Rete configurata via DHCP" "$log" && break; sleep 0.5; done
+    grep -q "Rete configurata via DHCP" "$log" || { net_result="DHCP non riuscito"; return; }
+    curl -sf --max-time 5 "$api/api/stato" > "$build/stato.json" || { net_result="API /api/stato non raggiungibile"; return; }
+    curl -sf --max-time 5 "$api/" | grep -q "all<span>.llm" || { net_result="pagina web non valida"; return; }
+    mkdir -p "$build/web"
+    [ -f "$build/web/prova.bin" ] || head -c $((64 * 1024 * 1024)) /dev/urandom > "$build/web/prova.bin"
+    local want; want=$(sha256sum "$build/web/prova.bin" | cut -d' ' -f1)
+    python3 -m http.server "$web_port" --bind 127.0.0.1 --directory "$build/web" >/dev/null 2>&1 &
+    local web=$!
+    sleep 1
+    curl -sf --max-time 5 -X POST --data "http://10.0.2.2:$web_port/prova.bin" "$api/api/scarica" >/dev/null \
+        || { kill $web; net_result="richiesta di download rifiutata"; return; }
+    local stato=""
+    for _ in $(seq 1 120); do
+        curl -sf --max-time 5 "$api/api/stato" > "$build/stato.json" || true
+        stato=$(python3 -c "import json,sys; d=json.load(open(sys.argv[1]))['download']; print(d['stato'] if d else '')" "$build/stato.json" 2>/dev/null)
+        [ "$stato" = "completato" ] || [ "$stato" = "fallito" ] && break
+        sleep 0.5
+    done
+    kill $web 2>/dev/null || true
+    local got; got=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['download']['sha256'])" "$build/stato.json" 2>/dev/null)
+    if [ "$stato" != "completato" ] || [ "$got" != "$want" ]; then
+        net_result="download: stato '$stato', SHA-256 '$got' invece di '$want'"
+        return
+    fi
+    net_result=ok
+}
+
+# boot_and_wait IMMAGINE LOG SCREENSHOT REGEX_SUCCESSO REGEX_FALLIMENTO [FUNZIONE_DOPO_AVVIO]
+boot_and_wait() {
+    local disk="$1" log="$2" shot="$3" ok_re="$4" fail_re="$5" after="${6:-}"
+    local mon="$build/monitor.sock"
+    rm -f "$log" "$mon" "$shot" "${shot%.png}.ppm"
+    local qargs=("${args[@]}")
+    qargs=("${qargs[@]/file=$img/file=$disk}")
+    rm -f "${log%.log}.pcap"
+    qemu-system-x86_64 "${qargs[@]}" -display none -vga std -serial "file:$log" \
+        -object "filter-dump,id=dump0,netdev=net0,file=${log%.log}.pcap" \
+        -monitor "unix:$mon,server,nowait" -no-reboot &
+    local qpid=$!
+    result=timeout
+    for _ in $(seq 1 $((timeout_s * 2))); do
+        if grep -qE "$ok_re" "$log" 2>/dev/null; then result=ok; break; fi
+        if grep -qE "$fail_re" "$log" 2>/dev/null; then result=crash; break; fi
+        kill -0 $qpid 2>/dev/null || { result=exited; break; }
+        sleep 0.5
+    done
+    if [ "$result" = ok ] && [ -n "$after" ]; then
+        "$after" "$log"
+    fi
+    sleep 1.5 # lascia aggiornare lo schermo prima dello screenshot
+    if [ -S "$mon" ]; then
+        echo "screendump ${shot%.png}.ppm" | socat - "UNIX-CONNECT:$mon" >/dev/null 2>&1 || true
+        sleep 0.5
+        echo "quit" | socat - "UNIX-CONNECT:$mon" >/dev/null 2>&1 || true
+    fi
+    sleep 1
+    kill $qpid 2>/dev/null || true
+    wait $qpid 2>/dev/null || true
+    if [ -f "${shot%.png}.ppm" ] && command -v pnmtopng >/dev/null; then
+        pnmtopng "${shot%.png}.ppm" > "$shot" 2>/dev/null && rm -f "${shot%.png}.ppm"
+    fi
+}
+show_log() {
+    echo "----- uscita seriale ($1) -----"
+    sed 's/\x1b\[[0-9;]*m//g' "$1" | tr -d '\r' | grep -v '^$' | tail -n "${2:-80}"
+    echo "--------------------------"
+}
+
+# Prova con un modello vero: download dal PC di sviluppo, caricamento, chat OpenAI.
+model_checks() {
+    local log="$1" api="http://127.0.0.1:$http_port" name
+    name=$(basename "$ALLM_MODEL")
+    for _ in $(seq 1 60); do grep -q "Rete configurata via DHCP" "$log" && break; sleep 0.5; done
+    python3 -m http.server "$web_port" --bind 127.0.0.1 --directory "$(dirname "$ALLM_MODEL")" >/dev/null 2>&1 &
+    local web=$!
+    sleep 1
+    curl -sf --max-time 5 -X POST --data "http://10.0.2.2:$web_port/$name" "$api/api/scarica" >/dev/null || { kill $web; model_result="download rifiutato"; return; }
+    local stato=""
+    for _ in $(seq 1 600); do
+        stato=$(curl -sf --max-time 5 "$api/api/stato" | python3 -c "import json,sys; d=json.load(sys.stdin)['download']; print(d['stato'] if d else '')" 2>/dev/null)
+        [ "$stato" = "completato" ] || [ "$stato" = "fallito" ] && break
+        sleep 0.5
+    done
+    kill $web 2>/dev/null || true
+    [ "$stato" = "completato" ] || { model_result="download: $stato"; return; }
+    curl -sf --max-time 5 -X POST --data "$name" "$api/api/carica" >/dev/null || { model_result="caricamento rifiutato"; return; }
+    for _ in $(seq 1 600); do grep -qE "Prova di generazione|Modello non caricato" "$log" && break; sleep 0.5; done
+    grep -q "Prova di generazione:" "$log" || { model_result="modello non caricato o prova fallita"; return; }
+    local q="Qual è la capitale d'Italia? Rispondi in una frase."
+    curl -sf --max-time 300 -H 'Content-Type: application/json' \
+        -d "{\"messages\":[{\"role\":\"user\",\"content\":\"$q\"}],\"temperature\":0,\"max_tokens\":40}" \
+        "$api/v1/chat/completions" > "$build/chat.json" || { model_result="chat OpenAI non riuscita"; return; }
+    chat_text=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['choices'][0]['message']['content'])" "$build/chat.json" 2>/dev/null)
+    curl -sf --max-time 300 -H 'Content-Type: application/json' \
+        -d "{\"messages\":[{\"role\":\"user\",\"content\":\"$q\"}],\"temperature\":0,\"max_tokens\":40,\"stream\":true}" \
+        "$api/v1/chat/completions" > "$build/chat-stream.txt" || { model_result="chat OpenAI in streaming non riuscita"; return; }
+    grep -q "data: \[DONE\]" "$build/chat-stream.txt" || { model_result="streaming SSE non valido"; return; }
+    model_result=ok
+}
+
 case "$mode" in
 run)
     exec qemu-system-x86_64 "${args[@]}" -serial stdio
     ;;
 test)
-    http_port="${ALLM_HTTP_PORT:-18080}"
-    web_port="${ALLM_WEB_PORT:-18000}"
-    # Prove di rete a sistema avviato: DHCP, pagina web, API, download con SHA-256.
-    net_checks() {
-        local log="$1" api="http://127.0.0.1:$http_port"
-        for _ in $(seq 1 60); do grep -q "Rete configurata via DHCP" "$log" && break; sleep 0.5; done
-        grep -q "Rete configurata via DHCP" "$log" || { net_result="DHCP non riuscito"; return; }
-        curl -sf --max-time 5 "$api/api/stato" > "$build/stato.json" || { net_result="API /api/stato non raggiungibile"; return; }
-        curl -sf --max-time 5 "$api/" | grep -q "all<span>.llm" || { net_result="pagina web non valida"; return; }
-        mkdir -p "$build/web"
-        [ -f "$build/web/prova.bin" ] || head -c $((64 * 1024 * 1024)) /dev/urandom > "$build/web/prova.bin"
-        local want; want=$(sha256sum "$build/web/prova.bin" | cut -d' ' -f1)
-        python3 -m http.server "$web_port" --bind 127.0.0.1 --directory "$build/web" >/dev/null 2>&1 &
-        local web=$!
-        sleep 1
-        curl -sf --max-time 5 -X POST --data "http://10.0.2.2:$web_port/prova.bin" "$api/api/scarica" >/dev/null \
-            || { kill $web; net_result="richiesta di download rifiutata"; return; }
-        local stato=""
-        for _ in $(seq 1 120); do
-            curl -sf --max-time 5 "$api/api/stato" > "$build/stato.json" || true
-            stato=$(python3 -c "import json,sys; d=json.load(open(sys.argv[1]))['download']; print(d['stato'] if d else '')" "$build/stato.json" 2>/dev/null)
-            [ "$stato" = "completato" ] || [ "$stato" = "fallito" ] && break
-            sleep 0.5
-        done
-        kill $web 2>/dev/null || true
-        local got; got=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['download']['sha256'])" "$build/stato.json" 2>/dev/null)
-        if [ "$stato" != "completato" ] || [ "$got" != "$want" ]; then
-            net_result="download: stato '$stato', SHA-256 '$got' invece di '$want'"
-            return
-        fi
-        net_result=ok
-    }
-
-    # boot_and_wait IMMAGINE LOG SCREENSHOT REGEX_SUCCESSO REGEX_FALLIMENTO [FUNZIONE_DOPO_AVVIO]
-    boot_and_wait() {
-        local disk="$1" log="$2" shot="$3" ok_re="$4" fail_re="$5" after="${6:-}"
-        local mon="$build/monitor.sock"
-        rm -f "$log" "$mon" "$shot" "${shot%.png}.ppm"
-        local qargs=("${args[@]}")
-        qargs=("${qargs[@]/file=$img/file=$disk}")
-        rm -f "${log%.log}.pcap"
-        qemu-system-x86_64 "${qargs[@]}" -display none -vga std -serial "file:$log" \
-            -object "filter-dump,id=dump0,netdev=net0,file=${log%.log}.pcap" \
-            -monitor "unix:$mon,server,nowait" -no-reboot &
-        local qpid=$!
-        result=timeout
-        for _ in $(seq 1 $((timeout_s * 2))); do
-            if grep -qE "$ok_re" "$log" 2>/dev/null; then result=ok; break; fi
-            if grep -qE "$fail_re" "$log" 2>/dev/null; then result=crash; break; fi
-            kill -0 $qpid 2>/dev/null || { result=exited; break; }
-            sleep 0.5
-        done
-        if [ "$result" = ok ] && [ -n "$after" ]; then
-            "$after" "$log"
-        fi
-        sleep 1.5 # lascia aggiornare lo schermo prima dello screenshot
-        if [ -S "$mon" ]; then
-            echo "screendump ${shot%.png}.ppm" | socat - "UNIX-CONNECT:$mon" >/dev/null 2>&1 || true
-            sleep 0.5
-            echo "quit" | socat - "UNIX-CONNECT:$mon" >/dev/null 2>&1 || true
-        fi
-        sleep 1
-        kill $qpid 2>/dev/null || true
-        wait $qpid 2>/dev/null || true
-        if [ -f "${shot%.png}.ppm" ] && command -v pnmtopng >/dev/null; then
-            pnmtopng "${shot%.png}.ppm" > "$shot" 2>/dev/null && rm -f "${shot%.png}.ppm"
-        fi
-    }
-    show_log() {
-        echo "----- uscita seriale ($1) -----"
-        sed 's/\x1b\[[0-9;]*m//g' "$1" | tr -d '\r' | grep -v '^$' | tail -n "${2:-80}"
-        echo "--------------------------"
-    }
-
     # 1) Avvio normale.
     net_result="non eseguita"
     boot_and_wait "$img" "$build/serial.log" "$build/screen.png" "ALLM-BOOT-OK" "ERRORE FATALE|ECCEZIONE CPU" net_checks
@@ -191,6 +223,17 @@ test)
     fi
     echo "OK riavvio automatico: la macchina si è riavviata da sola dopo l'avvio"
     echo "PROVA SUPERATA"
+    ;;
+test-modello)
+    : "${ALLM_MODEL:?indica il modello: ALLM_MODEL=percorso/modello.gguf}"
+    model_result="non eseguita"
+    chat_text=""
+    boot_and_wait "$img" "$build/serial-modello.log" "$build/screen-modello.png" "ALLM-BOOT-OK" \
+        "ERRORE FATALE|ECCEZIONE CPU" model_checks
+    sed 's/\x1b\[[0-9;]*m//g' "$build/serial-modello.log" | tr -d '\r' | sed -n '/== Modello ==/,$p' | head -30
+    [ "$result" = ok ] && [ "$model_result" = ok ] || { echo "PROVA FALLITA (modello): $result / $model_result" >&2; exit 1; }
+    echo "Risposta via API OpenAI: $chat_text"
+    echo "PROVA MODELLO SUPERATA"
     ;;
 *)
     echo "modalità sconosciuta: $mode" >&2

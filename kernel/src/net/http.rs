@@ -56,6 +56,10 @@ pub fn files_json() -> String {
 
 pub enum Action {
     Download(String),
+    /// Carica un modello già scaricato (nome del file).
+    Load(String),
+    /// Richiesta di chat (OpenAI): la risposta arriva più tardi su `conn`.
+    Chat { conn: usize, epoch: u64, body: Vec<u8> },
 }
 
 struct Conn {
@@ -63,7 +67,22 @@ struct Conn {
     req: Vec<u8>,
     resp: Vec<u8>,
     sent: usize,
+    /// Cambia a ogni nuova connessione: una risposta ritardata non deve finire
+    /// a un altro client.
+    epoch: u64,
+    waiting: bool,
 }
+
+/// Risposta immediata o rimandata (la produrrà il ciclo principale).
+enum Reply {
+    Now(Vec<u8>),
+    Later,
+}
+
+/// Informazioni sul modello caricato, aggiornate dal modulo AI (senza lock
+/// sul motore: la pagina di stato deve rispondere anche durante la generazione).
+pub static MODEL_INFO: Mutex<Option<String>> = Mutex::new(None);
+pub static MODEL_NAME: Mutex<Option<String>> = Mutex::new(None);
 
 pub struct Server {
     conns: Vec<Conn>,
@@ -111,10 +130,54 @@ fn parse(req: &[u8]) -> Option<(String, String, Vec<u8>)> {
     Some((method, path, req[body_start..body_start + len].to_vec()))
 }
 
-fn handle(method: &str, path: &str, body: &[u8], status: &str, actions: &mut Vec<Action>) -> Vec<u8> {
-    match (method, path) {
+fn body_text_or_field(body: &[u8], field: &str) -> String {
+    let text = core::str::from_utf8(body).unwrap_or("").trim();
+    if text.starts_with('{') {
+        crate::json::parse(text)
+            .ok()
+            .and_then(|j| j.get(field).and_then(|v| v.as_str()).map(String::from))
+            .unwrap_or_default()
+    } else {
+        String::from(text)
+    }
+}
+
+pub fn raw_response(code: &str, ctype: &str, body: &[u8]) -> Vec<u8> {
+    response(code, ctype, body)
+}
+
+pub fn json_response(code: &str, body: &str) -> Vec<u8> {
+    response(code, "application/json", body.as_bytes())
+}
+
+fn handle(method: &str, path: &str, body: &[u8], status: &str, conn: (usize, u64), actions: &mut Vec<Action>) -> Reply {
+    Reply::Now(match (method, path) {
         ("GET", "/") | ("GET", "/index.html") => response("200 OK", "text/html; charset=utf-8", PAGE.as_bytes()),
         ("GET", "/api/stato") => response("200 OK", "application/json", status.as_bytes()),
+        ("POST", "/api/carica") => {
+            let name = body_text_or_field(body, "file");
+            if FILES.lock().iter().any(|f| f.name == name) {
+                actions.push(Action::Load(name));
+                json_response("202 Accepted", "{\"ok\":true}")
+            } else {
+                json_response("404 Not Found", "{\"ok\":false,\"errore\":\"file non trovato: scaricalo prima\"}")
+            }
+        }
+        ("GET", "/v1/models") => {
+            let data = match MODEL_NAME.lock().as_ref() {
+                Some(n) => format!("[{{\"id\":\"{}\",\"object\":\"model\",\"owned_by\":\"all.llm\"}}]", json_escape(n)),
+                None => String::from("[]"),
+            };
+            json_response("200 OK", &format!("{{\"object\":\"list\",\"data\":{}}}", data))
+        }
+        ("POST", "/v1/chat/completions") => {
+            if MODEL_NAME.lock().is_none() {
+                json_response("503 Service Unavailable", "{\"error\":{\"message\":\"nessun modello caricato\"}}")
+            } else {
+                actions.push(Action::Chat { conn: conn.0, epoch: conn.1, body: body.to_vec() });
+                return Reply::Later;
+            }
+        }
         ("POST", "/api/scarica") => {
             // Corpo: l'URL, come testo semplice oppure JSON {"url": "..."}.
             let text = core::str::from_utf8(body).unwrap_or("").trim();
@@ -135,7 +198,7 @@ fn handle(method: &str, path: &str, body: &[u8], status: &str, actions: &mut Vec
             }
         }
         _ => response("404 Not Found", "text/plain; charset=utf-8", "Pagina non trovata".as_bytes()),
-    }
+    })
 }
 
 impl Server {
@@ -146,20 +209,38 @@ impl Server {
                     tcp::SocketBuffer::new(vec![0u8; 16 * 1024]),
                     tcp::SocketBuffer::new(vec![0u8; 64 * 1024]),
                 );
-                Conn { handle: sockets.add(s), req: Vec::new(), resp: Vec::new(), sent: 0 }
+                Conn { handle: sockets.add(s), req: Vec::new(), resp: Vec::new(), sent: 0, epoch: 0, waiting: false }
             })
             .collect();
         Server { conns, port }
     }
 
+    /// Consegna una risposta rimandata (se il client è ancora quello).
+    pub fn respond(&mut self, conn: usize, epoch: u64, resp: Vec<u8>) {
+        if let Some(c) = self.conns.get_mut(conn) {
+            if c.epoch == epoch && c.waiting {
+                c.resp = resp;
+                c.sent = 0;
+                c.waiting = false;
+            }
+        }
+    }
+
     pub fn poll(&mut self, sockets: &mut SocketSet<'static>, status: &str, actions: &mut Vec<Action>) {
-        for c in self.conns.iter_mut() {
+        for (idx, c) in self.conns.iter_mut().enumerate() {
             let s = sockets.get_mut::<tcp::Socket>(c.handle);
             if !s.is_open() {
+                if !c.req.is_empty() || c.waiting || !c.resp.is_empty() {
+                    c.epoch += 1;
+                }
                 c.req.clear();
                 c.resp.clear();
                 c.sent = 0;
+                c.waiting = false;
                 let _ = s.listen(self.port);
+                continue;
+            }
+            if c.waiting {
                 continue;
             }
             if c.resp.is_empty() {
@@ -170,7 +251,10 @@ impl Server {
                     });
                 }
                 if let Some((m, p, body)) = parse(&c.req) {
-                    c.resp = handle(&m, &p, &body, status, actions);
+                    match handle(&m, &p, &body, status, (idx, c.epoch), actions) {
+                        Reply::Now(r) => c.resp = r,
+                        Reply::Later => c.waiting = true,
+                    }
                     c.sent = 0;
                 } else if c.req.len() > 64 * 1024 {
                     c.resp = response("413 Payload Too Large", "text/plain", b"Richiesta troppo grande");

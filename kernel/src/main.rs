@@ -11,10 +11,12 @@ extern crate alloc;
 #[macro_use]
 mod console;
 mod acpi;
+mod ai;
 mod arch;
 mod drivers;
 mod efi;
 mod iommu;
+mod json;
 mod mem;
 mod net;
 mod paging;
@@ -520,6 +522,7 @@ extern "sysv64" fn after_exit_boot_services() -> ! {
     if paging_ok {
         phys::reclaim_boot_services(descs.iter().copied());
     }
+    mem::enable_large_allocations();
     let (free, largest) = phys::stats();
     ok!("Memoria libera per i modelli: {} (blocco contiguo più grande {})", mem::human(free), mem::human(largest));
     // Prova: un blocco grande (metà del più grande, massimo 4 GiB), scritto ai bordi e liberato.
@@ -557,6 +560,8 @@ extern "sysv64" fn after_exit_boot_services() -> ! {
     if !allm_llm::model::math_self_test() {
         warn!("Motore di inferenza: prova delle funzioni matematiche fallita");
     }
+    let lvl = simd::best_level(&boot.cpu);
+    ai::set_simd(lvl != simd::Level::Sse2 && boot.cpu.features.f16c);
     if net::start_stack() {
         ok!("Ricezione attiva, stack TCP/IP avviato: richiesta DHCP in corso, server web sulla porta 80");
     } else {
@@ -587,6 +592,9 @@ extern "sysv64" fn after_exit_boot_services() -> ! {
     let mut last = u64::MAX;
     loop {
         net::poll();
+        if let Some(job) = net::take_job() {
+            ai::run_job(job);
+        }
         let s = cpu::elapsed_us(boot.boot_tsc) / 1_000_000;
         if s != last {
             last = s;

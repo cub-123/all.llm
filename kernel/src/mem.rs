@@ -1,10 +1,48 @@
 //! Memoria: heap del kernel e analisi della mappa di memoria UEFI.
 
 use crate::efi::{self, MemoryDescriptor};
+use core::alloc::{GlobalAlloc, Layout};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use linked_list_allocator::LockedHeap;
 
+/// Allocatore del kernel: le richieste piccole vanno nell'heap, quelle grandi
+/// (cache KV, buffer dei modelli: centinaia di MB) direttamente in memoria
+/// fisica, appena disponibile dopo ExitBootServices.
+struct KernelAlloc;
+
+static HEAP: LockedHeap = LockedHeap::empty();
+static HEAP_START: AtomicU64 = AtomicU64::new(0);
+static PHYS_READY: AtomicBool = AtomicBool::new(false);
+const LARGE: usize = 1 << 20;
+
+unsafe impl GlobalAlloc for KernelAlloc {
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        if l.size() >= LARGE && PHYS_READY.load(Ordering::Acquire) {
+            if let Some(p) = crate::phys::alloc(l.size() as u64, l.align().max(4096) as u64, None) {
+                return p as *mut u8;
+            }
+        }
+        unsafe { HEAP.alloc(l) }
+    }
+
+    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        let start = HEAP_START.load(Ordering::Relaxed);
+        let a = p as u64;
+        if a >= start && a < start + HEAP_SIZE as u64 {
+            unsafe { HEAP.dealloc(p, l) }
+        } else {
+            crate::phys::free(a, l.size() as u64);
+        }
+    }
+}
+
 #[global_allocator]
-static ALLOCATOR: LockedHeap = LockedHeap::empty();
+static ALLOCATOR: KernelAlloc = KernelAlloc;
+
+/// Da qui in poi le allocazioni grandi usano la memoria fisica.
+pub fn enable_large_allocations() {
+    PHYS_READY.store(true, Ordering::Release);
+}
 
 /// Heap del kernel per le strutture di sistema. I pesi dei modelli non
 /// passeranno di qui: avranno un allocatore di pagine dedicato.
@@ -14,11 +52,12 @@ pub const HEAP_SIZE: usize = 128 * 1024 * 1024;
 /// dopo ExitBootServices).
 pub fn init_heap() {
     let p = efi::allocate_pages(HEAP_SIZE / 4096).expect("impossibile riservare l'heap del kernel");
-    unsafe { ALLOCATOR.lock().init(p, HEAP_SIZE) };
+    HEAP_START.store(p as u64, Ordering::Relaxed);
+    unsafe { HEAP.lock().init(p, HEAP_SIZE) };
 }
 
 pub fn heap_used() -> usize {
-    ALLOCATOR.lock().used()
+    HEAP.lock().used()
 }
 
 #[derive(Default, Clone, Copy)]

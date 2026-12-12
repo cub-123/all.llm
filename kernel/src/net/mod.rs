@@ -126,3 +126,17 @@ pub fn poll() {
         crate::kprintln!("{}", e);
     }
 }
+
+/// Prossimo lavoro pesante chiesto via rete (caricamento modello, chat).
+pub fn take_job() -> Option<http::Action> {
+    let mut g = NET.lock();
+    let st = g.as_mut()?.stack.as_mut()?;
+    if st.jobs.is_empty() { None } else { Some(st.jobs.remove(0)) }
+}
+
+/// Consegna la risposta di una richiesta rimandata.
+pub fn respond(conn: usize, epoch: u64, resp: Vec<u8>) {
+    if let Some(st) = NET.lock().as_mut().and_then(|n| n.stack.as_mut()) {
+        st.respond(conn, epoch, resp);
+    }
+}

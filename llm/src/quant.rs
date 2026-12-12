@@ -69,6 +69,25 @@ pub fn f32_to_f16(f: f32) -> u16 {
     sign | r as u16
 }
 
+/// Tabella di conversione f16 -> f32 (256 KiB), costruita una volta.
+static mut F16_TABLE: [f32; 65536] = [0.0; 65536];
+static F16_READY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Prepara la tabella. Va chiamata da un solo thread prima dell'uso parallelo.
+pub fn init_f16_table() {
+    if !F16_READY.load(core::sync::atomic::Ordering::Acquire) {
+        for i in 0..65536usize {
+            unsafe { F16_TABLE[i] = f16_to_f32(i as u16) };
+        }
+        F16_READY.store(true, core::sync::atomic::Ordering::Release);
+    }
+}
+
+#[inline(always)]
+pub fn f16_fast(h: u16) -> f32 {
+    unsafe { *(&raw const F16_TABLE as *const f32).add(h as usize) }
+}
+
 pub fn bf16_to_f32(h: u16) -> f32 {
     f32::from_bits((h as u32) << 16)
 }
