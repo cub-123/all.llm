@@ -69,6 +69,8 @@ pub enum Api {
 pub enum CatalogKind {
     HfSearch(String),
     HfFiles { repo: String, arch: String },
+    /// Modello del registro Ollama: manifest, config e versioni (prima di scaricare).
+    OllamaSearch { name: String, tag: String },
 }
 
 pub enum Action {
@@ -470,6 +472,19 @@ fn handle(
         ("GET", "/api/catalogo/hf") => {
             actions.push(Action::Catalog { conn: conn.0, epoch: conn.1, kind: CatalogKind::HfSearch(query_param(query, "q")) });
             return Reply::Later;
+        }
+        ("GET", "/api/catalogo/ollama/cerca") => {
+            // I nomi del registro sono in minuscolo ("Qwen4" -> "qwen4").
+            let name = query_param(query, "modello").trim().to_ascii_lowercase();
+            let tag = query_param(query, "tag").trim().to_ascii_lowercase();
+            let ok = |s: &str| s.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-/".contains(&c)) && !s.contains("..");
+            if name.is_empty() || !ok(&name) || !ok(&tag) {
+                json_response("400 Bad Request", "{\"errore\":\"nome del modello non valido\"}")
+            } else {
+                let tag = if tag.is_empty() { String::from("latest") } else { tag };
+                actions.push(Action::Catalog { conn: conn.0, epoch: conn.1, kind: CatalogKind::OllamaSearch { name, tag } });
+                return Reply::Later;
+            }
         }
         ("GET", "/api/catalogo/hf/file") => {
             let repo = query_param(query, "repo");

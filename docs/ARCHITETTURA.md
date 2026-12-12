@@ -153,6 +153,13 @@ macchina: architettura e formato supportati dal motore, memoria (file + cache
 KV + margine) rispetto al blocco libero più grande, velocità stimata dalla banda
 di memoria misurata all'avvio.
 
+Ricerca nel registro Ollama (`GET /api/catalogo/ollama/cerca?modello=&tag=`):
+tre richieste in catena prima di qualsiasi download: il manifest (dimensione
+del GGUF, file d'origine, proiettore per le immagini), il config (famiglia,
+parametri, formato) e la pagina dei tag di ollama.com (le altre versioni con
+la dimensione). La pagina mostra la compatibilità di ogni versione; il download
+parte solo da un pulsante. `#ol=nome` nell'indirizzo apre subito la ricerca.
+
 ### Installazione sull'SSD e aggiornamenti
 
 `disco.rs` gestisce un disco interno dedicato ad all.llm (GPT con tre

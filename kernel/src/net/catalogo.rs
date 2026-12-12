@@ -16,10 +16,10 @@ pub fn arch_supported(arch: &str) -> bool {
 pub fn quant_from_name(name: &str) -> Option<&'static str> {
     let up = name.to_ascii_uppercase();
     // Dal più specifico al più generico (BF16 prima di F16, Q4_K_M prima di Q4_K).
-    const ALL: [&str; 36] = [
+    const ALL: [&str; 37] = [
         "IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ2_M", "IQ3_XXS", "IQ3_XS", "IQ3_S", "IQ3_M", "IQ4_XS", "IQ4_NL",
         "Q2_K_S", "Q2_K", "Q3_K_S", "Q3_K_M", "Q3_K_L", "Q4_K_S", "Q4_K_M", "Q4_K_L", "Q4_K_XL", "Q5_K_S", "Q5_K_M",
-        "Q5_K_L", "Q6_K", "Q8_0", "Q4_0", "Q4_1", "Q5_0", "Q5_1", "MXFP4", "BF16", "F16", "F32", "Q4_K", "Q5_K",
+        "Q5_K_L", "Q6_K", "Q8_0", "Q4_0", "Q4_1", "Q5_0", "Q5_1", "MXFP4", "NVFP4", "BF16", "F16", "F32", "Q4_K", "Q5_K",
     ];
     ALL.iter().find(|q| up.contains(*q)).copied()
 }
@@ -219,4 +219,136 @@ pub fn ollama_model_blob(body: &[u8], name: &str) -> Result<(String, String, u64
         }
     }
     Err(String::from("il manifest non contiene un modello GGUF"))
+}
+
+/// Dal manifest Ollama: modello GGUF (dimensione, file d'origine) e config.
+pub struct OllamaManifest {
+    pub size: u64,
+    pub from: String,
+    pub config: Option<String>,
+    pub multimodal: bool,
+}
+
+pub fn ollama_manifest(body: &[u8]) -> Result<OllamaManifest, String> {
+    let j = json::parse(core::str::from_utf8(body).map_err(|_| "manifest non UTF-8")?)?;
+    let config = j.get("config").and_then(|c| c.get("digest")).and_then(Json::as_str).map(String::from);
+    let mut out = OllamaManifest { size: 0, from: String::new(), config, multimodal: false };
+    let mut found = false;
+    for l in j.get("layers").and_then(Json::as_arr).unwrap_or(&[]) {
+        match l.get("mediaType").and_then(Json::as_str) {
+            Some("application/vnd.ollama.image.model") => {
+                found = true;
+                out.size = l.get("size").and_then(Json::as_f64).unwrap_or(0.0) as u64;
+                out.from = String::from(l.get("from").and_then(Json::as_str).unwrap_or(""));
+            }
+            Some("application/vnd.ollama.image.projector") => out.multimodal = true,
+            _ => {}
+        }
+    }
+    if found { Ok(out) } else { Err(String::from("il manifest non contiene un modello GGUF")) }
+}
+
+pub fn ollama_blob_url(name: &str, digest: &str) -> String {
+    format!("https://registry.ollama.ai/v2/{}/blobs/{}", ollama_repo(name), digest)
+}
+
+/// Pagina delle versioni (tag) di un modello su ollama.com.
+pub fn ollama_tags_url(name: &str) -> String {
+    if name.contains('/') {
+        format!("https://ollama.com/{}/tags", name)
+    } else {
+        format!("https://ollama.com/library/{}/tags", name)
+    }
+}
+
+/// Versioni e dimensioni dalla pagina dei tag (HTML: "nome:tag ... • 5.2GB •").
+pub fn ollama_tags(html: &[u8], name: &str) -> Vec<(String, u64)> {
+    let h = String::from_utf8_lossy(html);
+    let prefix = format!("/{}:", if name.contains('/') { String::from(name) } else { format!("library/{}", name) });
+    let mut out: Vec<(String, u64)> = Vec::new();
+    let mut rest: &str = &h;
+    while let Some(i) = rest.find(&prefix) {
+        let after = &rest[i + prefix.len()..];
+        let end = after.find('"').unwrap_or(0);
+        let tag = &after[..end];
+        rest = &after[end..];
+        if tag.is_empty() || tag.len() > 64 || out.iter().any(|(t, _)| t == tag) {
+            continue;
+        }
+        let lower = tag.to_ascii_lowercase();
+        if lower.contains("cloud") || lower.contains("mlx") {
+            continue;
+        }
+        // Dimensione: il primo "<numero>GB" o "<numero>MB" prima della versione successiva.
+        let block = &rest[..rest.find(&prefix).unwrap_or(rest.len()).min(3000)];
+        let size = size_in(block);
+        if size > 0 {
+            out.push((String::from(tag), size));
+        }
+        if out.len() >= 60 {
+            break;
+        }
+    }
+    out
+}
+
+fn size_in(s: &str) -> u64 {
+    let b = s.as_bytes();
+    for i in 0..b.len().saturating_sub(2) {
+        let unit = match &b[i..i + 2] {
+            b"GB" => 1e9,
+            b"MB" => 1e6,
+            _ => continue,
+        };
+        let mut j = i;
+        while j > 0 && (b[j - 1].is_ascii_digit() || b[j - 1] == b'.') {
+            j -= 1;
+        }
+        if j < i && (j == 0 || !b[j - 1].is_ascii_alphanumeric()) {
+            if let Ok(v) = s[j..i].parse::<f64>() {
+                return (v * unit) as u64;
+            }
+        }
+    }
+    0
+}
+
+/// Risposta della ricerca nel registro Ollama: il modello chiesto e le altre versioni.
+pub fn ollama_search_json(name: &str, tag: &str, m: &OllamaManifest, config: Option<&[u8]>, tags: &[(String, u64)]) -> String {
+    let cfg = config.and_then(|c| core::str::from_utf8(c).ok()).and_then(|c| json::parse(c).ok());
+    let get = |k: &str| cfg.as_ref().and_then(|c| c.get(k)).and_then(Json::as_str).map(String::from);
+    let family = get("model_family");
+    let quant = get("file_type").map(|q| q.to_ascii_uppercase()).or_else(|| quant_from_name(&m.from).map(String::from));
+    let params = get("model_type").unwrap_or_default();
+    let c = compat(family.as_deref(), quant.as_deref(), m.size);
+    let versions: Vec<String> = tags
+        .iter()
+        .map(|(t, size)| {
+            // Per i tag senza formato nel nome (per esempio "8b") vale quello della versione chiesta.
+            let q = quant_from_name(&t.replace("fp16", "F16")).map(String::from).or_else(|| quant.clone());
+            let vc = compat(family.as_deref(), q.as_deref(), *size);
+            format!(
+                "{{\"tag\":\"{}\",\"byte\":{},\"formato\":\"{}\",\"compatibile\":{},\"motivo\":\"{}\"}}",
+                json_escape(t),
+                size,
+                json_escape(q.as_deref().unwrap_or("")),
+                vc.ok,
+                json_escape(&vc.reason)
+            )
+        })
+        .collect();
+    format!(
+        "{{\"modello\":\"{}\",\"tag\":\"{}\",\"byte\":{},\"famiglia\":\"{}\",\"parametri\":\"{}\",\"formato\":\"{}\",\"multimodale\":{},\
+         \"compatibile\":{},\"motivo\":\"{}\",\"versioni\":[{}]}}",
+        json_escape(name),
+        json_escape(tag),
+        m.size,
+        json_escape(family.as_deref().unwrap_or("")),
+        json_escape(&params),
+        json_escape(quant.as_deref().unwrap_or("")),
+        m.multimodal,
+        c.ok,
+        json_escape(&c.reason),
+        versions.join(",")
+    )
 }

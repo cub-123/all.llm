@@ -302,8 +302,14 @@ impl Fetch {
             self.total = length;
             if let Target::File { .. } = self.target {
                 let len = length.ok_or_else(|| String::from("il server non indica la dimensione del file"))?;
-                let dest = crate::phys::alloc(len, 2 << 20, None)
-                    .ok_or_else(|| format!("memoria insufficiente per {} MiB", len >> 20))?;
+                let gib = |b: u64| format!("{:.1} GiB", b as f64 / (1u64 << 30) as f64).replace('.', ",");
+                let dest = crate::phys::alloc(len, 2 << 20, None).ok_or_else(|| {
+                    format!(
+                        "memoria insufficiente: il file è di {}, il blocco libero più grande è di {}",
+                        gib(len),
+                        gib(crate::phys::stats().1)
+                    )
+                })?;
                 self.dest = dest;
             }
             self.state = State::Body;

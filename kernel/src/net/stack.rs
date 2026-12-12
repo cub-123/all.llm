@@ -87,6 +87,8 @@ enum Purpose {
     Reply { conn: usize, epoch: u64, kind: CatalogKind },
     /// Manifest Ollama: poi si scarica il GGUF.
     OllamaManifest { name: String, tag: String },
+    /// Ricerca nel registro Ollama: 0 = manifest, 1 = config, 2 = pagina dei tag.
+    OllamaSearch { conn: usize, epoch: u64, name: String, tag: String, stage: u8, manifest: Option<catalogo::OllamaManifest>, config: Option<Vec<u8>> },
     /// Firmware per il driver GPU AMD.
     GpuFirmware { name: String, sha256: String },
     /// Kernel per la partizione sistema dell'SSD.
@@ -273,10 +275,18 @@ impl Stack {
                         }
                     }
                 }
+                Action::Catalog { conn, epoch, kind: CatalogKind::OllamaSearch { name, tag } } => {
+                    let accept = "Accept: application/vnd.docker.distribution.manifest.v2+json\r\n";
+                    match Fetch::new(&catalogo::ollama_manifest_url(&name, &tag), accept, Target::Memory { max: 1 << 20 }, t) {
+                        Ok(f) => self.tasks.push((f, Purpose::OllamaSearch { conn, epoch, name, tag, stage: 0, manifest: None, config: None })),
+                        Err(e) => self.http.respond(conn, epoch, http::json_response("400 Bad Request", &error_json(&e))),
+                    }
+                }
                 Action::Catalog { conn, epoch, kind } => {
                     let url = match &kind {
                         CatalogKind::HfSearch(q) => catalogo::hf_search_url(q),
                         CatalogKind::HfFiles { repo, .. } => catalogo::hf_files_url(repo),
+                        CatalogKind::OllamaSearch { .. } => unreachable!(),
                     };
                     match Fetch::new(&url, "", Target::Memory { max: 8 << 20 }, t) {
                         Ok(f) => self.tasks.push((f, Purpose::Reply { conn, epoch, kind })),
@@ -402,6 +412,7 @@ impl Stack {
                     match &kind {
                         CatalogKind::HfSearch(_) => catalogo::hf_search_json(&f.body),
                         CatalogKind::HfFiles { arch, .. } => catalogo::hf_files_json(&f.body, arch),
+                        CatalogKind::OllamaSearch { .. } => Err(String::from("richiesta non valida")),
                     }
                 };
                 let resp = match result {
@@ -443,6 +454,46 @@ impl Stack {
                     return;
                 }
                 self.jobs.push(Action::WriteSlot { data: f.body, slot, prova, version });
+            }
+            Purpose::OllamaSearch { conn, epoch, name, tag, stage, manifest, config } => {
+                // Passo successivo della catena (o risposta finale).
+                let next = |url: String, stage: u8, manifest, config| (url, Purpose::OllamaSearch { conn, epoch, name: name.clone(), tag: tag.clone(), stage, manifest, config });
+                let step = match stage {
+                    0 => {
+                        if !ok {
+                            let msg = if f.error.contains("404") {
+                                format!("{}:{} non c'è nel registro Ollama", name, tag)
+                            } else {
+                                format!("registro Ollama: {}", f.error)
+                            };
+                            self.http.respond(conn, epoch, http::json_response("404 Not Found", &error_json(&msg)));
+                            return;
+                        }
+                        match catalogo::ollama_manifest(&f.body) {
+                            Ok(m) => match m.config.clone() {
+                                Some(d) => next(catalogo::ollama_blob_url(&name, &d), 1, Some(m), None),
+                                None => next(catalogo::ollama_tags_url(&name), 2, Some(m), None),
+                            },
+                            Err(e) => {
+                                self.http.respond(conn, epoch, http::json_response("502 Bad Gateway", &error_json(&e)));
+                                return;
+                            }
+                        }
+                    }
+                    1 => next(catalogo::ollama_tags_url(&name), 2, manifest, if ok { Some(f.body) } else { None }),
+                    _ => {
+                        let tags = if ok { catalogo::ollama_tags(&f.body, &name) } else { Vec::new() };
+                        let m = manifest.unwrap_or(catalogo::OllamaManifest { size: 0, from: String::new(), config: None, multimodal: false });
+                        let j = catalogo::ollama_search_json(&name, &tag, &m, config.as_deref(), &tags);
+                        self.http.respond(conn, epoch, http::json_response("200 OK", &j));
+                        return;
+                    }
+                };
+                let (url, purpose) = step;
+                match Fetch::new(&url, "", Target::Memory { max: 4 << 20 }, t) {
+                    Ok(f) => self.tasks.push((f, purpose)),
+                    Err(e) => self.http.respond(conn, epoch, http::json_response("502 Bad Gateway", &error_json(&e))),
+                }
             }
             Purpose::OllamaManifest { name, tag } => {
                 if !ok {

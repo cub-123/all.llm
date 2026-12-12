@@ -64,7 +64,9 @@
       <table id="hfr" class="list"></table>
     </div>
     <div id="t-ol">
-      <form id="olf"><input id="oln" placeholder="Altro modello del registro Ollama: nome:tag (per esempio qwen3:4b)"><button>Scarica</button></form>
+      <form id="olf"><input id="oln" placeholder="Cerca nel registro Ollama: nome o nome:tag (per esempio qwen3 o qwen3:4b)"><button>Cerca</button></form>
+      <div id="olr"></div>
+      <div class="dim" style="margin-top:10px">Modelli consigliati</div>
       <table id="oll" class="list"></table>
     </div>
     <div id="t-url" hidden>
@@ -99,7 +101,7 @@
 <script>
 const $ = id => document.getElementById(id);
 const gib = b => (b / 1073741824).toFixed(1).replace('.', ',') + ' GiB';
-const mib = b => (b / 1048576).toFixed(0) + ' MiB';
+const mib = b => b >= 1073741824 ? (b / 1073741824).toFixed(1).replace('.', ',') + ' GiB' : (b / 1048576).toFixed(0) + ' MiB';
 const esc = s => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 function dur(s) { const h = Math.floor(s/3600), m = Math.floor(s/60)%60; return (h ? h+' h ' : '') + m + ' min ' + (s%60) + ' s'; }
 let loaded = null, busy = false, history = [];
@@ -226,7 +228,31 @@ function scaricaOl(i) {
   scarica({fonte: 'ollama', modello: m.modello, tag: m.tag});
 }
 $('hfs').onsubmit = e => { e.preventDefault(); cercaHf(); };
-$('olf').onsubmit = e => { e.preventDefault(); const [n, t] = $('oln').value.trim().split(':'); if (n) scarica({fonte: 'ollama', modello: n, tag: t || 'latest'}); };
+// Ricerca nel registro Ollama: prima informazioni e compatibilità, poi lo scaricamento.
+$('olf').onsubmit = async e => {
+  e.preventDefault();
+  const [n, t] = $('oln').value.trim().toLowerCase().split(':');
+  if (!n) return;
+  $('olr').innerHTML = '<div class="dim">ricerca di ' + esc(n) + ' nel registro Ollama…</div>';
+  try {
+    const r = await fetch('/api/catalogo/ollama/cerca?modello=' + encodeURIComponent(n) + '&tag=' + encodeURIComponent(t || 'latest'));
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.errore || r.statusText);
+    window.olFound = j;
+    const info = [j.parametri && j.parametri + ' di parametri', j.famiglia && 'architettura ' + j.famiglia, j.formato, j.multimodale && 'con immagini (non usate)'].filter(Boolean).join(' · ');
+    let h = '<table class="list"><tr><td><b>' + esc(j.modello) + ':' + esc(j.tag) + '</b> <small>' + esc(info) + '</small><br>' + compatTag(j.compatibile, j.motivo) +
+      '</td><td class="r">' + mib(j.byte) + '</td><td class="r"><button onclick="scaricaOlTrovato(-1)"' + (j.compatibile ? '' : ' class="sec"') + '>Scarica</button></td></tr>';
+    if (j.versioni.length) h += '<tr><td colspan="3" class="dim">Altre versioni di ' + esc(j.modello) + ':</td></tr>' + j.versioni.filter(v => v.tag !== j.tag).map((v, k) =>
+      '<tr><td>' + esc(j.modello) + ':' + esc(v.tag) + ' <small>' + esc(v.formato) + '</small><br>' + compatTag(v.compatibile, v.motivo) + '</td><td class="r">circa ' + mib(v.byte) +
+      '</td><td class="r"><button onclick="scaricaOlTrovato(' + j.versioni.indexOf(v) + ')"' + (v.compatibile ? '' : ' class="sec"') + '>Scarica</button></td></tr>').join('');
+    $('olr').innerHTML = h + '</table>';
+  } catch (err) { $('olr').innerHTML = '<div class="warn">' + esc(err.message) + '</div>'; }
+};
+function scaricaOlTrovato(k) {
+  const j = window.olFound, v = k < 0 ? j : j.versioni[k];
+  if (!v.compatibile && !confirm(j.modello + ':' + v.tag + ': ' + v.motivo + '. Scaricarlo comunque?')) return;
+  scarica({fonte: 'ollama', modello: j.modello, tag: v.tag});
+}
 
 function bubble(cls, text) {
   const d = document.createElement('div'); d.className = 'msg ' + cls; d.textContent = text;
@@ -278,6 +304,8 @@ $('dl').onsubmit = e => { e.preventDefault(); scarica({url: $('url').value.trim(
 aggiorna(); setInterval(aggiorna, 1500); ollama();
 // Indirizzo della pagina con #hf=ricerca: apre subito la ricerca su Hugging Face.
 if (location.hash.startsWith('#hf=')) { scheda('hf'); $('hfq').value = decodeURIComponent(location.hash.slice(4)); cercaHf(); }
+// #ol=nome[:tag]: ricerca nel registro Ollama.
+if (location.hash.startsWith('#ol=')) { scheda('ol'); $('oln').value = decodeURIComponent(location.hash.slice(4)); $('olf').requestSubmit(); }
 </script>
 </body>
 </html>
