@@ -91,6 +91,9 @@ pub extern "efiapi" fn efi_main(image: efi::Handle, st: *mut efi::SystemTable) -
     ok!("UEFI {}.{} - {} (rev. {:#x})", umaj, umin / 10, efi::firmware_vendor(), efi::firmware_revision());
     if let Some(t) = efi::get_time() {
         info!("Data e ora: {:02}/{:02}/{} {:02}:{:02}:{:02}", t.day, t.month, t.year, t.hour, t.minute, t.second);
+        let days = sysinfo::days_from_civil(t.year as i64, t.month as u32, t.day as u32);
+        let unix = days * 86_400 + t.hour as i64 * 3600 + t.minute as i64 * 60 + t.second as i64;
+        sysinfo::update(|i| i.boot_unix = unix.max(0) as u64);
     }
     match screen {
         Some((w, h, fw, fh, _)) => ok!("Schermo {}x{} pixel, font {}x{}", w, h, fw, fh),

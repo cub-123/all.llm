@@ -140,3 +140,20 @@ pub fn respond(conn: usize, epoch: u64, resp: Vec<u8>) {
         st.respond(conn, epoch, resp);
     }
 }
+
+fn with_stack<R>(f: impl FnOnce(&mut stack::Stack) -> R) -> Option<R> {
+    NET.lock().as_mut().and_then(|n| n.stack.as_mut()).map(f)
+}
+
+/// Risposta a flusso: inizio, dati, fine. `false` se il client se n'è andato.
+pub fn stream_begin(conn: usize, epoch: u64, header: Vec<u8>) -> bool {
+    with_stack(|s| s.stream_begin(conn, epoch, header)).unwrap_or(false)
+}
+
+pub fn stream_push(conn: usize, epoch: u64, data: &[u8]) -> bool {
+    with_stack(|s| s.stream_push(conn, epoch, data)).unwrap_or(false)
+}
+
+pub fn stream_end(conn: usize, epoch: u64) {
+    with_stack(|s| s.stream_end(conn, epoch));
+}

@@ -75,8 +75,13 @@ Primo modello funzionante: **Qwen3-0.6B Q8_0 sul portatile, 75 token/s su
 
 - ✅ Ricezione nei driver RTL8125 ed e1000/e1000e, TCP/IP (smoltcp), DHCP.
 - ✅ Server HTTP: pagina di stato, `/api/stato`, `/api/scarica`, `/api/carica`.
-- ✅ API compatibile OpenAI: `/v1/models`, `/v1/chat/completions` (SSE in un pezzo).
-- ⏳ Streaming token per token, API Ollama, chat nella pagina web.
+- ✅ API compatibile OpenAI: `/v1/models`, `/v1/chat/completions`, anche a
+  flusso (SSE) token per token.
+- ✅ API compatibile Ollama sulla porta 11434: `/api/tags`, `/api/chat`,
+  `/api/generate` (NDJSON a flusso), `/api/version`, `/api/ps`, `/api/show`.
+- ✅ Chat nella pagina web, con le risposte che compaiono man mano; CORS aperto.
+- ✅ Il modello chiesto da un client viene caricato da solo, se già scaricato.
+- ⏳ Autenticazione, HTTPS, nome `allm.local` (mDNS), più conversazioni insieme.
 
 - Driver di rete: virtio-net, Intel e1000/e1000e, igb (I210/I211), igc
   (I225/I226), Realtek r8169/r8125.

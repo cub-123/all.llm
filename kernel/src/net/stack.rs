@@ -119,7 +119,8 @@ impl Stack {
         let iface = Interface::new(cfg, &mut SmolDev { dev }, now(start_tsc));
         let mut sockets = SocketSet::new(Vec::new());
         let dhcp = sockets.add(dhcpv4::Socket::new());
-        let http = http::Server::new(&mut sockets, 80, 8);
+        // Porta 80: pagina web e API OpenAI; 11434: la porta abituale di Ollama.
+        let http = http::Server::new(&mut sockets, &[(80, 8), (11434, 4)]);
         Stack {
             iface,
             sockets,
@@ -236,5 +237,14 @@ impl Stack {
 impl Stack {
     pub fn respond(&mut self, conn: usize, epoch: u64, resp: Vec<u8>) {
         self.http.respond(conn, epoch, resp);
+    }
+    pub fn stream_begin(&mut self, conn: usize, epoch: u64, header: Vec<u8>) -> bool {
+        self.http.stream_begin(conn, epoch, header)
+    }
+    pub fn stream_push(&mut self, conn: usize, epoch: u64, data: &[u8]) -> bool {
+        self.http.stream_push(conn, epoch, data)
+    }
+    pub fn stream_end(&mut self, conn: usize, epoch: u64) {
+        self.http.stream_end(conn, epoch)
     }
 }

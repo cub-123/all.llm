@@ -48,9 +48,12 @@ All'avvio all.llm:
 7. avvia tutti i core della CPU e misura calcolo in parallelo e banda di memoria;
 8. invia il proprio registro in rete (UDP) con i driver Realtek RTL8125 e Intel
    e1000/e1000e: dal PC di sviluppo lo si legge con `tools/console-rete.py`;
-9. ottiene un indirizzo via DHCP e pubblica su `http://<indirizzo>/` una pagina
-   di stato e le API: scaricare un modello GGUF da un URL (`/api/scarica`),
-   caricarlo (`/api/carica`) e conversare (`/v1/chat/completions`, OpenAI).
+9. ottiene un indirizzo via DHCP e pubblica su `http://<indirizzo>/` la sua
+   interfaccia web: **chat** con le risposte che compaiono man mano, modelli
+   da scaricare e caricare, stato del sistema;
+10. offre le API **compatibili OpenAI** (`http://<indirizzo>/v1`) e **Ollama**
+    (`http://<indirizzo>:11434`), con risposte anche a flusso: funzionano i
+    programmi che già parlano con questi servizi (Open WebUI, plugin per editor, ...).
 
 Esempio, dal PC di sviluppo:
 
@@ -59,6 +62,7 @@ python3 -m http.server 8000 --directory build/modelli &
 curl -X POST --data "http://<ip-pc>:8000/Qwen3-0.6B-Q8_0.gguf" http://<ip-allm>/api/scarica
 curl -X POST --data "Qwen3-0.6B-Q8_0.gguf" http://<ip-allm>/api/carica
 curl http://<ip-allm>/v1/chat/completions -d '{"messages":[{"role":"user","content":"Ciao!"}]}'
+curl http://<ip-allm>:11434/api/chat -d '{"model":"Qwen3-0.6B-Q8_0","messages":[{"role":"user","content":"Ciao!"}]}'
 ```
 
 ![Schermata in QEMU](docs/img/fase0-qemu.png)

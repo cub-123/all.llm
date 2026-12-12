@@ -54,16 +54,28 @@ pub fn files_json() -> String {
 // Server
 // ---------------------------------------------------------------------------
 
+/// Formato di API di una richiesta di generazione.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Api {
+    /// POST /v1/chat/completions
+    OpenAiChat,
+    /// POST /api/chat (Ollama)
+    OllamaChat,
+    /// POST /api/generate (Ollama)
+    OllamaGenerate,
+}
+
 pub enum Action {
     Download(String),
     /// Carica un modello già scaricato (nome del file).
     Load(String),
-    /// Richiesta di chat (OpenAI): la risposta arriva più tardi su `conn`.
-    Chat { conn: usize, epoch: u64, body: Vec<u8> },
+    /// Richiesta di generazione: la risposta arriva più tardi su `conn`.
+    Chat { conn: usize, epoch: u64, body: Vec<u8>, api: Api },
 }
 
 struct Conn {
     handle: SocketHandle,
+    port: u16,
     req: Vec<u8>,
     resp: Vec<u8>,
     sent: usize,
@@ -71,6 +83,10 @@ struct Conn {
     /// a un altro client.
     epoch: u64,
     waiting: bool,
+    /// Risposta a flusso (SSE o NDJSON): la connessione resta aperta finché
+    /// il generatore non chiama `stream_end`.
+    streaming: bool,
+    stream_done: bool,
 }
 
 /// Risposta immediata o rimandata (la produrrà il ciclo principale).
@@ -86,21 +102,23 @@ pub static MODEL_NAME: Mutex<Option<String>> = Mutex::new(None);
 
 pub struct Server {
     conns: Vec<Conn>,
-    port: u16,
 }
 
 const PAGE: &str = include_str!("pagina.html");
 
+/// Intestazioni comuni: CORS aperto (le API sono pensate per la rete locale).
+const COMMON: &str = "Connection: close\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\n";
+
 fn response(code: &str, ctype: &str, body: &[u8]) -> Vec<u8> {
-    let mut r = format!(
-        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n",
-        code,
-        ctype,
-        body.len()
-    )
-    .into_bytes();
+    let mut r = format!("HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n{}\r\n", code, ctype, body.len(), COMMON)
+        .into_bytes();
     r.extend_from_slice(body);
     r
+}
+
+/// Intestazione di una risposta a flusso (senza Content-Length: finisce con la chiusura).
+pub fn stream_header(ctype: &str) -> Vec<u8> {
+    format!("HTTP/1.1 200 OK\r\nContent-Type: {}\r\n{}\r\n", ctype, COMMON).into_bytes()
 }
 
 fn find(h: &[u8], needle: &[u8]) -> Option<usize> {
@@ -114,7 +132,7 @@ fn parse(req: &[u8]) -> Option<(String, String, Vec<u8>)> {
     let mut lines = head.split("\r\n");
     let mut first = lines.next()?.split(' ');
     let method = String::from(first.next()?);
-    let path = String::from(first.next()?);
+    let path = String::from(first.next()?.split('?').next().unwrap_or("/"));
     let mut len = 0usize;
     for l in lines {
         if let Some((k, v)) = l.split_once(':') {
@@ -142,16 +160,50 @@ fn body_text_or_field(body: &[u8], field: &str) -> String {
     }
 }
 
-pub fn raw_response(code: &str, ctype: &str, body: &[u8]) -> Vec<u8> {
-    response(code, ctype, body)
-}
-
 pub fn json_response(code: &str, body: &str) -> Vec<u8> {
     response(code, "application/json", body.as_bytes())
 }
 
+/// Nome di modello per le API (nome del file senza `.gguf`).
+pub fn model_id(file: &str) -> &str {
+    file.strip_suffix(".gguf").unwrap_or(file)
+}
+
+/// Elenco dei modelli scaricati nel formato di Ollama (/api/tags).
+fn ollama_tags() -> String {
+    let files = FILES.lock();
+    let now = crate::sysinfo::rfc3339(crate::sysinfo::unix_now());
+    let items: Vec<String> = files
+        .iter()
+        .filter(|f| f.name.ends_with(".gguf"))
+        .map(|f| {
+            let id = json_escape(model_id(&f.name));
+            format!(
+                "{{\"name\":\"{id}\",\"model\":\"{id}\",\"modified_at\":\"{now}\",\"size\":{},\"digest\":\"{}\",\
+                 \"details\":{{\"format\":\"gguf\",\"family\":\"\",\"parameter_size\":\"\",\"quantization_level\":\"\"}}}}",
+                f.len,
+                f.sha256
+            )
+        })
+        .collect();
+    format!("{{\"models\":[{}]}}", items.join(","))
+}
+
 fn handle(method: &str, path: &str, body: &[u8], status: &str, conn: (usize, u64), actions: &mut Vec<Action>) -> Reply {
+    let later = |actions: &mut Vec<Action>, api: Api| {
+        actions.push(Action::Chat { conn: conn.0, epoch: conn.1, body: body.to_vec(), api });
+        Reply::Later
+    };
     Reply::Now(match (method, path) {
+        // Richieste preliminari CORS dei browser.
+        ("OPTIONS", _) => {
+            format!(
+                "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
+                 Access-Control-Allow-Headers: *\r\nAccess-Control-Max-Age: 86400\r\n{}\r\n",
+                COMMON
+            )
+            .into_bytes()
+        }
         ("GET", "/") | ("GET", "/index.html") => response("200 OK", "text/html; charset=utf-8", PAGE.as_bytes()),
         ("GET", "/api/stato") => response("200 OK", "application/json", status.as_bytes()),
         ("POST", "/api/carica") => {
@@ -163,66 +215,120 @@ fn handle(method: &str, path: &str, body: &[u8], status: &str, conn: (usize, u64
                 json_response("404 Not Found", "{\"ok\":false,\"errore\":\"file non trovato: scaricalo prima\"}")
             }
         }
-        ("GET", "/v1/models") => {
-            let data = match MODEL_NAME.lock().as_ref() {
-                Some(n) => format!("[{{\"id\":\"{}\",\"object\":\"model\",\"owned_by\":\"all.llm\"}}]", json_escape(n)),
-                None => String::from("[]"),
-            };
-            json_response("200 OK", &format!("{{\"object\":\"list\",\"data\":{}}}", data))
-        }
-        ("POST", "/v1/chat/completions") => {
-            if MODEL_NAME.lock().is_none() {
-                json_response("503 Service Unavailable", "{\"error\":{\"message\":\"nessun modello caricato\"}}")
-            } else {
-                actions.push(Action::Chat { conn: conn.0, epoch: conn.1, body: body.to_vec() });
-                return Reply::Later;
-            }
-        }
         ("POST", "/api/scarica") => {
             // Corpo: l'URL, come testo semplice oppure JSON {"url": "..."}.
-            let text = core::str::from_utf8(body).unwrap_or("").trim();
-            let url = if text.starts_with('{') {
-                text.split("\"url\"")
-                    .nth(1)
-                    .and_then(|r| r.split('"').nth(1))
-                    .map(String::from)
-                    .unwrap_or_default()
-            } else {
-                String::from(text)
-            };
+            let url = body_text_or_field(body, "url");
             if url.starts_with("http://") {
                 actions.push(Action::Download(url));
-                response("202 Accepted", "application/json", b"{\"ok\":true}")
+                json_response("202 Accepted", "{\"ok\":true}")
             } else {
-                response("400 Bad Request", "application/json", b"{\"ok\":false,\"errore\":\"serve un URL http://\"}")
+                json_response("400 Bad Request", "{\"ok\":false,\"errore\":\"serve un URL http://\"}")
             }
         }
+        // --- OpenAI ---
+        ("GET", "/v1/models") => {
+            let data: Vec<String> = FILES
+                .lock()
+                .iter()
+                .filter(|f| f.name.ends_with(".gguf"))
+                .map(|f| format!("{{\"id\":\"{}\",\"object\":\"model\",\"owned_by\":\"all.llm\"}}", json_escape(model_id(&f.name))))
+                .collect();
+            json_response("200 OK", &format!("{{\"object\":\"list\",\"data\":[{}]}}", data.join(",")))
+        }
+        ("POST", "/v1/chat/completions") => return later(actions, Api::OpenAiChat),
+        // --- Ollama ---
+        ("GET", "/api/version") => json_response("200 OK", "{\"version\":\"0.9.0\"}"),
+        ("GET", "/api/tags") => json_response("200 OK", &ollama_tags()),
+        ("GET", "/api/ps") => {
+            let items = match MODEL_NAME.lock().as_ref() {
+                Some(n) => format!("{{\"name\":\"{n}\",\"model\":\"{n}\",\"size\":0,\"digest\":\"\",\"expires_at\":\"\"}}", n = json_escape(n)),
+                None => String::new(),
+            };
+            json_response("200 OK", &format!("{{\"models\":[{}]}}", items))
+        }
+        ("POST", "/api/show") => json_response(
+            "200 OK",
+            "{\"modelfile\":\"\",\"parameters\":\"\",\"template\":\"\",\"details\":{\"format\":\"gguf\"},\"model_info\":{},\"capabilities\":[\"completion\"]}",
+        ),
+        ("POST", "/api/chat") => return later(actions, Api::OllamaChat),
+        ("POST", "/api/generate") => return later(actions, Api::OllamaGenerate),
         _ => response("404 Not Found", "text/plain; charset=utf-8", "Pagina non trovata".as_bytes()),
     })
 }
 
 impl Server {
-    pub fn new(sockets: &mut SocketSet<'static>, port: u16, n: usize) -> Self {
-        let conns = (0..n)
-            .map(|_| {
+    /// `ports`: (porta, connessioni contemporanee).
+    pub fn new(sockets: &mut SocketSet<'static>, ports: &[(u16, usize)]) -> Self {
+        let mut conns = Vec::new();
+        for &(port, n) in ports {
+            for _ in 0..n {
                 let s = tcp::Socket::new(
-                    tcp::SocketBuffer::new(vec![0u8; 16 * 1024]),
+                    tcp::SocketBuffer::new(vec![0u8; 32 * 1024]),
                     tcp::SocketBuffer::new(vec![0u8; 64 * 1024]),
                 );
-                Conn { handle: sockets.add(s), req: Vec::new(), resp: Vec::new(), sent: 0, epoch: 0, waiting: false }
-            })
-            .collect();
-        Server { conns, port }
+                conns.push(Conn {
+                    handle: sockets.add(s),
+                    port,
+                    req: Vec::new(),
+                    resp: Vec::new(),
+                    sent: 0,
+                    epoch: 0,
+                    waiting: false,
+                    streaming: false,
+                    stream_done: false,
+                });
+            }
+        }
+        Server { conns }
+    }
+
+    fn conn(&mut self, conn: usize, epoch: u64) -> Option<&mut Conn> {
+        self.conns.get_mut(conn).filter(|c| c.epoch == epoch)
     }
 
     /// Consegna una risposta rimandata (se il client è ancora quello).
     pub fn respond(&mut self, conn: usize, epoch: u64, resp: Vec<u8>) {
-        if let Some(c) = self.conns.get_mut(conn) {
-            if c.epoch == epoch && c.waiting {
-                c.resp = resp;
+        if let Some(c) = self.conn(conn, epoch).filter(|c| c.waiting) {
+            c.resp = resp;
+            c.sent = 0;
+            c.waiting = false;
+        }
+    }
+
+    /// Inizia una risposta a flusso. `false` se il client se n'è andato.
+    pub fn stream_begin(&mut self, conn: usize, epoch: u64, header: Vec<u8>) -> bool {
+        match self.conn(conn, epoch).filter(|c| c.waiting) {
+            Some(c) => {
+                c.resp = header;
                 c.sent = 0;
                 c.waiting = false;
+                c.streaming = true;
+                c.stream_done = false;
+                true
             }
+            None => false,
+        }
+    }
+
+    /// Aggiunge dati alla risposta a flusso. `false` se il client se n'è andato.
+    pub fn stream_push(&mut self, conn: usize, epoch: u64, data: &[u8]) -> bool {
+        match self.conn(conn, epoch).filter(|c| c.streaming && !c.stream_done) {
+            Some(c) => {
+                // I byte già spediti non servono più.
+                if c.sent > 64 * 1024 {
+                    c.resp.drain(..c.sent);
+                    c.sent = 0;
+                }
+                c.resp.extend_from_slice(data);
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn stream_end(&mut self, conn: usize, epoch: u64) {
+        if let Some(c) = self.conn(conn, epoch) {
+            c.stream_done = true;
         }
     }
 
@@ -237,7 +343,9 @@ impl Server {
                 c.resp.clear();
                 c.sent = 0;
                 c.waiting = false;
-                let _ = s.listen(self.port);
+                c.streaming = false;
+                c.stream_done = false;
+                let _ = s.listen(c.port);
                 continue;
             }
             if c.waiting {
@@ -251,12 +359,19 @@ impl Server {
                     });
                 }
                 if let Some((m, p, body)) = parse(&c.req) {
-                    match handle(&m, &p, &body, status, (idx, c.epoch), actions) {
+                    // Sulla porta di Ollama "/" risponde come Ollama.
+                    let p = if c.port == 11434 && p == "/" { String::from("/ollama") } else { p };
+                    let r = if p == "/ollama" {
+                        Reply::Now(response("200 OK", "text/plain; charset=utf-8", b"Ollama is running"))
+                    } else {
+                        handle(&m, &p, &body, status, (idx, c.epoch), actions)
+                    };
+                    match r {
                         Reply::Now(r) => c.resp = r,
                         Reply::Later => c.waiting = true,
                     }
                     c.sent = 0;
-                } else if c.req.len() > 64 * 1024 {
+                } else if c.req.len() > 1024 * 1024 {
                     c.resp = response("413 Payload Too Large", "text/plain", b"Richiesta troppo grande");
                     c.sent = 0;
                 } else if !s.may_recv() && !c.req.is_empty() {
@@ -268,9 +383,9 @@ impl Server {
                 if let Ok(n) = s.send_slice(&c.resp[c.sent..]) {
                     c.sent += n;
                 }
-                if c.sent == c.resp.len() {
-                    s.close();
-                }
+            }
+            if !c.resp.is_empty() && c.sent == c.resp.len() && (!c.streaming || c.stream_done) && s.may_send() {
+                s.close();
             }
         }
     }

@@ -47,7 +47,7 @@ args=(
     -device usb-storage,bus=xhci.0,drive=usbstick,bootindex=0
     -drive if=none,id=nvme0,format=raw,file="$build/nvme.img"
     -device nvme,serial=allm-test,drive=nvme0
-    -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${ALLM_HTTP_PORT:-18080}-:80" -device e1000e,netdev=net0
+    -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${ALLM_HTTP_PORT:-18080}-:80,hostfwd=tcp:127.0.0.1:${ALLM_OLLAMA_PORT:-18434}-:11434" -device e1000e,netdev=net0
     -netdev user,id=net1 -device virtio-net-pci,netdev=net1
     -device isa-debug-exit,iobase=0xf4,iosize=0x04
 )
@@ -65,6 +65,10 @@ net_checks() {
     local page
     page=$(curl -sf --max-time 5 "$api/") || { net_result="pagina web non raggiungibile"; return; }
     grep -q "all<span>.llm" <<<"$page" || { net_result="pagina web non valida"; return; }
+    page=$(curl -sf --max-time 5 "http://127.0.0.1:${ALLM_OLLAMA_PORT:-18434}/") || { net_result="porta Ollama non raggiungibile"; return; }
+    grep -q "Ollama is running" <<<"$page" || { net_result="porta Ollama: risposta non valida"; return; }
+    page=$(curl -sf --max-time 5 "http://127.0.0.1:${ALLM_OLLAMA_PORT:-18434}/api/tags") || { net_result="Ollama /api/tags non raggiungibile"; return; }
+    grep -q '"models"' <<<"$page" || { net_result="Ollama /api/tags non valido"; return; }
     mkdir -p "$build/web"
     [ -f "$build/web/prova.bin" ] || head -c $((64 * 1024 * 1024)) /dev/urandom > "$build/web/prova.bin"
     local want; want=$(sha256sum "$build/web/prova.bin" | cut -d' ' -f1)
@@ -150,16 +154,13 @@ model_checks() {
     curl -sf --max-time 5 -X POST --data "$name" "$api/api/carica" >/dev/null || { model_result="caricamento rifiutato"; return; }
     for _ in $(seq 1 600); do grep -qE "Prova di generazione|Modello non caricato" "$log" && break; sleep 0.5; done
     grep -q "Prova di generazione:" "$log" || { model_result="modello non caricato o prova fallita"; return; }
-    local q="Qual è la capitale d'Italia? Rispondi in una frase."
-    curl -sf --max-time 300 -H 'Content-Type: application/json' \
-        -d "{\"messages\":[{\"role\":\"user\",\"content\":\"$q\"}],\"temperature\":0,\"max_tokens\":40}" \
-        "$api/v1/chat/completions" > "$build/chat.json" || { model_result="chat OpenAI non riuscita"; return; }
-    chat_text=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['choices'][0]['message']['content'])" "$build/chat.json" 2>/dev/null)
-    curl -sf --max-time 300 -H 'Content-Type: application/json' \
-        -d "{\"messages\":[{\"role\":\"user\",\"content\":\"$q\"}],\"temperature\":0,\"max_tokens\":40,\"stream\":true}" \
-        "$api/v1/chat/completions" > "$build/chat-stream.txt" || { model_result="chat OpenAI in streaming non riuscita"; return; }
-    grep -q "data: \[DONE\]" "$build/chat-stream.txt" || { model_result="streaming SSE non valido"; return; }
-    model_result=ok
+    if python3 "$(dirname "$0")/verifica-api.py" --openai "$api" --ollama "http://127.0.0.1:${ALLM_OLLAMA_PORT:-18434}" \
+        --modello "${name%.gguf}" > "$build/verifica-api.txt" 2>&1; then
+        model_result=ok
+    else
+        model_result="verifica delle API fallita (vedi $build/verifica-api.txt)"
+    fi
+    chat_text=$(sed -n "s/.*OpenAI risposta unica[^:]*: //p" "$build/verifica-api.txt")
 }
 
 case "$mode" in
@@ -235,8 +236,12 @@ test-modello)
     boot_and_wait "$img" "$build/serial-modello.log" "$build/screen-modello.png" "ALLM-BOOT-OK" \
         "ERRORE FATALE|ECCEZIONE CPU" model_checks
     sed 's/\x1b\[[0-9;]*m//g' "$build/serial-modello.log" | tr -d '\r' | sed -n '/== Modello ==/,$p' | head -30
-    [ "$result" = ok ] && [ "$model_result" = ok ] || { echo "PROVA FALLITA (modello): $result / $model_result" >&2; exit 1; }
-    echo "Risposta via API OpenAI: $chat_text"
+    if [ "$result" != ok ] || [ "$model_result" != ok ]; then
+        [ -f "$build/verifica-api.txt" ] && cat "$build/verifica-api.txt"
+        echo "PROVA FALLITA (modello): $result / $model_result" >&2
+        exit 1
+    fi
+    cat "$build/verifica-api.txt"
     echo "PROVA MODELLO SUPERATA"
     ;;
 *)

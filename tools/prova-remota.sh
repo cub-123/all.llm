@@ -77,11 +77,8 @@ model_test() {
     [ "$stato" = "completato" ] || return 0
     curl -sf --max-time 5 -X POST --data "$name" "http://$aip/api/carica" >/dev/null || true
     for _ in $(seq 1 120); do grep -qE "Prova di generazione|Modello non caricato" "$out/console-rete.txt" && break; sleep 1; done
-    curl -sf --max-time 120 -H 'Content-Type: application/json' \
-        -d '{"messages":[{"role":"user","content":"Spiega in due frasi che cos'"'"'è un sistema operativo."}],"temperature":0,"max_tokens":120}' \
-        "http://$aip/v1/chat/completions" > "$out/chat.json" || true
-    python3 -c "import json,sys; d=json.load(open(sys.argv[1])); print('Risposta API OpenAI (%s token, %.1f token/s): %s' % (d['usage']['completion_tokens'], d.get('token_al_secondo',0), d['choices'][0]['message']['content']))" "$out/chat.json" 2>/dev/null \
-        || echo "Chat OpenAI non riuscita"
+    python3 "$(dirname "$0")/verifica-api.py" --openai "http://$aip" --ollama "http://$aip:11434" \
+        --modello "${name%.gguf}" 2>&1 | tee "$out/verifica-api.txt" || true
 }
 if [ -n "${ALLM_MODELLO:-}" ]; then
     model_test

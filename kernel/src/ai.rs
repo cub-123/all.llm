@@ -39,6 +39,11 @@ static ENGINE: Mutex<Option<Engine>> = Mutex::new(None);
 static AVX2: AtomicBool = AtomicBool::new(false);
 static REQUESTS: AtomicU64 = AtomicU64::new(0);
 
+/// File del modello caricato (per scegliere il modello chiesto da un client).
+pub fn loaded_file() -> Option<String> {
+    ENGINE.lock().as_ref().map(|e| e.file.clone())
+}
+
 pub fn set_simd(avx2: bool) {
     AVX2.store(avx2, Ordering::Relaxed);
 }
@@ -103,6 +108,9 @@ pub struct ChatResult {
     pub completion_tokens: usize,
     pub tokens_per_s: f64,
     pub finish: &'static str,
+    /// Durate in nanosecondi: elaborazione della domanda e generazione.
+    pub prompt_ns: u64,
+    pub gen_ns: u64,
 }
 
 /// Genera la risposta a una conversazione. `on_text` riceve il testo man mano.
@@ -111,7 +119,7 @@ pub fn chat(
     max_tokens: usize,
     temperature: f32,
     top_p: f32,
-    mut on_text: impl FnMut(&str),
+    mut on_text: impl FnMut(&str) -> bool,
 ) -> Result<ChatResult, String> {
     let mut guard = ENGINE.lock();
     let e = guard.as_mut().ok_or("nessun modello caricato")?;
@@ -125,6 +133,7 @@ pub fn chat(
     let par = SmpPar;
     let simd = simd();
     e.state.pos = 0;
+    let t_prompt = cpu::rdtsc();
     for (i, &t) in ids.iter().enumerate() {
         e.model.forward(&mut e.state, t, &par, simd)?;
         if i % 16 == 0 {
@@ -136,6 +145,7 @@ pub fn chat(
     } else {
         Sampler::new(temperature, 40, top_p, cpu::rdtsc())
     };
+    let prompt_ns = cpu::elapsed_us(t_prompt) * 1000;
     let mut out_bytes: Vec<u8> = Vec::new();
     let mut emitted = 0usize;
     let mut n = 0usize;
@@ -155,14 +165,18 @@ pub fn chat(
             Err(err) => err.valid_up_to(),
         };
         if valid > 0 {
-            on_text(core::str::from_utf8(&out_bytes[emitted..emitted + valid]).unwrap_or(""));
+            let go_on = on_text(core::str::from_utf8(&out_bytes[emitted..emitted + valid]).unwrap_or(""));
             emitted += valid;
+            if !go_on {
+                finish = "cancelled";
+                break;
+            }
         }
         e.model.forward(&mut e.state, next, &par, simd)?;
         net::poll();
     }
-    let secs = (cpu::elapsed_us(t0) as f64 / 1e6).max(1e-6);
-    let tps = n as f64 / secs;
+    let gen_us = cpu::elapsed_us(t0);
+    let tps = n as f64 / (gen_us as f64 / 1e6).max(1e-6);
     publish_info(e, tps);
     Ok(ChatResult {
         text: String::from_utf8_lossy(&out_bytes).into_owned(),
@@ -170,6 +184,8 @@ pub fn chat(
         completion_tokens: n,
         tokens_per_s: tps,
         finish,
+        prompt_ns,
+        gen_ns: gen_us * 1000,
     })
 }
 
@@ -185,7 +201,10 @@ pub fn run_job(job: http::Action) {
                     // Prova: una domanda breve, con la risposta mostrata a schermo.
                     let q = "Qual è la capitale d'Italia? Rispondi in una frase.";
                     crate::kprint!("         Domanda di prova: {}\n         Risposta: ", q);
-                    match chat(&[(String::from("user"), String::from(q))], 64, 0.0, 1.0, |t| crate::kprint!("{}", t)) {
+                    match chat(&[(String::from("user"), String::from(q))], 64, 0.0, 1.0, |t| {
+                        crate::kprint!("{}", t);
+                        true
+                    }) {
                         Ok(r) => crate::kprintln!(
                             "\n  \x1b[92m[ ok ]\x1b[0m Prova di generazione: {} token in risposta, {:.1} token/s su {} CPU",
                             r.completion_tokens,
@@ -198,92 +217,230 @@ pub fn run_job(job: http::Action) {
                 Err(e) => crate::warn!("Modello non caricato: {}", e),
             }
         }
-        http::Action::Chat { conn, epoch, body } => {
-            let resp = openai_chat(&body);
-            net::respond(conn, epoch, resp);
-        }
+        http::Action::Chat { conn, epoch, body, api } => serve_chat(conn, epoch, &body, api),
         http::Action::Download(_) => {}
     }
 }
 
-/// POST /v1/chat/completions (senza streaming, per ora).
-fn openai_chat(body: &[u8]) -> Vec<u8> {
-    let err = |code: &str, msg: &str| {
-        http::json_response(code, &format!("{{\"error\":{{\"message\":\"{}\",\"type\":\"invalid_request_error\"}}}}", http::json_escape(msg)))
-    };
-    let Ok(text) = core::str::from_utf8(body) else { return err("400 Bad Request", "corpo non UTF-8") };
-    let req = match json::parse(text) {
-        Ok(j) => j,
-        Err(e) => return err("400 Bad Request", &e),
-    };
+/// Richiesta di generazione già interpretata, comune alle API.
+struct Request {
+    model: String,
+    messages: Vec<(String, String)>,
+    max_tokens: usize,
+    temperature: f32,
+    top_p: f32,
+    stream: bool,
+}
+
+fn content_text(v: Option<&Json>) -> String {
+    match v {
+        Some(Json::Str(s)) => s.clone(),
+        // Formato a parti: [{"type":"text","text":"..."}]
+        Some(Json::Arr(parts)) => parts.iter().filter_map(|p| p.get("text").and_then(Json::as_str)).collect::<Vec<_>>().join(""),
+        _ => String::new(),
+    }
+}
+
+fn parse_request(body: &[u8], api: http::Api) -> Result<Request, String> {
+    let text = core::str::from_utf8(body).map_err(|_| String::from("corpo non UTF-8"))?;
+    let req = json::parse(text)?;
+    let num = |j: &Json, k: &str| j.get(k).and_then(Json::as_f64);
+    let opts = req.get("options");
+    let opt = |k: &str| opts.and_then(|o| num(o, k));
     let mut messages: Vec<(String, String)> = Vec::new();
-    for m in req.get("messages").and_then(Json::as_arr).unwrap_or(&[]) {
-        let role = m.get("role").and_then(Json::as_str).unwrap_or("user");
-        let content = match m.get("content") {
-            Some(Json::Str(s)) => s.clone(),
-            // Formato a parti: [{"type":"text","text":"..."}]
-            Some(Json::Arr(parts)) => parts.iter().filter_map(|p| p.get("text").and_then(Json::as_str)).collect::<Vec<_>>().join(""),
-            _ => String::new(),
-        };
-        messages.push((String::from(role), content));
+    if api == http::Api::OllamaGenerate {
+        if let Some(sys) = req.get("system").and_then(Json::as_str) {
+            messages.push((String::from("system"), String::from(sys)));
+        }
+        messages.push((String::from("user"), String::from(req.get("prompt").and_then(Json::as_str).unwrap_or(""))));
+    } else {
+        for m in req.get("messages").and_then(Json::as_arr).unwrap_or(&[]) {
+            let role = m.get("role").and_then(Json::as_str).unwrap_or("user");
+            messages.push((String::from(role), content_text(m.get("content"))));
+        }
     }
-    if messages.is_empty() {
-        return err("400 Bad Request", "nessun messaggio");
+    if messages.iter().all(|(_, c)| c.is_empty()) {
+        return Err(String::from("nessun messaggio"));
     }
-    let max_tokens = req
-        .get("max_tokens")
-        .or_else(|| req.get("max_completion_tokens"))
-        .and_then(Json::as_f64)
-        .map(|v| v as usize)
-        .unwrap_or(512);
-    let temperature = req.get("temperature").and_then(Json::as_f64).unwrap_or(0.7) as f32;
-    let top_p = req.get("top_p").and_then(Json::as_f64).unwrap_or(0.95) as f32;
-    let stream = req.get("stream").and_then(Json::as_bool).unwrap_or(false);
-    let id = REQUESTS.fetch_add(1, Ordering::Relaxed) + 1;
-    crate::kprint!("\n\x1b[96m[chat {}]\x1b[0m ", id);
-    let r = match chat(&messages, max_tokens, temperature, top_p, |t| crate::kprint!("{}", t)) {
-        Ok(r) => r,
-        Err(e) => return err("500 Internal Server Error", &e),
+    let ollama = api != http::Api::OpenAiChat;
+    Ok(Request {
+        model: String::from(req.get("model").and_then(Json::as_str).unwrap_or("")),
+        messages,
+        max_tokens: if ollama {
+            opt("num_predict").filter(|v| *v > 0.0).unwrap_or(1024.0) as usize
+        } else {
+            num(&req, "max_tokens").or_else(|| num(&req, "max_completion_tokens")).unwrap_or(1024.0) as usize
+        },
+        temperature: if ollama { opt("temperature") } else { num(&req, "temperature") }.unwrap_or(0.7) as f32,
+        top_p: if ollama { opt("top_p") } else { num(&req, "top_p") }.unwrap_or(0.95) as f32,
+        // Ollama manda a flusso se non indicato diversamente, OpenAI no.
+        stream: req.get("stream").and_then(Json::as_bool).unwrap_or(ollama),
+    })
+}
+
+/// Se il client chiede un modello scaricato ma non caricato, lo si carica.
+fn ensure_model(requested: &str) -> Result<(), String> {
+    let loaded = loaded_file();
+    let wanted = http::FILES
+        .lock()
+        .iter()
+        .find(|f| !requested.is_empty() && (f.name == requested || http::model_id(&f.name) == requested))
+        .map(|f| f.name.clone());
+    match (loaded, wanted) {
+        (Some(l), Some(w)) if l != w => load(&w).map(|_| ()),
+        (None, Some(w)) => load(&w).map(|_| ()),
+        (Some(_), _) => Ok(()),
+        (None, None) => Err(String::from("nessun modello caricato: scaricalo e caricalo prima")),
+    }
+}
+
+fn api_error(api: http::Api, code: &str, msg: &str) -> Vec<u8> {
+    let m = http::json_escape(msg);
+    let body = if api == http::Api::OpenAiChat {
+        format!("{{\"error\":{{\"message\":\"{}\",\"type\":\"invalid_request_error\"}}}}", m)
+    } else {
+        format!("{{\"error\":\"{}\"}}", m)
     };
-    crate::kprintln!("\n\x1b[90m[chat {}: {} token, {:.1} token/s]\x1b[0m", id, r.completion_tokens, r.tokens_per_s);
+    http::json_response(code, &body)
+}
+
+/// Esegue una richiesta di generazione e risponde nel formato dell'API.
+fn serve_chat(conn: usize, epoch: u64, body: &[u8], api: http::Api) {
+    let req = match parse_request(body, api) {
+        Ok(r) => r,
+        Err(e) => return net::respond(conn, epoch, api_error(api, "400 Bad Request", &e)),
+    };
+    if let Err(e) = ensure_model(&req.model) {
+        return net::respond(conn, epoch, api_error(api, "404 Not Found", &e));
+    }
     let model = http::MODEL_NAME.lock().clone().unwrap_or_default();
-    if stream {
-        // Formato SSE dei client OpenAI. Per ora tutto il testo in un solo
-        // pezzo, alla fine: lo streaming token per token arriverà dopo.
-        let created = crate::sysinfo::uptime_s();
-        let chunk = |delta: &str, finish: &str| {
+    let model_j = http::json_escape(&model);
+    let id = REQUESTS.fetch_add(1, Ordering::Relaxed) + 1;
+    let created = crate::sysinfo::unix_now();
+    let now_iso = || crate::sysinfo::rfc3339(crate::sysinfo::unix_now());
+    crate::kprint!("\n\x1b[96m[chat {} {:?}]\x1b[0m ", id, api);
+
+    if req.stream {
+        let ctype = if api == http::Api::OpenAiChat { "text/event-stream" } else { "application/x-ndjson" };
+        if !net::stream_begin(conn, epoch, http::stream_header(ctype)) {
+            return;
+        }
+        let openai_chunk = |delta: &str, finish: &str| {
             format!(
-                "data: {{\"id\":\"chatcmpl-allm-{}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{}\",                 \"choices\":[{{\"index\":0,\"delta\":{},\"finish_reason\":{}}}]}}\n\n",
-                id,
-                created,
-                http::json_escape(&model),
-                delta,
-                finish
+                "data: {{\"id\":\"chatcmpl-allm-{}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{}\",\
+                 \"choices\":[{{\"index\":0,\"delta\":{},\"finish_reason\":{}}}]}}\n\n",
+                id, created, model_j, delta, finish
             )
         };
-        let mut body = chunk(
-            &format!("{{\"role\":\"assistant\",\"content\":\"{}\"}}", http::json_escape(&r.text)),
-            "null",
-        );
-        body.push_str(&chunk("{}", &format!("\"{}\"", r.finish)));
-        body.push_str("data: [DONE]\n\n");
-        return http::raw_response("200 OK", "text/event-stream", body.as_bytes());
+        if api == http::Api::OpenAiChat {
+            net::stream_push(conn, epoch, openai_chunk("{\"role\":\"assistant\",\"content\":\"\"}", "null").as_bytes());
+        }
+        let result = chat(&req.messages, req.max_tokens, req.temperature, req.top_p, |t| {
+            crate::kprint!("{}", t);
+            let piece = http::json_escape(t);
+            let line = match api {
+                http::Api::OpenAiChat => openai_chunk(&format!("{{\"content\":\"{}\"}}", piece), "null"),
+                http::Api::OllamaChat => format!(
+                    "{{\"model\":\"{}\",\"created_at\":\"{}\",\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"}},\"done\":false}}\n",
+                    model_j,
+                    now_iso(),
+                    piece
+                ),
+                http::Api::OllamaGenerate => format!(
+                    "{{\"model\":\"{}\",\"created_at\":\"{}\",\"response\":\"{}\",\"done\":false}}\n",
+                    model_j,
+                    now_iso(),
+                    piece
+                ),
+            };
+            // Il client se n'è andato: si smette di generare.
+            net::stream_push(conn, epoch, line.as_bytes())
+        });
+        let end = match (&result, api) {
+            (Ok(r), http::Api::OpenAiChat) => {
+                let mut s = openai_chunk("{}", &format!("\"{}\"", if r.finish == "length" { "length" } else { "stop" }));
+                s.push_str("data: [DONE]\n\n");
+                s
+            }
+            (Ok(r), _) => {
+                let tail = format!(
+                    "\"done\":true,\"done_reason\":\"{}\",\"total_duration\":{},\"load_duration\":0,\"prompt_eval_count\":{},\
+                     \"prompt_eval_duration\":{},\"eval_count\":{},\"eval_duration\":{}}}\n",
+                    if r.finish == "length" { "length" } else { "stop" },
+                    r.prompt_ns + r.gen_ns,
+                    r.prompt_tokens,
+                    r.prompt_ns,
+                    r.completion_tokens,
+                    r.gen_ns
+                );
+                if api == http::Api::OllamaChat {
+                    format!(
+                        "{{\"model\":\"{}\",\"created_at\":\"{}\",\"message\":{{\"role\":\"assistant\",\"content\":\"\"}},{}",
+                        model_j,
+                        now_iso(),
+                        tail
+                    )
+                } else {
+                    format!("{{\"model\":\"{}\",\"created_at\":\"{}\",\"response\":\"\",{}", model_j, now_iso(), tail)
+                }
+            }
+            (Err(e), http::Api::OpenAiChat) => format!("data: {{\"error\":{{\"message\":\"{}\"}}}}\n\n", http::json_escape(e)),
+            (Err(e), _) => format!("{{\"error\":\"{}\"}}\n", http::json_escape(e)),
+        };
+        net::stream_push(conn, epoch, end.as_bytes());
+        net::stream_end(conn, epoch);
+        if let Ok(r) = result {
+            crate::kprintln!("\n\x1b[90m[chat {}: {} token, {:.1} token/s, {}]\x1b[0m", id, r.completion_tokens, r.tokens_per_s, r.finish);
+        }
+        return;
     }
-    http::json_response(
-        "200 OK",
-        &format!(
+
+    // Risposta unica.
+    let r = match chat(&req.messages, req.max_tokens, req.temperature, req.top_p, |t| {
+        crate::kprint!("{}", t);
+        true
+    }) {
+        Ok(r) => r,
+        Err(e) => return net::respond(conn, epoch, api_error(api, "500 Internal Server Error", &e)),
+    };
+    crate::kprintln!("\n\x1b[90m[chat {}: {} token, {:.1} token/s]\x1b[0m", id, r.completion_tokens, r.tokens_per_s);
+    let text = http::json_escape(&r.text);
+    let finish = if r.finish == "length" { "length" } else { "stop" };
+    let body = match api {
+        http::Api::OpenAiChat => format!(
             "{{\"id\":\"chatcmpl-allm-{}\",\"object\":\"chat.completion\",\"created\":{},\"model\":\"{}\",\
              \"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"}},\"finish_reason\":\"{}\"}}],\
              \"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}},\"token_al_secondo\":{:.1}}}",
             id,
-            crate::sysinfo::uptime_s(),
-            http::json_escape(&model),
-            http::json_escape(&r.text),
-            r.finish,
+            created,
+            model_j,
+            text,
+            finish,
             r.prompt_tokens,
             r.completion_tokens,
             r.prompt_tokens + r.completion_tokens,
             r.tokens_per_s
         ),
-    )
+        _ => {
+            let content = if api == http::Api::OllamaChat {
+                format!("\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"}}", text)
+            } else {
+                format!("\"response\":\"{}\"", text)
+            };
+            format!(
+                "{{\"model\":\"{}\",\"created_at\":\"{}\",{},\"done\":true,\"done_reason\":\"{}\",\"total_duration\":{},\
+                 \"load_duration\":0,\"prompt_eval_count\":{},\"prompt_eval_duration\":{},\"eval_count\":{},\"eval_duration\":{}}}",
+                model_j,
+                now_iso(),
+                content,
+                finish,
+                r.prompt_ns + r.gen_ns,
+                r.prompt_tokens,
+                r.prompt_ns,
+                r.completion_tokens,
+                r.gen_ns
+            )
+        }
+    };
+    net::respond(conn, epoch, http::json_response("200 OK", &body));
 }
