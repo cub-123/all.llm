@@ -1,0 +1,94 @@
+# Roadmap
+
+Il progetto procede a fasi. Ogni fase termina con qualcosa che si può provare,
+prima in QEMU (in automatico, anche nella CI) e poi su hardware reale.
+L'ordine segue la scelta fatta all'inizio: prima un sistema completo su CPU,
+con rete e interfaccia web, poi le GPU.
+
+Legenda: ✅ fatto · 🔨 in corso · ⏳ da fare
+
+## Fase 0 — Avvio e rilevamento hardware ✅
+
+- ✅ Applicazione UEFI in Rust `no_std` con FPU hardware (target personalizzato).
+- ✅ Console grafica (GOP) + seriale, registro di avvio salvato su file.
+- ✅ CPU: CPUID, attivazione SSE/AVX/AVX-512, misura del TSC.
+- ✅ Memoria: mappa UEFI, heap del kernel.
+- ✅ ACPI: MADT (CPU, IOAPIC), MCFG (PCIe), FADT.
+- ✅ PCI Express: enumerazione, riconoscimento GPU NVIDIA/AMD, rete, NVMe, USB.
+- ✅ Prova di calcolo SIMD con verifica del risultato.
+- ✅ ExitBootServices, GDT/TSS/IDT proprie, gestione delle eccezioni.
+- ✅ Prova automatica in QEMU + CI su GitHub.
+- ⏳ Verifica su hardware reale (PC di sviluppo e secondo PC).
+
+## Fase 1 — Fondamenta del kernel ⏳
+
+- Tabelle delle pagine proprie: memoria in pagine da 1 GiB/2 MiB,
+  framebuffer write-combining, MMIO non in cache.
+- Allocatore di pagine fisiche per grandi blocchi (pesi dei modelli, decine di GiB).
+- Multiprocessore: avvio di tutti i core (INIT-SIPI-SIPI), pile per core,
+  coda di lavori parallela.
+- Interrupt: APIC locale e IOAPIC/MSI, timer.
+- Tastiera: PS/2 e USB (driver xHCI + HID), shell locale minima.
+- File di configurazione `\allm\config.toml` sulla chiavetta.
+- Lettura dei file del modello dalla chiavetta/ESP prima di lasciare il firmware.
+- Spegnimento e riavvio via ACPI.
+
+## Fase 2 — Inferenza su CPU ⏳
+
+- Lettura dei file GGUF (metadati, tensori, quantizzazioni).
+- Tokenizer BPE/SentencePiece dai metadati GGUF, template di chat.
+- Architetture: Llama 3.x, Qwen 2.5/3, Mistral, Gemma; poi i modelli MoE.
+- Quantizzazioni: F16, BF16, Q8_0, Q4_0, Q4_K, Q5_K, Q6_K (poi IQ*).
+- Kernel AVX2/AVX-512 multi-core, cache KV, campionamento (temperatura, top-k/p).
+- Verifica di correttezza: confronto dei logit con llama.cpp sugli stessi pesi.
+
+## Fase 3 — Rete e interfaccia web ⏳
+
+- Driver di rete: virtio-net, Intel e1000/e1000e, igb (I210/I211), igc
+  (I225/I226), Realtek r8169/r8125.
+- Stack TCP/IP (smoltcp), DHCP, nome `allm.local` (mDNS).
+- Server HTTP con API compatibile **OpenAI** (`/v1/chat/completions`, streaming)
+  e **Ollama** (`/api/chat`, `/api/generate`, `/api/tags`): funzionano Open WebUI,
+  i plugin per editor e gli altri client esistenti.
+- Interfaccia web integrata: chat + pannello di configurazione (modelli, GPU,
+  rete, utenti) in un'unica pagina.
+- Accesso protetto da token; TLS per l'interfaccia.
+
+## Fase 4 — Archivio modelli e download ⏳
+
+- Driver NVMe e USB mass storage; partizione dati di all.llm per i modelli.
+- Client HTTPS (TLS 1.3) con certificati radice aggiornabili.
+- Download da Hugging Face (file GGUF, ripresa dei download) e dal registro
+  Ollama (manifest OCI → blob GGUF), con verifica SHA-256.
+- Caricamento di un modello anche dal browser.
+
+## Fase 5 — GPU NVIDIA ⏳
+
+- Prima la RTX 2080 (Turing), poi Ampere, Ada e Blackwell.
+- Avvio della GPU con il firmware GSP ufficiale (file di linux-firmware,
+  ridistribuibili), comunicazione RPC con il GSP, canali di calcolo e DMA.
+- Kernel di calcolo scritti per ogni architettura (SASS).
+
+## Fase 6 — GPU AMD ⏳
+
+- Prima la scheda AMD disponibile per le prove.
+- Inizializzazione via PSP/SMU con il firmware di linux-firmware.
+- Kernel di calcolo compilati in anticipo con il backend AMDGPU di LLVM: l'ISA
+  AMD è documentata e il compilatore è libero, un vantaggio rispetto a NVIDIA.
+
+## Fase 7 — Multi-GPU ⏳
+
+- Divisione del modello per strati tra più GPU (anche NVIDIA + AMD + CPU).
+- Poi parallelismo tensoriale con trasferimenti PCIe peer-to-peer, se supportati.
+
+## Fase 8 — App create dall'AI ⏳
+
+- Ambiente isolato in cui girano programmi scritti dal modello (scelta da fare
+  tra un interprete WebAssembly e un linguaggio di scripting incorporato).
+- Le app compaiono nell'interfaccia web e possono usare il modello.
+
+## Trasversali
+
+- Sicurezza: IOMMU, autenticazione, aggiornamenti dei certificati.
+- Port su ARM64 (UEFI aarch64).
+- Prove su hardware reale a ogni fase (PC di sviluppo, secondo PC, GPU AMD).

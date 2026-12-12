@@ -1,0 +1,150 @@
+//! Lettura delle tabelle ACPI: elenco CPU (MADT), spazio di configurazione
+//! PCI Express (MCFG), tabella FADT.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::ptr::read_unaligned;
+
+#[derive(Clone, Copy, Debug)]
+pub struct EcamRegion {
+    pub base: u64,
+    pub segment: u16,
+    pub bus_start: u8,
+    pub bus_end: u8,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct IoApic {
+    pub id: u8,
+    pub address: u32,
+    pub gsi_base: u32,
+}
+
+#[derive(Default)]
+pub struct AcpiInfo {
+    pub revision: u8,
+    pub oem_id: String,
+    pub tables: Vec<([u8; 4], u64)>,
+    pub lapic_address: u64,
+    /// ID APIC delle CPU logiche abilitate.
+    pub cpu_apic_ids: Vec<u32>,
+    pub cpus_online_capable: usize,
+    pub io_apics: Vec<IoApic>,
+    pub ecam: Vec<EcamRegion>,
+    pub fadt: Option<u64>,
+}
+
+fn sum(addr: u64, len: usize) -> u8 {
+    (0..len).fold(0u8, |acc, i| acc.wrapping_add(unsafe { *((addr as usize + i) as *const u8) }))
+}
+
+fn rd<T: Copy>(addr: u64) -> T {
+    unsafe { read_unaligned(addr as *const T) }
+}
+
+fn sig(addr: u64) -> [u8; 4] {
+    rd::<[u8; 4]>(addr)
+}
+
+fn table_len(addr: u64) -> u32 {
+    rd::<u32>(addr + 4)
+}
+
+pub fn sig_str(s: &[u8; 4]) -> String {
+    s.iter().map(|&c| if c.is_ascii_graphic() { c as char } else { '?' }).collect()
+}
+
+/// Legge le tabelle a partire dall'RSDP fornito dal firmware.
+pub fn parse(rsdp: u64) -> Result<AcpiInfo, &'static str> {
+    if rd::<[u8; 8]>(rsdp) != *b"RSD PTR " {
+        return Err("firma RSDP non valida");
+    }
+    if sum(rsdp, 20) != 0 {
+        return Err("checksum RSDP errato");
+    }
+    let mut info = AcpiInfo { revision: rd::<u8>(rsdp + 15), ..Default::default() };
+    info.oem_id = rd::<[u8; 6]>(rsdp + 9).iter().map(|&c| c as char).collect::<String>().trim().into();
+
+    let (root, entry_size) = if info.revision >= 2 && rd::<u64>(rsdp + 24) != 0 {
+        (rd::<u64>(rsdp + 24), 8u64)
+    } else {
+        (rd::<u32>(rsdp + 16) as u64, 4u64)
+    };
+    let root_len = table_len(root) as u64;
+    if root_len < 36 || sum(root, root_len as usize) != 0 {
+        return Err("tabella XSDT/RSDT non valida");
+    }
+    let n = (root_len - 36) / entry_size;
+    for i in 0..n {
+        let p = root + 36 + i * entry_size;
+        let addr = if entry_size == 8 { rd::<u64>(p) } else { rd::<u32>(p) as u64 };
+        if addr == 0 {
+            continue;
+        }
+        let s = sig(addr);
+        info.tables.push((s, addr));
+        match &s {
+            b"APIC" => parse_madt(addr, &mut info),
+            b"MCFG" => parse_mcfg(addr, &mut info),
+            b"FACP" => info.fadt = Some(addr),
+            _ => {}
+        }
+    }
+    Ok(info)
+}
+
+fn parse_madt(addr: u64, info: &mut AcpiInfo) {
+    let len = table_len(addr) as u64;
+    info.lapic_address = rd::<u32>(addr + 36) as u64;
+    let mut p = addr + 44;
+    while p + 2 <= addr + len {
+        let ty = rd::<u8>(p);
+        let elen = rd::<u8>(p + 1) as u64;
+        if elen < 2 {
+            break;
+        }
+        match ty {
+            0 => {
+                // APIC locale: bit 0 = abilitata, bit 1 = attivabile in seguito.
+                let apic_id = rd::<u8>(p + 3) as u32;
+                let flags = rd::<u32>(p + 4);
+                if flags & 1 != 0 {
+                    info.cpu_apic_ids.push(apic_id);
+                } else if flags & 2 != 0 {
+                    info.cpus_online_capable += 1;
+                }
+            }
+            1 => info.io_apics.push(IoApic {
+                id: rd::<u8>(p + 2),
+                address: rd::<u32>(p + 4),
+                gsi_base: rd::<u32>(p + 8),
+            }),
+            5 => info.lapic_address = rd::<u64>(p + 4),
+            9 => {
+                let x2id = rd::<u32>(p + 4);
+                let flags = rd::<u32>(p + 8);
+                if flags & 1 != 0 && !info.cpu_apic_ids.contains(&x2id) {
+                    info.cpu_apic_ids.push(x2id);
+                } else if flags & 2 != 0 {
+                    info.cpus_online_capable += 1;
+                }
+            }
+            _ => {}
+        }
+        p += elen;
+    }
+}
+
+fn parse_mcfg(addr: u64, info: &mut AcpiInfo) {
+    let len = table_len(addr) as u64;
+    let mut p = addr + 44;
+    while p + 16 <= addr + len {
+        info.ecam.push(EcamRegion {
+            base: rd::<u64>(p),
+            segment: rd::<u16>(p + 8),
+            bus_start: rd::<u8>(p + 10),
+            bus_end: rd::<u8>(p + 11),
+        });
+        p += 16;
+    }
+}

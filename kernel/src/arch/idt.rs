@@ -1,0 +1,294 @@
+//! GDT, TSS e IDT del kernel.
+//!
+//! Dopo ExitBootServices le tabelle del firmware stanno in memoria che non è
+//! più garantita: installiamo le nostre. Per ora le eccezioni sono fatali e
+//! vengono mostrate a schermo e sulla seriale con lo stato dei registri.
+
+use core::arch::{asm, global_asm};
+use core::mem::size_of;
+
+#[repr(C, packed)]
+struct Tss {
+    _reserved0: u32,
+    rsp: [u64; 3],
+    _reserved1: u64,
+    ist: [u64; 7],
+    _reserved2: u64,
+    _reserved3: u16,
+    iomap_base: u16,
+}
+
+#[repr(C, packed)]
+struct DescriptorPointer {
+    limit: u16,
+    base: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct IdtEntry {
+    offset_lo: u16,
+    selector: u16,
+    ist: u8,
+    attr: u8,
+    offset_mid: u16,
+    offset_hi: u32,
+    _zero: u32,
+}
+
+impl IdtEntry {
+    const EMPTY: Self = Self { offset_lo: 0, selector: 0, ist: 0, attr: 0, offset_mid: 0, offset_hi: 0, _zero: 0 };
+
+    fn new(handler: u64, ist: u8) -> Self {
+        Self {
+            offset_lo: handler as u16,
+            selector: KERNEL_CS,
+            ist,
+            attr: 0x8e, // presente, DPL 0, interrupt gate a 64 bit
+            offset_mid: (handler >> 16) as u16,
+            offset_hi: (handler >> 32) as u32,
+            _zero: 0,
+        }
+    }
+}
+
+const KERNEL_CS: u16 = 0x08;
+const KERNEL_DS: u16 = 0x10;
+const TSS_SEL: u16 = 0x18;
+
+#[repr(C, align(16))]
+struct Stack<const N: usize>([u8; N]);
+
+static mut DOUBLE_FAULT_STACK: Stack<32768> = Stack([0; 32768]);
+static mut NMI_STACK: Stack<16384> = Stack([0; 16384]);
+static mut TSS: Tss = Tss {
+    _reserved0: 0,
+    rsp: [0; 3],
+    _reserved1: 0,
+    ist: [0; 7],
+    _reserved2: 0,
+    _reserved3: 0,
+    iomap_base: size_of::<Tss>() as u16,
+};
+static mut GDT: [u64; 5] = [
+    0,
+    0x00af_9a00_0000_ffff, // codice kernel a 64 bit
+    0x00cf_9200_0000_ffff, // dati kernel
+    0,                     // TSS (parte bassa)
+    0,                     // TSS (parte alta)
+];
+static mut IDT: [IdtEntry; 256] = [IdtEntry::EMPTY; 256];
+
+unsafe extern "C" {
+    static allm_isr_table: [u64; 32];
+    fn allm_isr_unexpected();
+}
+
+/// Installa GDT, TSS e IDT sulla CPU corrente.
+///
+/// # Safety
+/// Da chiamare dopo ExitBootServices, con interrupt disabilitati.
+pub unsafe fn init() {
+    unsafe {
+        let tss = &raw mut TSS;
+        (*tss).ist[0] = (&raw const DOUBLE_FAULT_STACK as u64) + size_of::<Stack<32768>>() as u64;
+        (*tss).ist[1] = (&raw const NMI_STACK as u64) + size_of::<Stack<16384>>() as u64;
+
+        let base = tss as u64;
+        let limit = (size_of::<Tss>() - 1) as u64;
+        let gdt = &raw mut GDT;
+        (*gdt)[3] = (limit & 0xffff)
+            | ((base & 0xff_ffff) << 16)
+            | (0x89 << 40)
+            | (((limit >> 16) & 0xf) << 48)
+            | (((base >> 24) & 0xff) << 56);
+        (*gdt)[4] = base >> 32;
+
+        let gdtr = DescriptorPointer { limit: (size_of::<[u64; 5]>() - 1) as u16, base: gdt as u64 };
+        asm!(
+            "lgdt [{gdtr}]",
+            // Ricarica CS con un "far return".
+            "push {cs}",
+            "lea {tmp}, [rip + 2f]",
+            "push {tmp}",
+            "retfq",
+            "2:",
+            "mov ds, {ds:x}",
+            "mov es, {ds:x}",
+            "mov ss, {ds:x}",
+            "xor {tmp:e}, {tmp:e}",
+            "mov fs, {tmp:x}",
+            "mov gs, {tmp:x}",
+            "ltr {tss:x}",
+            gdtr = in(reg) &gdtr,
+            cs = in(reg) KERNEL_CS as u64,
+            ds = in(reg) KERNEL_DS as u64,
+            tss = in(reg) TSS_SEL as u64,
+            tmp = out(reg) _,
+        );
+
+        let idt = &raw mut IDT;
+        let table = &raw const allm_isr_table;
+        for v in 0..32 {
+            let ist = match v {
+                2 => 2,  // NMI
+                8 => 1,  // double fault
+                18 => 2, // machine check
+                _ => 0,
+            };
+            (*idt)[v] = IdtEntry::new((*table)[v], ist);
+        }
+        for v in 32..256 {
+            (*idt)[v] = IdtEntry::new(allm_isr_unexpected as *const () as u64, 0);
+        }
+        let idtr = DescriptorPointer { limit: (size_of::<[IdtEntry; 256]>() - 1) as u16, base: idt as u64 };
+        asm!("lidt [{}]", in(reg) &idtr, options(readonly, nostack));
+    }
+}
+
+/// Stato salvato dagli stub assembly: in ordine di indirizzo crescente.
+#[repr(C)]
+pub struct ExceptionFrame {
+    r15: u64,
+    r14: u64,
+    r13: u64,
+    r12: u64,
+    r11: u64,
+    r10: u64,
+    r9: u64,
+    r8: u64,
+    rbp: u64,
+    rdi: u64,
+    rsi: u64,
+    rdx: u64,
+    rcx: u64,
+    rbx: u64,
+    rax: u64,
+    vector: u64,
+    error_code: u64,
+    rip: u64,
+    cs: u64,
+    rflags: u64,
+    rsp: u64,
+    ss: u64,
+}
+
+const NAMES: [&str; 32] = [
+    "divisione per zero (#DE)",
+    "debug (#DB)",
+    "NMI",
+    "breakpoint (#BP)",
+    "overflow (#OF)",
+    "limiti superati (#BR)",
+    "istruzione non valida (#UD)",
+    "dispositivo non disponibile (#NM)",
+    "double fault (#DF)",
+    "segmento coprocessore",
+    "TSS non valido (#TS)",
+    "segmento assente (#NP)",
+    "errore di stack (#SS)",
+    "protezione generale (#GP)",
+    "page fault (#PF)",
+    "riservata",
+    "errore x87 (#MF)",
+    "allineamento (#AC)",
+    "machine check (#MC)",
+    "errore SIMD (#XM)",
+    "virtualizzazione (#VE)",
+    "control protection (#CP)",
+    "riservata",
+    "riservata",
+    "riservata",
+    "riservata",
+    "riservata",
+    "riservata",
+    "hypervisor injection (#HV)",
+    "VMM communication (#VC)",
+    "sicurezza (#SX)",
+    "riservata",
+];
+
+extern "sysv64" fn exception_handler(f: &ExceptionFrame) -> ! {
+    let cr2: u64;
+    unsafe { asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack)) };
+    let name = if f.vector < 32 { NAMES[f.vector as usize] } else { "interrupt inatteso" };
+    crate::console::emergency(format_args!(
+        "\n\x1b[1;91m*** ECCEZIONE CPU: {} (vettore {}, codice errore {:#x}) ***\x1b[0m\n\
+         RIP={:#018x} CS={:#06x} RFLAGS={:#010x} RSP={:#018x} SS={:#06x}\n\
+         CR2={:#018x}\n\
+         RAX={:#018x} RBX={:#018x} RCX={:#018x} RDX={:#018x}\n\
+         RSI={:#018x} RDI={:#018x} RBP={:#018x}\n\
+         R8 ={:#018x} R9 ={:#018x} R10={:#018x} R11={:#018x}\n\
+         R12={:#018x} R13={:#018x} R14={:#018x} R15={:#018x}\n\
+         Sistema fermo. Fai una foto di questa schermata e premi il tasto reset.\n",
+        name, f.vector, f.error_code, f.rip, f.cs, f.rflags, f.rsp, f.ss, cr2, f.rax, f.rbx, f.rcx, f.rdx,
+        f.rsi, f.rdi, f.rbp, f.r8, f.r9, f.r10, f.r11, f.r12, f.r13, f.r14, f.r15
+    ));
+    super::halt_forever()
+}
+
+// Stub per le 32 eccezioni: uniformano lo stack (codice errore fittizio dove
+// la CPU non lo fornisce), salvano i registri e chiamano il gestore Rust.
+global_asm!(
+    r#"
+.macro ALLM_ISR_NOERR n
+allm_isr\n:
+    push 0
+    push \n
+    jmp allm_isr_common
+.endm
+.macro ALLM_ISR_ERR n
+allm_isr\n:
+    push \n
+    jmp allm_isr_common
+.endm
+
+.text
+.irp n, 0,1,2,3,4,5,6,7,9,15,16,18,19,20,22,23,24,25,26,27,28,31
+    ALLM_ISR_NOERR \n
+.endr
+.irp n, 8,10,11,12,13,14,17,21,29,30
+    ALLM_ISR_ERR \n
+.endr
+
+.global allm_isr_unexpected
+allm_isr_unexpected:
+    push 0
+    push 255
+    jmp allm_isr_common
+
+allm_isr_common:
+    push rax
+    push rbx
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push rbp
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+    mov rdi, rsp
+    and rsp, -16
+    call {handler}
+2:
+    cli
+    hlt
+    jmp 2b
+
+.section .rdata,"dr"
+.balign 8
+.global allm_isr_table
+allm_isr_table:
+.irp n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    .quad allm_isr\n
+.endr
+.text
+"#,
+    handler = sym exception_handler,
+);

@@ -1,0 +1,6 @@
+[toolchain]
+# Nightly fissata: serve per `build-std` con il target personalizzato
+# (x86_64-allm-uefi.json, UEFI con FPU hardware al posto della soft-float).
+channel = "nightly-2026-10-08"
+components = ["rust-src"]
+profile = "minimal"

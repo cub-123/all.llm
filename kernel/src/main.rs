@@ -1,0 +1,371 @@
+//! all.llm — sistema operativo AI che si avvia direttamente dal firmware UEFI.
+//!
+//! Fase 0: avvio, rilevamento dell'hardware, uscita dal firmware e presa in
+//! carico della macchina (GDT/IDT proprie). Nessun Linux, nessuna libc.
+
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+
+#[macro_use]
+mod console;
+mod acpi;
+mod arch;
+mod drivers;
+mod efi;
+mod mem;
+mod pci;
+mod simd;
+
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+use arch::cpu::{self, CpuInfo};
+use core::fmt::Write;
+use drivers::font::{self, Font};
+use drivers::framebuffer::{FbConsole, FrameBufferInfo, PixelLayout};
+use spin::Once;
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Pile del kernel dopo l'uscita dal firmware (quella del firmware sta in
+/// memoria "boot services" che in seguito verrà riutilizzata).
+const KERNEL_STACK_SIZE: usize = 1024 * 1024;
+
+/// Dati raccolti durante l'avvio e usati dopo ExitBootServices.
+struct BootState {
+    boot_tsc: u64,
+    cpu: CpuInfo,
+    cpus: usize,
+    status_left: String,
+    exit_map: (*const u8, usize, usize),
+}
+
+unsafe impl Send for BootState {}
+unsafe impl Sync for BootState {}
+
+static BOOT: Once<BootState> = Once::new();
+
+#[unsafe(no_mangle)]
+pub extern "efiapi" fn efi_main(image: efi::Handle, st: *mut efi::SystemTable) -> efi::Status {
+    let boot_tsc = cpu::rdtsc();
+    unsafe { efi::init(image, st) };
+    let has_serial = console::init_serial();
+    efi::disable_watchdog();
+    mem::init_heap();
+    console::start_capture();
+    let screen = setup_framebuffer();
+
+    kprintln!("\x1b[1;97mall.llm {}\x1b[0m - sistema operativo AI senza sistema operativo", VERSION);
+    kprintln!("\x1b[90mFase 0: avvio UEFI, rilevamento hardware, presa in carico della macchina\x1b[0m");
+
+    // --- Firmware ---
+    section!("Firmware");
+    let (umaj, umin) = efi::uefi_revision();
+    ok!("UEFI {}.{} - {} (rev. {:#x})", umaj, umin / 10, efi::firmware_vendor(), efi::firmware_revision());
+    if let Some(t) = efi::get_time() {
+        info!("Data e ora: {:02}/{:02}/{} {:02}:{:02}:{:02}", t.day, t.month, t.year, t.hour, t.minute, t.second);
+    }
+    match screen {
+        Some((w, h, fw, fh)) => ok!("Schermo {}x{} pixel, font {}x{}", w, h, fw, fh),
+        None => warn!("Nessun framebuffer grafico: uso solo la seriale"),
+    }
+    if has_serial {
+        ok!("Porta seriale COM1 attiva (115200 baud)");
+    } else {
+        info!("Porta seriale COM1 assente");
+    }
+
+    // --- CPU ---
+    section!("Processore");
+    let mut cpu_info = cpu::detect();
+    cpu::enable_simd(&mut cpu_info);
+    let tsc_hz = cpu::calibrate_tsc(efi::stall_us);
+    ok!("{} ({})", if cpu_info.brand.is_empty() { "CPU sconosciuta" } else { &cpu_info.brand }, cpu_info.vendor);
+    info!(
+        "Famiglia {:#x}, modello {:#x}, stepping {} - indirizzi fisici a {} bit",
+        cpu_info.family, cpu_info.model, cpu_info.stepping, cpu_info.phys_addr_bits
+    );
+    info!("Frequenza TSC: {:.0} MHz{}", tsc_hz as f64 / 1e6, if cpu_info.features.invariant_tsc { " (invariante)" } else { "" });
+    let f = &cpu_info.features;
+    let mut feats = String::new();
+    for (on, name) in [
+        (f.sse42, "SSE4.2"),
+        (f.avx, "AVX"),
+        (f.avx2, "AVX2"),
+        (f.fma, "FMA"),
+        (f.f16c, "F16C"),
+        (f.avx_vnni, "AVX-VNNI"),
+        (f.avx512f, "AVX-512F"),
+        (f.avx512bw, "AVX-512BW"),
+        (f.avx512vnni, "AVX-512VNNI"),
+        (f.avx512bf16, "AVX-512BF16"),
+        (f.amx, "AMX"),
+        (f.page1gb, "pagine 1G"),
+        (f.x2apic, "x2APIC"),
+        (f.hypervisor, "macchina virtuale"),
+    ] {
+        if on {
+            let _ = write!(feats, "{} ", name);
+        }
+    }
+    info!("Funzioni: {}", feats.trim_end());
+    let level = simd::best_level(&cpu_info);
+    ok!("Unità vettoriali attivate: {}", level.name());
+
+    // --- Memoria ---
+    section!("Memoria");
+    let map = efi::memory_map();
+    let ms = mem::summarize(map.iter());
+    ok!("RAM utilizzabile: {} (indirizzo massimo {:#x})", mem::human(ms.usable), ms.highest_ram);
+    info!(
+        "libera {} - boot services {} - all.llm {} - runtime {} - ACPI {}",
+        mem::human(ms.conventional),
+        mem::human(ms.boot_services),
+        mem::human(ms.loader),
+        mem::human(ms.runtime),
+        mem::human(ms.acpi)
+    );
+    info!("{} regioni nella mappa UEFI (dettaglio nel file di registro)", ms.regions);
+    log_memory_map_to_file(&map);
+
+    // --- ACPI ---
+    section!("ACPI");
+    let rsdp = efi::config_table(&efi::ACPI_20_TABLE_GUID).or_else(|| efi::config_table(&efi::ACPI_10_TABLE_GUID));
+    let acpi_info = match rsdp.map(|p| acpi::parse(p as u64)) {
+        Some(Ok(a)) => {
+            ok!("ACPI rev. {} - OEM \"{}\" - {} tabelle", a.revision, a.oem_id, a.tables.len());
+            let names: Vec<String> = a.tables.iter().map(|(s, _)| acpi::sig_str(s)).collect();
+            info!("Tabelle: {}", names.join(" "));
+            ok!(
+                "{} CPU logiche attive{} - APIC locale a {:#x}",
+                a.cpu_apic_ids.len(),
+                if a.cpus_online_capable > 0 { format!(" (+{} attivabili)", a.cpus_online_capable) } else { String::new() },
+                a.lapic_address
+            );
+            for io in &a.io_apics {
+                info!("IOAPIC {} a {:#x} (GSI da {})", io.id, io.address, io.gsi_base);
+            }
+            for e in &a.ecam {
+                info!("PCIe ECAM: segmento {} bus {}-{} a {:#x}", e.segment, e.bus_start, e.bus_end, e.base);
+            }
+            Some(a)
+        }
+        Some(Err(e)) => {
+            warn!("Tabelle ACPI non valide: {}", e);
+            None
+        }
+        None => {
+            warn!("Il firmware non fornisce tabelle ACPI");
+            None
+        }
+    };
+    let cpus = acpi_info.as_ref().map(|a| a.cpu_apic_ids.len()).unwrap_or(1).max(1);
+
+    // --- PCI ---
+    section!("Dispositivi PCI");
+    let ecam = acpi_info.as_ref().map(|a| a.ecam.clone()).unwrap_or_default();
+    let bus = pci::Pci::new(&ecam);
+    let devices = bus.enumerate();
+    ok!("{} dispositivi trovati (accesso {})", devices.len(), if bus.uses_ecam() { "PCIe ECAM" } else { "porte legacy" });
+    for d in &devices {
+        let mut line = format!(
+            "{:02x}:{:02x}.{} {:04x}:{:04x} {:<28} {}",
+            d.bus,
+            d.dev,
+            d.func,
+            d.vendor,
+            d.device,
+            pci::class_name(d.class, d.subclass, d.prog_if),
+            pci::vendor_name(d.vendor)
+        );
+        if d.class == 0x03 {
+            match d.vendor {
+                0x10de => line += &format!(" - {}", pci::nvidia_arch(d.device)),
+                0x1002 => line += &format!(" - {}", pci::amd_arch(d.device)),
+                _ => {}
+            }
+        }
+        kprintln!("    {}", line.trim_end());
+        if let Some(note) = pci::support_note(d) {
+            kprintln!("               \x1b[90m-> {}\x1b[0m", note);
+        }
+    }
+    let count = |pred: &dyn Fn(&pci::PciDevice) -> bool| devices.iter().filter(|d| pred(d)).count();
+    let gpus_nv = count(&|d| d.vendor == 0x10de && d.class == 0x03);
+    let gpus_amd = count(&|d| d.vendor == 0x1002 && d.class == 0x03);
+    let nics = count(&|d| d.class == 0x02);
+    let nvme = count(&|d| d.class == 0x01 && d.subclass == 0x08);
+    let xhci = count(&|d| d.class == 0x0c && d.subclass == 0x03 && d.prog_if == 0x30);
+
+    // --- Prova di calcolo ---
+    section!("Prova di calcolo vettoriale (1 core)");
+    let expected = simd::reference_value();
+    let mut levels = alloc::vec![simd::Level::Sse2];
+    if level != simd::Level::Sse2 {
+        if cpu_info.avx_enabled && cpu_info.features.avx2 && cpu_info.features.fma {
+            levels.push(simd::Level::Avx2);
+        }
+        if level == simd::Level::Avx512 {
+            levels.push(simd::Level::Avx512);
+        }
+    }
+    for l in levels {
+        let r = simd::bench(l);
+        let good = (r.value - expected).abs() <= expected.abs() * 1e-4 + 1e-3;
+        if good {
+            ok!("{:<9} {:>7.2} GFLOPS (risultato corretto)", r.level.name(), r.gflops);
+        } else {
+            warn!("{:<9} risultato ERRATO: {} invece di {}", r.level.name(), r.value, expected);
+        }
+    }
+
+    // --- Riepilogo ---
+    section!("Riepilogo");
+    ok!(
+        "CPU: {} logiche - RAM: {} - GPU: {} NVIDIA, {} AMD - rete: {} - NVMe: {} - USB xHCI: {}",
+        cpus,
+        mem::human(ms.usable),
+        gpus_nv,
+        gpus_amd,
+        nics,
+        nvme,
+        xhci
+    );
+    info!("Heap del kernel in uso: {}", mem::human(mem::heap_used() as u64));
+
+    let status_left = format!(
+        "all.llm {} | {} | {} CPU | {} RAM",
+        VERSION,
+        if cpu_info.brand.is_empty() { "CPU" } else { &cpu_info.brand },
+        cpus,
+        mem::human(ms.usable)
+    );
+    console::with_fb(|fb| fb.set_status(&status_left, "avvio"));
+
+    // --- Registro su file ---
+    section!("Uscita dal firmware");
+    let stack = efi::allocate_pages(KERNEL_STACK_SIZE / 4096).expect("impossibile riservare lo stack del kernel");
+    let stack_top = stack as u64 + KERNEL_STACK_SIZE as u64;
+    info!("Salvataggio del registro di avvio in \\allm\\boot-log.txt ...");
+    if let Some(log) = console::take_capture() {
+        match efi::write_boot_file("allm/boot-log.txt", log.as_bytes()) {
+            Ok(()) => ok!("Registro salvato sulla chiavetta ({} byte)", log.len()),
+            Err(e) => warn!("Registro non salvato (errore UEFI {:#x}): volume in sola lettura?", e),
+        }
+    }
+    info!("Chiusura dei servizi di boot UEFI: da qui in poi l'hardware è gestito solo da all.llm");
+
+    let exit_map = unsafe { efi::exit_boot_services() };
+    BOOT.call_once(|| BootState { boot_tsc, cpu: cpu_info, cpus, status_left, exit_map });
+    unsafe { switch_stack(stack_top, after_exit_boot_services) }
+}
+
+/// Continua l'esecuzione su una nuova pila.
+unsafe fn switch_stack(top: u64, entry: extern "sysv64" fn() -> !) -> ! {
+    unsafe {
+        core::arch::asm!(
+            "mov rsp, {top}",
+            "xor ebp, ebp",
+            "call {entry}",
+            "ud2",
+            top = in(reg) top & !0xf,
+            entry = in(reg) entry,
+            options(noreturn)
+        )
+    }
+}
+
+extern "sysv64" fn after_exit_boot_services() -> ! {
+    unsafe { arch::idt::init() };
+    let boot = BOOT.get().expect("stato di avvio mancante");
+    ok!("Servizi di boot chiusi - GDT, TSS e IDT di all.llm installate");
+
+    let (map_ptr, n, dsize) = boot.exit_map;
+    let descs = (0..n).map(|i| unsafe {
+        core::ptr::read_unaligned(map_ptr.add(i * dsize) as *const efi::MemoryDescriptor)
+    });
+    let ms = mem::summarize(descs);
+    ok!("Memoria a disposizione di all.llm: {}", mem::human(ms.usable));
+    info!(
+        "CPU {} - {} logiche - calcolo {}",
+        if boot.cpu.brand.is_empty() { "?" } else { &boot.cpu.brand },
+        boot.cpus,
+        simd::best_level(&boot.cpu).name()
+    );
+    let secs = cpu::elapsed_us(boot.boot_tsc) as f64 / 1e6;
+    ok!("Avvio completato in {:.2} s", secs);
+    kprintln!("\n\x1b[1;92mall.llm è in esecuzione sull'hardware, senza sistema operativo.\x1b[0m");
+    kprintln!("Prossime fasi: inferenza su CPU, rete e interfaccia web (vedi docs/ROADMAP.md).");
+    kprintln!("Per tornare a Linux premi il tasto reset o tieni premuto il pulsante di accensione.");
+    kprintln!("\x1b[90m[ALLM-BOOT-OK]\x1b[0m");
+
+    // Ciclo di attesa: aggiorna l'orologio di sistema nella barra di stato.
+    let mut last = u64::MAX;
+    loop {
+        let s = cpu::elapsed_us(boot.boot_tsc) / 1_000_000;
+        if s != last {
+            last = s;
+            let right = format!("attivo da {:02}:{:02}:{:02}", s / 3600, (s / 60) % 60, s % 60);
+            console::with_fb(|fb| fb.set_status(&boot.status_left, &right));
+        }
+        cpu::delay_us(50_000);
+    }
+}
+
+/// Imposta la console grafica sul framebuffer del firmware (GOP).
+/// Restituisce (larghezza, altezza, larghezza font, altezza font).
+fn setup_framebuffer() -> Option<(usize, usize, usize, usize)> {
+    let gop: *mut efi::GraphicsOutput = efi::locate_protocol(&efi::GOP_GUID)?;
+    let mode = unsafe { &*(*gop).mode };
+    let mi = unsafe { &*mode.info };
+    let layout = match mi.pixel_format {
+        efi::PIXEL_RGB8 => PixelLayout { red_shift: 0, green_shift: 8, blue_shift: 16 },
+        efi::PIXEL_BGR8 => PixelLayout { red_shift: 16, green_shift: 8, blue_shift: 0 },
+        efi::PIXEL_BITMASK => PixelLayout {
+            red_shift: mi.mask_red.trailing_zeros(),
+            green_shift: mi.mask_green.trailing_zeros(),
+            blue_shift: mi.mask_blue.trailing_zeros(),
+        },
+        _ => return None,
+    };
+    let info = FrameBufferInfo {
+        base: mode.frame_buffer_base,
+        width: mi.hres as usize,
+        height: mi.vres as usize,
+        stride: mi.pixels_per_scan_line as usize,
+        layout,
+    };
+    if info.base == 0 || info.width == 0 || info.height == 0 {
+        return None;
+    }
+    let data = if info.width >= 2560 && info.height >= 1400 { font::TERMINUS_32 } else { font::TERMINUS_16 };
+    let f = Font::parse(data)?;
+    let (fw, fh) = (f.width, f.height);
+    console::set_framebuffer(FbConsole::new(info, f));
+    Some((info.width, info.height, fw, fh))
+}
+
+/// Mappa di memoria completa solo nel file di registro (a schermo sarebbe troppo lunga).
+fn log_memory_map_to_file(map: &efi::MemoryMap) {
+    let mut s = String::from("\n  Mappa di memoria UEFI:\n");
+    for d in map.iter() {
+        let _ = writeln!(
+            s,
+            "    {:#014x}-{:#014x} {:>10} {}",
+            d.phys_start,
+            d.phys_start + d.num_pages * 4096,
+            mem::human(d.num_pages * 4096),
+            mem::type_name(d.ty)
+        );
+    }
+    console::capture_only(&s);
+}
+
+#[panic_handler]
+fn panic(info: &core::panic::PanicInfo) -> ! {
+    console::emergency(format_args!("\n\x1b[1;91m*** ERRORE FATALE: {} ***\x1b[0m\n", info));
+    console::emergency(format_args!("Sistema fermo. Fai una foto di questa schermata e premi il tasto reset.\n"));
+    arch::halt_forever()
+}
