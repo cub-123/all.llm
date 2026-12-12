@@ -22,10 +22,11 @@ hardware diverso:
 - **un'unica interfaccia web** sia per la chat sia per la configurazione;
 - **app create dall'AI** che girano dentro il sistema.
 
-> Stato: **il primo modello gira senza sistema operativo.** Sul portatile di
-> prova all.llm scarica Qwen3-0.6B dalla rete locale (609 MiB in 2,4 s), lo
-> carica e risponde tramite un'API compatibile OpenAI a **75 token/s su 24
-> CPU**, con testo identico a quello di llama.cpp. GPU, HTTPS (Hugging Face,
+> Stato: **i modelli girano senza sistema operativo.** Sul portatile di prova
+> all.llm scarica un modello GGUF dalla rete locale (Qwen3-8B Q4_K_M, 4,8 GB,
+> in 18 s), lo carica e risponde tramite un'API compatibile OpenAI:
+> **Qwen3-8B a 13,5 token/s, Qwen3-0.6B a 107 token/s su 24 CPU**. Formati
+> Q8_0, Q6_K, Q5_K_M, Q4_K_M; risultati confrontati con llama.cpp. GPU, HTTPS (Hugging Face,
 > Ollama) e interfaccia di chat arrivano nelle prossime fasi: vedi
 > [docs/ROADMAP.md](docs/ROADMAP.md).
 
