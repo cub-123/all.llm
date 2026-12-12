@@ -573,9 +573,12 @@ extern "sysv64" fn after_exit_boot_services() -> ! {
         }
     }
     let ms = mem::summarize(descs.iter().copied());
-    ok!("Memoria a disposizione di all.llm: {}", mem::human(ms.usable));
+    // Anche la memoria di all.llm (immagine, heap e buffer della misura di banda,
+    // poi restituito) fa parte della RAM a disposizione.
+    let ram = ms.usable + ms.loader;
+    ok!("Memoria a disposizione di all.llm: {}", mem::human(ram));
     sysinfo::update(|i| {
-        i.ram_bytes = ms.usable;
+        i.ram_bytes = ram;
         i.free_bytes = phys::stats().0;
         i.boot_tsc = boot.boot_tsc;
     });
