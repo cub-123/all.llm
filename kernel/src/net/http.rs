@@ -329,8 +329,11 @@ impl Download {
         now: Instant,
     ) -> Result<Download, String> {
         let (ip, port, path, host) = parse_url(url)?;
+        // Finestra TCP contenuta (512 KiB): deve stare nell'anello di ricezione
+        // della scheda, altrimenti a 2,5 Gbit/s i pacchetti in eccesso vengono
+        // scartati e il recupero (senza SACK) diventa lentissimo.
         let mut s = tcp::Socket::new(
-            tcp::SocketBuffer::new(vec![0u8; 4 * 1024 * 1024]),
+            tcp::SocketBuffer::new(vec![0u8; 512 * 1024]),
             tcp::SocketBuffer::new(vec![0u8; 4096]),
         );
         s.connect(iface.context(), (ip, port), local_port).map_err(|e| format!("{:?}", e))?;

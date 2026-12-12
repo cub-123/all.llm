@@ -138,6 +138,13 @@ pub extern "efiapi" fn efi_main(image: efi::Handle, st: *mut efi::SystemTable) -
     info!("Funzioni: {}", feats.trim_end());
     let level = simd::best_level(&cpu_info);
     ok!("Unità vettoriali attivate: {}", level.name());
+    if let Some(d) = sha256::self_test() {
+        warn!("SHA-256: autoverifica fallita già prima dell'uscita dal firmware ({})", d);
+    }
+    if let Some(li) = efi::handle_protocol::<efi::LoadedImage>(efi::image_handle(), &efi::LOADED_IMAGE_GUID) {
+        let (base, size) = unsafe { ((*li).image_base as u64, (*li).image_size) };
+        info!("Immagine di all.llm in memoria: {:#x}-{:#x} ({} KiB)", base, base + size, size / 1024);
+    }
 
     // --- Memoria ---
     section!("Memoria");
@@ -554,8 +561,9 @@ extern "sysv64" fn after_exit_boot_services() -> ! {
     });
 
     section!("Rete");
-    if !sha256::self_test() {
-        warn!("SHA-256: prova di autoverifica fallita");
+    match sha256::self_test() {
+        None => ok!("SHA-256: autoverifica superata"),
+        Some(d) => warn!("SHA-256: autoverifica fallita dopo l'uscita dal firmware ({})", d),
     }
     if !allm_llm::model::math_self_test() {
         warn!("Motore di inferenza: prova delle funzioni matematiche fallita");

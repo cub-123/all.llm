@@ -10,6 +10,7 @@
 #   make prova-remota HOST=utente@host [SECONDI=30]
 #                   prova su un PC con Linux via SSH, senza chiavetta
 #                   (richiede allm-prova sul PC remoto, vedi docs/PROVA-SU-HARDWARE.md)
+#                   con MODELLO_REMOTO=build/modelli/x.gguf prova anche download e chat
 #   make clean
 
 BUILD   := build
@@ -48,7 +49,7 @@ usb: image
 SECONDI ?= 30
 prova-remota: kernel
 	@test -n "$(HOST)" || { echo "Indica il PC: make prova-remota HOST=utente@indirizzo"; exit 1; }
-	tools/prova-remota.sh $(HOST) $(SECONDI)
+	ALLM_MODELLO=$(if $(MODELLO_REMOTO),$(abspath $(MODELLO_REMOTO)),) tools/prova-remota.sh $(HOST) $(SECONDI)
 
 clean:
 	cd kernel && cargo clean

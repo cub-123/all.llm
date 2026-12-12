@@ -66,7 +66,8 @@ const BMCR_PDOWN: u16 = 1 << 11;
 const BMCR_ANRESTART: u16 = 1 << 9;
 
 const NTX: usize = 64;
-const NRX: usize = 256;
+// Anello RX ampio: a 2,5 Gbit/s 256 pacchetti si riempiono in poco più di 1 ms.
+const NRX: usize = 1024;
 const BUF_SIZE: usize = 2048;
 const RX_RES: u32 = 1 << 21; // errore in ricezione
 // RxConfig: accetta broadcast, multicast e il proprio MAC; burst DMA massimo.

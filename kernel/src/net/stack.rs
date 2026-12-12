@@ -119,7 +119,7 @@ impl Stack {
         let iface = Interface::new(cfg, &mut SmolDev { dev }, now(start_tsc));
         let mut sockets = SocketSet::new(Vec::new());
         let dhcp = sockets.add(dhcpv4::Socket::new());
-        let http = http::Server::new(&mut sockets, 80, 4);
+        let http = http::Server::new(&mut sockets, 80, 8);
         Stack {
             iface,
             sockets,

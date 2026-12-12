@@ -6,10 +6,17 @@
 # che torni su Linux e scarica il registro di avvio in build/remoto/.
 #
 # Uso: tools/prova-remota.sh utente@host [secondi]
+#
+# Con ALLM_MODELLO=percorso/modello.gguf, mentre all.llm è in esecuzione il PC
+# di sviluppo gli fa scaricare il modello, lo fa caricare e gli pone una
+# domanda tramite l'API compatibile OpenAI.
 set -euo pipefail
 
 host="${1:?uso: prova-remota.sh utente@host [secondi]}"
 secs="${2:-30}"
+if [ -n "${ALLM_MODELLO:-}" ] && [ "$secs" -lt 150 ]; then
+    secs=150 # tempo per download, caricamento e risposta
+fi
 efi="build/allm.efi"
 out="build/remoto"
 ssh_opts=(-o BatchMode=yes -o ConnectTimeout=5 -o ServerAliveInterval=2 -o ServerAliveCountMax=2)
@@ -42,6 +49,43 @@ if ! grep -q "Prossimo avvio (una sola volta)" <<<"$avvio" || grep -qE "Riavvio 
 fi
 t0=$(date +%s)
 echo "Il PC remoto si riavvia in all.llm (ritorno automatico dopo $secs s)..."
+
+# Prova del modello mentre all.llm è in esecuzione.
+model_test() {
+    local remote_ip="${host#*@}" myip name dir web aip stato
+    myip=$(ip -4 route get "$remote_ip" | sed -n 's/.* src \([0-9.]*\).*/\1/p')
+    name=$(basename "$ALLM_MODELLO")
+    dir=$(cd "$(dirname "$ALLM_MODELLO")" && pwd)
+    for _ in $(seq 1 120); do
+        aip=$(sed -n 's/.*Rete configurata via DHCP: indirizzo IP \([0-9.]*\).*/\1/p' "$out/console-rete.txt" 2>/dev/null | tail -1)
+        [ -n "$aip" ] && break
+        sleep 1
+    done
+    [ -n "$aip" ] || { echo "Modello: all.llm non ha ottenuto un indirizzo DHCP"; return 0; }
+    echo "all.llm è raggiungibile a http://$aip/ - invio del modello $name da $myip"
+    python3 -m http.server 18000 --bind "$myip" --directory "$dir" >/dev/null 2>&1 &
+    web=$!
+    sleep 1
+    curl -sf --max-time 5 -X POST --data "http://$myip:18000/$name" "http://$aip/api/scarica" >/dev/null || true
+    for _ in $(seq 1 240); do
+        stato=$(curl -sf --max-time 5 "http://$aip/api/stato" | python3 -c "import json,sys; d=json.load(sys.stdin)['download']; print(d['stato'] if d else '')" 2>/dev/null || true)
+        [ "$stato" = "completato" ] || [ "$stato" = "fallito" ] && break
+        sleep 0.5
+    done
+    kill $web 2>/dev/null || true
+    echo "Download: ${stato:-nessuna risposta da all.llm}"
+    [ "$stato" = "completato" ] || return 0
+    curl -sf --max-time 5 -X POST --data "$name" "http://$aip/api/carica" >/dev/null || true
+    for _ in $(seq 1 120); do grep -qE "Prova di generazione|Modello non caricato" "$out/console-rete.txt" && break; sleep 1; done
+    curl -sf --max-time 120 -H 'Content-Type: application/json' \
+        -d '{"messages":[{"role":"user","content":"Spiega in due frasi che cos'"'"'è un sistema operativo."}],"temperature":0,"max_tokens":120}' \
+        "http://$aip/v1/chat/completions" > "$out/chat.json" || true
+    python3 -c "import json,sys; d=json.load(open(sys.argv[1])); print('Risposta API OpenAI (%s token, %.1f token/s): %s' % (d['usage']['completion_tokens'], d.get('token_al_secondo',0), d['choices'][0]['message']['content']))" "$out/chat.json" 2>/dev/null \
+        || echo "Chat OpenAI non riuscita"
+}
+if [ -n "${ALLM_MODELLO:-}" ]; then
+    model_test
+fi
 
 # Attende lo spegnimento...
 for _ in $(seq 1 60); do

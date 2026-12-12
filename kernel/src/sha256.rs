@@ -118,12 +118,21 @@ pub fn hex(d: &[u8]) -> alloc::string::String {
     s
 }
 
-/// Verifica con i vettori di prova ufficiali (stringa vuota e "abc").
-pub fn self_test() -> bool {
+/// Verifica con i vettori di prova ufficiali (stringa vuota, "abc", 1 MB di 'a').
+/// `None` se tutto torna, altrimenti i valori calcolati.
+pub fn self_test() -> Option<alloc::string::String> {
     let empty = hex(&Sha256::new().finish());
     let mut h = Sha256::new();
     h.update(b"abc");
     let abc = hex(&h.finish());
-    empty == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-        && abc == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9c11eb3b8b2b6ac9ae"
+    let mut h = Sha256::new();
+    let chunk = [b'a'; 1000];
+    for _ in 0..1000 {
+        h.update(&chunk);
+    }
+    let million = hex(&h.finish());
+    let ok = empty == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        && abc == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        && million == "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0";
+    if ok { None } else { Some(alloc::format!("vuota={} abc={} 1M={}", empty, abc, million)) }
 }
