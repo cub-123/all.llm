@@ -26,8 +26,8 @@ impl Console {
         if let Some(net) = self.net.as_mut() {
             net.push(s);
         }
-        if let Some(cap) = self.capture.as_mut() {
-            // Nel file niente sequenze di colore ANSI.
+        if let Some(cap) = self.capture.as_mut().filter(|c| c.len() < HISTORY_MAX) {
+            // Nel registro niente sequenze di colore ANSI.
             let mut in_esc = false;
             for c in s.chars() {
                 if in_esc {
@@ -64,16 +64,32 @@ pub fn set_framebuffer(fb: FbConsole) {
     CONSOLE.lock().fb = Some(fb);
 }
 
+/// Limite del registro in memoria (tutto quello che è stato stampato dall'avvio).
+const HISTORY_MAX: usize = 8 * 1024 * 1024;
+
+fn replay(net: &mut NetConsole, history: &str) {
+    net.push("\n--- all.llm: registro dall'inizio dell'avvio ---\n");
+    net.push(history);
+    net.push("--- fine del registro accumulato, da qui in diretta ---\n");
+    net.flush();
+}
+
 /// Attiva la console di rete, inviando prima il registro accumulato dall'avvio.
 pub fn set_net(mut net: NetConsole) {
     let mut c = CONSOLE.lock();
     if let Some(cap) = c.capture.as_ref() {
-        net.push("\n--- all.llm: registro dall'inizio dell'avvio ---\n");
-        net.push(cap);
-        net.push("--- fine del registro accumulato, da qui in diretta ---\n");
-        net.flush();
+        replay(&mut net, cap);
     }
     c.net = Some(net);
+}
+
+/// Ritrasmette tutto il registro sulla console di rete (dopo un'interruzione).
+pub fn replay_history_to_net() {
+    let mut c = CONSOLE.lock();
+    let Console { capture, net, .. } = &mut *c;
+    if let (Some(cap), Some(net)) = (capture.as_ref(), net.as_mut()) {
+        replay(net, cap);
+    }
 }
 
 pub fn with_net<R>(f: impl FnOnce(&mut NetConsole) -> R) -> Option<R> {
@@ -91,8 +107,9 @@ pub fn capture_only(s: &str) {
     }
 }
 
-pub fn take_capture() -> Option<String> {
-    CONSOLE.lock().capture.take()
+/// Copia del registro accumulato dall'avvio.
+pub fn history() -> Option<String> {
+    CONSOLE.lock().capture.clone()
 }
 
 pub fn with_fb<R>(f: impl FnOnce(&mut FbConsole) -> R) -> Option<R> {

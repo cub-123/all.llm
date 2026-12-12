@@ -56,6 +56,10 @@ unsafe impl Sync for BootState {}
 
 static BOOT: Once<BootState> = Once::new();
 
+/// Scheda di rete pronta ma non ancora usata: il firmware blocca il DMA con
+/// l'IOMMU, quindi la console di rete parte dopo ExitBootServices.
+static PENDING_NET: spin::Mutex<Option<alloc::boxed::Box<dyn net::NetDevice>>> = spin::Mutex::new(None);
+
 #[unsafe(no_mangle)]
 pub extern "efiapi" fn efi_main(image: efi::Handle, st: *mut efi::SystemTable) -> efi::Status {
     let boot_tsc = cpu::rdtsc();
@@ -276,6 +280,16 @@ pub extern "efiapi" fn efi_main(image: efi::Handle, st: *mut efi::SystemTable) -
             Err(e) => warn!("{:02x}:{:02x}.{} non avviata: {}", d.bus, d.dev, d.func, e),
         }
     }
+    let dma_blocked = vtd_units.iter().any(|u| {
+        let st = iommu::status(u);
+        st.translation || st.protected_memory
+    });
+    if dma_blocked {
+        if let Some(dev) = net_dev.take() {
+            info!("La console di rete partirà dopo l'uscita dal firmware: ora l'IOMMU del firmware blocca il DMA");
+            *PENDING_NET.lock() = Some(dev);
+        }
+    }
     if let Some(dev) = net_dev {
         let nc = net::console::NetConsole::new(dev);
         let ip = nc.source_ip();
@@ -361,7 +375,7 @@ pub extern "efiapi" fn efi_main(image: efi::Handle, st: *mut efi::SystemTable) -
     let stack = efi::allocate_pages(KERNEL_STACK_SIZE / 4096).expect("impossibile riservare lo stack del kernel");
     let stack_top = stack as u64 + KERNEL_STACK_SIZE as u64;
     info!("Salvataggio del registro di avvio in \\allm\\boot-log.txt ...");
-    if let Some(log) = console::take_capture() {
+    if let Some(log) = console::history() {
         match efi::write_boot_file("allm/boot-log.txt", log.as_bytes()) {
             Ok(()) => ok!("Registro salvato sulla chiavetta ({} byte)", log.len()),
             Err(e) => warn!("Registro non salvato (errore UEFI {:#x}): volume in sola lettura?", e),
@@ -407,7 +421,14 @@ extern "sysv64" fn after_exit_boot_services() -> ! {
             }
         }
     }
-    if let Some(msg) = console::with_net(|n| n.resume()) {
+    if let Some(mut dev) = PENDING_NET.lock().take() {
+        let msg = dev.resume();
+        console::set_net(net::console::NetConsole::new(dev));
+        ok!("Console di rete avviata dopo l'uscita dal firmware: {}", msg);
+    } else if let Some((msg, was_stopped)) = console::with_net(|n| n.resume()) {
+        if was_stopped {
+            console::replay_history_to_net();
+        }
         ok!("Rete dopo l'uscita dal firmware: {}", msg);
     }
 

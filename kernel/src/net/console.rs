@@ -84,12 +84,14 @@ impl NetConsole {
     }
 
     /// Dopo ExitBootServices: rimette in funzione la scheda e la console.
-    pub fn resume(&mut self) -> alloc::string::String {
+    /// Restituisce il messaggio del driver e `true` se la console era ferma
+    /// (in quel caso conviene ritrasmettere il registro).
+    pub fn resume(&mut self) -> (alloc::string::String, bool) {
         let msg = self.dev.resume();
         let was_disabled = !self.enabled;
         self.enabled = true;
         self.failures = 0;
-        if was_disabled { alloc::format!("{} (console riattivata)", msg) } else { msg }
+        (msg, was_disabled)
     }
 
     /// Attende che i pacchetti in coda siano usciti (prima di un riavvio).
