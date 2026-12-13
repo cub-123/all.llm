@@ -21,6 +21,11 @@ pub(super) fn copy_test(vram: bool) -> Result<String, String> {
     canale::copy_test(vram)
 }
 
+/// Passo "calcolo" (canale sul motore GR con l'oggetto di calcolo).
+pub(super) fn compute_test() -> Result<String, String> {
+    canale::compute_test()
+}
+
 const PAGE: u64 = 4096;
 
 /// Buffer contiguo nella RAM di sistema (indirizzo fisico = indirizzo virtuale).

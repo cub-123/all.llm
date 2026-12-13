@@ -534,3 +534,310 @@ pub(super) fn copy_test(vram: bool) -> Result<String, String> {
     ));
     Ok(out.join("; "))
 }
+
+// ---------------------------------------------------------------------------
+// Canale di calcolo (motore GR, classe BLACKWELL_COMPUTE_B): passo "calcolo"
+// ---------------------------------------------------------------------------
+//
+// Come nouveau (r535_gr_oneinit, r535_gr_promote_ctx): GSP-RM dice dimensioni e
+// allineamenti dei buffer di contesto di GR; all.llm li alloca in VRAM, li mappa (come
+// privilegiati) nelle sue tabelle e li "promuove" a GSP-RM con NV2080_CTRL_CMD_GPU_PROMOTE_CTX;
+// la prima allocazione di un oggetto di GR fa creare a GSP-RM il contesto "golden".
+
+const BLACKWELL_COMPUTE_B: u32 = 0xcec0;
+/// Sottocanale della classe di calcolo sui canali di GR.
+const SUBCH_COMPUTE: u32 = 1;
+const CTRL_GR_CONTEXT_BUFFERS_INFO: u32 = 0x2080_0a32;
+const CTRL_GPU_PROMOTE_CTX: u32 = 0x2080_012b;
+const H_VASPACE_GR: u32 = 0xcaf0_0013;
+const H_CHANNEL_GR: u32 = 0xcaf0_0014;
+const H_COMPUTE: u32 = 0xcaf0_0015;
+const CHID_GR: u32 = 2;
+/// Instance block del canale di calcolo e buffer di contesto nella VRAM.
+const VRAM_INSTANCE_GR: u64 = 0x1001_0000;
+const VRAM_CTXBUF: u64 = 0x1_0000_0000;
+// PTE ver3 verso la VRAM, privilegiate (PCF PRIVILEGE_RW / _RO, ATOMIC, CACHED, ACE).
+const PTE_VID_PRIV_RW: u64 = 0x611;
+const PTE_VID_PRIV_RO: u64 = 0x631;
+
+static STARTED_GR: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Tabelle delle pagine ver3 nella RAM di sistema per la finestra VA_BASE..VA_BASE+512 MiB
+/// (PD4..PD1 fissi, PD0 con una tabella da 4 KiB per ogni 2 MiB, creata quando serve).
+struct Vmm {
+    pd4: Buf,
+    pd0: Buf,
+    pts: Vec<(usize, Buf)>,
+    _keep: [Buf; 3],
+}
+
+impl Vmm {
+    fn new() -> Result<Vmm, String> {
+        let (pd4, pd3, pd2, pd1, pd0) = (Buf::new(PAGE)?, Buf::new(PAGE)?, Buf::new(PAGE)?, Buf::new(PAGE)?, Buf::new(PAGE)?);
+        pd4.w64(0, pd3.pa | PDE_SYS);
+        pd3.w64(0, pd2.pa | PDE_SYS);
+        pd2.w64(0, pd1.pa | PDE_SYS);
+        pd1.w64(((VA_BASE >> 29) & 0x1ff) as usize * 8, pd0.pa | PDE_SYS);
+        Ok(Vmm { pd4, pd0, pts: Vec::new(), _keep: [pd3, pd2, pd1] })
+    }
+    fn map(&mut self, va: u64, pa: u64, len: u64, flags: u64) -> Result<(), String> {
+        if va < VA_BASE || va + len > VA_BASE + (512 << 20) || va & (PAGE - 1) != 0 {
+            return Err(format!("mappatura fuori dalla finestra: {:#x}+{:#x}", va, len));
+        }
+        for p in 0..len.div_ceil(PAGE) {
+            let v = va + p * PAGE;
+            let i0 = ((v >> 21) & 0xff) as usize;
+            if !self.pts.iter().any(|(i, _)| *i == i0) {
+                let pt = Buf::new(PAGE)?;
+                self.pd0.w64(i0 * 16, 0);
+                self.pd0.w64(i0 * 16 + 8, pt.pa | PDE_SYS);
+                self.pts.push((i0, pt));
+            }
+            let pt = &self.pts.iter().find(|(i, _)| *i == i0).unwrap().1;
+            pt.w64(((v >> 12) & 0x1ff) as usize * 8, (pa + p * PAGE) | flags);
+        }
+        Ok(())
+    }
+}
+
+/// Buffer di contesto di GR (come la tabella di r535_gr_get_ctxbuf_info).
+struct CtxBuf {
+    id: u16,
+    size: u64,
+    align: u64,
+    init: bool,
+    ro: bool,
+    va: u64,
+    pa: u64,
+}
+
+pub(super) fn compute_test() -> Result<String, String> {
+    if STARTED_GR.swap(true, core::sync::atomic::Ordering::SeqCst) {
+        return Err(String::from("prova del canale di calcolo già fatta: serve un riavvio"));
+    }
+    let mut g = RPC.lock();
+    let rpc = g.as_mut().ok_or("GSP-RM non avviato (prima i passi gsp e info)")?;
+    let bar0 = rpc.bar0;
+    let (hic, his) = rpc.internal.ok_or("prima il passo info (handle interni e oggetti RM)")?;
+    let (hc, hd) = (H_CLIENT, H_DEVICE);
+    let mut out: Vec<String> = Vec::new();
+
+    // 1. Motore GR: runlist e CHRAM.
+    let engines = device_info(rpc, hic, his)?;
+    let gr = engines.iter().find(|e| e.rm_type == 1).ok_or("motore GR non trovato")?;
+    let (runlist, chram) = (gr.runlist, gr.chram);
+
+    // 2. Buffer di contesto: (id GSP-RM, id della promozione, globale, da inizializzare, sola lettura).
+    let info = rpc.control(hic, his, CTRL_GR_CONTEXT_BUFFERS_INFO, &[0u8; 8 * 0x1a * 8])?;
+    let map: [(usize, u16, bool, bool); 8] = [
+        (0x00, 0, true, false),  // GRAPHICS -> MAIN
+        (0x10, 2, true, false),  // PATCH
+        (0x11, 3, false, false), // BUNDLE_CB
+        (0x0d, 4, false, false), // PAGEPOOL
+        (0x13, 5, false, false), // ATTRIBUTE_CB
+        (0x14, 6, false, false), // RTV_CB_GLOBAL
+        (0x17, 9, true, false),  // FECS_EVENT
+        (0x18, 10, true, true),  // PRIV_ACCESS_MAP
+    ];
+    let mut bufs: Vec<CtxBuf> = Vec::new();
+    let mut sizes: Vec<String> = Vec::new();
+    for (id0, id, init, ro) in map {
+        let mut size = le32(&info, id0 * 8) as u64;
+        sizes.push(format!("{}:{:#x}", id, size));
+        if size == 0 {
+            continue;
+        }
+        if id == 0 {
+            size = size.div_ceil(PAGE) * PAGE + 64 * PAGE; // intestazioni dei sottocontesti
+        }
+        let page: u64 = if size >= 1 << 21 { 1 << 21 } else if size >= 1 << 16 { 1 << 16 } else { 1 << 12 };
+        let align = if id == 5 { size.next_power_of_two() } else { page };
+        bufs.push(CtxBuf { id, size, align, init, ro, va: 0, pa: 0 });
+        if id == 10 {
+            bufs.push(CtxBuf { id: 11, size, align, init, ro, va: 0, pa: 0 }); // UNRESTRICTED_PRIV_ACCESS_MAP
+        }
+    }
+    out.push(format!("buffer di contesto (id:dimensione) {}", sizes.join(" ")));
+
+    // 3. VRAM e indirizzi virtuali; azzeramento dei buffer da inizializzare.
+    let mut vmm = Vmm::new()?;
+    let pb = Buf::new(PAGE)?;
+    let gpfifo = Buf::new(PAGE)?;
+    let sem = Buf::new(PAGE)?;
+    let userd = Buf::new(PAGE)?;
+    let mb_size = le32(&rpc.control(hic, his, CTRL_CE_GET_FAULT_METHOD_BUFFER_SIZE, &[0u8; 4])?, 0).max(0x1000);
+    let mthd = Buf::new(mb_size)?;
+    vmm.map(VA_PB, pb.pa, PAGE, PTE_SYS)?;
+    vmm.map(VA_GPFIFO, gpfifo.pa, PAGE, PTE_SYS)?;
+    vmm.map(VA_SEM, sem.pa, PAGE, PTE_SYS)?;
+    let mut next_pa = VRAM_CTXBUF;
+    let mut next_va = VA_BASE + (16 << 20);
+    let t_zero = crate::arch::cpu::rdtsc();
+    for b in bufs.iter_mut() {
+        next_pa = next_pa.next_multiple_of(b.align.max(PAGE));
+        b.pa = next_pa;
+        next_pa += b.size.div_ceil(PAGE) * PAGE;
+        if b.init {
+            let words = alloc::vec![0u32; (b.size.div_ceil(PAGE) * PAGE / 4) as usize];
+            Mem::Vid { bar0, pa: b.pa, len: b.size }.write_words(0, &words);
+        }
+        if b.id != 10 {
+            next_va = next_va.next_multiple_of(b.align.max(PAGE));
+            b.va = next_va;
+            next_va += b.size.div_ceil(PAGE) * PAGE;
+            vmm.map(b.va, b.pa, b.size, if b.ro { PTE_VID_PRIV_RO } else { PTE_VID_PRIV_RW })?;
+        }
+    }
+    out.push(format!(
+        "VRAM per i contesti {} MiB, VA fino a {:#x}, azzeramento {} ms",
+        (next_pa - VRAM_CTXBUF) >> 20,
+        next_va,
+        crate::arch::cpu::elapsed_us(t_zero) / 1000
+    ));
+    pramin_write(bar0, VRAM_INSTANCE_GR, &[0u32; 1024])?;
+    crate::arch::cpu::wbinvd();
+
+    // 4. VA space esterno, canale sulla runlist di GR, BIND.
+    let mut vas = alloc::vec![0u8; 0x30];
+    vas[4..8].copy_from_slice(&8u32.to_le_bytes());
+    rpc.alloc(hc, hd, H_VASPACE_GR, FERMI_VASPACE_A, &vas).map_err(|e| format!("VA space: {}", e))?;
+    let mut spd = [0u8; 0x20];
+    spd[0..8].copy_from_slice(&vmm.pd4.pa.to_le_bytes());
+    spd[8..12].copy_from_slice(&2u32.to_le_bytes());
+    spd[12..16].copy_from_slice(&0x9u32.to_le_bytes());
+    spd[16..20].copy_from_slice(&H_VASPACE_GR.to_le_bytes());
+    rpc.control(hc, hd, CTRL_DMA_SET_PAGE_DIRECTORY, &spd).map_err(|e| format!("SET_PAGE_DIRECTORY: {}", e))?;
+    let mut ch = alloc::vec![0u8; 0x170];
+    let w32 = |b: &mut Vec<u8>, o: usize, v: u32| b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+    let w64 = |b: &mut Vec<u8>, o: usize, v: u64| b[o..o + 8].copy_from_slice(&v.to_le_bytes());
+    w64(&mut ch, 0x08, VA_GPFIFO);
+    w32(&mut ch, 0x10, 512);
+    w32(&mut ch, 0x14, 0x20 | ((CHID_GR & 7) << 8) | ((CHID_GR >> 3) << 12) | (1 << 21));
+    w32(&mut ch, 0x1c, H_VASPACE_GR);
+    w32(&mut ch, 0x80, 1); // NV2080_ENGINE_TYPE_GR0
+    let mem = |b: &mut Vec<u8>, o: usize, base: u64, size: u64, space: u32, cache: u32| {
+        b[o..o + 8].copy_from_slice(&base.to_le_bytes());
+        b[o + 8..o + 16].copy_from_slice(&size.to_le_bytes());
+        b[o + 16..o + 20].copy_from_slice(&space.to_le_bytes());
+        b[o + 20..o + 24].copy_from_slice(&cache.to_le_bytes());
+    };
+    mem(&mut ch, 0x90, VRAM_INSTANCE_GR, 0x1000, 2, 1);
+    mem(&mut ch, 0xa8, userd.pa, 0x200, 1, 0);
+    mem(&mut ch, 0xc0, VRAM_INSTANCE_GR, 0x200, 2, 1);
+    mem(&mut ch, 0xd8, mthd.pa, mthd.len, 1, 0);
+    w32(&mut ch, 0xf4, 0x15);
+    w32(&mut ch, 0x128, 0xffff_ffff);
+    rpc.alloc(hc, hd, H_CHANNEL_GR, BLACKWELL_CHANNEL_GPFIFO_B, &ch).map_err(|e| format!("canale: {}", e))?;
+    rpc.control(hc, H_CHANNEL_GR, CTRL_GPFIFO_BIND, &1u32.to_le_bytes()).map_err(|e| format!("BIND: {}", e))?;
+
+    // 5. Promozione dei buffer di contesto (tutti allocati, come per il contesto "golden").
+    let mut pc = alloc::vec![0u8; 0x30 + 16 * 0x20];
+    w32(&mut pc, 0x00, 1); // GR0
+    w32(&mut pc, 0x0c, hc);
+    w32(&mut pc, 0x10, H_CHANNEL_GR);
+    w32(&mut pc, 0x28, bufs.len() as u32);
+    for (i, b) in bufs.iter().enumerate() {
+        let e = 0x30 + i * 0x20;
+        if b.init {
+            w64(&mut pc, e, b.pa);
+            w64(&mut pc, e + 0x10, b.size);
+            w32(&mut pc, e + 0x18, 4); // VRAM, non in cache
+        }
+        w64(&mut pc, e + 8, b.va);
+        pc[e + 0x1c..e + 0x1e].copy_from_slice(&b.id.to_le_bytes());
+        pc[e + 0x1e] = b.init as u8;
+        pc[e + 0x1f] = (b.id == 10) as u8; // PRIV_ACCESS_MAP non mappata
+    }
+    rpc.control(hc, H_SUBDEVICE, CTRL_GPU_PROMOTE_CTX, &pc).map_err(|e| format!("PROMOTE_CTX: {}", e))?;
+
+    // 6. Oggetto di calcolo: GSP-RM crea il contesto golden alla prima allocazione.
+    let t_obj = crate::arch::cpu::rdtsc();
+    rpc.alloc(hc, H_CHANNEL_GR, H_COMPUTE, BLACKWELL_COMPUTE_B, &[]).map_err(|e| format!("oggetto di calcolo: {}", e))?;
+    out.push(format!(
+        "canale {} su GR (runlist {}), {} buffer promossi, oggetto BLACKWELL_COMPUTE_B creato in {} ms",
+        CHID_GR,
+        runlist,
+        bufs.len(),
+        crate::arch::cpu::elapsed_us(t_obj) / 1000
+    ));
+    rpc.control(hc, H_CHANNEL_GR, CTRL_GPFIFO_SCHEDULE, &[1, 0]).map_err(|e| format!("SCHEDULE: {}", e))?;
+    let chram_before = if chram != 0 { rd(bar0, chram as u64 + 4 * CHID_GR as u64) } else { 0 };
+
+    // 7. Pushbuffer: oggetto di calcolo sul sottocanale 1 (fisso per il calcolo sui canali di
+    // GR: 3D 0, calcolo 1, I2M 2, 2D 3, copia 4; sul sottocanale 0 GR dà "Class Mismatch",
+    // XID 13), poi semaforo dell'host con attesa del motore inattivo (RELEASE_WFI): lo
+    // scrive solo se GR ha eseguito tutto.
+    let cmds = [
+        mhdr(0x000, 1) | (SUBCH_COMPUTE << 13),
+        BLACKWELL_COMPUTE_B,
+        mhdr(0x05c, 4),
+        VA_SEM as u32,
+        (VA_SEM >> 32) as u32,
+        0xc0de,
+        0,
+        mhdr(0x06c, 1),
+        1 | (1 << 20),
+    ];
+    for (i, c) in cmds.iter().enumerate() {
+        pb.w32(i * 4, *c);
+    }
+    gpfifo.w32(0, VA_PB as u32 & !3);
+    gpfifo.w32(4, ((VA_PB >> 32) as u32 & 0xff) | ((cmds.len() as u32) << 10));
+    crate::arch::cpu::wbinvd();
+    userd.w32(0x8c, 1);
+    crate::arch::cpu::clflush_range(userd.pa, 0x200);
+    let snap = |bar0: u64| -> Vec<u32> {
+        MMU_SNAP.iter().flat_map(|&(a, b)| (a..b).step_by(4).map(move |o| rd(bar0, o))).collect()
+    };
+    let before = snap(bar0);
+    let t0 = crate::arch::cpu::rdtsc();
+    wr(bar0, NV_VF_DOORBELL, (runlist << 16) | (1 << 30) | CHID_GR);
+    let mut events: Vec<String> = Vec::new();
+    let done = loop {
+        crate::arch::cpu::clflush_range(sem.pa, 64);
+        if sem.r32(0) == 0xc0de {
+            break true;
+        }
+        if crate::arch::cpu::elapsed_us(t0) > 3_000_000 {
+            break false;
+        }
+        match rpc.recv() {
+            Some(Ok(m)) => {
+                if let Some(e) = rpc.event(&m)? {
+                    events.push(e);
+                }
+            }
+            Some(Err(e)) => events.push(e),
+            None => crate::arch::cpu::delay_us(20),
+        }
+    };
+    let us = crate::arch::cpu::elapsed_us(t0);
+    let chram_after = if chram != 0 { rd(bar0, chram as u64 + 4 * CHID_GR as u64) } else { 0 };
+    if !done {
+        let after = snap(bar0);
+        let offs: Vec<u64> = MMU_SNAP.iter().flat_map(|&(a, b)| (a..b).step_by(4)).collect();
+        let changed: Vec<String> = offs
+            .iter()
+            .zip(before.iter().zip(after.iter()))
+            .filter(|(_, (x, y))| x != y)
+            .take(40)
+            .map(|(o, (x, y))| format!("{:#x}:{:#x}->{:#x}", o, x, y))
+            .collect();
+        return Err(format!(
+            "{}; il semaforo non arriva entro 3 s: CHRAM {:#x} -> {:#x}, eventi [{}], registri MMU cambiati [{}]",
+            out.join("; "),
+            chram_before,
+            chram_after,
+            events.join(" | "),
+            changed.join(" ")
+        ));
+    }
+    out.push(format!(
+        "SET_OBJECT eseguito dal motore di calcolo e semaforo dopo l'attesa di GR inattivo in {} us (CHRAM {:#x} -> {:#x}){}",
+        us,
+        chram_before,
+        chram_after,
+        if events.is_empty() { String::new() } else { format!(", eventi: {}", events.join(" ")) }
+    ));
+    Ok(out.join("; "))
+}

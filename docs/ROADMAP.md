@@ -149,9 +149,14 @@ poi la RTX 2080 (Turing) del PC di sviluppo, Ampere e Ada.
   VRAM, canale GPFIFO con copy engine asincrono (CE4; i GRCE da soli non
   funzionano), campanello, pushbuffer con semafori: copia di 64 KiB in 22 µs,
   dati identici.
-- Prossimi passi: canale di calcolo (BLACKWELL_COMPUTE_B, buffer di contesto
-  di GR), allocatore della VRAM, poi i kernel di calcolo (SASS) per ogni
-  architettura.
+- ✅ Canale di calcolo (13/12/2026): buffer di contesto di GR (dimensioni da
+  GSP-RM, 115 MiB in VRAM) mappati come privilegiati e promossi a GSP-RM,
+  canale sulla runlist di GR, oggetto BLACKWELL_COMPUTE_B sul sottocanale 1;
+  il motore di calcolo esegue i comandi (semaforo dopo l'attesa di GR inattivo
+  in 62 µs).
+- Prossimi passi: allocatore della VRAM e della memoria virtuale della GPU,
+  lancio di un programma (QMD, memoria locale degli shader), poi i kernel di
+  calcolo (SASS) per ogni architettura.
 
 ## Fase 6 — GPU AMD 🔨
 
