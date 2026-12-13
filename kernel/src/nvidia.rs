@@ -29,6 +29,9 @@ pub struct Capture {
     pub bar_len: [u64; 6],
 }
 
+#[path = "nvidia_gsp.rs"]
+mod gsp;
+
 static CAPTURE: Mutex<Vec<Capture>> = Mutex::new(Vec::new());
 static PCI: Mutex<Option<Pci>> = Mutex::new(None);
 /// Esiti dei passi del driver (per il rapporto).
@@ -39,12 +42,13 @@ pub fn set_pci(pci: Pci) {
 }
 
 /// Passi del driver che si possono chiedere dalla rete (POST /api/nvidia/passo).
-pub const STEP_NAMES: &[&str] = &["firmware"];
+pub const STEP_NAMES: &[&str] = &["firmware", "gsp"];
 
 /// Esegue un passo del driver e ne registra l'esito.
 pub fn step(name: &str) {
     let res = match name {
         "firmware" => step_firmware(),
+        "gsp" => gsp::boot(),
         _ => Err(format!("passo {} sconosciuto", name)),
     };
     let line = match &res {
