@@ -222,7 +222,30 @@ pub fn elapsed_us(since: u64) -> u64 {
 pub fn delay_us(us: u64) {
     let start = rdtsc();
     while elapsed_us(start) < us {
+        watchdog();
         core::hint::spin_loop();
+    }
+}
+
+// Riavvio di sicurezza della modalità prova: scatta anche se un driver resta
+// in un ciclo di attesa e il ciclo principale (che fa il riavvio normale) non
+// riprende più il controllo.
+static WATCHDOG_START: AtomicU64 = AtomicU64::new(0);
+static WATCHDOG_US: AtomicU64 = AtomicU64::new(0);
+
+/// Riavvia il PC se, da `start` (TSC), passano più di `us` microsecondi.
+pub fn set_watchdog(start: u64, us: u64) {
+    WATCHDOG_START.store(start, Ordering::Relaxed);
+    WATCHDOG_US.store(us, Ordering::Relaxed);
+}
+
+/// Controllo del riavvio di sicurezza (nei cicli di attesa).
+#[inline]
+pub fn watchdog() {
+    let us = WATCHDOG_US.load(Ordering::Relaxed);
+    if us != 0 && elapsed_us(WATCHDOG_START.load(Ordering::Relaxed)) > us {
+        WATCHDOG_US.store(0, Ordering::Relaxed);
+        crate::power::reboot();
     }
 }
 

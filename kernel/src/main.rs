@@ -699,6 +699,8 @@ extern "sysv64" fn after_exit_boot_services() -> ! {
     let reboot_at = boot.auto_reboot_s.map(|t| cpu::elapsed_us(boot.boot_tsc) / 1_000_000 + t);
     if let Some(t) = boot.auto_reboot_s {
         kprintln!("\x1b[93mModalità prova: riavvio automatico tra {} s.\x1b[0m", t);
+        // Riavvio di sicurezza 30 s dopo, se il ciclo principale resta bloccato.
+        cpu::set_watchdog(boot.boot_tsc, (cpu::elapsed_us(boot.boot_tsc) / 1_000_000 + t + 30) * 1_000_000);
     }
     let mut last = u64::MAX;
     let mut boot_confirmed = false;

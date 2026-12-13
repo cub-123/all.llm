@@ -42,6 +42,7 @@ pub fn wait_until(timeout_us: u64, mut cond: impl FnMut() -> bool) -> bool {
         if crate::arch::cpu::elapsed_us(start) >= timeout_us {
             return cond();
         }
+        crate::arch::cpu::watchdog();
         core::hint::spin_loop();
     }
 }
