@@ -54,7 +54,11 @@ manteniamo la mappatura identità della memoria.
   l'ELF di GSP-RM (tabelle radix3) e la sua firma, gli argomenti di LibOS, le
   code dei messaggi con i primi RPC, poi manda all'FSP il messaggio "COT" con
   l'immagine GSP-FMC firmata; GSP-FMC crea la zona protetta WPR2 nella VRAM e
-  avvia GSP-RM, che risponde con l'evento INIT_DONE.
+  avvia GSP-RM, che risponde con l'evento INIT_DONE. Dopo l'avvio all.llm fa
+  la parte che su Linux fa "Kernel RM": RPC sincroni nelle stesse code
+  (informazioni statiche, allocazione di oggetti RM, controlli); memoria,
+  tabelle delle pagine e canali restano a carico di all.llm, GSP-RM programma
+  l'hardware privilegiato.
 - **GPU AMD**: il firmware (PSP, SMU, RLC, MEC, SDMA) è in linux-firmware, i
   registri sono documentati nel driver libero amdgpu, e i kernel di calcolo si
   compilano in anticipo con LLVM (backend AMDGPU).

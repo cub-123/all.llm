@@ -140,9 +140,13 @@ poi la RTX 2080 (Turing) del PC di sviluppo, Ampere e Ada.
 - ✅ Avvio di GSP-RM tramite l'FSP (messaggio COT): ELF in tabelle radix3,
   argomenti di LibOS, code dei messaggi, RPC iniziali; GSP-RM pronto (INIT_DONE)
   in circa 1 s (13/12/2026).
-- Prossimi passi: RPC con GSP-RM (informazioni statiche, allocazione di oggetti
-  RM), memoria e canali di calcolo, DMA; poi i kernel di calcolo (SASS) per
-  ogni architettura.
+- ✅ RPC sincroni con GSP-RM: informazioni statiche (nome, VRAM e regioni,
+  UUID), oggetti RM nostri (client, device, subdevice), controlli: versione del
+  firmware, VBIOS, P-state, unità di calcolo (50 SM, 7680 core, 240 tensor
+  core), L2 da 48 MiB (13/12/2026).
+- Prossimi passi: memoria (VRAM nelle regioni libere, tabelle delle pagine
+  della GPU), spazio di indirizzamento, canale con copy engine e poi di
+  calcolo; infine i kernel di calcolo (SASS) per ogni architettura.
 
 ## Fase 6 — GPU AMD 🔨
 
