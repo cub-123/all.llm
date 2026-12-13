@@ -11,6 +11,8 @@
 
 #[path = "amdgpu_llm.rs"]
 pub mod llm;
+#[path = "amdgpu_clearstate.rs"]
+mod clearstate;
 
 use crate::pci::PciDevice;
 use alloc::format;
@@ -557,6 +559,7 @@ fn init_gfx_constants(r: &Regs) {
     }
 }
 
+const CP_PQ_STATUS: u32 = 0x30b8;
 const RLC_GPM_SCRATCH_ADDR: u32 = 0xec6c;
 const RLC_GPM_SCRATCH_DATA: u32 = 0xec6d;
 const RLC_GPM_INT_DISABLE_TH0: u32 = 0xec7c;
@@ -667,6 +670,92 @@ fn init_rlc_lists(r: &Regs) -> Result<String, String> {
     ))
 }
 
+// Anello grafico 0 (CP_RB0), come gfx_v8_0_cp_gfx_resume / gfx_v8_0_cp_gfx_start.
+const CP_RB0_BASE: u32 = 0x3040;
+const CP_RB0_BASE_HI: u32 = 0x30b1;
+const CP_RB0_CNTL: u32 = 0x3041;
+const CP_RB0_RPTR_ADDR: u32 = 0x3043;
+const CP_RB0_RPTR_ADDR_HI: u32 = 0x3044;
+const CP_RB0_WPTR: u32 = 0x3045;
+const CP_RB_WPTR_POLL_ADDR_LO: u32 = 0x3046;
+const CP_RB_WPTR_POLL_ADDR_HI: u32 = 0x3047;
+const CP_DEVICE_ID: u32 = 0x304b;
+const CP_ENDIAN_SWAP: u32 = 0x3050;
+const CP_RB_VMID: u32 = 0x3051;
+const CP_RB_DOORBELL_CONTROL: u32 = 0x3059;
+const CP_MAX_CONTEXT: u32 = 0x30ae;
+const CP_RB0_RPTR: u32 = 0x21c0;
+const CP_RB_WPTR_DELAY: u32 = 0x21c1;
+/// Anello grafico nella VRAM (16 KiB) con i puntatori di lettura/scrittura subito dopo.
+const VRAM_GFX_RING: u64 = 248 << 20;
+const GFX_RING_BYTES: u64 = 16 << 10;
+
+/// Passo "grafica": avvia il processore grafico (ME, PFP, CE) con l'anello 0 e gli fa
+/// eseguire lo stato iniziale del contesto (clear state), come Linux prima di usare la GPU.
+/// Dopo un avvio a freddo il contesto grafico ha valori casuali: è il candidato per il
+/// blocco dell'RLC (che resta su "contesto inattivo in elaborazione").
+fn step_gfx() -> Result<String, String> {
+    let t = target()?;
+    let r = &t.regs;
+    if r.r(RLC_CNTL) & 1 == 0 {
+        return Err(String::from("RLC fermo: prima i passi smc e carica"));
+    }
+    let before = (r.r(RLC_GPM_INT_DISABLE_TH0), r.r(RLC_GPM_STAT), r.r(0xec21));
+    let ring_mc = t.fb_base + VRAM_GFX_RING;
+    let rptr_mc = ring_mc + GFX_RING_BYTES;
+    let wptr_mc = rptr_mc + 0x40;
+    for off in (0..GFX_RING_BYTES + 0x100).step_by(4) {
+        vram_w32(&t, VRAM_GFX_RING + off, 0);
+    }
+    r.w(CP_MAX_CONTEXT, 7);
+    r.w(CP_ENDIAN_SWAP, 0);
+    r.w(CP_DEVICE_ID, 1);
+    r.w(CP_RB_WPTR_DELAY, 0);
+    r.w(CP_RB_VMID, 0);
+    // 16 KiB = 2^11 parole doppie; blocchi da 2^9; MTYPE UC (3); MIN_IB_AVAILSZ 1.
+    let bufsz = 11u32;
+    let cntl = bufsz | ((bufsz - 2) << 8) | (3 << 15) | (1 << 22);
+    r.w(CP_RB0_CNTL, cntl | (1 << 31)); // RB_RPTR_WR_ENA per azzerare i puntatori
+    r.w(CP_RB0_WPTR, 0);
+    r.w(CP_RB0_RPTR_ADDR, rptr_mc as u32 & !3);
+    r.w(CP_RB0_RPTR_ADDR_HI, (rptr_mc >> 32) as u32 & 0xff);
+    r.w(CP_RB_WPTR_POLL_ADDR_LO, wptr_mc as u32 & !3);
+    r.w(CP_RB_WPTR_POLL_ADDR_HI, (wptr_mc >> 32) as u32);
+    crate::arch::cpu::delay_us(1000);
+    r.w(CP_RB0_CNTL, cntl);
+    r.w(CP_RB0_BASE, (ring_mc >> 8) as u32);
+    r.w(CP_RB0_BASE_HI, (ring_mc >> 40) as u32);
+    r.w(CP_RB_DOORBELL_CONTROL, 0);
+    // ME, PFP e CE in esecuzione (gfx_v8_0_cp_gfx_enable).
+    r.w(CP_ME_CNTL, 0);
+    crate::arch::cpu::delay_us(50);
+    let pm4 = &clearstate::CLEAR_STATE_PM4;
+    for (i, w) in pm4.iter().enumerate() {
+        vram_w32(&t, VRAM_GFX_RING + i as u64 * 4, *w);
+    }
+    r.w(HDP_MEM_COHERENCY_FLUSH_CNTL, 1);
+    let _ = r.r(HDP_MEM_COHERENCY_FLUSH_CNTL);
+    let n = pm4.len() as u32;
+    r.w(CP_RB0_WPTR, n);
+    let done = crate::drivers::mmio::wait_until(1_000_000, || r.r(CP_RB0_RPTR) == n);
+    crate::arch::cpu::delay_us(10_000);
+    let msg = format!(
+        "anello grafico: {} parole di stato iniziale, rptr {}/{}; CP_ME_CNTL {:#x} GRBM_STATUS {:#x}; RLC INT_DISABLE_TH0 {:#x} -> {:#x}, GPM_STAT {:#x} -> {:#x}, GPM_DEBUG {:#x} -> {:#x}",
+        n,
+        r.r(CP_RB0_RPTR),
+        n,
+        r.r(CP_ME_CNTL),
+        r.r(GRBM_STATUS),
+        before.0,
+        r.r(RLC_GPM_INT_DISABLE_TH0),
+        before.1,
+        r.r(RLC_GPM_STAT),
+        before.2,
+        r.r(0xec21)
+    );
+    if done { Ok(msg) } else { Err(msg) }
+}
+
 fn step_load() -> Result<String, String> {
     let t = target()?;
     let r = &t.regs;
@@ -675,6 +764,14 @@ fn step_load() -> Result<String, String> {
     }
     init_gfx_constants(r);
     let lists = init_rlc_lists(r)?;
+    // Doorbell del MEC abilitati (CP_PQ_STATUS.DOORBELL_ENABLE), come
+    // gfx_v8_0_set_mec_doorbell_range di Linux. Le nostre code non usano doorbell, ma
+    // senza questo bit il firmware del MEC non mette mai in esecuzione la coda
+    // (CP_HQD_HQ_SCHEDULER0 0x80 invece di 0xc0, CPC MESSAGE_BUSY): dopo un avvio di
+    // Linux il bit restava acceso e tutto funzionava, dopo un avvio a freddo è 0.
+    let pq_before = r.r(CP_PQ_STATUS);
+    r.w(CP_PQ_STATUS, pq_before | 2);
+    let lists = format!("{}; CP_PQ_STATUS {:#x} -> {:#x}", lists, pq_before, r.r(CP_PQ_STATUS));
     // (id, file, flag "avvia dopo il caricamento")
     let list: [(u16, &str, u16); 7] = [
         (10, "polaris10_rlc.bin", 1),
@@ -820,6 +917,8 @@ pub fn step(name: &str) -> bool {
         "salva" => step_save(),
         "vram" => step_vram_test(),
         "registri" => step_registers(),
+        "grafica" => step_gfx(),
+        "kiq" => step_kiq(),
         "dimentica" => crate::disco::forget_firmware().map(|_| String::from("firmware tolti dall'SSD: al prossimo avvio la GPU resta spenta")),
         _ => Err(format!("passo sconosciuto: {}", name)),
     };
@@ -1460,14 +1559,210 @@ fn run_ring(t: &Target, body: &[u32], pgm_base: u64) -> Result<(u64, String), St
         r.r(RLC_GPM_STAT)
     );
     Err(format!(
-        "fence non arrivato entro 5 s: {}; wave: {}; {}; RLC prima dell'attivazione: INT_DISABLE_TH0 {:#x} DEBUG {:#x}",
-        state, waves, after, rlc_before.0, rlc_before.1
+        "fence non arrivato entro 5 s: {}; wave: {}; {}; RLC prima dell'attivazione: INT_DISABLE_TH0 {:#x} DEBUG {:#x}; SMC: PC {:#x}, risposta al messaggio Test {:#x}",
+        state,
+        waves,
+        after,
+        rlc_before.0,
+        rlc_before.1,
+        r.smc(IX_SMC_PC_C),
+        r.smc_msg(MSG_TEST, Some(0x20000))
     ))
 }
 
 const GRBM_GFX_INDEX: u32 = 0xc200;
 const SQ_IND_INDEX: u32 = 0x2378;
 const SQ_IND_DATA: u32 = 0x2379;
+
+// ---------------------------------------------------------------------------
+// KIQ (Kernel Interface Queue): coda di calcolo mappata dal firmware del MEC
+// ---------------------------------------------------------------------------
+//
+// Linux non programma direttamente le code di calcolo: programma solo la KIQ (ME2,
+// pipe 1, coda 0) e le registra con i pacchetti SET_RESOURCES e MAP_QUEUES, così il
+// firmware del MEC prepara il suo stato interno per la coda (CP_HQD_HQ_SCHEDULER0).
+// Quello stato sopravvive ai riavvii a caldo: dopo Linux la nostra programmazione diretta
+// funzionava, dopo un avvio a freddo il MEC non metteva mai in esecuzione la coda.
+
+const CP_HQD_IQ_TIMER: u32 = 0x325b;
+const CP_HQD_EOP_RPTR: u32 = 0x326d;
+const CP_HQD_EOP_WPTR: u32 = 0x326e;
+const CP_HQD_EOP_EVENTS: u32 = 0x326f;
+const CP_HQD_CTX_SAVE_CONTROL: u32 = 0x3272;
+const CP_HQD_EOP_WPTR_MEM: u32 = 0x3279;
+/// Ultimo registro dell'immagine HQD (CP_HQD_EOP_DONES).
+const HQD_LAST: u32 = 0x327a;
+const CP_HQD_HQ_SCHEDULER0: u32 = 0x3265;
+const RLC_CP_SCHEDULERS: u32 = 0xecaa;
+const PKT3_SET_RESOURCES: u32 = 0xa0;
+const PKT3_MAP_QUEUES: u32 = 0xa2;
+/// Zona della KIQ nella VRAM: anello 4 KiB, puntatori, EOP, MQD.
+const VRAM_KIQ: u64 = 250 << 20;
+const KIQ: (u32, u32, u32) = (2, 1, 0);
+
+type HqdImage = [u32; (HQD_LAST - CP_MQD_BASE_ADDR + 1) as usize];
+
+/// Immagine dei registri HQD come gfx_v8_0_mqd_init (coda selezionata con srbm_select):
+/// anello di 2^ring_log2 parole doppie, EOP da 4 KiB, MTYPE UC, senza doorbell.
+fn hqd_image(r: &Regs, ring_mc: u64, ring_log2: u32, rptr_mc: u64, wptr_mc: u64, eop_mc: u64, mqd_mc: u64, wptr: u32, kiq: bool) -> HqdImage {
+    let mut img: HqdImage = [0; (HQD_LAST - CP_MQD_BASE_ADDR + 1) as usize];
+    for (i, v) in img.iter_mut().enumerate() {
+        *v = r.r(CP_MQD_BASE_ADDR + i as u32);
+    }
+    let mut set = |reg: u32, v: u32| img[(reg - CP_MQD_BASE_ADDR) as usize] = v;
+    set(CP_MQD_BASE_ADDR, mqd_mc as u32 & !3);
+    set(CP_MQD_BASE_ADDR_HI, (mqd_mc >> 32) as u32);
+    set(CP_HQD_ACTIVE, kiq as u32);
+    set(CP_HQD_VMID, 0);
+    set(CP_HQD_PQ_BASE, (ring_mc >> 8) as u32);
+    set(CP_HQD_PQ_BASE_HI, (ring_mc >> 40) as u32);
+    set(CP_HQD_PQ_RPTR, 0);
+    set(CP_HQD_PQ_RPTR_REPORT_ADDR, rptr_mc as u32 & !3);
+    set(CP_HQD_PQ_RPTR_REPORT_ADDR_HI, (rptr_mc >> 32) as u32 & 0xffff);
+    set(CP_HQD_PQ_WPTR_POLL_ADDR, wptr_mc as u32 & !3);
+    set(CP_HQD_PQ_WPTR_POLL_ADDR_HI, (wptr_mc >> 32) as u32 & 0xffff);
+    set(CP_HQD_PQ_DOORBELL_CONTROL, 0);
+    set(CP_HQD_PQ_WPTR, wptr);
+    set(CP_HQD_DEQUEUE_REQUEST, 0);
+    set(CP_HQD_EOP_BASE_ADDR, (eop_mc >> 8) as u32);
+    set(CP_HQD_EOP_BASE_ADDR_HI, (eop_mc >> 40) as u32);
+    let cur = |reg: u32| r.r(reg);
+    let pq = (cur(CP_HQD_PQ_CONTROL) & !(0x3f | (0x3f << 8) | (1 << 28) | (1 << 29)))
+        | (ring_log2 - 1)
+        | ((ring_log2 - 1) << 8)
+        | (1 << 30)
+        | (1 << 31);
+    set(CP_HQD_PQ_CONTROL, pq);
+    set(CP_HQD_PERSISTENT_STATE, (cur(CP_HQD_PERSISTENT_STATE) & !(0x3ff << 8)) | (0x53 << 8));
+    set(CP_HQD_IB_CONTROL, (cur(CP_HQD_IB_CONTROL) & !(0x30_0000 | 0x1800_0000)) | (3 << 20) | (3 << 27));
+    set(CP_HQD_IQ_TIMER, (cur(CP_HQD_IQ_TIMER) & !0x1800_0000) | (3 << 27));
+    set(CP_HQD_CTX_SAVE_CONTROL, (cur(CP_HQD_CTX_SAVE_CONTROL) & !0x6) | (3 << 1));
+    set(CP_MQD_CONTROL, cur(CP_MQD_CONTROL) & !0xf);
+    set(CP_HQD_EOP_CONTROL, (cur(CP_HQD_EOP_CONTROL) & !0x3f) | 9);
+    if !kiq {
+        set(CP_HQD_QUANTUM, 1 | (1 << 4) | (10 << 8));
+    }
+    img
+}
+
+/// MQD in memoria (struttura vi_mqd_allocation): intestazione, registri del dispatch,
+/// immagine HQD dalla parola 128, maschere dinamiche di CU e RB subito dopo (0x808, 0x80c).
+fn write_mqd(t: &Target, off: u64, mqd_mc: u64, img: &HqdImage) {
+    let mut m = [0u32; 516];
+    m[0] = 0xC031_0800;
+    m[11] = 1;
+    for i in [23, 24, 26, 27] {
+        m[i] = 0xffff_ffff;
+    }
+    m[32] = 3;
+    let cu = mqd_mc + 0x808;
+    m[126] = cu as u32;
+    m[127] = (cu >> 32) as u32;
+    m[128..128 + img.len()].copy_from_slice(img);
+    m[514] = 0xffff_ffff;
+    m[515] = 0xffff_ffff;
+    let b: Vec<u8> = m.iter().flat_map(|v| v.to_le_bytes()).collect();
+    vram_write(t, off, &b);
+}
+
+/// Scrittura dei registri HQD nell'ordine di gfx_v8_0_mqd_commit (ACTIVE per ultimo).
+fn commit_hqd(r: &Regs, img: &HqdImage) {
+    let v = |reg: u32| img[(reg - CP_MQD_BASE_ADDR) as usize];
+    r.w(CP_PQ_WPTR_POLL_CNTL, r.r(CP_PQ_WPTR_POLL_CNTL) & !(1 << 31));
+    for reg in CP_HQD_VMID..=CP_HQD_EOP_CONTROL {
+        r.w(reg, v(reg));
+    }
+    for reg in [CP_HQD_EOP_RPTR, CP_HQD_EOP_WPTR, CP_HQD_EOP_WPTR_MEM] {
+        r.w(reg, v(reg));
+    }
+    for reg in CP_HQD_EOP_EVENTS..=CP_HQD_ERROR {
+        r.w(reg, v(reg));
+    }
+    for reg in CP_MQD_BASE_ADDR..=CP_HQD_ACTIVE {
+        r.w(reg, v(reg));
+    }
+}
+
+/// Passo "kiq": KIQ programmata come Linux e coda di calcolo ME1/pipe 0/coda 0 mappata dal
+/// firmware del MEC con SET_RESOURCES + MAP_QUEUES.
+fn step_kiq() -> Result<String, String> {
+    let t = target()?;
+    let r = &t.regs;
+    if r.r(CP_MEC_CNTL) & ((1 << 28) | (1 << 30)) != 0 {
+        return Err(String::from("MEC fermo: prima i passi smc e carica"));
+    }
+    // Coda di calcolo: anello vuoto, MQD in VRAM (stesse zone di run_ring).
+    let q = |off: u64| t.fb_base + VRAM_QUEUE + off;
+    for off in (0..0x5000u64).step_by(4) {
+        vram_w32(&t, VRAM_QUEUE + off, 0);
+    }
+    srbm_select(r, 1, 0, 0, 0);
+    let was_active = r.r(CP_HQD_ACTIVE) & 1;
+    deactivate_hqd(r);
+    let cimg = hqd_image(r, q(Q_RING), 10, q(Q_RPTR), q(Q_WPTR), q(Q_EOP), q(Q_MQD), 0, false);
+    write_mqd(&t, VRAM_QUEUE + Q_MQD, q(Q_MQD), &cimg);
+    // KIQ: anello con i pacchetti, poi programmazione diretta e attivazione.
+    let k = |off: u64| t.fb_base + VRAM_KIQ + off;
+    for off in (0..0x4000u64).step_by(4) {
+        vram_w32(&t, VRAM_KIQ + off, 0);
+    }
+    let cmq = q(Q_MQD);
+    let wp = q(Q_WPTR);
+    let pk = [
+        pkt3(PKT3_SET_RESOURCES, 6),
+        0,
+        1, // maschera delle code: ME1 pipe 0 coda 0
+        0,
+        0,
+        0,
+        0,
+        0,
+        pkt3(PKT3_MAP_QUEUES, 5),
+        1 << 29, // una coda, motore di calcolo, VMID 0
+        0,       // doorbell 0, coda 0, pipe 0, ME1
+        cmq as u32,
+        (cmq >> 32) as u32,
+        wp as u32,
+        (wp >> 32) as u32,
+    ];
+    for (i, w) in pk.iter().enumerate() {
+        vram_w32(&t, VRAM_KIQ + i as u64 * 4, *w);
+    }
+    r.w(HDP_MEM_COHERENCY_FLUSH_CNTL, 1);
+    let _ = r.r(HDP_MEM_COHERENCY_FLUSH_CNTL);
+    let sched_before = r.r(RLC_CP_SCHEDULERS);
+    r.w(RLC_CP_SCHEDULERS, (sched_before & !0xff) | 0x80 | (KIQ.0 << 5) | (KIQ.1 << 3) | KIQ.2);
+    srbm_select(r, KIQ.0, KIQ.1, KIQ.2, 0);
+    deactivate_hqd(r);
+    let kimg = hqd_image(r, k(0), 10, k(0x1000), k(0x1040), k(0x2000), k(0x3000), pk.len() as u32, true);
+    write_mqd(&t, VRAM_KIQ + 0x3000, k(0x3000), &kimg);
+    commit_hqd(r, &kimg);
+    let n = pk.len() as u32;
+    let done = crate::drivers::mmio::wait_until(1_000_000, || r.r(CP_HQD_PQ_RPTR) == n);
+    let kiq_state = (r.r(CP_HQD_ACTIVE), r.r(CP_HQD_PQ_RPTR), r.r(CP_HQD_ERROR));
+    srbm_select(r, 1, 0, 0, 0);
+    let mapped = crate::drivers::mmio::wait_until(200_000, || r.r(CP_HQD_ACTIVE) & 1 != 0);
+    let cq = (r.r(CP_HQD_ACTIVE), r.r(CP_HQD_PQ_BASE), r.r(CP_HQD_HQ_SCHEDULER0), r.r(CP_MQD_BASE_ADDR));
+    srbm_select(r, 0, 0, 0, 0);
+    let msg = format!(
+        "KIQ ME{}/pipe {}/coda {} (RLC_CP_SCHEDULERS {:#x} -> {:#x}): attiva {}, rptr {}/{}, errore {:#x}; coda di calcolo prima attiva {}, dopo MAP_QUEUES attiva {} (PQ_BASE {:#x}, HQ_SCHEDULER0 {:#x}, MQD {:#x})",
+        KIQ.0,
+        KIQ.1,
+        KIQ.2,
+        sched_before,
+        r.r(RLC_CP_SCHEDULERS),
+        kiq_state.0,
+        kiq_state.1,
+        n,
+        kiq_state.2,
+        was_active,
+        cq.0,
+        cq.1,
+        cq.2,
+        cq.3
+    );
+    if done && mapped { Ok(msg) } else { Err(msg) }
+}
 
 /// Wave vive sulla GPU: posizione nel programma, stato, eccezioni (TRAPSTS), istruzione.
 fn dump_waves(r: &Regs, pgm_base: u64) -> String {

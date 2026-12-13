@@ -20,6 +20,7 @@
 #                                            (succede da solo dopo "firmware" su un PC installato)
 #      tools/gpu-amd.sh http://IP dimentica  toglie i firmware dall'SSD (niente avvio automatico)
 #      tools/gpu-amd.sh http://IP vram       prova della VRAM raggiungibile dalla CPU (16–256 MiB)
+#      tools/gpu-amd.sh http://IP grafica    avvia l'anello grafico con lo stato iniziale (clear state) come Linux
 #      tools/gpu-amd.sh http://IP registri   fotografia dei registri (confronto con Linux) in build/remoto/amd-registri.txt
 #      tools/gpu-amd.sh http://IP stato      rapporto del driver
 #
@@ -74,7 +75,7 @@ firmware)
     done
     echo "Firmware in all.llm: $got"
     ;;
-smc|carica|calcolo|tabelle|misura|clock|clock-memoria|ventola|carico|sistema|flat|matvec|matvec-k|attenzione|riduci|modello|modello-bias|salva|dimentica|vram|registri|strati-*)
+smc|carica|calcolo|tabelle|misura|clock|clock-memoria|ventola|carico|sistema|flat|matvec|matvec-k|attenzione|riduci|modello|modello-bias|salva|dimentica|vram|registri|grafica|kiq|strati-*)
     before=$(rapporto | grep -c "^passo " || true)
     f=$(firma "gpu-passo|$cmd|$(nonce)")
     r=$(curl -s --max-time 10 -X POST -d "{\"passo\":\"$cmd\",\"firma\":\"$f\"}" "$api/api/gpu/passo")
