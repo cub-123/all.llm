@@ -144,9 +144,14 @@ poi la RTX 2080 (Turing) del PC di sviluppo, Ampere e Ada.
   UUID), oggetti RM nostri (client, device, subdevice), controlli: versione del
   firmware, VBIOS, P-state, unità di calcolo (50 SM, 7680 core, 240 tensor
   core), L2 da 48 MiB (13/12/2026).
-- Prossimi passi: memoria (VRAM nelle regioni libere, tabelle delle pagine
-  della GPU), spazio di indirizzamento, canale con copy engine e poi di
-  calcolo; infine i kernel di calcolo (SASS) per ogni architettura.
+- ✅ Primo lavoro sulla GPU (13/12/2026): tabelle delle pagine MMU ver3 nostre
+  (RAM di sistema o VRAM), spazio di indirizzamento esterno, instance block in
+  VRAM, canale GPFIFO con copy engine asincrono (CE4; i GRCE da soli non
+  funzionano), campanello, pushbuffer con semafori: copia di 64 KiB in 22 µs,
+  dati identici.
+- Prossimi passi: canale di calcolo (BLACKWELL_COMPUTE_B, buffer di contesto
+  di GR), allocatore della VRAM, poi i kernel di calcolo (SASS) per ogni
+  architettura.
 
 ## Fase 6 — GPU AMD 🔨
 

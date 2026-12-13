@@ -58,7 +58,11 @@ manteniamo la mappatura identità della memoria.
   la parte che su Linux fa "Kernel RM": RPC sincroni nelle stesse code
   (informazioni statiche, allocazione di oggetti RM, controlli); memoria,
   tabelle delle pagine e canali restano a carico di all.llm, GSP-RM programma
-  l'hardware privilegiato.
+  l'hardware privilegiato. `nvidia_canale.rs` crea il primo canale: tabelle
+  MMU ver3 (PD4..PT) e buffer in RAM di sistema o in VRAM (finestra PRAMIN),
+  VA space "esterno" con la radice data da all.llm, instance block in VRAM
+  compilato da GSP-RM, canale GPFIFO legato a un copy engine asincrono,
+  lavoro avviato dal campanello della regione usermode.
 - **GPU AMD**: il firmware (PSP, SMU, RLC, MEC, SDMA) è in linux-firmware, i
   registri sono documentati nel driver libero amdgpu, e i kernel di calcolo si
   compilano in anticipo con LLVM (backend AMDGPU).

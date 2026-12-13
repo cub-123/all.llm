@@ -31,6 +31,8 @@ const CHID: u32 = 1;
 const NV_XAL_EP_BAR0_WINDOW: u64 = 0x10_fd40;
 const NV_PRAMIN: u64 = 0x70_0000;
 const NV_VF_DOORBELL: u64 = 0xbb_0090;
+/// Maschera dei GRCE (dev_ce.h di GB202).
+const NV_CE_GRCE_MASK: u64 = 0x10_40d8;
 
 /// Blocchi di registri MMU fotografati prima e dopo il lavoro (diagnosi dei fault).
 const MMU_SNAP: &[(u64, u64)] = &[(0x1f_a000, 0x1f_b000), (0x10_0c00, 0x10_1000)];
@@ -232,14 +234,21 @@ pub(super) fn copy_test(vram: bool) -> Result<String, String> {
     let present = le64(&caps, 0x80);
     let mut chosen: Option<(u32, &Engine)> = None;
     let mut ces: Vec<String> = Vec::new();
-    // Copy engine dalla tabella dei motori (tipo RM 9 + n); le capacità di GSP-RM, se
-    // le dà (sul portatile "present" arriva a 0), escludono i GRCE e chi non legge la RAM.
-    for n in 0..64u32 {
+    // Copy engine dalla tabella dei motori (tipi RM COPY0..COPY19 = 9..28). I GRCE (copy
+    // engine della grafica, maschera NV_CE_GRCE_MASK di GB202, di solito CE0-CE3) non
+    // funzionano da soli come copy engine asincroni (nouveau li scarta): con CE1 il PBDMA
+    // andava in fault UNBOUND_INST_BLOCK. Le capacità di GSP-RM, se le dà (sul portatile
+    // "present" arriva a 0), dicono anche chi legge la RAM di sistema.
+    let grce = rd(bar0, NV_CE_GRCE_MASK) & 0x3ff;
+    for n in 0..20u32 {
         let eng = engines.iter().find(|e| e.rm_type == 9 + n);
         if eng.is_none() && present & (1 << n) == 0 {
             continue;
         }
-        let c0 = if present & (1 << n) != 0 { caps[n as usize * 2] } else { 0x0c };
+        let mut c0 = if present & (1 << n) != 0 { caps[n as usize * 2] } else { 0x0c };
+        if grce & (1 << n) != 0 {
+            c0 |= 1;
+        }
         ces.push(format!(
             "CE{}{}{}",
             n,
@@ -267,8 +276,9 @@ pub(super) fn copy_test(vram: bool) -> Result<String, String> {
     })?;
     let (runlist, chram) = (eng.runlist, eng.chram);
     out.push(format!(
-        "motori: {}; copy engine: {}; scelto CE{} ({}) sulla runlist {}",
+        "motori: {}; GRCE {:#x}; copy engine: {}; scelto CE{} ({}) sulla runlist {}",
         engines.len(),
+        grce,
         ces.join(" "),
         ce,
         eng.name,
