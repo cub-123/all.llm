@@ -1,6 +1,7 @@
 //! Codice specifico dell'architettura x86-64.
 
 pub mod cpu;
+pub mod perf;
 pub mod apic;
 pub mod idt;
 pub mod port;

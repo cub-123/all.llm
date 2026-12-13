@@ -35,6 +35,12 @@ manteniamo la mappatura identità della memoria.
 
 ## Driver e hardware
 
+- **Prestazioni della CPU** (`arch/perf.rs`): il firmware lascia la CPU nello
+  stato che preferisce (sul portatile di prova a volte quasi al minimo: 112
+  GFLOPS invece di 839). All'avvio, su ogni CPU, all.llm attiva HWP sulle Intel
+  con la preferenza per le prestazioni (EPP 0), o chiede il rapporto massimo
+  senza HWP, o lo stato P0 sulle AMD; nelle macchine virtuali non tocca nulla.
+  La frequenza effettiva si misura con APERF/MPERF e finisce nel registro.
 - **Rete**: driver propri a polling per le schede più diffuse (vedi roadmap),
   stack TCP/IP `smoltcp` (Rust, `no_std`, maturo).
 - **Dischi**: NVMe e USB mass storage, con una partizione dati dove all.llm tiene
@@ -42,6 +48,10 @@ manteniamo la mappatura identità della memoria.
 - **GPU NVIDIA**: dalla serie RTX 20 (Turing) la GPU si inizializza caricando il
   firmware GSP firmato da NVIDIA (incluso in linux-firmware). "Zero driver"
   significa zero driver Linux/CUDA, non zero firmware. I kernel di calcolo vanno scritti nell'ISA SASS di ogni architettura.
+  `nvidia.rs` (tappa 1): esplorazione (identificazione, VRAM, stato di FSP e
+  GSP, VBIOS). Sulle Blackwell consumer (GB20x) il GSP lo avvia l'FSP: il
+  driver gli manda un messaggio "COT" con l'immagine GSP-FMC firmata, la
+  regione FRTS e gli argomenti di avvio (tappa 2, da fare).
 - **GPU AMD**: il firmware (PSP, SMU, RLC, MEC, SDMA) è in linux-firmware, i
   registri sono documentati nel driver libero amdgpu, e i kernel di calcolo si
   compilano in anticipo con LLVM (backend AMDGPU).

@@ -392,6 +392,15 @@ pub extern "efiapi" fn efi_main(image: efi::Handle, st: *mut efi::SystemTable) -
 
     // --- Prova di calcolo ---
     section!("Prova di calcolo vettoriale (1 core)");
+    // Prestazioni: il firmware può lasciare la CPU al minimo.
+    {
+        let before = arch::perf::effective_mhz(20_000);
+        let how = arch::perf::request_max();
+        cpu::delay_us(5_000);
+        let after = arch::perf::effective_mhz(20_000);
+        let mhz = |v: Option<u32>| v.map(|m| format!("{} MHz", m)).unwrap_or_else(|| String::from("?"));
+        ok!("Prestazioni della CPU: {}; frequenza effettiva di questo core {} -> {}", how, mhz(before), mhz(after));
+    }
     let expected = simd::reference_value();
     let mut levels = alloc::vec![simd::Level::Sse2];
     if level != simd::Level::Sse2 {
@@ -760,6 +769,16 @@ fn start_cpus_and_measure(boot: &BootState) {
         i.simd = level.name();
         i.cpu = boot.cpu.brand.clone();
     });
+    // Prestazioni massime su tutte le CPU (sui portatili il firmware può lasciarle al minimo).
+    let mhz: alloc::vec::Vec<AtomicU64> = (0..online).map(|_| AtomicU64::new(0)).collect();
+    arch::smp::run_on_all(&|i| {
+        arch::perf::request_max();
+        mhz[i].store(arch::perf::effective_mhz(10_000).unwrap_or(0) as u64, Ordering::Relaxed);
+    });
+    let (lo, hi) = mhz.iter().map(|m| m.load(Ordering::Relaxed)).fold((u64::MAX, 0), |(a, b), v| (a.min(v), b.max(v)));
+    if hi > 0 {
+        info!("Frequenza effettiva delle CPU: da {} a {} MHz", lo, hi);
+    }
     let gflops: alloc::vec::Vec<AtomicU64> = (0..online).map(|_| AtomicU64::new(0)).collect();
     arch::smp::run_on_all(&|i| {
         let r = simd::bench(level);
