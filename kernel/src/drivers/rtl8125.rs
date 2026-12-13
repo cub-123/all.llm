@@ -220,8 +220,19 @@ impl Rtl8125 {
                 *b = r.r8(MAC0_BKP + i as u32);
             }
         }
-        if !valid_mac(&mac) {
-            return Err(String::from("indirizzo MAC non valido"));
+        // Indirizzo perso (succede sul portatile di prova dopo uno spegnimento forzato: anche
+        // Linux allora ne inventa uno): indirizzo locale stabile, ricavato dall'identità della
+        // scheda e della CPU, scritto nel chip dopo il reset (serve al filtro di ricezione).
+        let local = !valid_mac(&mac);
+        if local {
+            mac = local_mac(&self.dev);
+            crate::warn!(
+                "Realtek {:02x}:{:02x}.{}: indirizzo MAC illeggibile, uso l'indirizzo locale {}",
+                self.dev.bus,
+                self.dev.dev,
+                self.dev.func,
+                crate::net::mac_str(&mac)
+            );
         }
         self.mac = mac;
 
@@ -255,6 +266,13 @@ impl Rtl8125 {
         r.w32(INTR_STATUS_8125, 0xffff_ffff);
         r.w8(INT_CFG0_8125, 0);
         r.w8(CFG9346, 0xc0); // sblocca i registri di configurazione
+        if local {
+            // Come rtl_rar_set di Linux: prima i due byte alti, poi i quattro bassi.
+            r.w32(MAC0 + 4, mac[4] as u32 | (mac[5] as u32) << 8);
+            let _ = r.r32(MAC0 + 4);
+            r.w32(MAC0, u32::from_le_bytes([mac[0], mac[1], mac[2], mac[3]]));
+            let _ = r.r32(MAC0);
+        }
         r.w32(RSS_CTRL_8125, 0);
         r.w16(Q_NUM_CTRL_8125, 0);
         self.mac_ocp_modify(0xeb58, 0x0001, 0); // disattiva il nuovo formato dei descrittori TX
@@ -367,6 +385,27 @@ impl Rtl8125 {
         r.w32(RX_CONFIG, cfg);
         r.w8(CHIP_CMD, CMD_TX_ENB | CMD_RX_ENB);
     }
+}
+
+/// Indirizzo MAC "amministrato localmente" (bit 1 del primo byte), sempre uguale per la
+/// stessa scheda nello stesso PC: hash FNV-1a di identità PCI, posizione e nome della CPU.
+fn local_mac(d: &PciDevice) -> [u8; 6] {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut eat = |b: u8| {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    };
+    for b in [d.vendor, d.device, d.subsys_vendor, d.subsys_id].iter().flat_map(|v| v.to_le_bytes()) {
+        eat(b);
+    }
+    for b in [d.bus, d.dev, d.func] {
+        eat(b);
+    }
+    for b in crate::arch::cpu::detect().brand.bytes() {
+        eat(b);
+    }
+    let v = h.to_le_bytes();
+    [(v[0] & 0xfc) | 0x02, v[1], v[2], v[3], v[4], v[5]]
 }
 
 fn valid_mac(m: &[u8; 6]) -> bool {
