@@ -5,11 +5,14 @@
 //! avvia (con i microcodici FWSEC del VBIOS e i firmware di linux-firmware) e
 //! poi gli parla con messaggi. Le tappe seguono quelle del driver AMD.
 //!
-//! Tappa 1 (questa): esplorazione. Prima di ExitBootServices si prendono dal
+//! Tappa 1: esplorazione. Prima di ExitBootServices si prendono dal
 //! firmware il VBIOS e le dimensioni dei BAR; dopo si porta la scheda in D0,
 //! si attiva la decodifica della memoria, si leggono i registri di
 //! identificazione, la VRAM e lo stato dell'avvio fatto dalla scheda stessa
 //! (GFW), e si analizza il VBIOS (immagini e tabella BIT).
+//!
+//! Tappa 2 (in corso): canale dei messaggi con l'FSP (Hopper e Blackwell), poi
+//! il messaggio "COT" che gli fa avviare il GSP.
 
 use crate::pci::{Pci, PciDevice};
 use alloc::format;
@@ -67,6 +70,105 @@ const NV_PROM: u64 = 0x300000;
 const NV_THERM_I2CS_SCRATCH: u64 = 0xad00bc;
 const NV_PFSP_FALCON_COMMON_SCRATCH_GROUP_2: u64 = 0x8f0320;
 const NV_PFSP_FALCON_COMMON_SCRATCH_GROUP_3: u64 = 0x8f0330;
+// Canale 0 ("RM") dei messaggi con l'FSP: EMEM da 1024 byte, coda dei comandi e
+// dei messaggi (dev_fsp_pri.h di GH100, gli stessi registri sulle GB20x).
+const FSP_EMEMC: u64 = 0x8f2ac0;
+const FSP_EMEMD: u64 = 0x8f2ac4;
+const FSP_QUEUE_HEAD: u64 = 0x8f2c00;
+const FSP_QUEUE_TAIL: u64 = 0x8f2c04;
+const FSP_MSGQ_HEAD: u64 = 0x8f2c80;
+const FSP_MSGQ_TAIL: u64 = 0x8f2c84;
+const FSP_EMEM_SIZE: usize = 1024;
+const EMEMC_AINCW: u32 = 1 << 24;
+const EMEMC_AINCR: u32 = 1 << 25;
+/// Tipi di messaggio NVDM (fsp_nvdm_format.h).
+const NVDM_TYPE_FSP_RESPONSE: u8 = 0x15;
+const NVDM_TYPE_CAPS_QUERY: u8 = 0x16;
+const NVDM_TYPE_CLOCK_BOOST: u8 = 0x20;
+
+fn wr(bar0: u64, off: u64, v: u32) {
+    unsafe { core::ptr::write_volatile((bar0 + off) as *mut u32, v) }
+}
+
+/// Manda un messaggio all'FSP in un solo pacchetto: intestazione MCTP (inizio e
+/// fine del messaggio, sequenza 0), intestazione NVDM (tipo PCI del fornitore,
+/// NVIDIA, tipo del messaggio) e contenuto, scritti nella EMEM dall'indirizzo 0.
+fn fsp_send(bar0: u64, nvdm_type: u8, payload: &[u8]) -> Result<(), String> {
+    if payload.len() + 8 > FSP_EMEM_SIZE {
+        return Err(String::from("messaggio troppo lungo per un pacchetto"));
+    }
+    // La coda dei comandi è libera quando testa e coda coincidono.
+    if !crate::drivers::mmio::wait_until(1_000_000, || rd(bar0, FSP_QUEUE_HEAD) == rd(bar0, FSP_QUEUE_TAIL)) {
+        return Err(String::from("coda dei comandi dell'FSP occupata"));
+    }
+    let mut pkt: Vec<u8> = Vec::new();
+    pkt.extend_from_slice(&((1u32 << 31) | (1 << 30)).to_le_bytes());
+    pkt.extend_from_slice(&(0x7e | (0x10de << 8) | ((nvdm_type as u32) << 24)).to_le_bytes());
+    pkt.extend_from_slice(payload);
+    while pkt.len() % 4 != 0 {
+        pkt.push(0);
+    }
+    wr(bar0, FSP_EMEMC, EMEMC_AINCW);
+    for w in pkt.chunks(4) {
+        wr(bar0, FSP_EMEMD, u32::from_le_bytes([w[0], w[1], w[2], w[3]]));
+    }
+    wr(bar0, FSP_QUEUE_TAIL, (pkt.len() - 4) as u32);
+    wr(bar0, FSP_QUEUE_HEAD, 0);
+    Ok(())
+}
+
+/// Aspetta e legge la risposta dell'FSP (pacchetto intero, intestazioni comprese).
+fn fsp_recv(bar0: u64, timeout_us: u64) -> Result<Vec<u8>, String> {
+    if !crate::drivers::mmio::wait_until(timeout_us, || rd(bar0, FSP_MSGQ_HEAD) != rd(bar0, FSP_MSGQ_TAIL)) {
+        return Err(String::from("nessuna risposta dall'FSP"));
+    }
+    let (head, tail) = (rd(bar0, FSP_MSGQ_HEAD), rd(bar0, FSP_MSGQ_TAIL));
+    let size = (tail.wrapping_sub(head) + 4) as usize;
+    if size < 8 || size > FSP_EMEM_SIZE || size % 4 != 0 {
+        return Err(format!("risposta dell'FSP di lunghezza non valida ({} byte)", size));
+    }
+    wr(bar0, FSP_EMEMC, EMEMC_AINCR);
+    let mut out = Vec::with_capacity(size);
+    for _ in 0..size / 4 {
+        out.extend_from_slice(&rd(bar0, FSP_EMEMD).to_le_bytes());
+    }
+    // Risposta letta: la coda dei messaggi torna vuota.
+    wr(bar0, FSP_MSGQ_TAIL, head);
+    wr(bar0, FSP_MSGQ_HEAD, head);
+    Ok(out)
+}
+
+/// Prova del canale: richiesta delle capacità (clock boost), come
+/// kfspCheckForClockBoostCapability_GB100. Non cambia nulla nella scheda.
+fn fsp_caps_query(bar0: u64) -> String {
+    if let Err(e) = fsp_send(bar0, NVDM_TYPE_CAPS_QUERY, &[NVDM_TYPE_CLOCK_BOOST]) {
+        return e;
+    }
+    match fsp_recv(bar0, 2_000_000) {
+        Ok(p) => {
+            let w = |i: usize| p.get(i * 4..i * 4 + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).unwrap_or(0);
+            let nvdm = (w(1) >> 24) as u8;
+            // Il tipo NVDM è l'ultimo byte della seconda dword; seguono task, comando
+            // e codice di errore (NVDM_PAYLOAD_COMMAND_RESPONSE) e la risposta vera e propria.
+            let body = &p[8..];
+            let u = |o: usize| body.get(o..o + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).unwrap_or(0);
+            let words: Vec<String> = (0..p.len() / 4).map(|i| format!("{:08x}", w(i))).collect();
+            if nvdm == NVDM_TYPE_FSP_RESPONSE {
+                format!(
+                    "risposta dell'FSP al comando {:#x} (task {}): codice {:#x}, {}; pacchetto {}",
+                    u(4),
+                    u(0),
+                    u(8),
+                    if u(8) == 0 { "clock boost supportato" } else { "clock boost non supportato" },
+                    words.join(" ")
+                )
+            } else {
+                format!("FSP risponde con il tipo {:#x}: {}", nvdm, words.join(" "))
+            }
+        }
+        Err(e) => e,
+    }
+}
 
 fn rd(bar0: u64, off: u64) -> u32 {
     unsafe { read_volatile((bar0 + off) as *const u32) }
@@ -347,6 +449,10 @@ pub fn explore(pci: &Pci) {
                     s2.join(" ")
                 ),
             );
+            if fsp_done == 0xff {
+                let caps = fsp_caps_query(bar0);
+                line(&mut report, format!("Canale dei messaggi con l'FSP: {}", caps));
+            }
         }
         // VBIOS: dal firmware, altrimenti dalla ROM di espansione, altrimenti dalla finestra PROM del BAR0.
         let mut rom = c.rom.clone();
