@@ -154,9 +154,14 @@ poi la RTX 2080 (Turing) del PC di sviluppo, Ampere e Ada.
   canale sulla runlist di GR, oggetto BLACKWELL_COMPUTE_B sul sottocanale 1;
   il motore di calcolo esegue i comandi (semaforo dopo l'attesa di GR inattivo
   in 62 µs).
-- Prossimi passi: allocatore della VRAM e della memoria virtuale della GPU,
-  lancio di un programma (QMD, memoria locale degli shader), poi i kernel di
-  calcolo (SASS) per ogni architettura.
+- ✅ Primo programma eseguito sulla GPU (13/12/2026): programma in GLSL
+  compilato offline in SASS per SM 12.0 con NAK, il compilatore libero di Mesa
+  (`tools/nak-compila.sh`, che usa una build di Mesa senza modificarla), QMD
+  generato da NAK e completato da all.llm, lancio con SEND_PCAS: 4096 valori
+  giusti su 4096 in 21 µs.
+- Prossimi passi: invalidazione del TLB e allocatore della memoria della GPU,
+  memoria locale degli shader, poi i programmi per l'inferenza (prodotti
+  matrice-vettore quantizzati, attenzione) come per la GPU AMD.
 
 ## Fase 6 — GPU AMD 🔨
 

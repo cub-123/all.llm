@@ -1,0 +1,20 @@
+// Primo programma di calcolo per la GPU NVIDIA: ogni thread scrive i*3+k.
+// Compilato con tools/nak-compila.sh (GLSL -> SPIR-V -> SASS con NAK di Mesa).
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 64) in;
+
+layout(buffer_reference, std430) buffer Uscita { uint v[]; };
+
+// Parametri nel buffer di costanti 0: indirizzo del buffer di uscita (64 bit) e k.
+layout(push_constant) uniform Parametri {
+    Uscita uscita;
+    uint k;
+} p;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    p.uscita.v[i] = i * 3u + p.k;
+}

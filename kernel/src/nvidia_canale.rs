@@ -670,6 +670,17 @@ pub(super) fn compute_test() -> Result<String, String> {
     vmm.map(VA_PB, pb.pa, PAGE, PTE_SYS)?;
     vmm.map(VA_GPFIFO, gpfifo.pa, PAGE, PTE_SYS)?;
     vmm.map(VA_SEM, sem.pa, PAGE, PTE_SYS)?;
+    // Anche i buffer del programma, prima di qualsiasi lavoro: l'MMU tiene in cache le righe
+    // delle tabelle già lette, e una voce aggiunta dopo dà un fault PTE (XID 31) finché non
+    // si invalida il TLB.
+    let code = Buf::new(PAGE)?;
+    let params = Buf::new(PAGE)?;
+    let qmd = Buf::new(PAGE)?;
+    let outb = Buf::new(PROVA_GROUPS as u64 * 64 * 4)?;
+    vmm.map(VA_CODE, code.pa, PAGE, PTE_SYS)?;
+    vmm.map(VA_PARAMS, params.pa, PAGE, PTE_SYS)?;
+    vmm.map(VA_QMD, qmd.pa, PAGE, PTE_SYS)?;
+    vmm.map(VA_OUT, outb.pa, outb.len, PTE_SYS)?;
     let mut next_pa = VRAM_CTXBUF;
     let mut next_va = VA_BASE + (16 << 20);
     let t_zero = crate::arch::cpu::rdtsc();
@@ -839,5 +850,107 @@ pub(super) fn compute_test() -> Result<String, String> {
         chram_after,
         if events.is_empty() { String::new() } else { format!(", eventi: {}", events.join(" ")) }
     ));
+
+    // 8. Primo programma: kernel/src/gpu/nvidia/prova.comp compilato con NAK (SM 12.0).
+    code.put(0, PROVA_CODE);
+    let k = 0x1000u32;
+    params.w64(0, VA_OUT);
+    params.w32(8, k);
+    let mut q = [0u32; 96];
+    for (i, w) in q.iter_mut().enumerate() {
+        *w = u32::from_le_bytes(PROVA_QMD[i * 4..i * 4 + 4].try_into().unwrap());
+    }
+    // Campi del QMD (posizioni date da nak_compila, kernel/src/gpu/nvidia/prova.txt):
+    // indirizzo del programma >> 4 dal bit 1024, cbuf 0 >> 6 dal bit 1344, griglia X dal bit 1248.
+    let pa4 = VA_CODE >> 4;
+    q[32] = pa4 as u32;
+    q[33] = (q[33] & !0xff) | ((pa4 >> 32) as u32 & 0xff);
+    let cb6 = VA_PARAMS >> 6;
+    q[42] = cb6 as u32;
+    q[43] = (q[43] & !0x7ffff) | ((cb6 >> 32) as u32 & 0x7ffff);
+    q[39] = PROVA_GROUPS;
+    for (i, w) in q.iter().enumerate() {
+        qmd.w32(i * 4, *w);
+    }
+    let cmds2 = [
+        mhdr(0x000, 1) | (SUBCH_COMPUTE << 13),
+        BLACKWELL_COMPUTE_B,
+        // Finestre della memoria condivisa (a 4 GiB da Hopper) e locale, come NVK.
+        mhdr(0x2a0, 2) | (SUBCH_COMPUTE << 13),
+        1,
+        0,
+        mhdr(0x7b0, 2) | (SUBCH_COMPUTE << 13),
+        0,
+        0xff00_0000,
+        // Lancio: indirizzo del QMD >> 8, poi INVALIDATE_COPY_SCHEDULE.
+        mhdr(0x2b4, 1) | (SUBCH_COMPUTE << 13),
+        (VA_QMD >> 8) as u32,
+        mhdr(0x2c0, 1) | (SUBCH_COMPUTE << 13),
+        3,
+        mhdr(0x05c, 4),
+        (VA_SEM + 0x40) as u32,
+        ((VA_SEM + 0x40) >> 32) as u32,
+        0xbeef,
+        0,
+        mhdr(0x06c, 1),
+        1 | (1 << 20),
+    ];
+    for (i, c) in cmds2.iter().enumerate() {
+        pb.w32(0x400 + i * 4, *c);
+    }
+    gpfifo.w32(8, (VA_PB + 0x400) as u32 & !3);
+    gpfifo.w32(12, (((VA_PB + 0x400) >> 32) as u32 & 0xff) | ((cmds2.len() as u32) << 10));
+    crate::arch::cpu::wbinvd();
+    userd.w32(0x8c, 2);
+    crate::arch::cpu::clflush_range(userd.pa, 0x200);
+    let t1 = crate::arch::cpu::rdtsc();
+    wr(bar0, NV_VF_DOORBELL, (runlist << 16) | (1 << 30) | CHID_GR);
+    let done2 = loop {
+        crate::arch::cpu::clflush_range(sem.pa, 0x80);
+        if sem.r32(0x40) == 0xbeef {
+            break true;
+        }
+        if crate::arch::cpu::elapsed_us(t1) > 3_000_000 {
+            break false;
+        }
+        match rpc.recv() {
+            Some(Ok(m)) => {
+                if let Some(e) = rpc.event(&m)? {
+                    events.push(e);
+                }
+            }
+            Some(Err(e)) => events.push(e),
+            None => crate::arch::cpu::delay_us(20),
+        }
+    };
+    let us2 = crate::arch::cpu::elapsed_us(t1);
+    crate::arch::cpu::clflush_range(outb.pa, outb.len);
+    let n = PROVA_GROUPS as usize * 64;
+    let wrong = (0..n).filter(|&i| outb.r32(i * 4) != (i as u32) * 3 + k).count();
+    let sample: Vec<String> = (0..4).map(|i| format!("{:#x}", outb.r32(i * 4))).collect();
+    let msg = format!(
+        "programma prova ({} byte di SASS, {} blocchi da 64 thread): {}, {} valori su {} giusti in {} us (primi: {}){}",
+        PROVA_CODE.len(),
+        PROVA_GROUPS,
+        if done2 { "semaforo arrivato" } else { "semaforo NON arrivato" },
+        n - wrong,
+        n,
+        us2,
+        sample.join(" "),
+        if events.is_empty() { String::new() } else { format!(", eventi: {}", events.join(" | ")) }
+    );
+    if !done2 || wrong != 0 {
+        return Err(format!("{}; {}", out.join("; "), msg));
+    }
+    out.push(msg);
     Ok(out.join("; "))
 }
+
+/// Primo programma per la GPU NVIDIA (compilato con tools/nak-compila.sh).
+static PROVA_CODE: &[u8] = include_bytes!("gpu/nvidia/prova.bin");
+static PROVA_QMD: &[u8; 384] = include_bytes!("gpu/nvidia/prova.qmd");
+const PROVA_GROUPS: u32 = 64;
+const VA_CODE: u64 = VA_BASE + 0x4000;
+const VA_PARAMS: u64 = VA_BASE + 0x5000;
+const VA_QMD: u64 = VA_BASE + 0x6000;
+const VA_OUT: u64 = VA_BASE + 0x10_0000;

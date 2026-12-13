@@ -64,7 +64,11 @@ manteniamo la mappatura identità della memoria.
   compilato da GSP-RM, canale GPFIFO legato a un copy engine asincrono,
   lavoro avviato dal campanello della regione usermode. Per il motore di
   calcolo (GR) all.llm alloca anche i buffer di contesto che GSP-RM indica, li
-  mappa e glieli "promuove"; poi crea l'oggetto della classe di calcolo.
+  mappa e glieli "promuove"; poi crea l'oggetto della classe di calcolo. I
+  programmi sono scritti in GLSL (`kernel/src/gpu/nvidia/*.comp`) e compilati
+  sul PC di sviluppo in SASS con NAK, il compilatore libero di Mesa
+  (`tools/nak-compila.sh`): ne escono il codice (`.bin`) e un QMD di
+  riferimento (`.qmd`) che all.llm completa con indirizzi e griglia al lancio.
 - **GPU AMD**: il firmware (PSP, SMU, RLC, MEC, SDMA) è in linux-firmware, i
   registri sono documentati nel driver libero amdgpu, e i kernel di calcolo si
   compilano in anticipo con LLVM (backend AMDGPU).
