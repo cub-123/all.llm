@@ -13,6 +13,14 @@
 
 use super::*;
 
+#[path = "nvidia_canale.rs"]
+mod canale;
+
+/// Passo "copia" (primo canale con il copy engine).
+pub(super) fn copy_test(vram: bool) -> Result<String, String> {
+    canale::copy_test(vram)
+}
+
 const PAGE: u64 = 4096;
 
 /// Buffer contiguo nella RAM di sistema (indirizzo fisico = indirizzo virtuale).
@@ -86,6 +94,9 @@ const FN_GET_GSP_STATIC_INFO: u32 = 65;
 const FN_GSP_RM_CONTROL: u32 = 76;
 const FN_GSP_RM_ALLOC: u32 = 103;
 const EV_GSP_INIT_DONE: u32 = 0x1001;
+const EV_RC_TRIGGERED: u32 = 0x1004;
+const EV_MMU_FAULT_QUEUED: u32 = 0x1005;
+const FN_ECC_NOTIFIER_WRITE_ACK: u32 = 202;
 const EV_GSP_RUN_CPU_SEQUENCER: u32 = 0x1002;
 const EV_OS_ERROR_LOG: u32 = 0x1006;
 const EV_UCODE_LIBOS_PRINT: u32 = 0x100c;
@@ -161,6 +172,8 @@ struct Rpc {
     bad_seq: u32,
     lockdown: u8,
     notes: Vec<String>,
+    /// Handle interni di GSP-RM (client, subdevice), dopo il passo "info".
+    internal: Option<(u32, u32)>,
 }
 
 static RPC: Mutex<Option<Rpc>> = Mutex::new(None);
@@ -172,7 +185,7 @@ impl Rpc {
         for (k, v) in hdr.iter().enumerate() {
             queues.w32(CMDQ + k * 4, *v);
         }
-        Rpc { bar0, queues, wp: 0, tx_seq: 0, rp: 0, rx_seq: 0, stat_count: 0, stat_entry_off: 0, bad_seq: 0, lockdown: 0, notes: Vec::new() }
+        Rpc { bar0, queues, wp: 0, tx_seq: 0, rp: 0, rx_seq: 0, stat_count: 0, stat_entry_off: 0, bad_seq: 0, lockdown: 0, notes: Vec::new(), internal: None }
     }
 
     /// Manda un RPC. `counted` = byte di parametri compresi nella lunghezza dell'RPC
@@ -269,6 +282,23 @@ impl Rpc {
                 Some(e)
             }
             EV_UCODE_LIBOS_PRINT | EV_GSP_POST_NOCAT_RECORD => None,
+            EV_RC_TRIGGERED => {
+                let w = |o: usize| le32(params, o) as u32;
+                // XID 141 (RC fast path): GSP-RM aspetta la conferma ECC_NOTIFIER_WRITE_ACK.
+                if w(0x10) == 141 {
+                    self.send(FN_ECC_NOTIFIER_WRITE_ACK, &[], 0, true)?;
+                }
+                Some(format!(
+                    "RC: motore {} canale {} XID {} (fault {:#x}:{:#x} tipo {})",
+                    w(0),
+                    w(4),
+                    w(0x10),
+                    w(0x20),
+                    w(0x1c),
+                    w(0x24)
+                ))
+            }
+            EV_MMU_FAULT_QUEUED => Some(String::from("MMU fault")),
             EV_GSP_LOCKDOWN_NOTICE => {
                 self.lockdown = params.first().copied().unwrap_or(0);
                 Some(format!("lockdown={}", self.lockdown))
@@ -802,6 +832,7 @@ pub(super) fn info() -> Result<String, String> {
     let name = cstr(&si[0x4ec..0x52c]);
     let fb = le64(&si, 0x4c8);
     let (hic, hid, his) = (le32(&si, 0x640) as u32, le32(&si, 0x644) as u32, le32(&si, 0x648) as u32);
+    rpc.internal = Some((hic, his));
     let uuid: String = si[0x24..0x34].iter().map(|b| format!("{:02x}", b)).collect();
     let nreg = (le32(&si, 0x158) as usize).min(16);
     let regions: Vec<String> = (0..nreg)
