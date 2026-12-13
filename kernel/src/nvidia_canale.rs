@@ -14,7 +14,7 @@ use super::*;
 const FERMI_VASPACE_A: u32 = 0x90f1;
 const BLACKWELL_CHANNEL_GPFIFO_B: u32 = 0xca6f;
 const BLACKWELL_DMA_COPY_B: u32 = 0xcab5;
-const FN_SET_PAGE_DIRECTORY: u32 = 54;
+const CTRL_DMA_SET_PAGE_DIRECTORY: u32 = 0x0080_1813;
 const CTRL_FIFO_GET_DEVICE_INFO_TABLE: u32 = 0x2080_1112;
 const CTRL_CE_GET_ALL_PHYSICAL_CAPS: u32 = 0x2080_2a0b;
 const CTRL_CE_GET_FAULT_METHOD_BUFFER_SIZE: u32 = 0x2080_2a08;
@@ -332,14 +332,17 @@ pub(super) fn copy_test(vram: bool) -> Result<String, String> {
     let mut vas = alloc::vec![0u8; 0x30];
     vas[4..8].copy_from_slice(&8u32.to_le_bytes()); // IS_EXTERNALLY_OWNED
     rpc.alloc(hc, hd, H_VASPACE, FERMI_VASPACE_A, &vas).map_err(|e| format!("VA space: {}", e))?;
-    let mut spd = alloc::vec![0u8; 0x30];
+    // Radice delle nostre tabelle con il controllo RM NV0080_CTRL_CMD_DMA_SET_PAGE_DIRECTORY sul
+    // device, come nouveau (r535_mmu_vaspace_new) e UVM; l'RPC 54 (percorso vGPU) lasciava il
+    // PBDMA senza instance block collegato (fault UNBOUND_INST_BLOCK).
     // flags: APERTURE (1:0) 0 VIDMEM / 1 SYSMEM_COH, ALL_CHANNELS (bit 3).
-    let pd_flags = if vram { 0x8 } else { 0x9 };
-    for (o, v) in [(0usize, hc), (4, hd), (0x18, 2), (0x1c, pd_flags), (0x20, H_VASPACE), (0x28, 1)] {
-        spd[o..o + 4].copy_from_slice(&v.to_le_bytes());
-    }
-    spd[0x10..0x18].copy_from_slice(&pd4.pa().to_le_bytes());
-    rpc.call(FN_SET_PAGE_DIRECTORY, &spd, spd.len()).map_err(|e| format!("SET_PAGE_DIRECTORY: {}", e))?;
+    let pd_flags: u32 = if vram { 0x8 } else { 0x9 };
+    let mut spd = [0u8; 0x20];
+    spd[0..8].copy_from_slice(&pd4.pa().to_le_bytes());
+    spd[8..12].copy_from_slice(&2u32.to_le_bytes()); // numEntries: PD4 ha 2 voci (bit 56)
+    spd[12..16].copy_from_slice(&pd_flags.to_le_bytes());
+    spd[16..20].copy_from_slice(&H_VASPACE.to_le_bytes());
+    rpc.control(hc, hd, CTRL_DMA_SET_PAGE_DIRECTORY, &spd).map_err(|e| format!("SET_PAGE_DIRECTORY: {}", e))?;
 
     // 5. Canale GPFIFO (TSG implicito, sottocontesto 0) e oggetto copy engine.
     let mut ch = alloc::vec![0u8; 0x170];
@@ -364,7 +367,7 @@ pub(super) fn copy_test(vram: bool) -> Result<String, String> {
     }
     mem(&mut ch, 0xc0, VRAM_INSTANCE, 0x200, 2, 1);
     mem(&mut ch, 0xd8, mthd.pa, mthd.len, 1, 0);
-    w32(&mut ch, 0xf4, 0x16); // privilegio kernel, niente notificatori
+    w32(&mut ch, 0xf4, 0x15); // privilegio ADMIN (come nouveau), niente notificatori
     w32(&mut ch, 0x128, 0xffff_ffff);
     crate::arch::cpu::wbinvd();
     rpc.alloc(hc, hd, H_CHANNEL, BLACKWELL_CHANNEL_GPFIFO_B, &ch).map_err(|e| format!("canale: {}", e))?;
