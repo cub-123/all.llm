@@ -63,6 +63,8 @@ const GSP_MAILBOX1: u64 = 0x110044;
 const GSP_FALCON_OS: u64 = 0x110080;
 const GSP_HWCFG2: u64 = 0x1100f4;
 const GSP_RISCV_CPUCTL: u64 = 0x111388;
+/// Campanello della coda dei comandi (NV_PGSP_QUEUE_HEAD(0)): si scrive 0 dopo ogni messaggio.
+const GSP_QUEUE_HEAD0: u64 = 0x110c00;
 
 // Tipi NVDM dell'FSP.
 const NVDM_TYPE_COT: u8 = 0x14;
@@ -79,6 +81,10 @@ const ELEM_HDR: usize = 0x30;
 // RPC (rpc_global_enums.h).
 const FN_GSP_SET_SYSTEM_INFO: u32 = 72;
 const FN_SET_REGISTRY: u32 = 73;
+const FN_SET_GUEST_SYSTEM_INFO: u32 = 1;
+const FN_GET_GSP_STATIC_INFO: u32 = 65;
+const FN_GSP_RM_CONTROL: u32 = 76;
+const FN_GSP_RM_ALLOC: u32 = 103;
 const EV_GSP_INIT_DONE: u32 = 0x1001;
 const EV_GSP_RUN_CPU_SEQUENCER: u32 = 0x1002;
 const EV_OS_ERROR_LOG: u32 = 0x1006;
@@ -124,32 +130,222 @@ fn fsp_command(bar0: u64, nvdm_type: u8, payload: &[u8], timeout_us: u64) -> Res
     Ok(())
 }
 
-/// Accoda un RPC nella coda dei comandi (prima dell'avvio: la GSP lo leggerà dopo).
-fn queue_rpc(q: &Buf, wp: &mut u32, seq: u32, function: u32, params: &[u8]) -> Result<(), String> {
-    let rpc_len = 0x20 + params.len();
-    let msg_len = ELEM_HDR + rpc_len;
-    let mut m = alloc::vec![0u8; align_up(msg_len as u64, 8) as usize];
-    let elems = msg_len.div_ceil(MSG_SIZE);
-    if elems > 16 || elems as u32 >= MSG_COUNT {
-        return Err(String::from("RPC troppo grande"));
+/// Un messaggio ricevuto da GSP-RM (elementi di coda concatenati).
+struct Msg {
+    function: u32,
+    result: u32,
+    data: Vec<u8>,
+    len: usize,
+}
+
+impl Msg {
+    /// Parametri dell'RPC (dopo l'intestazione, all'offset 0x50 dell'elemento).
+    fn params(&self) -> &[u8] {
+        &self.data[0x50..self.len.max(0x50)]
     }
-    m[0x24..0x28].copy_from_slice(&seq.to_le_bytes());
-    m[0x28..0x2c].copy_from_slice(&(elems as u32).to_le_bytes());
-    let hdr = [0x0300_0000u32, 0x4350_5256, rpc_len as u32, function, 0xffff_ffff, 0xffff_ffff, 0, 0];
-    for (i, v) in hdr.iter().enumerate() {
-        m[0x30 + i * 4..0x34 + i * 4].copy_from_slice(&v.to_le_bytes());
+}
+
+/// Code dei messaggi con GSP-RM e loro stato (message_queue_cpu.c).
+struct Rpc {
+    bar0: u64,
+    queues: Buf,
+    /// Coda dei comandi: prossima voce libera e numero di sequenza del prossimo messaggio.
+    wp: u32,
+    tx_seq: u32,
+    /// Coda di stato: prossima voce da leggere, sequenza attesa, voci e inizio delle voci.
+    rp: u32,
+    rx_seq: u32,
+    stat_count: u32,
+    stat_entry_off: usize,
+    /// Messaggi ricevuti fuori sequenza (diagnosi).
+    bad_seq: u32,
+    lockdown: u8,
+    notes: Vec<String>,
+}
+
+static RPC: Mutex<Option<Rpc>> = Mutex::new(None);
+
+impl Rpc {
+    fn new(bar0: u64, queues: Buf) -> Rpc {
+        // Intestazione TX della coda dei comandi (msgqTxCreate con MSGQ_FLAGS_SWAP_RX).
+        let hdr = [0u32, QUEUE_SIZE as u32, MSG_SIZE as u32, MSG_COUNT, 0, 1, 0x20, 0x1000];
+        for (k, v) in hdr.iter().enumerate() {
+            queues.w32(CMDQ + k * 4, *v);
+        }
+        Rpc { bar0, queues, wp: 0, tx_seq: 0, rp: 0, rx_seq: 0, stat_count: 0, stat_entry_off: 0, bad_seq: 0, lockdown: 0, notes: Vec::new() }
     }
-    m[0x50..0x50 + params.len()].copy_from_slice(params);
-    let cs = checksum(&m[..msg_len]);
-    m[0x20..0x24].copy_from_slice(&cs.to_le_bytes());
-    for i in 0..elems {
-        let slot = ((*wp as usize + i) % MSG_COUNT as usize) * MSG_SIZE;
-        let chunk = &m[i * MSG_SIZE..((i + 1) * MSG_SIZE).min(m.len())];
-        q.put(CMDQ + 0x1000 + slot, chunk);
+
+    /// Manda un RPC. `counted` = byte di parametri compresi nella lunghezza dell'RPC
+    /// (GSP_RM_ALLOC non conta i parametri dell'oggetto, che seguono la struttura).
+    fn send(&mut self, function: u32, params: &[u8], counted: usize, doorbell: bool) -> Result<(), String> {
+        let rpc_len = 0x20 + counted;
+        let msg_len = ELEM_HDR + rpc_len;
+        let total = (ELEM_HDR + 0x20 + params.len()).max(msg_len);
+        let mut m = alloc::vec![0u8; align_up(total as u64, 8) as usize];
+        let elems = total.div_ceil(MSG_SIZE);
+        if elems > 16 {
+            return Err(String::from("RPC troppo grande"));
+        }
+        // Spazio libero: la GSP scrive il proprio puntatore di lettura dopo l'intestazione della coda di stato.
+        let their_rp = if self.stat_count != 0 {
+            crate::arch::cpu::clflush_range(self.queues.pa + STATQ as u64 + 0x20, 64);
+            self.queues.r32(STATQ + 0x20)
+        } else {
+            0
+        };
+        let free = (their_rp + MSG_COUNT - self.wp - 1) % MSG_COUNT;
+        if (free as usize) < elems {
+            return Err(String::from("coda dei comandi piena"));
+        }
+        m[0x24..0x28].copy_from_slice(&self.tx_seq.to_le_bytes());
+        m[0x28..0x2c].copy_from_slice(&(elems as u32).to_le_bytes());
+        let hdr = [0x0300_0000u32, 0x4350_5256, rpc_len as u32, function, 0xffff_ffff, 0xffff_ffff, 0, 0];
+        for (i, v) in hdr.iter().enumerate() {
+            m[0x30 + i * 4..0x34 + i * 4].copy_from_slice(&v.to_le_bytes());
+        }
+        m[0x50..0x50 + params.len()].copy_from_slice(params);
+        let cs = checksum(&m[..msg_len]);
+        m[0x20..0x24].copy_from_slice(&cs.to_le_bytes());
+        for i in 0..elems {
+            let off = CMDQ + 0x1000 + ((self.wp as usize + i) % MSG_COUNT as usize) * MSG_SIZE;
+            let chunk = &m[i * MSG_SIZE..((i + 1) * MSG_SIZE).min(m.len())];
+            self.queues.put(off, chunk);
+            crate::arch::cpu::clflush_range(self.queues.pa + off as u64, MSG_SIZE as u64);
+        }
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        self.wp = (self.wp + elems as u32) % MSG_COUNT;
+        self.queues.w32(CMDQ + 0x10, self.wp);
+        crate::arch::cpu::clflush_range(self.queues.pa + CMDQ as u64, 64);
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        self.tx_seq += 1;
+        if doorbell {
+            wr(self.bar0, GSP_QUEUE_HEAD0, 0);
+        }
+        Ok(())
     }
-    *wp = (*wp + elems as u32) % MSG_COUNT;
-    q.w32(CMDQ + 0x10, *wp);
-    Ok(())
+
+    /// Legge il prossimo messaggio della coda di stato, se c'è.
+    fn recv(&mut self) -> Option<Result<Msg, String>> {
+        let q = &self.queues;
+        crate::arch::cpu::clflush_range(q.pa + STATQ as u64, 64);
+        if q.r32(STATQ + 0x10) == self.rp {
+            return None;
+        }
+        let (count, entry_off, rp) = (self.stat_count, self.stat_entry_off, self.rp);
+        let slot = |k: u32| q.pa + (STATQ + entry_off) as u64 + ((rp + k) % count) as u64 * MSG_SIZE as u64;
+        crate::arch::cpu::clflush_range(slot(0), MSG_SIZE as u64);
+        let first = unsafe { core::slice::from_raw_parts(slot(0) as *const u8, MSG_SIZE) };
+        let n = (le32(first, 0x28) as u32).clamp(1, 16);
+        let mut data = Vec::with_capacity(n as usize * MSG_SIZE);
+        for k in 0..n {
+            crate::arch::cpu::clflush_range(slot(k), MSG_SIZE as u64);
+            data.extend_from_slice(unsafe { core::slice::from_raw_parts(slot(k) as *const u8, MSG_SIZE) });
+        }
+        self.rp = (rp + n) % count;
+        self.queues.w32(CMDQ + 0x20, self.rp);
+        crate::arch::cpu::clflush_range(self.queues.pa + CMDQ as u64 + 0x20, 64);
+        let len = ELEM_HDR + le32(&data, 0x38) as usize;
+        if len < 0x50 || len > data.len() || checksum(&data[..len]) != 0 {
+            return Some(Err(String::from("messaggio con checksum errato")));
+        }
+        let seq = le32(&data, 0x24) as u32;
+        if seq != self.rx_seq {
+            self.bad_seq += 1;
+        }
+        self.rx_seq = seq.wrapping_add(1);
+        Some(Ok(Msg { function: le32(&data, 0x3c) as u32, result: le32(&data, 0x40) as u32, data, len }))
+    }
+
+    /// Eventi asincroni di GSP-RM: restituisce una breve descrizione (o niente).
+    fn event(&mut self, m: &Msg) -> Result<Option<String>, String> {
+        let params = m.params();
+        Ok(match m.function {
+            EV_GSP_RUN_CPU_SEQUENCER => Some(format!("sequencer({} operazioni)", run_sequencer(self.bar0, params)?)),
+            EV_OS_ERROR_LOG => {
+                let txt = params.get(12..12 + 256).unwrap_or(&[]);
+                let end = txt.iter().position(|&c| c == 0).unwrap_or(txt.len());
+                let e = format!("errore di GSP: {}", String::from_utf8_lossy(&txt[..end]));
+                self.notes.push(e.clone());
+                Some(e)
+            }
+            EV_UCODE_LIBOS_PRINT | EV_GSP_POST_NOCAT_RECORD => None,
+            EV_GSP_LOCKDOWN_NOTICE => {
+                self.lockdown = params.first().copied().unwrap_or(0);
+                Some(format!("lockdown={}", self.lockdown))
+            }
+            f => Some(format!("evento {:#x}", f)),
+        })
+    }
+
+    /// RPC sincrono: manda e aspetta la risposta con la stessa funzione.
+    fn call(&mut self, function: u32, params: &[u8], counted: usize) -> Result<Msg, String> {
+        self.send(function, params, counted, true)?;
+        let t0 = crate::arch::cpu::rdtsc();
+        loop {
+            match self.recv() {
+                None => {
+                    if crate::arch::cpu::elapsed_us(t0) > 10_000_000 {
+                        return Err(format!(
+                            "nessuna risposta all'RPC {} entro 10 s (MAILBOX0 {:#x}, lockdown {})",
+                            function,
+                            rd(self.bar0, GSP_MAILBOX0),
+                            self.lockdown
+                        ));
+                    }
+                    crate::arch::cpu::delay_us(50);
+                }
+                Some(Err(e)) => self.notes.push(e),
+                Some(Ok(m)) if m.function == function => {
+                    if m.result != 0 {
+                        return Err(format!("RPC {} rifiutato da GSP-RM (rpc_result {:#x})", function, m.result));
+                    }
+                    return Ok(m);
+                }
+                Some(Ok(m)) => {
+                    if let Some(e) = self.event(&m)? {
+                        if self.notes.len() < 32 {
+                            self.notes.push(e);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// GSP_RM_CONTROL: restituisce i parametri aggiornati.
+    fn control(&mut self, h_client: u32, h_object: u32, cmd: u32, params: &[u8]) -> Result<Vec<u8>, String> {
+        let mut p = Vec::with_capacity(0x18 + params.len());
+        for v in [h_client, h_object, cmd, 0, params.len() as u32, 0] {
+            p.extend_from_slice(&v.to_le_bytes());
+        }
+        p.extend_from_slice(params);
+        let m = self.call(FN_GSP_RM_CONTROL, &p, p.len())?;
+        let r = m.params();
+        let status = le32(r, 0x0c) as u32;
+        if status != 0 {
+            return Err(format!("controllo {:#x}: stato {:#x}", cmd, status));
+        }
+        Ok(r.get(0x18..0x18 + params.len()).ok_or("risposta del controllo troppo corta")?.to_vec())
+    }
+
+    /// GSP_RM_ALLOC di un oggetto RM con i suoi parametri.
+    fn alloc(&mut self, h_client: u32, h_parent: u32, h_object: u32, class: u32, params: &[u8]) -> Result<(), String> {
+        if 0x70 + params.len() > MSG_SIZE {
+            return Err(String::from("parametri di allocazione troppo grandi"));
+        }
+        let mut p = Vec::with_capacity(0x20 + params.len());
+        for v in [h_client, h_parent, h_object, class, 0, params.len() as u32, 0, 0] {
+            p.extend_from_slice(&v.to_le_bytes());
+        }
+        p.extend_from_slice(params);
+        // Come Kernel RM: la lunghezza dell'RPC comprende solo la struttura (0x20 byte).
+        let m = self.call(FN_GSP_RM_ALLOC, &p, 0x20)?;
+        let status = le32(m.params(), 0x10) as u32;
+        if status != 0 {
+            return Err(format!("allocazione della classe {:#x}: stato {:#x}", class, status));
+        }
+        Ok(())
+    }
 }
 
 /// Tabella del registro di RM (PACKED_REGISTRY_TABLE) con valori DWORD.
@@ -420,24 +616,16 @@ pub(super) fn boot() -> Result<String, String> {
     libos.w8(i + 24, 1);
     libos.w8(i + 25, 1);
 
-    // Coda dei comandi: intestazione e i due RPC iniziali.
-    let hdr = [0u32, QUEUE_SIZE as u32, MSG_SIZE as u32, MSG_COUNT, 0, 1, 0x20, 0x1000];
-    for (k, v) in hdr.iter().enumerate() {
-        queues.w32(CMDQ + k * 4, *v);
-    }
+    // Coda dei comandi: intestazione e i due RPC iniziali (letti dalla GSP all'avvio).
     let notify = Buf::new(PAGE)?;
+    let mut rpc = Rpc::new(bar0, queues);
 
     // FSP: capacità (clock boost) come il driver; poi parametri di GSP-FMC.
     let boost = fsp_command(bar0, NVDM_TYPE_CAPS_QUERY, &[NVDM_TYPE_CLOCK_BOOST], 2_000_000).is_ok();
-    let mut wp = 0u32;
-    queue_rpc(&queues, &mut wp, 0, FN_GSP_SET_SYSTEM_INFO, &system_info(&d, &pinfo, notify.pa, boost))?;
-    queue_rpc(
-        &queues,
-        &mut wp,
-        1,
-        FN_SET_REGISTRY,
-        &registry_table(&[("RMSecBusResetEnable", 1), ("RMForcePcieConfigSave", 1)]),
-    )?;
+    let sysinfo = system_info(&d, &pinfo, notify.pa, boost);
+    rpc.send(FN_GSP_SET_SYSTEM_INFO, &sysinfo, sysinfo.len(), false)?;
+    let reg = registry_table(&[("RMSecBusResetEnable", 1), ("RMForcePcieConfigSave", 1)]);
+    rpc.send(FN_SET_REGISTRY, &reg, reg.len(), false)?;
 
     let fmc_args = Buf::new(PAGE)?;
     fmc_args.w32(0x08, 1); // WprMeta in memoria coerente
@@ -470,7 +658,7 @@ pub(super) fn boot() -> Result<String, String> {
     fsp_command(bar0, NVDM_TYPE_COT, &cot, 10_000_000).map_err(|e| format!("COT: {}", e))?;
     let t_cot = crate::arch::cpu::elapsed_us(t0) / 1000;
 
-    let diag = |what: &str| -> String {
+    let diag = |rpc: &Rpc, what: &str| -> String {
         let puts: Vec<String> = logs.iter().map(|b| format!("{:#x}", b.r64(0))).collect();
         let s2: Vec<String> = (0..4).map(|i| format!("{:#x}", rd(bar0, NV_PFSP_FALCON_COMMON_SCRATCH_GROUP_2 + i * 4))).collect();
         format!(
@@ -486,9 +674,9 @@ pub(super) fn boot() -> Result<String, String> {
             puts.join(" "),
             crash.r32(0),
             crash.r32(4),
-            queues.r32(STATQ),
-            queues.r32(STATQ + 4),
-            queues.r32(STATQ + 0x10)
+            rpc.queues.r32(STATQ),
+            rpc.queues.r32(STATQ + 4),
+            rpc.queues.r32(STATQ + 0x10)
         )
     };
 
@@ -498,98 +686,236 @@ pub(super) fn boot() -> Result<String, String> {
         v != 0 && (v & 0xffff_ff00) != 0xbadf_4100
     };
     if !crate::drivers::mmio::wait_until(15_000_000, unlocked) {
-        return Err(diag("COT accettato ma la GSP resta bloccata (target mask)"));
+        return Err(diag(&rpc, "COT accettato ma la GSP resta bloccata (target mask)"));
     }
     let released = || rd(bar0, GSP_HWCFG2) & (1 << 13) == 0 || rd(bar0, GSP_MAILBOX0) != 0;
     if !crate::drivers::mmio::wait_until(15_000_000, released) {
-        return Err(diag("GSP-FMC non esce dal lockdown"));
+        return Err(diag(&rpc, "GSP-FMC non esce dal lockdown"));
     }
     if rd(bar0, GSP_MAILBOX0) != 0 {
-        return Err(diag("GSP-FMC segnala un errore"));
+        return Err(diag(&rpc, "GSP-FMC segnala un errore"));
     }
     wr(bar0, GSP_FALCON_OS, app_version);
     if rd(bar0, GSP_RISCV_CPUCTL) & (1 << 7) == 0 {
-        return Err(diag("RISC-V della GSP non attivo"));
+        return Err(diag(&rpc, "RISC-V della GSP non attivo"));
     }
 
     // Aggancio della coda di stato: la GSP ne scrive l'intestazione.
     let linked = || {
-        crate::arch::cpu::clflush_range(queues.pa + STATQ as u64, 64);
-        let h = |k: usize| queues.r32(STATQ + k * 4);
+        crate::arch::cpu::clflush_range(rpc.queues.pa + STATQ as u64, 64);
+        let h = |k: usize| rpc.queues.r32(STATQ + k * 4);
         h(0) == 0 && h(1) == QUEUE_SIZE as u32 && h(2) == MSG_SIZE as u32 && h(6) >= 0x20 && h(7) >= 0x20 && h(7) < h(1)
             && h(3) == (h(1) - h(7)) / h(2)
     };
     if !crate::drivers::mmio::wait_until(15_000_000, linked) {
-        return Err(diag("la GSP non prepara la coda di stato"));
+        return Err(diag(&rpc, "la GSP non prepara la coda di stato"));
     }
-    let count = queues.r32(STATQ + 0x0c);
-    let entry_off = queues.r32(STATQ + 0x1c) as usize;
-    let mut rp = 0u32;
-    queues.w32(CMDQ + 0x20, rp);
+    rpc.stat_count = rpc.queues.r32(STATQ + 0x0c);
+    rpc.stat_entry_off = rpc.queues.r32(STATQ + 0x1c) as usize;
+    rpc.rp = 0;
+    rpc.queues.w32(CMDQ + 0x20, 0);
 
     // Messaggi fino a INIT_DONE.
     let mut seen: Vec<String> = Vec::new();
-    let mut errors: Vec<String> = Vec::new();
     let t1 = crate::arch::cpu::rdtsc();
     loop {
         if crate::arch::cpu::elapsed_us(t1) > 30_000_000 {
-            return Err(diag(&format!("INIT_DONE non arrivato entro 30 s (messaggi: {}; {})", seen.join(" "), errors.join("; "))));
+            let what = format!("INIT_DONE non arrivato entro 30 s (messaggi: {}; {})", seen.join(" "), rpc.notes.join("; "));
+            return Err(diag(&rpc, &what));
         }
-        crate::arch::cpu::clflush_range(queues.pa + STATQ as u64, 64);
-        let their_wp = queues.r32(STATQ + 0x10);
-        if their_wp == rp {
-            crate::arch::cpu::delay_us(1000);
+        let m = match rpc.recv() {
+            None => {
+                crate::arch::cpu::delay_us(1000);
+                continue;
+            }
+            Some(Err(e)) => {
+                rpc.notes.push(e);
+                continue;
+            }
+            Some(Ok(m)) => m,
+        };
+        if m.function != EV_GSP_INIT_DONE {
+            match rpc.event(&m) {
+                Ok(Some(e)) => seen.push(e),
+                Ok(None) => {}
+                Err(e) => return Err(diag(&rpc, &e)),
+            }
             continue;
         }
-        let slot = |k: u32| queues.pa + (STATQ + entry_off) as u64 + ((rp + k) % count) as u64 * MSG_SIZE as u64;
-        crate::arch::cpu::clflush_range(slot(0), MSG_SIZE as u64);
-        let first = unsafe { core::slice::from_raw_parts(slot(0) as *const u8, MSG_SIZE) };
-        let n = (le32(first, 0x28) as u32).clamp(1, 16);
-        let mut m = Vec::with_capacity(n as usize * MSG_SIZE);
-        for k in 0..n {
-            crate::arch::cpu::clflush_range(slot(k), MSG_SIZE as u64);
-            m.extend_from_slice(unsafe { core::slice::from_raw_parts(slot(k) as *const u8, MSG_SIZE) });
+        if m.result != 0 {
+            return Err(diag(&rpc, &format!("INIT_DONE con errore {:#x}", m.result)));
         }
-        rp = (rp + n) % count;
-        queues.w32(CMDQ + 0x20, rp);
-        let len = ELEM_HDR + le32(&m, 0x38) as usize;
-        if len > m.len() || checksum(&m[..len]) != 0 {
-            errors.push(String::from("messaggio con checksum errato"));
-            continue;
-        }
-        let function = le32(&m, 0x3c) as u32;
-        let result = le32(&m, 0x40) as u32;
-        let params = &m[0x50..len];
-        match function {
-            EV_GSP_INIT_DONE => {
-                if result != 0 {
-                    return Err(diag(&format!("INIT_DONE con errore {:#x}", result)));
-                }
-                let lo = rd(bar0, NV_PFB_PRI_MMU_WPR2_ADDR_LO) as u64;
-                let hi = rd(bar0, NV_PFB_PRI_MMU_WPR2_ADDR_HI) as u64;
-                return Ok(format!(
-                    "GSP-RM avviato (INIT_DONE) in {} ms dal COT ({} ms per il COT); WPR2 {:#x}-{:#x}; heap {} MiB; messaggi prima: {}{}",
-                    crate::arch::cpu::elapsed_us(t0) / 1000,
-                    t_cot,
-                    (lo >> 4) << 12,
-                    ((hi >> 4) << 12) + 0xfff,
-                    heap >> 20,
-                    if seen.is_empty() { String::from("nessuno") } else { seen.join(" ") },
-                    if errors.is_empty() { String::new() } else { format!("; {}", errors.join("; ")) }
-                ));
-            }
-            EV_GSP_RUN_CPU_SEQUENCER => match run_sequencer(bar0, params) {
-                Ok(k) => seen.push(format!("sequencer({} operazioni)", k)),
-                Err(e) => return Err(diag(&e)),
-            },
-            EV_OS_ERROR_LOG => {
-                let txt = params.get(12..12 + 256).unwrap_or(&[]);
-                let end = txt.iter().position(|&c| c == 0).unwrap_or(txt.len());
-                errors.push(format!("errore di GSP: {}", String::from_utf8_lossy(&txt[..end])));
-            }
-            EV_UCODE_LIBOS_PRINT | EV_GSP_POST_NOCAT_RECORD => {}
-            EV_GSP_LOCKDOWN_NOTICE => seen.push(format!("lockdown={}", params.first().copied().unwrap_or(0))),
-            f => seen.push(format!("{:#x}", f)),
-        }
+        let lo = rd(bar0, NV_PFB_PRI_MMU_WPR2_ADDR_LO) as u64;
+        let hi = rd(bar0, NV_PFB_PRI_MMU_WPR2_ADDR_HI) as u64;
+        let msg = format!(
+            "GSP-RM avviato (INIT_DONE) in {} ms dal COT ({} ms per il COT); WPR2 {:#x}-{:#x}; heap {} MiB; messaggi prima: {}{}",
+            crate::arch::cpu::elapsed_us(t0) / 1000,
+            t_cot,
+            (lo >> 4) << 12,
+            ((hi >> 4) << 12) + 0xfff,
+            heap >> 20,
+            if seen.is_empty() { String::from("nessuno") } else { seen.join(" ") },
+            if rpc.notes.is_empty() { String::new() } else { format!("; {}", rpc.notes.join("; ")) }
+        );
+        rpc.notes.clear();
+        *RPC.lock() = Some(rpc);
+        return Ok(msg);
     }
+}
+
+fn cstr(d: &[u8]) -> String {
+    let end = d.iter().position(|&c| c == 0).unwrap_or(d.len());
+    String::from_utf8_lossy(&d[..end]).into_owned()
+}
+
+// Handle dei nostri oggetti RM (client nella forma dei client utente, oggetti
+// nell'intervallo del generatore di Kernel RM).
+const H_CLIENT: u32 = 0xc1d0_0001;
+const H_DEVICE: u32 = 0xcaf0_0001;
+const H_SUBDEVICE: u32 = 0xcaf0_0002;
+
+/// Passo "info": dialogo con GSP-RM dopo INIT_DONE, come Kernel RM (kgspInitRm e
+/// gpuStatePreInit): versione del client, informazioni statiche, oggetti RM
+/// nostri (client, device, subdevice) e alcuni controlli.
+pub(super) fn info() -> Result<String, String> {
+    let mut g = RPC.lock();
+    let rpc = g.as_mut().ok_or("GSP-RM non avviato (prima il passo gsp)")?;
+    let mut out: Vec<String> = Vec::new();
+
+    // SET_GUEST_SYSTEM_INFO: versione VGX 0x29.0x0C e nome del driver.
+    let mut gi = alloc::vec![0u8; 0x318];
+    for (o, v) in [(0usize, 0x29u32), (4, 0x0c), (8, 0x100), (0xc, 0x100), (0x10, 0x100)] {
+        gi[o..o + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    for (o, t) in [(0x18usize, "570.144"), (0x118, "rel/gpu_drv/r570/r570_00-407"), (0x218, "all.llm")] {
+        gi[o..o + t.len()].copy_from_slice(t.as_bytes());
+    }
+    rpc.call(FN_SET_GUEST_SYSTEM_INFO, &gi, gi.len()).map_err(|e| format!("SET_GUEST_SYSTEM_INFO: {}", e))?;
+
+    // Informazioni statiche (GspStaticConfigInfo, 0x678 byte).
+    let zero = alloc::vec![0u8; 0x678];
+    let m = rpc.call(FN_GET_GSP_STATIC_INFO, &zero, zero.len()).map_err(|e| format!("GET_GSP_STATIC_INFO: {}", e))?;
+    let si = m.params().to_vec();
+    if si.len() < 0x678 {
+        return Err(format!("informazioni statiche troppo corte ({} byte)", si.len()));
+    }
+    let name = cstr(&si[0x4ec..0x52c]);
+    let fb = le64(&si, 0x4c8);
+    let (hic, hid, his) = (le32(&si, 0x640) as u32, le32(&si, 0x644) as u32, le32(&si, 0x648) as u32);
+    let uuid: String = si[0x24..0x34].iter().map(|b| format!("{:02x}", b)).collect();
+    let nreg = (le32(&si, 0x158) as usize).min(16);
+    let regions: Vec<String> = (0..nreg)
+        .map(|i| {
+            let r = 0x160 + i * 0x30;
+            let (base, limit, reserved) = (le64(&si, r), le64(&si, r + 8), le64(&si, r + 0x10));
+            format!("{:#x}-{:#x}{}", base, limit, if reserved != 0 { " (riservata)" } else { "" })
+        })
+        .collect();
+    out.push(format!(
+        "{}{}; VRAM {} MiB; regioni: {}; UUID GPU-{}-{}-{}-{}-{}; handle interni {:#x}/{:#x}/{:#x}; WPR: heap non-WPR {:#x}, FRTS {:#x}",
+        name,
+        if si[0x5f4] != 0 { " (portatile)" } else { "" },
+        fb >> 20,
+        regions.join(", "),
+        &uuid[0..8],
+        &uuid[8..12],
+        &uuid[12..16],
+        &uuid[16..20],
+        &uuid[20..32],
+        hic,
+        hid,
+        his,
+        le64(&si, 0x668),
+        le64(&si, 0x670)
+    ));
+
+    // Primo controllo di Kernel RM: informazioni sul chip, con gli handle interni.
+    match rpc.control(hic, his, 0x2080_0a36, &[0u8; 0x58]) {
+        Ok(c) => out.push(format!("chip: PCI {:#x}, regione usermode {:#x}", le32(&c, 0x0c), le32(&c, 0x18 + 4 * 4))),
+        Err(e) => out.push(format!("CHIP_INFO: {}", e)),
+    }
+
+    // Oggetti nostri: client, device, subdevice.
+    let mut root = alloc::vec![0u8; 0x78];
+    root[0..4].copy_from_slice(&H_CLIENT.to_le_bytes());
+    root[4..8].copy_from_slice(&0xffff_ffffu32.to_le_bytes());
+    rpc.alloc(H_CLIENT, 0, 0, 0x0, &root).map_err(|e| format!("client: {}", e))?;
+    let mut dev = alloc::vec![0u8; 0x38];
+    dev[4..8].copy_from_slice(&H_CLIENT.to_le_bytes());
+    rpc.alloc(H_CLIENT, H_CLIENT, H_DEVICE, 0x80, &dev).map_err(|e| format!("device: {}", e))?;
+    rpc.alloc(H_CLIENT, H_DEVICE, H_SUBDEVICE, 0x2080, &[0u8; 4]).map_err(|e| format!("subdevice: {}", e))?;
+    out.push(String::from("oggetti RM: client, device e subdevice creati"));
+
+    match rpc.control(H_CLIENT, H_SUBDEVICE, 0x2080_3601, &[0u8; 0x48]) {
+        Ok(c) => out.push(format!("firmware GSP-RM {}", cstr(&c[6..0x46]))),
+        Err(e) => out.push(format!("GSP_GET_FEATURES: {}", e)),
+    }
+    let mut bios = alloc::vec![0u8; 0x7c];
+    bios[0..4].copy_from_slice(&2u32.to_le_bytes());
+    bios[4..8].copy_from_slice(&0u32.to_le_bytes());
+    bios[12..16].copy_from_slice(&1u32.to_le_bytes());
+    match rpc.control(H_CLIENT, H_SUBDEVICE, 0x2080_0810, &bios) {
+        Ok(c) => {
+            let (rev, oem) = (le32(&c, 8) as u32, le32(&c, 16) as u32);
+            out.push(format!(
+                "VBIOS {:02X}.{:02X}.{:02X}.{:02X}.{:02X}",
+                rev >> 24,
+                (rev >> 16) & 0xff,
+                (rev >> 8) & 0xff,
+                rev & 0xff,
+                oem & 0xff
+            ));
+        }
+        Err(e) => out.push(format!("BIOS_GET_INFO: {}", e)),
+    }
+    match rpc.control(H_CLIENT, H_SUBDEVICE, 0x2080_2068, &[0u8; 4]) {
+        Ok(c) => {
+            let p = le32(&c, 0) as u32;
+            out.push(if p == 0 { String::from("P-state non definito") } else { format!("P-state P{}", p.trailing_zeros()) });
+        }
+        Err(e) => out.push(format!("PSTATE: {}", e)),
+    }
+
+    // Unità di calcolo: informazioni statiche di GR e maschere dei GPC/TPC.
+    let gr = rpc.control(hic, his, 0x2080_0a2a, &alloc::vec![0u8; 0xe80]);
+    let fs = rpc.control(hic, his, 0x2080_0a26, &alloc::vec![0u8; 0x940]);
+    match (&gr, &fs) {
+        (Ok(gr), Ok(fs)) => {
+            let gi = |i: usize| le32(gr, 8 * i + 4) as u32;
+            let gpc_mask = le32(fs, 0) as u32;
+            let tpcs: u32 = (0..12).filter(|g| gpc_mask & (1 << g) != 0).map(|g| le32(fs, 0x34 + 4 * g) as u32).sum();
+            let sm_per_tpc = gi(0x20).max(1);
+            out.push(format!(
+                "GR: SM versione {:#x}, {} GPC attivi (di {}), {} TPC, {} SM, {} core, {} tensor core, {} warp per SM",
+                gi(0x0c),
+                gpc_mask.count_ones(),
+                gi(0x14),
+                tpcs,
+                tpcs * sm_per_tpc,
+                gi(0x1d),
+                gi(0x23),
+                gi(0x0d)
+            ));
+        }
+        _ => out.push(format!(
+            "GR: {} / {}",
+            gr.as_ref().err().cloned().unwrap_or_default(),
+            fs.as_ref().err().cloned().unwrap_or_default()
+        )),
+    }
+    // Memoria: cache L2 e partizioni (MEMSYS_GET_STATIC_CONFIG).
+    if let Ok(c) = rpc.control(hic, his, 0x2080_0a1c, &[0u8; 0x28]) {
+        out.push(format!("L2 {} MiB, {} LTC da {} slice", le64(&c, 8) >> 20, le32(&c, 0x20), le32(&c, 0x24)));
+    }
+    if let Ok(c) = rpc.control(hic, his, 0x2080_0aeb, &[0u8; 8]) {
+        out.push(format!("heap libero di GSP-RM {} MiB", le64(&c, 0) >> 20));
+    }
+    if rpc.bad_seq != 0 {
+        out.push(format!("{} messaggi fuori sequenza", rpc.bad_seq));
+    }
+    if !rpc.notes.is_empty() {
+        out.push(format!("eventi: {}", rpc.notes.join(" ")));
+        rpc.notes.clear();
+    }
+    Ok(out.join("; "))
 }
