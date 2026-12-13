@@ -19,6 +19,7 @@
 #      tools/gpu-amd.sh http://IP salva      firmware sull'SSD: all'avvio la GPU si prepara da sola
 #                                            (succede da solo dopo "firmware" su un PC installato)
 #      tools/gpu-amd.sh http://IP dimentica  toglie i firmware dall'SSD (niente avvio automatico)
+#      tools/gpu-amd.sh http://IP vram       prova della VRAM raggiungibile dalla CPU (16–256 MiB)
 #      tools/gpu-amd.sh http://IP stato      rapporto del driver
 #
 # Le richieste sono firmate con la chiave degli aggiornamenti (come aggiorna-ssd.sh).
@@ -72,12 +73,12 @@ firmware)
     done
     echo "Firmware in all.llm: $got"
     ;;
-smc|carica|calcolo|tabelle|misura|clock|clock-memoria|ventola|carico|sistema|flat|matvec|matvec-k|attenzione|riduci|modello|modello-bias|salva|dimentica|strati-*)
+smc|carica|calcolo|tabelle|misura|clock|clock-memoria|ventola|carico|sistema|flat|matvec|matvec-k|attenzione|riduci|modello|modello-bias|salva|dimentica|vram|strati-*)
     before=$(rapporto | grep -c "^passo " || true)
     f=$(firma "gpu-passo|$cmd|$(nonce)")
     r=$(curl -s --max-time 10 -X POST -d "{\"passo\":\"$cmd\",\"firma\":\"$f\"}" "$api/api/gpu/passo")
     grep -q '"ok":true' <<<"$r" || { echo "Rifiutato: $r" >&2; exit 1; }
-    attese=40; case "$cmd" in carico|modello|modello-bias) attese=360 ;; esac
+    attese=40; case "$cmd" in carico|modello|modello-bias|vram) attese=360 ;; esac
     for _ in $(seq 1 "$attese"); do
         out=$(rapporto) || { sleep 0.5; continue; }
         [ "$(grep -c "^passo " <<<"$out" || true)" -gt "$before" ] && break

@@ -653,6 +653,7 @@ pub fn step(name: &str) -> bool {
         "modello" => crate::ai::gpu_test(),
         "modello-bias" => crate::ai::gpu_test_bias(),
         "salva" => step_save(),
+        "vram" => step_vram_test(),
         "dimentica" => crate::disco::forget_firmware().map(|_| String::from("firmware tolti dall'SSD: al prossimo avvio la GPU resta spenta")),
         _ => Err(format!("passo sconosciuto: {}", name)),
     };
@@ -748,6 +749,61 @@ const Q_MQD: u64 = 0x3000;
 const Q_FENCE: u64 = 0x4000;
 const Q_PROGRAM: u64 = 0x10000;
 const Q_OUTPUT: u64 = 0x100000;
+
+/// Prova della VRAM raggiungibile dalla CPU (finestra BAR, da 16 a 256 MiB: i primi
+/// 16 MiB sono dello schermo): scrittura e rilettura di due motivi che contengono
+/// l'indirizzo (trovano anche gli indirizzi che si sovrappongono). Gli errori sono
+/// contati per MiB; le zone del driver sono a 192–246 MiB.
+fn step_vram_test() -> Result<String, String> {
+    let t = target()?;
+    let (start, end): (u64, u64) = (16 << 20, 256 << 20);
+    let mut per_mib: Vec<(u64, u32)> = Vec::new();
+    let mut samples: Vec<String> = Vec::new();
+    let mut total = 0u64;
+    let t0 = crate::arch::cpu::rdtsc();
+    for pass in 0..2u32 {
+        let pat = |off: u64| {
+            let v = (off as u32).wrapping_mul(0x9e37_79b1) ^ 0x5a5a_5a5a;
+            if pass == 1 { !v } else { v }
+        };
+        for off in (start..end).step_by(4) {
+            vram_w32(&t, off, pat(off));
+        }
+        for mib in (start >> 20)..(end >> 20) {
+            let mut errs = 0u32;
+            for off in ((mib << 20)..((mib + 1) << 20)).step_by(4) {
+                let (got, want) = (vram_r32(&t, off), pat(off));
+                if got != want {
+                    errs += 1;
+                    if samples.len() < 8 {
+                        samples.push(format!("{:#x}: {:#010x} invece di {:#010x}", off, got, want));
+                    }
+                }
+            }
+            if errs > 0 {
+                total += errs as u64;
+                match per_mib.iter_mut().find(|(m, _)| *m == mib) {
+                    Some(e) => e.1 += errs,
+                    None => per_mib.push((mib, errs)),
+                }
+            }
+        }
+    }
+    let secs = crate::arch::cpu::elapsed_us(t0) / 1_000_000;
+    if total == 0 {
+        return Ok(format!("VRAM {}–{} MiB: nessun errore in 2 passate ({} s)", start >> 20, end >> 20, secs));
+    }
+    let list: Vec<String> = per_mib.iter().take(40).map(|(m, e)| format!("{} MiB: {}", m, e)).collect();
+    Err(format!(
+        "VRAM {}–{} MiB: {} errori in 2 passate ({} s); per MiB: {}; esempi: {}",
+        start >> 20,
+        end >> 20,
+        total,
+        secs,
+        list.join(", "),
+        samples.join("; ")
+    ))
+}
 
 fn vram_r32(t: &Target, off: u64) -> u32 {
     unsafe { read_volatile((t.vram_bar + off) as *const u32) }
