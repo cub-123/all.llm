@@ -12,6 +12,7 @@ extern crate alloc;
 mod console;
 mod acpi;
 mod amdgpu;
+mod nvidia;
 mod atom;
 mod disco;
 mod ai;
@@ -459,6 +460,7 @@ pub extern "efiapi" fn efi_main(image: efi::Handle, st: *mut efi::SystemTable) -
     }
     // GPU AMD: VBIOS e BAR dal firmware (servono dopo, al driver).
     amdgpu::capture(&devices);
+    nvidia::capture(&devices);
     let nvme_devs: Vec<pci::PciDevice> =
         devices.iter().filter(|d| d.class == 0x01 && d.subclass == 0x08 && d.prog_if == 0x02).copied().collect();
 
@@ -637,6 +639,10 @@ extern "sysv64" fn after_exit_boot_services() -> ! {
     if !boot.nvme_devs.is_empty() {
         section!("Dischi");
         disco::init_disks(&pci::Pci::new(&boot.ecam), &boot.nvme_devs);
+    }
+    if nvidia::has_gpu() {
+        section!("GPU NVIDIA");
+        nvidia::explore(&pci::Pci::new(&boot.ecam));
     }
     if amdgpu::has_gpu() {
         section!("GPU AMD");

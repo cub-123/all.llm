@@ -85,6 +85,19 @@ https_test() {
     grep -E "Scaricato Qwen3|Download fallito" "$out/console-rete.txt" | tail -1 || true
 }
 
+# GPU NVIDIA (driver a tappe): rapporto e VBIOS in build/remoto/; ricerca nel registro Ollama.
+extra_test() {
+    if curl -sf --max-time 10 "http://$aip/api/nvidia" -o "$out/nvidia.txt" && [ -s "$out/nvidia.txt" ]; then
+        echo "GPU NVIDIA: rapporto in $out/nvidia.txt"
+        sed 's/^/  /' "$out/nvidia.txt"
+        curl -sf --max-time 30 "http://$aip/api/nvidia/vbios" -o "$out/nvidia-vbios.rom" &&
+            echo "GPU NVIDIA: VBIOS di $(stat -c %s "$out/nvidia-vbios.rom") byte in $out/nvidia-vbios.rom"
+    fi
+    local r
+    r=$(curl -s --max-time 60 "http://$aip/api/catalogo/ollama/cerca?modello=qwen3&tag=8b")
+    echo "Ricerca Ollama: $(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(d["modello"]+":"+d["tag"], d["famiglia"], d["formato"], len(d["versioni"]), "versioni -", d["motivo"])' "$r" 2>/dev/null || echo "NON riuscita: $r")"
+}
+
 # Prova del modello mentre all.llm è in esecuzione.
 model_test() {
     local remote_ip="${host#*@}" myip name dir web stato
@@ -102,7 +115,7 @@ model_test() {
         sleep 0.5
     done
     kill $web 2>/dev/null || true
-    echo "Download: ${stato:-nessuna risposta da all.llm}"
+    echo "Download: ${stato:-nessuna risposta da all.llm} ($(curl -sf --max-time 5 "http://$aip/api/stato" | python3 -c "import json,sys; d=json.load(sys.stdin)['download']; print(round(d.get('media_bps',0)/1e6), 'MB/s in', d.get('secondi'), 's')" 2>/dev/null))"
     [ "$stato" = "completato" ] || return 0
     curl -sf --max-time 5 -X POST --data "$name" "http://$aip/api/carica" >/dev/null || true
     for _ in $(seq 1 120); do grep -qE "Prova di generazione|Modello non caricato" "$out/console-rete.txt" && break; sleep 1; done
@@ -111,6 +124,7 @@ model_test() {
 }
 if wait_ip; then
     echo "all.llm è raggiungibile a http://$aip/"
+    extra_test
     https_test
     if [ -n "${ALLM_MODELLO:-}" ]; then
         model_test

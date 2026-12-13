@@ -1,0 +1,392 @@
+//! Driver per le GPU NVIDIA (da Turing in poi), a tappe.
+//!
+//! Dalle GPU Turing il controllo della scheda passa dal processore GSP (un
+//! RISC-V nella GPU) che esegue il firmware "GSP-RM" di NVIDIA: il driver lo
+//! avvia (con i microcodici FWSEC del VBIOS e i firmware di linux-firmware) e
+//! poi gli parla con messaggi. Le tappe seguono quelle del driver AMD.
+//!
+//! Tappa 1 (questa): esplorazione. Prima di ExitBootServices si prendono dal
+//! firmware il VBIOS e le dimensioni dei BAR; dopo si porta la scheda in D0,
+//! si attiva la decodifica della memoria, si leggono i registri di
+//! identificazione, la VRAM e lo stato dell'avvio fatto dalla scheda stessa
+//! (GFW), e si analizza il VBIOS (immagini e tabella BIT).
+
+use crate::pci::{Pci, PciDevice};
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::ptr::read_volatile;
+use spin::Mutex;
+
+/// Dati presi dal firmware prima di ExitBootServices.
+#[derive(Clone)]
+pub struct Capture {
+    pub dev: PciDevice,
+    pub rom: Vec<u8>,
+    pub bar_len: [u64; 6],
+}
+
+static CAPTURE: Mutex<Vec<Capture>> = Mutex::new(Vec::new());
+static REPORT: Mutex<String> = Mutex::new(String::new());
+static VBIOS: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+
+/// Prima di ExitBootServices: VBIOS e BAR delle GPU NVIDIA.
+pub fn capture(devices: &[PciDevice]) {
+    let mut out = Vec::new();
+    for d in devices.iter().filter(|d| d.vendor == 0x10de && d.class == 0x03) {
+        let (rom, bar_len) = crate::efi::pci_rom_and_bars(d.segment, d.bus, d.dev, d.func).unwrap_or((Vec::new(), [0; 6]));
+        out.push(Capture { dev: *d, rom, bar_len });
+    }
+    *CAPTURE.lock() = out;
+}
+
+pub fn has_gpu() -> bool {
+    !CAPTURE.lock().is_empty()
+}
+
+/// VBIOS della prima GPU NVIDIA (vuoto se non letto).
+pub fn vbios() -> Vec<u8> {
+    VBIOS.lock().clone()
+}
+
+/// Rapporto dell'esplorazione (per `GET /api/nvidia`).
+pub fn report() -> String {
+    REPORT.lock().clone()
+}
+
+// Registri (offset nel BAR0).
+const NV_PMC_BOOT_0: u64 = 0x0;
+const NV_PMC_BOOT_42: u64 = 0xa00;
+const NV_PMC_ENABLE: u64 = 0x200;
+const NV_PFB_PRI_MMU_LOCAL_MEMORY_RANGE: u64 = 0x100ce0;
+const NV_USABLE_FB_SIZE_IN_MB: u64 = 0x1183a4;
+const NV_PGC6_AON_SECURE_SCRATCH_GROUP_05_0_GFW_BOOT: u64 = 0x118234;
+const NV_PGSP_FALCON_BASE: u64 = 0x110000;
+const NV_PROM: u64 = 0x300000;
+// FSP (processore di sicurezza, Hopper e Blackwell): fine del suo avvio e versione.
+const NV_THERM_I2CS_SCRATCH: u64 = 0xad00bc;
+const NV_PFSP_FALCON_COMMON_SCRATCH_GROUP_2: u64 = 0x8f0320;
+const NV_PFSP_FALCON_COMMON_SCRATCH_GROUP_3: u64 = 0x8f0330;
+
+fn rd(bar0: u64, off: u64) -> u32 {
+    unsafe { read_volatile((bar0 + off) as *const u32) }
+}
+
+/// Nome della famiglia dall'architettura di NV_PMC_BOOT_42.
+fn arch_name(arch: u32) -> &'static str {
+    match arch {
+        0x16 => "Turing (TU1xx)",
+        0x17 => "Ampere (GA1xx)",
+        0x18 => "Hopper (GH1xx)",
+        0x19 => "Ada (AD10x)",
+        0x1a => "Blackwell (GB10x)",
+        0x1b => "Blackwell (GB20x)",
+        _ => "sconosciuta",
+    }
+}
+
+fn chip_name(arch: u32, imp: u32) -> String {
+    let prefix = match arch {
+        0x16 => "TU1",
+        0x17 => "GA1",
+        0x18 => "GH1",
+        0x19 => "AD1",
+        0x1a => "GB1",
+        0x1b => "GB2",
+        _ => return format!("{:#x}/{:#x}", arch, imp),
+    };
+    format!("{}{:02x}", prefix, imp)
+}
+
+/// Capability PCI con l'identificativo dato (offset nello spazio di configurazione).
+fn find_cap(pci: &Pci, d: &PciDevice, id: u8) -> Option<u16> {
+    let status = (pci.read32(d.segment, d.bus, d.dev, d.func, 0x04) >> 16) as u16;
+    if status & (1 << 4) == 0 {
+        return None;
+    }
+    let mut p = (pci.read32(d.segment, d.bus, d.dev, d.func, 0x34) & 0xfc) as u16;
+    for _ in 0..48 {
+        if p < 0x40 {
+            return None;
+        }
+        let v = pci.read32(d.segment, d.bus, d.dev, d.func, p);
+        if v & 0xff == id as u32 {
+            return Some(p);
+        }
+        p = ((v >> 8) & 0xfc) as u16;
+    }
+    None
+}
+
+/// Legge il VBIOS dalla ROM di espansione PCI (BAR della ROM attivato per il tempo della copia).
+fn rom_from_bar(pci: &Pci, d: &PciDevice) -> Vec<u8> {
+    let cfg = pci.read32(d.segment, d.bus, d.dev, d.func, 0x30);
+    let base = (cfg & 0xffff_f800) as u64;
+    if base == 0 {
+        return Vec::new();
+    }
+    pci.write32(d.segment, d.bus, d.dev, d.func, 0x30, cfg | 1);
+    let out = read_images(|off| unsafe { read_volatile((base + off as u64) as *const u32) }, 1 << 20);
+    pci.write32(d.segment, d.bus, d.dev, d.func, 0x30, cfg);
+    out
+}
+
+/// Copia le immagini di una ROM PCI (0x55AA + struttura "PCIR", ultima immagine
+/// segnata dall'indicatore), leggendo a parole da 32 bit; `max` byte al massimo.
+fn read_images(rd32: impl Fn(usize) -> u32, max: usize) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut off = 0usize;
+    let byte_at = |out: &Vec<u8>, i: usize| out.get(i).copied().unwrap_or(0);
+    while off + 0x1a <= max {
+        let w0 = rd32(off);
+        if w0 & 0xffff != 0xaa55 {
+            break;
+        }
+        // Intestazione e struttura PCIR (al massimo i primi 64 KiB dell'immagine).
+        let start = out.len();
+        for i in (0..0x200).step_by(4) {
+            out.extend_from_slice(&rd32(off + i).to_le_bytes());
+        }
+        let pcir = byte_at(&out, start + 0x18) as usize | (byte_at(&out, start + 0x19) as usize) << 8;
+        if pcir + 0x18 > 0x200 || &out[start + pcir..start + pcir + 4] != b"PCIR" {
+            out.truncate(start);
+            break;
+        }
+        let blocks = byte_at(&out, start + pcir + 0x10) as usize | (byte_at(&out, start + pcir + 0x11) as usize) << 8;
+        let last = byte_at(&out, start + pcir + 0x15) & 0x80 != 0;
+        let len = (blocks * 512).max(0x200);
+        if off + len > max {
+            break;
+        }
+        for i in (0x200..len).step_by(4) {
+            out.extend_from_slice(&rd32(off + i).to_le_bytes());
+        }
+        off += len;
+        if last {
+            break;
+        }
+    }
+    out
+}
+
+/// Immagini del VBIOS: (posizione, lunghezza, tipo di codice, dispositivo).
+fn vbios_images(rom: &[u8]) -> Vec<(usize, usize, u8, u16)> {
+    let mut out = Vec::new();
+    let mut off = 0;
+    while off + 0x1a < rom.len() && rom[off] == 0x55 && rom[off + 1] == 0xaa {
+        let pcir = off + u16::from_le_bytes([rom[off + 0x18], rom[off + 0x19]]) as usize;
+        if pcir + 0x18 > rom.len() || &rom[pcir..pcir + 4] != b"PCIR" {
+            break;
+        }
+        let dev = u16::from_le_bytes([rom[pcir + 6], rom[pcir + 7]]);
+        let len = (u16::from_le_bytes([rom[pcir + 0x10], rom[pcir + 0x11]]) as usize * 512).max(512);
+        out.push((off, len, rom[pcir + 0x14], dev));
+        let last = rom[pcir + 0x15] & 0x80 != 0;
+        off += len;
+        if last {
+            break;
+        }
+    }
+    out
+}
+
+/// Tabella BIT del VBIOS (firma FF B8 'B' 'I' 'T' 00): versione e token (id, versione, lunghezza, posizione).
+fn bit_tokens(rom: &[u8]) -> Option<(u16, Vec<(u8, u8, u16, u16)>)> {
+    let pos = rom.windows(6).position(|w| w == [0xff, 0xb8, b'B', b'I', b'T', 0])?;
+    let h = &rom[pos..];
+    if h.len() < 12 {
+        return None;
+    }
+    let version = u16::from_le_bytes([h[6], h[7]]);
+    let header_size = h[8] as usize;
+    let token_size = h[9] as usize;
+    let count = h[10] as usize;
+    let mut tokens = Vec::new();
+    for i in 0..count {
+        let t = pos + header_size + i * token_size;
+        if t + 6 > rom.len() || token_size < 6 {
+            break;
+        }
+        tokens.push((rom[t], rom[t + 1], u16::from_le_bytes([rom[t + 2], rom[t + 3]]), u16::from_le_bytes([rom[t + 4], rom[t + 5]])));
+    }
+    Some((version, tokens))
+}
+
+/// Tappa 1: esplorazione. Scrive nel registro e prepara il rapporto.
+pub fn explore(pci: &Pci) {
+    let caps = CAPTURE.lock().clone();
+    let mut report = Vec::new();
+    for c in caps {
+        let d = c.dev;
+        let line = |report: &mut Vec<String>, s: String| {
+            crate::info!("{}", s);
+            report.push(s);
+        };
+        crate::ok!(
+            "GPU NVIDIA {:02x}:{:02x}.{} ({:04x}:{:04x} rev {:#04x}, sottosistema {:04x}:{:04x})",
+            d.bus,
+            d.dev,
+            d.func,
+            d.vendor,
+            d.device,
+            d.revision,
+            d.subsys_vendor,
+            d.subsys_id
+        );
+        report.push(format!("pci={:02x}:{:02x}.{} id={:04x}:{:04x} rev={:#04x}", d.bus, d.dev, d.func, d.vendor, d.device, d.revision));
+        line(
+            &mut report,
+            format!(
+                "BAR: registri {:#x} ({} MiB), VRAM {:#x} ({} MiB), {:#x} ({} MiB); VBIOS dal firmware: {} KiB",
+                d.bars[0],
+                c.bar_len[0] >> 20,
+                d.bars[1],
+                c.bar_len[1] >> 20,
+                d.bars[3],
+                c.bar_len[3] >> 20,
+                c.rom.len() >> 10
+            ),
+        );
+        // Stato di alimentazione (D0..D3) e collegamento PCIe.
+        let cmd = pci.read32(d.segment, d.bus, d.dev, d.func, 0x04);
+        let mut power = String::from("capability PM assente");
+        if let Some(pm) = find_cap(pci, &d, 0x01) {
+            let pmcsr = pci.read32(d.segment, d.bus, d.dev, d.func, pm + 4);
+            let state = pmcsr & 3;
+            power = format!("stato D{}", state);
+            if state != 0 {
+                // D3hot → D0 (scrivendo 0 nello stato; i bit "scrivi 1 per azzerare" restano a 0).
+                pci.write32(d.segment, d.bus, d.dev, d.func, pm + 4, pmcsr & !3 & !(1 << 15));
+                crate::arch::cpu::delay_us(20_000);
+                let now = pci.read32(d.segment, d.bus, d.dev, d.func, pm + 4) & 3;
+                power = format!("stato D{} -> D{}", state, now);
+            }
+        }
+        let mut link = String::from("?");
+        if let Some(pe) = find_cap(pci, &d, 0x10) {
+            let ls = (pci.read32(d.segment, d.bus, d.dev, d.func, pe + 0x10) >> 16) as u16;
+            let lc = pci.read32(d.segment, d.bus, d.dev, d.func, pe + 0x0c);
+            link = format!(
+                "PCIe Gen{} x{} (massimo Gen{} x{})",
+                ls & 0xf,
+                (ls >> 4) & 0x3f,
+                lc & 0xf,
+                (lc >> 4) & 0x3f
+            );
+        }
+        line(&mut report, format!("Comando PCI {:#06x}, {}, collegamento {}", cmd & 0xffff, power, link));
+        if pci.read32(d.segment, d.bus, d.dev, d.func, 0) & 0xffff == 0xffff {
+            crate::warn!("La GPU non risponde nello spazio di configurazione (spenta, D3cold): serve l'accensione via ACPI");
+            report.push(String::from("GPU spenta (D3cold)"));
+            continue;
+        }
+        // Decodifica della memoria (niente bus mastering per ora).
+        pci.write32(d.segment, d.bus, d.dev, d.func, 0x04, (cmd & 0xffff) | (1 << 1));
+        let bar0 = d.bars[0];
+        if bar0 == 0 {
+            crate::warn!("BAR0 non assegnato: registri non raggiungibili");
+            continue;
+        }
+        let boot0 = rd(bar0, NV_PMC_BOOT_0);
+        if boot0 == 0xffff_ffff {
+            crate::warn!("Registri a 0xffffffff: la GPU non risponde");
+            report.push(String::from("registri a 0xffffffff"));
+            continue;
+        }
+        let boot42 = rd(bar0, NV_PMC_BOOT_42);
+        let (arch, imp) = ((boot42 >> 24) & 0x3f, (boot42 >> 20) & 0xf);
+        let fb = rd(bar0, NV_USABLE_FB_SIZE_IN_MB);
+        let range = rd(bar0, NV_PFB_PRI_MMU_LOCAL_MEMORY_RANGE);
+        let range_mib = ((range >> 4) & 0x3f) << (range & 0xf);
+        let gfw = rd(bar0, NV_PGC6_AON_SECURE_SCRATCH_GROUP_05_0_GFW_BOOT);
+        crate::ok!(
+            "Chip {} ({}), revisione {:x}.{:x}; VRAM {} MiB (registro Ampere+) / {} MiB (registro Turing)",
+            chip_name(arch, imp),
+            arch_name(arch),
+            (boot42 >> 16) & 0xf,
+            (boot42 >> 12) & 0xf,
+            fb,
+            range_mib
+        );
+        report.push(format!(
+            "chip {} ({}), BOOT_0 {:#010x} BOOT_42 {:#010x}, VRAM {} MiB / {} MiB",
+            chip_name(arch, imp),
+            arch_name(arch),
+            boot0,
+            boot42,
+            fb,
+            range_mib
+        ));
+        let gsp = |off: u64| rd(bar0, NV_PGSP_FALCON_BASE + off);
+        line(
+            &mut report,
+            format!(
+                "Avvio fatto dalla scheda (GFW): {:#x}{}; PMC_ENABLE {:#010x}; GSP: HWCFG2 {:#010x}, CPUCTL {:#010x}, MAILBOX0 {:#010x}, MAILBOX1 {:#010x}",
+                gfw,
+                if gfw & 0xff == 0xff { " (completato)" } else { " (non completato)" },
+                rd(bar0, NV_PMC_ENABLE),
+                gsp(0xf4),
+                gsp(0x100),
+                gsp(0x40),
+                gsp(0x44)
+            ),
+        );
+        if arch >= 0x18 {
+            // Hopper e Blackwell: il GSP lo avvia l'FSP, partito da solo all'accensione.
+            let fsp_done = rd(bar0, NV_THERM_I2CS_SCRATCH);
+            let ver = rd(bar0, NV_PFSP_FALCON_COMMON_SCRATCH_GROUP_3 + 4) & 0xfff;
+            let s2: Vec<String> = (0..4).map(|i| format!("{:#x}", rd(bar0, NV_PFSP_FALCON_COMMON_SCRATCH_GROUP_2 + i * 4))).collect();
+            line(
+                &mut report,
+                format!(
+                    "FSP: avvio {} ({:#x}), microcodice versione {}.{}, scratch {}",
+                    if fsp_done == 0xff { "completato" } else { "NON completato" },
+                    fsp_done,
+                    ver >> 8,
+                    ver & 0xff,
+                    s2.join(" ")
+                ),
+            );
+        }
+        // VBIOS: dal firmware, altrimenti dalla ROM di espansione, altrimenti dalla finestra PROM del BAR0.
+        let mut rom = c.rom.clone();
+        let mut source = "firmware UEFI";
+        if vbios_images(&rom).is_empty() {
+            rom = rom_from_bar(pci, &d);
+            source = "ROM di espansione PCI";
+        }
+        if vbios_images(&rom).is_empty() {
+            rom = read_images(|off| rd(bar0, NV_PROM + off as u64), 1 << 20);
+            source = "finestra PROM del BAR0";
+        }
+        let images = vbios_images(&rom);
+        if images.is_empty() {
+            crate::warn!("VBIOS non trovato (firmware, ROM di espansione, PROM)");
+            report.push(String::from("VBIOS non trovato"));
+            continue;
+        }
+        let list: Vec<String> = images
+            .iter()
+            .map(|(o, l, t, dev)| {
+                let kind = match t {
+                    0x00 => "x86",
+                    0x03 => "EFI",
+                    0x70 => "NVIDIA",
+                    0xe0 => "FWSEC/NVIDIA",
+                    _ => "altro",
+                };
+                format!("{:#x}+{} KiB tipo {:#04x} ({}) dispositivo {:04x}", o, l >> 10, t, kind, dev)
+            })
+            .collect();
+        line(&mut report, format!("VBIOS ({}): {} KiB, immagini: {}", source, rom.len() >> 10, list.join("; ")));
+        match bit_tokens(&rom) {
+            Some((ver, tokens)) => {
+                let t: Vec<String> = tokens.iter().map(|(id, v, len, off)| format!("{:#04x}/v{} {}@{:#x}", id, v, len, off)).collect();
+                line(&mut report, format!("Tabella BIT versione {:#x}, {} token: {}", ver, tokens.len(), t.join(" ")));
+            }
+            None => line(&mut report, String::from("Tabella BIT non trovata")),
+        }
+        *VBIOS.lock() = rom;
+    }
+    *REPORT.lock() = report.join("\n");
+}
