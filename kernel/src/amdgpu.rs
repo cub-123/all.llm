@@ -523,12 +523,158 @@ fn step_smc() -> Result<String, String> {
 }
 
 /// Tappa 3: i firmware dei motori in VRAM, elenco (TOC) e caricamento da parte dello SMC.
+/// Tiling di Polaris 10 come lo scrive Linux (gfx_v8_0_tiling_mode_table_init), letto
+/// dai registri sotto Linux: GB_TILE_MODE0..31 e GB_MACROTILE_MODE0..15.
+const GB_TILE_MODE0: u32 = 0x2644;
+const POLARIS10_TILE_MODES: [u32; 32] = [
+    0x800310, 0x800b10, 0x801310, 0x801b10, 0x802b10, 0x802b08, 0x802b14, 0x802954, 0x304, 0x2000308, 0x2000310,
+    0x6000314, 0x6000154, 0x2400308, 0x2400310, 0x2400330, 0x6400314, 0x6400154, 0x40030c, 0x100030c, 0x100031c,
+    0x1000334, 0x1000324, 0x1000164, 0x40031c, 0x1000320, 0x1000338, 0x2c00308, 0x2c00310, 0x6c00314, 0x6c00154, 0,
+];
+const GB_MACROTILE_MODE0: u32 = 0x2664;
+const POLARIS10_MACROTILE_MODES: [u32; 16] =
+    [0xe8, 0xe8, 0xe8, 0xe8, 0xd4, 0xc0, 0xc0, 0xe4, 0xec, 0xe8, 0xd4, 0xd0, 0x80, 0x40, 0x40, 0];
+const COMPUTE_RESTART_Z: u32 = 0x2e1d;
+const COMPUTE_STATIC_THREAD_MGMT_SE: [u32; 4] = [0x2e16, 0x2e17, 0x2e19, 0x2e1a];
+
+/// Registri senza reset che Linux scrive in gfx_v8_0_constants_init e che dopo
+/// un'accensione a freddo contengono valori casuali. Il 13/12/2026 sul vecchio PC:
+/// con questi registri casuali il firmware dell'RLC non finisce la sua
+/// inizializzazione (RLC_GPM_INT_DISABLE_TH0 resta 0, sotto Linux 0xffff3b80) e il
+/// MEC resta in attesa (MESSAGE_BUSY) senza leggere la coda; dopo un avvio di
+/// Linux e un riavvio a caldo tutto funzionava (valori lasciati da Linux).
+fn init_gfx_constants(r: &Regs) {
+    for (i, v) in POLARIS10_TILE_MODES.iter().enumerate() {
+        r.w(GB_TILE_MODE0 + i as u32, *v);
+    }
+    for (i, v) in POLARIS10_MACROTILE_MODES.iter().enumerate() {
+        r.w(GB_MACROTILE_MODE0 + i as u32, *v);
+    }
+    // Registri del dispatch: tutte le CU abilitate, il resto a zero (come dopo un reset).
+    for reg in COMPUTE_PGM_LO..=COMPUTE_RESTART_Z {
+        let v = if COMPUTE_STATIC_THREAD_MGMT_SE.contains(&reg) { 0xffff_ffff } else { 0 };
+        r.w(reg, v);
+    }
+}
+
+const RLC_GPM_SCRATCH_ADDR: u32 = 0xec6c;
+const RLC_GPM_SCRATCH_DATA: u32 = 0xec6d;
+const RLC_GPM_INT_DISABLE_TH0: u32 = 0xec7c;
+const RLC_SRM_CNTL: u32 = 0xec80;
+const RLC_SRM_ARAM_ADDR: u32 = 0xec83;
+const RLC_SRM_ARAM_DATA: u32 = 0xec84;
+const RLC_SRM_INDEX_CNTL_ADDR_0: u32 = 0xec8b;
+const RLC_SRM_INDEX_CNTL_DATA_0: u32 = 0xec93;
+const GRBM_SOFT_RESET: u32 = 0x2008;
+/// Zona della memoria dello SMC fotografata dal passo "registri" (firmware e tabelle).
+const SMC_SRAM_DUMP: (u32, u32) = (0x2_0000, 0x4_0000);
+/// Parole della memoria scratch del GPM dell'RLC (indirizzi 0..0xff).
+const RLC_SCRATCH_WORDS: u32 = 0x100;
+
+/// Liste di salvataggio/ripristino dei registri dell'RLC, come
+/// gfx_v8_0_init_save_restore_list di Linux: dall'intestazione v2.0 di
+/// polaris10_rlc.bin nella memoria scratch del GPM e nell'ARAM della SRM. Queste
+/// memorie non si azzerano all'accensione: dopo un avvio a freddo contengono valori
+/// casuali e il firmware dell'RLC si blocca leggendole (13/12/2026, vecchio PC).
+fn init_rlc_lists(r: &Regs) -> Result<String, String> {
+    let raw = firmware("polaris10_rlc.bin")?;
+    let u = |o: usize| -> Result<u32, String> {
+        raw.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).ok_or(String::from("intestazione RLC corta"))
+    };
+    if u(8)? & 0xffff != 2 {
+        return Err(format!("intestazione RLC versione {} (serve la 2)", u(8)? & 0xffff));
+    }
+    let (restore_size_loc, fmt_start, offsets_start) = (u(56)?, u(60)?, u(68)?);
+    let (fmt_bytes, fmt_off, list_bytes, list_off) = (u(72)? as usize, u(76)? as usize, u(80)? as usize, u(84)? as usize);
+    let words = |o: usize, n: usize| -> Result<Vec<u32>, String> {
+        let b = raw.get(o..o + n).ok_or(String::from("liste RLC fuori dal file"))?;
+        Ok(b.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect())
+    };
+    let mut fmt = words(fmt_off, fmt_bytes)?;
+    let restore = words(list_off, list_bytes)?;
+    // gfx_v8_0_parse_ind_reg_list: voci da 3 parole dopo le 14 della lista diretta,
+    // 0xffffffff chiude un gruppo; il terzo elemento diventa l'indice del registro "unico".
+    let (mut unique, mut n_unique) = ([0u32; 8], 0usize);
+    let (mut starts, mut n_starts) = ([0u32; 10], 0usize);
+    let mut i = 14;
+    let mut new_entry = true;
+    while i < fmt.len() {
+        if new_entry {
+            new_entry = false;
+            if n_starts >= starts.len() - 1 {
+                return Err(String::from("troppi gruppi nella lista RLC"));
+            }
+            starts[n_starts] = i as u32;
+            n_starts += 1;
+        }
+        if fmt[i] == 0xffff_ffff {
+            new_entry = true;
+            i += 1;
+            continue;
+        }
+        i += 2;
+        if i >= fmt.len() {
+            break;
+        }
+        let k = match unique[..n_unique].iter().position(|&x| x == fmt[i]) {
+            Some(k) => k,
+            None => {
+                if n_unique >= unique.len() - 1 {
+                    return Err(String::from("troppi indici nella lista RLC"));
+                }
+                unique[n_unique] = fmt[i];
+                n_unique += 1;
+                n_unique - 1
+            }
+        };
+        fmt[i] = k as u32;
+        i += 1;
+    }
+    // Tutta la scratch del GPM a zero (dopo un avvio a freddo è casuale; il firmware ne
+    // usa altre zone, per esempio il descrittore dello stato iniziale a 0x3d).
+    r.w(RLC_GPM_SCRATCH_ADDR, 0);
+    for _ in 0..RLC_SCRATCH_WORDS {
+        r.w(RLC_GPM_SCRATCH_DATA, 0);
+    }
+    r.w(RLC_SRM_CNTL, r.r(RLC_SRM_CNTL) | 2); // AUTO_INCR_ADDR
+    r.w(RLC_SRM_ARAM_ADDR, 0);
+    for w in &restore {
+        r.w(RLC_SRM_ARAM_DATA, *w);
+    }
+    r.w(RLC_GPM_SCRATCH_ADDR, fmt_start);
+    for w in &fmt {
+        r.w(RLC_GPM_SCRATCH_DATA, *w);
+    }
+    r.w(RLC_GPM_SCRATCH_ADDR, restore_size_loc);
+    r.w(RLC_GPM_SCRATCH_DATA, (restore.len() / 2) as u32);
+    r.w(RLC_GPM_SCRATCH_ADDR, offsets_start);
+    for w in starts {
+        r.w(RLC_GPM_SCRATCH_DATA, w);
+    }
+    for (k, v) in unique.iter().enumerate() {
+        if *v != 0 {
+            r.w(RLC_SRM_INDEX_CNTL_ADDR_0 + k as u32, v & 0x3ffff);
+            r.w(RLC_SRM_INDEX_CNTL_DATA_0 + k as u32, v >> 20);
+        }
+    }
+    // SRM non attivata: nello stato che funziona (dopo Linux) RLC_SRM_CNTL è 0x2.
+    Ok(format!(
+        "liste RLC: formato {} parole, ripristino {} parole, {} gruppi, {} indici",
+        fmt.len(),
+        restore.len(),
+        n_starts,
+        n_unique
+    ))
+}
+
 fn step_load() -> Result<String, String> {
     let t = target()?;
     let r = &t.regs;
     if !r.smc_running() {
         return Err(String::from("SMC non in esecuzione: prima il passo smc"));
     }
+    init_gfx_constants(r);
+    let lists = init_rlc_lists(r)?;
     // (id, file, flag "avvia dopo il caricamento")
     let list: [(u16, &str, u16); 7] = [
         (10, "polaris10_rlc.bin", 1),
@@ -601,6 +747,23 @@ fn step_load() -> Result<String, String> {
     resp.push(r.smc_msg(MSG_LOAD_UCODES, Some(mask)));
     let done = soft != 0 && crate::drivers::mmio::wait_until(3_000_000, || r.smc(status_ix) & mask == mask);
     let status = if soft != 0 { r.smc(status_ix) } else { 0 };
+    // Il firmware dell'RLC, finita la sua inizializzazione, disabilita parte dei suoi
+    // interrupt (sotto Linux 0xffff3b80). Se resta 0, riavvio come gfx_v8_0_rlc_resume:
+    // stop, reset, liste, avvio.
+    let rlc_ok = |r: &Regs| crate::drivers::mmio::wait_until(200_000, || r.r(RLC_GPM_INT_DISABLE_TH0) != 0);
+    let mut rlc_note = format!("{}; RLC pronto: {}", lists, if done && rlc_ok(r) { "sì" } else { "no" });
+    if done && r.r(RLC_GPM_INT_DISABLE_TH0) == 0 {
+        r.w(RLC_CNTL, 0);
+        crate::arch::cpu::delay_us(50);
+        r.w(GRBM_SOFT_RESET, r.r(GRBM_SOFT_RESET) | (1 << 2));
+        crate::arch::cpu::delay_us(50);
+        r.w(GRBM_SOFT_RESET, r.r(GRBM_SOFT_RESET) & !(1 << 2));
+        crate::arch::cpu::delay_us(50);
+        let again = init_rlc_lists(r)?;
+        r.w(RLC_CNTL, 1);
+        let ok = rlc_ok(r);
+        rlc_note = format!("{}; RLC riavviato come Linux ({}): pronto {}", rlc_note, again, if ok { "sì" } else { "no" });
+    }
     let after = format!(
         "CP_ME_CNTL={:#010x} CP_MEC_CNTL={:#010x} RLC_CNTL={:#010x} RLC_GPM_STAT={:#010x} GRBM_STATUS={:#010x}",
         r.r(CP_ME_CNTL),
@@ -610,19 +773,21 @@ fn step_load() -> Result<String, String> {
         r.r(GRBM_STATUS)
     );
     let msg = format!(
-        "{}: stato {:#x} su {:#x} (risposte SMC {:?}); firmware: {}; dopo: {}",
+        "{}: stato {:#x} su {:#x} (risposte SMC {:?}); firmware: {}; dopo: {}; {}",
         if done { "Motori caricati dallo SMC" } else { "Caricamento non completato" },
         status,
         mask,
         resp,
         loaded.join(", "),
-        after
+        after,
+        rlc_note
     );
     if done { Ok(msg) } else { Err(msg) }
 }
 
 /// Passo comandato dalla rete o dall'avvio automatico (nel ciclo principale).
 pub fn step(name: &str) -> bool {
+    capture_initial_registers();
     let res = match name {
         n if n.starts_with("strati-") => match n[7..].parse::<usize>() {
             Ok(k) => {
@@ -654,6 +819,7 @@ pub fn step(name: &str) -> bool {
         "modello-bias" => crate::ai::gpu_test_bias(),
         "salva" => step_save(),
         "vram" => step_vram_test(),
+        "registri" => step_registers(),
         "dimentica" => crate::disco::forget_firmware().map(|_| String::from("firmware tolti dall'SSD: al prossimo avvio la GPU resta spenta")),
         _ => Err(format!("passo sconosciuto: {}", name)),
     };
@@ -803,6 +969,153 @@ fn step_vram_test() -> Result<String, String> {
         list.join(", "),
         samples.join("; ")
     ))
+}
+
+/// Registri letti dal passo "registri": gli stessi che legge, in sola lettura, lo
+/// script di confronto sotto Linux (debugfs di amdgpu): CP, RLC, GRBM, SH_MEM,
+/// COMPUTE, VM/MC_VM/ATC, SRBM, HDP, IH, BIF. Esclusi i registri con effetti alla
+/// lettura (porte DATA/UCODE/FIFO, contatori).
+const REG_DUMP: &[(u32, u32)] = &[
+    (0x390, 0x395), (0x398, 0x399), (0x39b, 0x39e), (0x3a4, 0x3a6), (0x3a8, 0x3ba), (0x500, 0x507),
+    (0x50c, 0x515), (0x51e, 0x51f), (0x52c, 0x539), (0x53e, 0x53f), (0x546, 0x547), (0x54e, 0x558),
+    (0x55f, 0x560), (0x56f, 0x570), (0x572, 0x573), (0x575, 0x57a), (0x801, 0x802), (0x809, 0x81f),
+    (0x82b, 0x82b), (0x891, 0x893), (0x895, 0x897), (0x8a1, 0x8a1), (0x8a5, 0x8a6), (0x998, 0x99d),
+    (0x9a4, 0x9a4), (0x9a7, 0x9a8), (0x9d8, 0x9d8), (0xa80, 0xa80), (0xb00, 0xb03), (0xbc9, 0xbd5),
+    (0xbf6, 0xbf8), (0xbfb, 0xbfb), (0xc00, 0xc41), (0xc43, 0xc44), (0xcc0, 0xcc7), (0xcc9, 0xcd2),
+    (0xcd4, 0xcd8), (0xcdc, 0xce3), (0xce6, 0xcf6), (0xd07, 0xd0b), (0xe00, 0xe0f), (0xe30, 0xe39),
+    (0xe3c, 0xe40), (0xe42, 0xe4b), (0x1502, 0x1502), (0x1508, 0x150d), (0x1520, 0x1520),
+    (0x1524, 0x1524), (0x1528, 0x1528), (0x1537, 0x1538), (0x2000, 0x2006), (0x2008, 0x2009),
+    (0x200c, 0x200f), (0x2014, 0x201f), (0x203f, 0x2047), (0x2084, 0x2089), (0x208b, 0x208b),
+    (0x208d, 0x208d), (0x20a7, 0x20a7), (0x20ad, 0x20af), (0x20c0, 0x20c4), (0x219c, 0x21a0),
+    (0x21a3, 0x21a3), (0x21b4, 0x21b6), (0x21b8, 0x21b9), (0x21bc, 0x21c2), (0x21d5, 0x21dd),
+    (0x21e0, 0x21ea), (0x21f7, 0x21f7), (0x2240, 0x2241), (0x226f, 0x2270), (0x2300, 0x2301),
+    (0x2307, 0x2307), (0x230a, 0x230d), (0x2312, 0x2313), (0x2440, 0x2440), (0x244f, 0x244f),
+    (0x2451, 0x2451), (0x2541, 0x2542), (0x2580, 0x2581), (0x263c, 0x2641), (0x2644, 0x2673),
+    (0x26de, 0x26df), (0x2b03, 0x2b05), (0x2b80, 0x2b80), (0x2e00, 0x2e25), (0x2e7f, 0x2e7f),
+    (0x3020, 0x3023), (0x3034, 0x3034), (0x3036, 0x3036), (0x3038, 0x3038), (0x3040, 0x3047),
+    (0x3049, 0x3053), (0x3059, 0x305d), (0x3060, 0x306f), (0x3078, 0x307d), (0x3080, 0x3080),
+    (0x3083, 0x3096), (0x3099, 0x30bf), (0x31c0, 0x31c2), (0x3240, 0x3241), (0x3245, 0x327a),
+    (0x7c00, 0x7c00), (0xc000, 0xc001), (0xc004, 0xc031), (0xc03d, 0xc047), (0xc050, 0xc059),
+    (0xc05b, 0xc062), (0xc069, 0xc06a), (0xc06d, 0xc071), (0xc074, 0xc079), (0xc07b, 0xc08e),
+    (0xc091, 0xc09b), (0xc0c3, 0xc0d5), (0xc0d7, 0xc0d7), (0xc0ec, 0xc0ee), (0xc0f4, 0xc0f7),
+    (0xc0fb, 0xc0fd), (0xec00, 0xec06), (0xec08, 0xec0a), (0xec12, 0xec12), (0xec19, 0xec21),
+    (0xec24, 0xec26), (0xec28, 0xec28), (0xec40, 0xec58), (0xec5d, 0xec5f), (0xec61, 0xec6c),
+    (0xec6e, 0xec83), (0xec85, 0xec85), (0xec87, 0xec8a), (0xec9b, 0xec9e), (0xeca2, 0xecaa),
+    (0xf980, 0xf9cd), (0xfa00, 0xfa06), (0xfa08, 0xfa0e), (0xfa10, 0xfa16), (0xfa18, 0xfa1a),
+    (0xfa1c, 0xfa1e), (0xfa20, 0xfa22), (0xfa24, 0xfa24), (0xfa2e, 0xfa2e), (0xfa30, 0xfa32),
+];
+
+/// Tutti i registri della parte grafica (GC, uconfig, RLC, CGTT) per il confronto fra
+/// avvio a freddo e avvio dopo Linux: trovano i registri senza reset.
+const REG_DUMP_GC: &[(u32, u32)] = &[(0x2000, 0x33ff), (0xc000, 0xc3ff), (0xec00, 0xedff), (0xf000, 0xf1ff)];
+/// Registri GC con effetti alla lettura (porte DATA/UCODE/FIFO, indici, contatori): esclusi.
+const REG_DUMP_GC_SKIP: &[u32] = &[
+    0x200a, 0x203c, 0x203d, 0x208e, 0x208f, 0x2090, 0x2091, 0x21a1, 0x21a2, 0x21a4, 0x21de, 0x21df,
+    0x222d, 0x222e, 0x222f, 0x2234, 0x2239, 0x223b, 0x223e, 0x2281, 0x2295, 0x22f3, 0x22f5, 0x22f7,
+    0x2305, 0x2378, 0x2379, 0x2399, 0x239a, 0x239b, 0x239c, 0x23a0, 0x23a1, 0x23a2, 0x23b0, 0x23b1,
+    0x2444, 0x24d6, 0x2528, 0x2529, 0x252e, 0x254c, 0x254d, 0x25c5, 0x25c9, 0x2618, 0x2619, 0x2b17,
+    0x2b82, 0x2c0c, 0x2c0d, 0x2c0e, 0x2c0f, 0x2c10, 0x2c11, 0x2c12, 0x2c13, 0x2c14, 0x2c15, 0x2c16,
+    0x2c17, 0x2c18, 0x2c19, 0x2c1a, 0x2c1b, 0x2c4c, 0x2c4d, 0x2c4e, 0x2c4f, 0x2c50, 0x2c51, 0x2c52,
+    0x2c53, 0x2c54, 0x2c55, 0x2c56, 0x2c57, 0x2c58, 0x2c59, 0x2c5a, 0x2c5b, 0x2c8c, 0x2c8d, 0x2c8e,
+    0x2c8f, 0x2c90, 0x2c91, 0x2c92, 0x2c93, 0x2c94, 0x2c95, 0x2c96, 0x2c97, 0x2c98, 0x2c99, 0x2c9a,
+    0x2c9b, 0x2ccc, 0x2ccd, 0x2cce, 0x2ccf, 0x2cd0, 0x2cd1, 0x2cd2, 0x2cd3, 0x2cd4, 0x2cd5, 0x2cd6,
+    0x2cd7, 0x2cd8, 0x2cd9, 0x2cda, 0x2cdb, 0x2d0c, 0x2d0d, 0x2d0e, 0x2d0f, 0x2d10, 0x2d11, 0x2d12,
+    0x2d13, 0x2d14, 0x2d15, 0x2d16, 0x2d17, 0x2d18, 0x2d19, 0x2d1a, 0x2d1b, 0x2d4c, 0x2d4d, 0x2d4e,
+    0x2d4f, 0x2d50, 0x2d51, 0x2d52, 0x2d53, 0x2d54, 0x2d55, 0x2d56, 0x2d57, 0x2d58, 0x2d59, 0x2d5a,
+    0x2d5b, 0x2e40, 0x2e41, 0x2e42, 0x2e43, 0x2e44, 0x2e45, 0x2e46, 0x2e47, 0x2e48, 0x2e49, 0x2e4a,
+    0x2e4b, 0x2e4c, 0x2e4d, 0x2e4e, 0x2e4f, 0x3024, 0x3025, 0x3026, 0x3027, 0x3028, 0x3029, 0x302a,
+    0x302b, 0x302c, 0x302d, 0x302e, 0x302f, 0x3030, 0x3031, 0x3032, 0x3033, 0x318f, 0x31d8, 0x31d9,
+    0x3280, 0x3281, 0xc002, 0xc003, 0xc05a, 0xc06b, 0xc06c, 0xc08f, 0xc090, 0xc0d6, 0xc0f0, 0xc0f1,
+    0xc0f2, 0xc0f3, 0xc0f8, 0xc0f9, 0xc0fa, 0xc200, 0xc243, 0xc340, 0xc341, 0xc342, 0xc343, 0xec27,
+    0xec59, 0xec5a, 0xec5b, 0xec5c, 0xec60, 0xec6d, 0xec84, 0xec86, 0xec8b, 0xec8c, 0xec8d, 0xec8e,
+    0xec8f, 0xec90, 0xec91, 0xec92, 0xec93, 0xec94, 0xec95, 0xec96, 0xec97, 0xec98, 0xec99, 0xec9a,
+];
+
+/// Registri in più (senza confronto con Linux): scratch del VBIOS e di BIF, MC_SEQ_MISC0/1.
+const REG_DUMP_EXTRA: &[(u32, u32)] = &[(0x5c9, 0x5d8), (0x150e, 0x150f), (0xa80, 0xa81)];
+
+/// Prima lettura (all'avvio, prima di qualsiasi passo) e ultima lettura del passo "registri"
+/// (`GET /api/gpu/registri`).
+static REG_DUMP_INITIAL: Mutex<String> = Mutex::new(String::new());
+static REG_DUMP_TEXT: Mutex<String> = Mutex::new(String::new());
+
+pub fn registers_text() -> String {
+    format!("{}{}", REG_DUMP_INITIAL.lock(), REG_DUMP_TEXT.lock())
+}
+
+/// Fotografia dei registri: globali, code HQD 1.0.0 e 1.1.0, SH_MEM per VMID, SMC.
+fn dump_registers(r: &Regs, tag: &str) -> (String, usize) {
+    let mut out = format!("# globali{}\n", tag);
+    let mut n = 0;
+    for &(a, b) in REG_DUMP.iter().chain(REG_DUMP_EXTRA) {
+        for i in a..=b {
+            out.push_str(&format!("{:#x} {:#x}\n", i, r.r(i)));
+            n += 1;
+        }
+    }
+    for (me, pipe, queue) in [(1, 0, 0), (1, 1, 0)] {
+        srbm_select(r, me, pipe, queue, 0);
+        out.push_str(&format!("# hqd {}.{}.{}{}\n", me, pipe, queue, tag));
+        for i in CP_MQD_BASE_ADDR..0x3280 {
+            out.push_str(&format!("{:#x} {:#x}\n", i, r.r(i)));
+        }
+    }
+    for vmid in 0..16 {
+        srbm_select(r, 0, 0, 0, vmid);
+        out.push_str(&format!("# sh_mem vmid {}{}\n", vmid, tag));
+        for i in SH_MEM_BASES..=SH_MEM_CONFIG {
+            out.push_str(&format!("{:#x} {:#x}\n", i, r.r(i)));
+        }
+    }
+    srbm_select(r, 0, 0, 0, 0);
+    out.push_str(&format!("# gc{}\n", tag));
+    for &(a, b) in REG_DUMP_GC {
+        for i in a..=b {
+            if !REG_DUMP_GC_SKIP.contains(&i) {
+                out.push_str(&format!("{:#x} {:#x}\n", i, r.r(i)));
+            }
+        }
+    }
+    // Memoria scratch del GPM dell'RLC (indirizzo come "registro").
+    out.push_str(&format!("# rlc scratch{}\n", tag));
+    let old = r.r(RLC_GPM_SCRATCH_ADDR);
+    r.w(RLC_GPM_SCRATCH_ADDR, 0);
+    for i in 0..RLC_SCRATCH_WORDS {
+        out.push_str(&format!("{:#x} {:#x}\n", i, r.r(RLC_GPM_SCRATCH_DATA)));
+    }
+    r.w(RLC_GPM_SCRATCH_ADDR, old);
+    // Memoria dello SMC dopo il firmware (intestazione a 0x20000, tabelle DPM ecc.): 8 parole per riga.
+    out.push_str(&format!("# smc sram{}\n", tag));
+    for base in (SMC_SRAM_DUMP.0..SMC_SRAM_DUMP.1).step_by(32) {
+        out.push_str(&format!("{:#x}", base));
+        for k in 0..8 {
+            out.push_str(&format!(" {:x}", r.smc(base + k * 4)));
+        }
+        out.push('\n');
+    }
+    out.push_str(&format!("# smc{}\n", tag));
+    for ix in [IX_SMC_SYSCON_RESET_CNTL, IX_SMC_SYSCON_CLOCK_CNTL_0, IX_SMC_PC_C, IX_FIRMWARE_FLAGS] {
+        out.push_str(&format!("{:#x} {:#x}\n", ix, r.smc(ix)));
+    }
+    (out, n)
+}
+
+/// All'avvio della GPU (primo passo o avvio automatico): stato lasciato dal VBIOS.
+fn capture_initial_registers() {
+    if !REG_DUMP_INITIAL.lock().is_empty() {
+        return;
+    }
+    if let Ok(t) = target() {
+        *REG_DUMP_INITIAL.lock() = dump_registers(&t.regs, " iniziali").0;
+    }
+}
+
+/// Passo "registri": fotografia dei registri per il confronto con Linux.
+fn step_registers() -> Result<String, String> {
+    let t = target()?;
+    let (out, n) = dump_registers(&t.regs, "");
+    *REG_DUMP_TEXT.lock() = out;
+    Ok(format!("{} registri globali, code 1.0.0 e 1.1.0, SH_MEM di 16 VMID, SMC (più la lettura iniziale): GET /api/gpu/registri", n))
 }
 
 fn vram_r32(t: &Target, off: u64) -> u32 {
@@ -1110,6 +1423,7 @@ fn run_ring(t: &Target, body: &[u32], pgm_base: u64) -> Result<(u64, String), St
     let _ = r.r(HDP_MEM_COHERENCY_FLUSH_CNTL);
     // Il puntatore di scrittura indica già tutti i comandi: la coda parte all'attivazione.
     r.w(CP_HQD_PQ_WPTR, wptr);
+    let rlc_before = (r.r(RLC_GPM_INT_DISABLE_TH0), r.r(0xec21));
     let t0 = crate::arch::cpu::rdtsc();
     r.w(CP_HQD_ACTIVE, 1);
     let done = crate::drivers::mmio::wait_until(5_000_000, || vram_r32(t, at(Q_FENCE + 8)) == 0x5678);
@@ -1138,11 +1452,17 @@ fn run_ring(t: &Target, body: &[u32], pgm_base: u64) -> Result<(u64, String), St
     r.w(CP_HQD_DEQUEUE_REQUEST, 0);
     srbm_select(r, 0, 0, 0, 0);
     let after = format!(
-        "coda {}, GRBM_STATUS dopo {:#010x}",
+        "coda {}, GRBM_STATUS dopo {:#010x}; RLC_GPM_INT_DISABLE_TH0 {:#x} RLC_GPM_DEBUG {:#x} RLC_GPM_STAT {:#x}",
         if freed { "tolta azzerando le wave" } else { "NON tolta" },
-        r.r(GRBM_STATUS)
+        r.r(GRBM_STATUS),
+        r.r(RLC_GPM_INT_DISABLE_TH0),
+        r.r(0xec21),
+        r.r(RLC_GPM_STAT)
     );
-    Err(format!("fence non arrivato entro 5 s: {}; wave: {}; {}", state, waves, after))
+    Err(format!(
+        "fence non arrivato entro 5 s: {}; wave: {}; {}; RLC prima dell'attivazione: INT_DISABLE_TH0 {:#x} DEBUG {:#x}",
+        state, waves, after, rlc_before.0, rlc_before.1
+    ))
 }
 
 const GRBM_GFX_INDEX: u32 = 0xc200;

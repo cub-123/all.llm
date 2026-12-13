@@ -458,6 +458,7 @@ fn handle(
         }
         ("GET", "/api/nvidia") => response("200 OK", "text/plain; charset=utf-8", crate::nvidia::report().as_bytes()),
         ("GET", "/api/nvidia/vbios") => response("200 OK", "application/octet-stream", &crate::nvidia::vbios()),
+        ("GET", "/api/gpu/registri") => response("200 OK", "text/plain; charset=utf-8", crate::amdgpu::registers_text().as_bytes()),
         ("GET", "/api/gpu/vbios") => response("200 OK", "application/octet-stream", &crate::amdgpu::vbios()),
         // Rapporto del driver GPU AMD (tappe di avvio della GPU).
         ("GET", "/api/gpu") => response("200 OK", "text/plain; charset=utf-8", crate::amdgpu::report().as_bytes()),

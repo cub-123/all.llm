@@ -20,6 +20,7 @@
 #                                            (succede da solo dopo "firmware" su un PC installato)
 #      tools/gpu-amd.sh http://IP dimentica  toglie i firmware dall'SSD (niente avvio automatico)
 #      tools/gpu-amd.sh http://IP vram       prova della VRAM raggiungibile dalla CPU (16–256 MiB)
+#      tools/gpu-amd.sh http://IP registri   fotografia dei registri (confronto con Linux) in build/remoto/amd-registri.txt
 #      tools/gpu-amd.sh http://IP stato      rapporto del driver
 #
 # Le richieste sono firmate con la chiave degli aggiornamenti (come aggiorna-ssd.sh).
@@ -73,7 +74,7 @@ firmware)
     done
     echo "Firmware in all.llm: $got"
     ;;
-smc|carica|calcolo|tabelle|misura|clock|clock-memoria|ventola|carico|sistema|flat|matvec|matvec-k|attenzione|riduci|modello|modello-bias|salva|dimentica|vram|strati-*)
+smc|carica|calcolo|tabelle|misura|clock|clock-memoria|ventola|carico|sistema|flat|matvec|matvec-k|attenzione|riduci|modello|modello-bias|salva|dimentica|vram|registri|strati-*)
     before=$(rapporto | grep -c "^passo " || true)
     f=$(firma "gpu-passo|$cmd|$(nonce)")
     r=$(curl -s --max-time 10 -X POST -d "{\"passo\":\"$cmd\",\"firma\":\"$f\"}" "$api/api/gpu/passo")
@@ -85,6 +86,11 @@ smc|carica|calcolo|tabelle|misura|clock|clock-memoria|ventola|carico|sistema|fla
         sleep 0.5
     done
     grep "^passo " <<<"$out" | tail -1
+    if [ "$cmd" = registri ]; then
+        mkdir -p build/remoto
+        curl -sf --max-time 10 "$api/api/gpu/registri" > build/remoto/amd-registri.txt
+        echo "Registri salvati in build/remoto/amd-registri.txt ($(wc -l < build/remoto/amd-registri.txt) righe)"
+    fi
     ;;
 *)
     echo "comando sconosciuto: $cmd" >&2
