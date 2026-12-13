@@ -127,12 +127,22 @@ Primo modello funzionante: **Qwen3-0.6B Q8_0 sul portatile, 75 token/s su
 - Altre architetture (Qwen3.5/3.8, Gemma 3, Phi, MoE) e tokenizer SentencePiece:
   oggi sono le famiglie più scaricate su Hugging Face.
 
-## Fase 5 — GPU NVIDIA ⏳
+## Fase 5 — GPU NVIDIA 🔨
 
-- Prima la RTX 2080 (Turing), poi Ampere, Ada e Blackwell.
-- Avvio della GPU con il firmware GSP ufficiale (file di linux-firmware,
-  ridistribuibili), comunicazione RPC con il GSP, canali di calcolo e DMA.
-- Kernel di calcolo scritti per ogni architettura (SASS).
+Prima scheda: RTX 5080 Laptop (Blackwell GB203, 16 GB) del portatile di prova;
+poi la RTX 2080 (Turing) del PC di sviluppo, Ampere e Ada.
+
+- ✅ Esplorazione: identificazione (BOOT_0/BOOT_42), VRAM, collegamento PCIe,
+  stato dell'FSP e del GSP, VBIOS (immagini e tabella BIT).
+- ✅ Canale dei messaggi con l'FSP (EMEM, pacchetti MCTP/NVDM): l'FSP risponde.
+- ✅ Firmware GSP 570.144 di linux-firmware (FMC, bootloader, GSP-RM) mandati in
+  memoria dal PC di sviluppo (`tools/gpu-nvidia.sh`).
+- ✅ Avvio di GSP-RM tramite l'FSP (messaggio COT): ELF in tabelle radix3,
+  argomenti di LibOS, code dei messaggi, RPC iniziali; GSP-RM pronto (INIT_DONE)
+  in circa 1 s (13/12/2026).
+- Prossimi passi: RPC con GSP-RM (informazioni statiche, allocazione di oggetti
+  RM), memoria e canali di calcolo, DMA; poi i kernel di calcolo (SASS) per
+  ogni architettura.
 
 ## Fase 6 — GPU AMD 🔨
 

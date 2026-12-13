@@ -48,10 +48,13 @@ manteniamo la mappatura identità della memoria.
 - **GPU NVIDIA**: dalla serie RTX 20 (Turing) la GPU si inizializza caricando il
   firmware GSP firmato da NVIDIA (incluso in linux-firmware). "Zero driver"
   significa zero driver Linux/CUDA, non zero firmware. I kernel di calcolo vanno scritti nell'ISA SASS di ogni architettura.
-  `nvidia.rs` (tappa 1): esplorazione (identificazione, VRAM, stato di FSP e
-  GSP, VBIOS). Sulle Blackwell consumer (GB20x) il GSP lo avvia l'FSP: il
-  driver gli manda un messaggio "COT" con l'immagine GSP-FMC firmata, la
-  regione FRTS e gli argomenti di avvio (tappa 2, da fare).
+  `nvidia.rs`: esplorazione (identificazione, VRAM, stato di FSP e GSP, VBIOS)
+  e canale dei messaggi con l'FSP. Sulle Blackwell consumer (GB20x) il GSP lo
+  avvia l'FSP: `nvidia_gsp.rs` prepara nella RAM di sistema il bootloader,
+  l'ELF di GSP-RM (tabelle radix3) e la sua firma, gli argomenti di LibOS, le
+  code dei messaggi con i primi RPC, poi manda all'FSP il messaggio "COT" con
+  l'immagine GSP-FMC firmata; GSP-FMC crea la zona protetta WPR2 nella VRAM e
+  avvia GSP-RM, che risponde con l'evento INIT_DONE.
 - **GPU AMD**: il firmware (PSP, SMU, RLC, MEC, SDMA) è in linux-firmware, i
   registri sono documentati nel driver libero amdgpu, e i kernel di calcolo si
   compilano in anticipo con LLVM (backend AMDGPU).
