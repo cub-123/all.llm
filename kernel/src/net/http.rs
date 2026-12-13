@@ -92,6 +92,8 @@ pub enum Action {
     GpuFirmware { url: String, files: Vec<(String, String)> },
     /// Passo del driver GPU AMD (nel ciclo principale).
     GpuStep(String),
+    /// Passo del driver NVIDIA (avvio del GSP con i firmware scaricati).
+    NvidiaStep(String),
     /// Carica un modello già scaricato (nome del file).
     Load(String),
     /// Richiesta di generazione: la risposta arriva più tardi su `conn`.
@@ -443,6 +445,17 @@ fn handle(
             }
         }
         // VBIOS della GPU AMD (per analizzarne le tabelle ATOM sul PC di sviluppo).
+        // Passi del driver NVIDIA: usano solo firmware già scaricati e firmati da NVIDIA
+        // (li verifica la GPU), come il caricamento di un modello non chiedono la firma.
+        ("POST", "/api/nvidia/passo") => {
+            let passo = String::from(core::str::from_utf8(body).unwrap_or("").trim());
+            if crate::nvidia::STEP_NAMES.contains(&passo.as_str()) {
+                actions.push(Action::NvidiaStep(passo));
+                json_response("202 Accepted", "{\"ok\":true}")
+            } else {
+                json_response("400 Bad Request", "{\"ok\":false,\"errore\":\"passo sconosciuto\"}")
+            }
+        }
         ("GET", "/api/nvidia") => response("200 OK", "text/plain; charset=utf-8", crate::nvidia::report().as_bytes()),
         ("GET", "/api/nvidia/vbios") => response("200 OK", "application/octet-stream", &crate::nvidia::vbios()),
         ("GET", "/api/gpu/vbios") => response("200 OK", "application/octet-stream", &crate::amdgpu::vbios()),

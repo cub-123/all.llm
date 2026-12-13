@@ -30,6 +30,133 @@ pub struct Capture {
 }
 
 static CAPTURE: Mutex<Vec<Capture>> = Mutex::new(Vec::new());
+static PCI: Mutex<Option<Pci>> = Mutex::new(None);
+/// Esiti dei passi del driver (per il rapporto).
+static STEPS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+pub fn set_pci(pci: Pci) {
+    *PCI.lock() = Some(pci);
+}
+
+/// Passi del driver che si possono chiedere dalla rete (POST /api/nvidia/passo).
+pub const STEP_NAMES: &[&str] = &["firmware"];
+
+/// Esegue un passo del driver e ne registra l'esito.
+pub fn step(name: &str) {
+    let res = match name {
+        "firmware" => step_firmware(),
+        _ => Err(format!("passo {} sconosciuto", name)),
+    };
+    let line = match &res {
+        Ok(s) => {
+            crate::ok!("GPU NVIDIA, passo {}: {}", name, s);
+            format!("passo {}: ok - {}", name, s)
+        }
+        Err(e) => {
+            crate::warn!("GPU NVIDIA, passo {}: {}", name, e);
+            format!("passo {}: ERRORE - {}", name, e)
+        }
+    };
+    STEPS.lock().push(line);
+}
+
+// ---------------------------------------------------------------------------
+// Firmware (scaricati in memoria con POST /api/scarica, come i modelli)
+// ---------------------------------------------------------------------------
+
+/// Nomi dei firmware della versione 570.144 (linux-firmware: nvidia/gb203/gsp/).
+const FW_FMC: &str = "fmc-570.144.bin";
+const FW_BOOTLOADER: &str = "bootloader-570.144.bin";
+const FW_GSP: &str = "gsp-570.144.bin";
+
+/// Un file scaricato in memoria. Resta valido finché non lo si elimina.
+fn mem_file(name: &str) -> Result<&'static [u8], String> {
+    let files = crate::net::http::FILES.lock();
+    let f = files
+        .iter()
+        .find(|f| f.name == name)
+        .ok_or_else(|| format!("firmware {} non scaricato (POST /api/scarica)", name))?;
+    Ok(unsafe { core::slice::from_raw_parts(f.addr as *const u8, f.len as usize) })
+}
+
+fn le16(d: &[u8], o: usize) -> u64 {
+    d.get(o..o + 2).map(|b| u16::from_le_bytes([b[0], b[1]]) as u64).unwrap_or(0)
+}
+fn le32(d: &[u8], o: usize) -> u64 {
+    d.get(o..o + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as u64).unwrap_or(0)
+}
+fn le64(d: &[u8], o: usize) -> u64 {
+    d.get(o..o + 8).map(|b| u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])).unwrap_or(0)
+}
+
+/// Sezioni di un file ELF (32 o 64 bit): (nome, contenuto).
+fn elf_sections(d: &[u8]) -> Result<Vec<(String, &[u8])>, String> {
+    if d.len() < 0x40 || &d[0..4] != b"\x7fELF" {
+        return Err(String::from("non è un file ELF"));
+    }
+    let is64 = d[4] == 2;
+    let (shoff, shentsize, shnum, shstrndx) = if is64 {
+        (le64(d, 0x28), le16(d, 0x3a), le16(d, 0x3c), le16(d, 0x3e))
+    } else {
+        (le32(d, 0x20), le16(d, 0x2e), le16(d, 0x30), le16(d, 0x32))
+    };
+    let sect = |i: u64| -> Result<(u64, &[u8]), String> {
+        let s = (shoff + i * shentsize) as usize;
+        let (name, off, size) =
+            if is64 { (le32(d, s), le64(d, s + 0x18), le64(d, s + 0x20)) } else { (le32(d, s), le32(d, s + 0x10), le32(d, s + 0x14)) };
+        let data = d.get(off as usize..(off + size) as usize).ok_or("sezione ELF fuori dal file")?;
+        Ok((name, data))
+    };
+    let (_, strtab) = sect(shstrndx)?;
+    let mut out = Vec::new();
+    for i in 1..shnum {
+        let (name, data) = sect(i)?;
+        let n = strtab.get(name as usize..).unwrap_or(&[]);
+        let end = n.iter().position(|&c| c == 0).unwrap_or(n.len());
+        out.push((String::from_utf8_lossy(&n[..end]).into_owned(), data));
+    }
+    Ok(out)
+}
+
+fn elf_section<'a>(secs: &[(String, &'a [u8])], name: &str) -> Result<&'a [u8], String> {
+    secs.iter().find(|(n, _)| n == name).map(|(_, d)| *d).ok_or_else(|| format!("sezione {} assente", name))
+}
+
+/// Passo "firmware": controlla i tre firmware e ne descrive il contenuto.
+fn step_firmware() -> Result<String, String> {
+    let fmc = mem_file(FW_FMC)?;
+    let secs = elf_sections(fmc)?;
+    let (hash, sig, pkey, image) = (
+        elf_section(&secs, "hash")?,
+        elf_section(&secs, "signature")?,
+        elf_section(&secs, "publickey")?,
+        elf_section(&secs, "image")?,
+    );
+    let gsp = mem_file(FW_GSP)?;
+    let gsecs = elf_sections(gsp)?;
+    let fwimage = elf_section(&gsecs, ".fwimage")?;
+    let gsig = elf_section(&gsecs, ".fwsignature_gb20x")?;
+    let ver = elf_section(&gsecs, ".fwversion")?;
+    let bl = mem_file(FW_BOOTLOADER)?;
+    // Intestazione nvfw_bin_hdr: firma 0x10de, versione, dimensione, offset dell'intestazione e dei dati.
+    if le32(bl, 0) != 0x10de {
+        return Err(String::from("bootloader: intestazione nvfw_bin_hdr assente"));
+    }
+    Ok(format!(
+        "FMC: immagine {} KiB, hash {} byte, firma {} byte, chiave pubblica {} byte; GSP-RM: immagine {} KiB, firma GB20x {} byte, versione {}; bootloader {} KiB (intestazione a {:#x}, dati a {:#x}, {} byte)",
+        image.len() >> 10,
+        hash.len(),
+        sig.len(),
+        pkey.len(),
+        fwimage.len() >> 10,
+        gsig.len(),
+        String::from_utf8_lossy(ver).trim_end_matches('\0'),
+        bl.len() >> 10,
+        le32(bl, 12),
+        le32(bl, 16),
+        le32(bl, 20)
+    ))
+}
 static REPORT: Mutex<String> = Mutex::new(String::new());
 static VBIOS: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 
@@ -54,7 +181,15 @@ pub fn vbios() -> Vec<u8> {
 
 /// Rapporto dell'esplorazione (per `GET /api/nvidia`).
 pub fn report() -> String {
-    REPORT.lock().clone()
+    let mut r = REPORT.lock().clone();
+    if !r.is_empty() && !r.ends_with('\n') {
+        r.push('\n');
+    }
+    for s in STEPS.lock().iter() {
+        r.push_str(s);
+        r.push('\n');
+    }
+    r
 }
 
 // Registri (offset nel BAR0).

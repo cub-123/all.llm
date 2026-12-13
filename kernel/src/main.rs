@@ -652,6 +652,7 @@ extern "sysv64" fn after_exit_boot_services() -> ! {
     if nvidia::has_gpu() {
         section!("GPU NVIDIA");
         nvidia::explore(&pci::Pci::new(&boot.ecam));
+        nvidia::set_pci(pci::Pci::new(&boot.ecam));
     }
     if amdgpu::has_gpu() {
         section!("GPU AMD");

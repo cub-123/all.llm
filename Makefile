@@ -11,7 +11,7 @@
 #   make prova-ssd HOST=ip [SECONDI=150]   kernel di prova su un PC installato (poi torna quello buono)
 #   make aggiorna-ssd HOST=ip   kernel definitivo su un PC installato
 #   make test-ssd   prova in QEMU di installazione e aggiornamenti
-#   make prova-remota HOST=utente@host [SECONDI=30] [HTTPS=1]
+#   make prova-remota HOST=utente@host [SECONDI=30] [HTTPS=1] [NVIDIA="passi"]
 #                   prova su un PC con Linux via SSH, senza chiavetta
 #                   (richiede allm-prova sul PC remoto, vedi docs/PROVA-SU-HARDWARE.md)
 #                   con MODELLO_REMOTO=build/modelli/x.gguf prova anche download e chat
@@ -75,7 +75,7 @@ aggiorna-ssd: kernel
 SECONDI ?= 30
 prova-remota: kernel
 	@test -n "$(HOST)" || { echo "Indica il PC: make prova-remota HOST=utente@indirizzo"; exit 1; }
-	ALLM_HTTPS_DOWNLOAD=$(HTTPS) ALLM_MODELLO=$(if $(MODELLO_REMOTO),$(abspath $(MODELLO_REMOTO)),) tools/prova-remota.sh $(HOST) $(SECONDI)
+	ALLM_HTTPS_DOWNLOAD=$(HTTPS) ALLM_NVIDIA="$(NVIDIA)" ALLM_MODELLO=$(if $(MODELLO_REMOTO),$(abspath $(MODELLO_REMOTO)),) tools/prova-remota.sh $(HOST) $(SECONDI)
 
 MINUTI ?= 20
 sessione: kernel

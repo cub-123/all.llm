@@ -13,11 +13,14 @@
 #
 # Con ALLM_MODELLO=percorso/modello.gguf gli fa scaricare il modello dal PC di
 # sviluppo, lo fa caricare e gli pone una domanda tramite l'API compatibile OpenAI.
+#
+# Con ALLM_NVIDIA="passo1 passo2" gli manda i firmware GSP della GPU NVIDIA e
+# fa eseguire quei passi del driver (tools/gpu-nvidia.sh).
 set -euo pipefail
 
 host="${1:?uso: prova-remota.sh utente@host [secondi]}"
 secs="${2:-30}"
-if { [ -n "${ALLM_MODELLO:-}" ] || [ -n "${ALLM_HTTPS_DOWNLOAD:-}" ]; } && [ "$secs" -lt 150 ]; then
+if { [ -n "${ALLM_MODELLO:-}" ] || [ -n "${ALLM_HTTPS_DOWNLOAD:-}" ] || [ -n "${ALLM_NVIDIA:-}" ]; } && [ "$secs" -lt 150 ]; then
     secs=150 # tempo per download, caricamento e risposta
 fi
 efi="build/allm.efi"
@@ -125,6 +128,13 @@ model_test() {
 if wait_ip; then
     echo "all.llm è raggiungibile a http://$aip/"
     extra_test
+    if [ -n "${ALLM_NVIDIA:-}" ]; then
+        "$(dirname "$0")/gpu-nvidia.sh" "http://$aip" firmware || true
+        for p in $ALLM_NVIDIA; do
+            [ "$p" = firmware ] || "$(dirname "$0")/gpu-nvidia.sh" "http://$aip" "$p" || true
+        done
+        curl -sf --max-time 10 "http://$aip/api/nvidia" -o "$out/nvidia.txt" || true
+    fi
     https_test
     if [ -n "${ALLM_MODELLO:-}" ]; then
         model_test
