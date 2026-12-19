@@ -6,7 +6,7 @@
 //! dipendenti e misura della banda della VRAM.
 
 use super::canale::{self, Gpu, GPU};
-use super::mem::{self, VA_SYS};
+use super::mem::{self, VA_SYS, VA_VRAM};
 use super::*;
 use allm_llm::gguf::GgmlType;
 
@@ -455,5 +455,617 @@ pub(super) fn matvec_test() -> Result<String, String> {
     match res {
         Ok(()) => Ok(out.join("; ")),
         Err(e) => Err(if out.is_empty() { e } else { format!("{}; {}", out.join("; "), e) }),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Motore di inferenza (come amdgpu_llm.rs per la GPU AMD)
+// ---------------------------------------------------------------------------
+//
+// I pesi passano dalla RAM di sistema alla VRAM con il copy engine, a blocchi da
+// 64 MiB, nel formato adatto alla GPU (Q8_0 riordinata, Q6_K con blocchi da 224 byte,
+// Q4_K e F16 come nel file). La lista dei lanci di un token (con una barriera dopo
+// ognuno) si prepara una volta sola, con un QMD e un cbuf 0 per lancio: per ogni
+// token la CPU scrive solo posizione e numero del token (`ctl`) e manda la lista.
+// I logit arrivano direttamente nella RAM di sistema.
+
+use allm_llm::model::{Model, Rope};
+use allm_llm::quant::Tensor;
+
+macro_rules! programma {
+    ($nome:literal) => {
+        (
+            $nome,
+            include_bytes!(concat!("gpu/nvidia/", $nome, ".bin")) as &[u8],
+            include_bytes!(concat!("gpu/nvidia/", $nome, ".qmd")),
+        )
+    };
+}
+
+/// Programmi del motore (tools/gpu-programmi-nvidia.sh).
+static PROGRAMMI: [(&str, &[u8], &[u8; 384]); 13] = [
+    programma!("rmsnorm"),
+    programma!("qk_rope"),
+    programma!("attn_part"),
+    programma!("attn_combine"),
+    programma!("swiglu"),
+    programma!("add"),
+    programma!("embed_q8"),
+    programma!("embed_q4k"),
+    programma!("embed_q6k"),
+    programma!("matvec_q4k"),
+    programma!("matvec_q6k"),
+    programma!("matvec_f16"),
+    programma!("matvec_q8_u2"),
+];
+
+/// Codice di un programma nella VRAM.
+struct Code {
+    pa: u64,
+    len: u64,
+    va: u64,
+    template: &'static [u8; 384],
+}
+
+/// Parametri (cbuf 0) e QMD dei lanci di un token, nella RAM di sistema.
+struct Arena {
+    params: Buf,
+    params_va: u64,
+    qmds: Buf,
+    qmds_va: u64,
+    slots: usize,
+    used: usize,
+}
+
+impl Arena {
+    fn launch(&mut self, code: &Code, params: &[u8], grid: [u32; 3]) -> Result<[u32; 4], String> {
+        if self.used == self.slots || params.len() > PARAMS_SLOT {
+            return Err(String::from("troppi lanci (o parametri troppo grandi) per la lista di un token"));
+        }
+        let slot = self.used;
+        self.used += 1;
+        self.params.put(slot * PARAMS_SLOT, params);
+        let q = canale::qmd(code.template, code.va, self.params_va + (slot * PARAMS_SLOT) as u64, grid);
+        for (i, w) in q.iter().enumerate() {
+            self.qmds.w32(slot * QMD_SLOT + i * 4, *w);
+        }
+        Ok(canale::launch(self.qmds_va + (slot * QMD_SLOT) as u64))
+    }
+}
+
+/// Parametri di un programma con l'allineamento dei push constant std430
+/// (indirizzi a 8 byte, poi valori da 4 byte).
+struct Args(Vec<u8>);
+
+impl Args {
+    fn new() -> Args {
+        Args(Vec::new())
+    }
+    fn ptr(mut self, v: u64) -> Args {
+        while self.0.len() % 8 != 0 {
+            self.0.push(0);
+        }
+        self.0.extend_from_slice(&v.to_le_bytes());
+        self
+    }
+    fn u(mut self, v: u32) -> Args {
+        self.0.extend_from_slice(&v.to_le_bytes());
+        self
+    }
+    fn f(self, v: f32) -> Args {
+        self.u(v.to_bits())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Kind {
+    /// Q8_0 riordinata: valori int8 riga dopo riga (`qs`), scale in f32 (`sc`).
+    Q8,
+    /// Q4_K nel formato GGUF (blocchi da 144 byte).
+    Q4K,
+    /// Q6_K con blocchi allargati a 224 byte.
+    Q6K,
+    /// F16 nel formato GGUF (righe di half).
+    F16,
+}
+
+/// Matrice nella VRAM (indirizzi fisici).
+#[derive(Clone, Copy)]
+struct Mat {
+    kind: Kind,
+    qs: u64,
+    sc: u64,
+    rows: u32,
+    cols: u32,
+}
+
+/// Byte di appoggio per le copie verso la VRAM.
+const STAGE: u64 = 64 << 20;
+
+/// Copie verso la VRAM attraverso un buffer di appoggio nella RAM di sistema.
+struct Stager {
+    buf: Buf,
+    va: u64,
+    bytes: u64,
+}
+
+impl Stager {
+    /// Scrive `total` byte a `dst` (VRAM): `fill(offset, pezzo)` prepara ogni pezzo, lungo
+    /// un multiplo di `unit` byte.
+    fn put_with(
+        &mut self,
+        gpu: &mut Gpu,
+        rpc: &mut Rpc,
+        dst: u64,
+        total: usize,
+        unit: usize,
+        mut fill: impl FnMut(usize, &mut [u8]),
+    ) -> Result<(), String> {
+        let chunk = (STAGE as usize / unit) * unit;
+        let mut off = 0;
+        while off < total {
+            let n = chunk.min(total - off);
+            let st = unsafe { core::slice::from_raw_parts_mut(self.buf.pa as *mut u8, n) };
+            fill(off, st);
+            gpu.copy(rpc, self.va, gpu.va_vram(dst + off as u64), (n as u64).next_multiple_of(4))?;
+            off += n;
+        }
+        self.bytes += total as u64;
+        Ok(())
+    }
+
+    fn put(&mut self, gpu: &mut Gpu, rpc: &mut Rpc, dst: u64, data: &[u8]) -> Result<(), String> {
+        self.put_with(gpu, rpc, dst, data.len(), 1, |off, st| st.copy_from_slice(&data[off..off + st.len()]))
+    }
+}
+
+/// Memoria della GPU di un modello: blocchi della VRAM (liberati alla fine).
+struct VramSet(Vec<(u64, u64)>);
+
+impl VramSet {
+    fn take(&mut self, len: u64) -> Result<u64, String> {
+        let len = len.max(256).next_multiple_of(256);
+        let pa = mem::vram_alloc(len, 0)?;
+        self.0.push((pa, len));
+        Ok(pa)
+    }
+    fn total(&self) -> u64 {
+        self.0.iter().map(|b| b.1).sum()
+    }
+    fn free(&mut self) {
+        for (pa, len) in self.0.drain(..) {
+            mem::vram_free(pa, len);
+        }
+    }
+}
+
+/// Byte nella VRAM di una matrice nel formato della GPU (0 = formato non gestito).
+fn mat_bytes(t: &Tensor) -> u64 {
+    let n = (t.rows * t.cols) as u64;
+    match t.ty {
+        GgmlType::Q8_0 => n + n / 8,
+        GgmlType::Q4K => n / 256 * 144,
+        GgmlType::Q6K => n / 256 * 224,
+        GgmlType::F16 if t.cols % 8 == 0 => n * 2,
+        _ => 0,
+    }
+}
+
+fn upload_mat(gpu: &mut Gpu, rpc: &mut Rpc, st: &mut Stager, vram: &mut VramSet, t: &Tensor) -> Result<Mat, String> {
+    let (rows, cols) = (t.rows, t.cols);
+    let m = |kind, qs, sc| Mat { kind, qs, sc, rows: rows as u32, cols: cols as u32 };
+    match t.ty {
+        GgmlType::Q8_0 => {
+            let nb = rows * cols / 32;
+            let qs = vram.take((rows * cols) as u64)?;
+            let sc = vram.take(nb as u64 * 4)?;
+            // Valori int8: pezzi di blocchi interi (32 valori ciascuno).
+            st.put_with(gpu, rpc, qs, rows * cols, 32, |off, out| {
+                let b0 = off / 32;
+                for (i, o) in out.chunks_mut(32).enumerate() {
+                    let blk = &t.data[(b0 + i) * 34..(b0 + i) * 34 + 34];
+                    o.copy_from_slice(&blk[2..34]);
+                }
+            })?;
+            st.put_with(gpu, rpc, sc, nb * 4, 4, |off, out| {
+                let b0 = off / 4;
+                for (i, o) in out.chunks_mut(4).enumerate() {
+                    let blk = &t.data[(b0 + i) * 34..];
+                    let d = allm_llm::quant::f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                    o.copy_from_slice(&d.to_le_bytes());
+                }
+            })?;
+            Ok(m(Kind::Q8, qs, sc))
+        }
+        GgmlType::Q4K | GgmlType::F16 if t.ty == GgmlType::Q4K || cols % 8 == 0 => {
+            let at = vram.take(t.data.len() as u64)?;
+            st.put(gpu, rpc, at, t.data)?;
+            Ok(m(if t.ty == GgmlType::Q4K { Kind::Q4K } else { Kind::F16 }, at, 0))
+        }
+        GgmlType::Q6K => {
+            let blocks = t.data.len() / 210;
+            let at = vram.take(blocks as u64 * 224)?;
+            st.put_with(gpu, rpc, at, blocks * 224, 224, |off, out| {
+                let b0 = off / 224;
+                for (i, o) in out.chunks_mut(224).enumerate() {
+                    o[..210].copy_from_slice(&t.data[(b0 + i) * 210..(b0 + i) * 210 + 210]);
+                    o[210..].fill(0);
+                }
+            })?;
+            Ok(m(Kind::Q6K, at, 0))
+        }
+        other => Err(format!("formato {:?} non ancora supportato sulla GPU NVIDIA (Q8_0, Q4_K, Q6_K, F16)", other)),
+    }
+}
+
+/// Copia del modello sulla GPU NVIDIA, pronta per i token.
+pub struct NvModel {
+    cmds: Vec<u32>,
+    ctl: Buf,
+    logits: Buf,
+    arena: Arena,
+    codes: Vec<Code>,
+    vram: VramSet,
+    n_vocab: usize,
+    pub ctx: usize,
+    pub n_layer: usize,
+    pub vram_bytes: u64,
+    pub upload_ms: u64,
+    pub dispatches: usize,
+}
+
+impl Drop for NvModel {
+    fn drop(&mut self) {
+        self.vram.free();
+        for c in &self.codes {
+            mem::vram_free(c.pa, c.len);
+        }
+        if let Some(gpu) = GPU.lock().as_mut() {
+            for b in [&self.ctl, &self.logits, &self.arena.params, &self.arena.qmds] {
+                gpu.vmm.unmap_4k(VA_SYS + b.pa, b.len);
+            }
+        }
+        for b in [&self.ctl, &self.logits, &self.arena.params, &self.arena.qmds] {
+            crate::phys::free(b.pa, b.len);
+        }
+    }
+}
+
+/// Il canale di calcolo è pronto (passo "calcolo" fatto): si possono caricare modelli.
+pub fn ready() -> bool {
+    GPU.lock().is_some()
+}
+
+fn sys_buf(gpu: &mut Gpu, len: u64) -> Result<(Buf, u64), String> {
+    let b = Buf::new(len)?;
+    match gpu.map_sys(&b) {
+        Ok(va) => Ok((b, va)),
+        Err(e) => {
+            crate::phys::free(b.pa, b.len);
+            Err(e)
+        }
+    }
+}
+
+/// Carica i pesi nella VRAM e prepara la lista dei lanci di un token. Per ora tutto
+/// il modello sulla GPU (niente divisione con la CPU).
+pub fn load(m: &Model, ctx: usize) -> Result<NvModel, String> {
+    let t0 = crate::arch::cpu::rdtsc();
+    let c = &m.cfg;
+    if c.head_dim > 128 || c.head_dim % 8 != 0 || c.n_embd % 256 != 0 || c.n_ff % 256 != 0 || c.n_head % c.n_head_kv != 0 {
+        return Err(String::from("dimensioni del modello non gestite sulla GPU NVIDIA"));
+    }
+    for t in [&m.tok_embd, &m.output] {
+        if mat_bytes(t) == 0 {
+            return Err(format!("formato {:?} non ancora supportato sulla GPU NVIDIA", t.ty));
+        }
+    }
+    let mut g = RPC.lock();
+    let rpc = g.as_mut().ok_or("GSP-RM non avviato")?;
+    let mut gl = GPU.lock();
+    let gpu = gl.as_mut().ok_or("canale di calcolo non pronto (passo calcolo)")?;
+    // Contesto: multiplo di 256 (blocchi dell'attenzione), al massimo 8192.
+    let ctx = (ctx.min(8192) / 256 * 256).max(256);
+    let mut vram = VramSet(Vec::new());
+    let mut codes: Vec<Code> = Vec::new();
+    let mut bufs: Vec<Buf> = Vec::new();
+    let res = build(m, ctx, gpu, rpc, &mut vram, &mut codes, &mut bufs);
+    match res {
+        Ok((cmds, arena, ctl, logits, dispatches)) => Ok(NvModel {
+            cmds,
+            ctl,
+            logits,
+            arena,
+            codes,
+            vram_bytes: vram.total(),
+            vram,
+            n_vocab: m.output.rows,
+            ctx,
+            n_layer: c.n_layer,
+            upload_ms: crate::arch::cpu::elapsed_us(t0) / 1000,
+            dispatches,
+        }),
+        Err(e) => {
+            vram.free();
+            for c in &codes {
+                mem::vram_free(c.pa, c.len);
+            }
+            for b in &bufs {
+                gpu.vmm.unmap_4k(VA_SYS + b.pa, b.len);
+                crate::phys::free(b.pa, b.len);
+            }
+            Err(e)
+        }
+    }
+}
+
+/// Risultato della preparazione: lista dei lanci, lanci, controllo, logit, numero di lanci.
+type Built = (Vec<u32>, Arena, Buf, Buf, usize);
+
+fn build(
+    m: &Model,
+    ctx: usize,
+    gpu: &mut Gpu,
+    rpc: &mut Rpc,
+    vram: &mut VramSet,
+    codes: &mut Vec<Code>,
+    bufs: &mut Vec<Buf>,
+) -> Result<Built, String> {
+    // Programmi nella VRAM.
+    for (_, code, template) in PROGRAMMI.iter() {
+        let len = (code.len() as u64 + 1024).next_multiple_of(256);
+        let mut padded = alloc::vec![0u8; len as usize];
+        padded[..code.len()].copy_from_slice(code);
+        let pa = upload(gpu, rpc, &padded)?;
+        codes.push(Code { pa, len, va: VA_VRAM + pa, template });
+    }
+    // Appoggio per le copie (liberato alla fine).
+    let (stage_buf, stage_va) = sys_buf(gpu, STAGE)?;
+    let mut st = Stager { buf: stage_buf, va: stage_va, bytes: 0 };
+    let res = build_inner(m, ctx, gpu, rpc, vram, codes, bufs, &mut st);
+    gpu.vmm.unmap_4k(st.va, st.buf.len);
+    crate::phys::free(st.buf.pa, st.buf.len);
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_inner(
+    m: &Model,
+    ctx: usize,
+    gpu: &mut Gpu,
+    rpc: &mut Rpc,
+    vram: &mut VramSet,
+    codes: &[Code],
+    bufs: &mut Vec<Buf>,
+    st: &mut Stager,
+) -> Result<Built, String> {
+    let c = &m.cfg;
+    let prog = |name: &str| &codes[PROGRAMMI.iter().position(|p| p.0 == name).unwrap()];
+    let a = |pa: u64| VA_VRAM + pa;
+
+    // RAM di sistema: controllo (posizione e token), logit, parametri e QMD dei lanci.
+    let mut sys = |gpu: &mut Gpu, len: u64| -> Result<(Buf, u64), String> {
+        let (b, va) = sys_buf(gpu, len)?;
+        bufs.push(Buf { pa: b.pa, len: b.len });
+        Ok((b, va))
+    };
+    let (ctl, ctl_va) = sys(gpu, PAGE)?;
+    let (logits, logits_va) = sys(gpu, (m.output.rows as u64 * 4).next_multiple_of(PAGE))?;
+    let slots = 32 * c.n_layer + 64;
+    let (params, params_va) = sys(gpu, (slots * PARAMS_SLOT) as u64)?;
+    let (qmds, qmds_va) = sys(gpu, (slots * QMD_SLOT) as u64)?;
+    let mut arena = Arena { params, params_va, qmds, qmds_va, slots, used: 0 };
+
+    // Buffer di lavoro nella VRAM.
+    let q_dim = c.n_head * c.head_dim;
+    let kv_dim = c.n_head_kv * c.head_dim;
+    let nch = ctx / 256;
+    let x = vram.take(c.n_embd as u64 * 4)?;
+    let xb = vram.take(c.n_embd.max(q_dim) as u64 * 4)?;
+    let xb2 = vram.take(c.n_embd as u64 * 4)?;
+    let q = vram.take(q_dim as u64 * 4)?;
+    let k = vram.take(kv_dim as u64 * 4)?;
+    let v = vram.take(kv_dim as u64 * 4)?;
+    let att_out = vram.take(q_dim as u64 * 4)?;
+    let part_o = vram.take((c.n_head * nch * c.head_dim) as u64 * 4)?;
+    let part_ms = vram.take((c.n_head * nch * 2) as u64 * 4)?;
+    let hb = vram.take(c.n_ff as u64 * 4)?;
+    let hb2 = vram.take(c.n_ff as u64 * 4)?;
+    // Tabella RoPE: (cos, sin) per posizione e coppia, come la CPU.
+    let mut table: Vec<u8> = Vec::with_capacity(ctx * c.head_dim * 4);
+    for pos in 0..ctx {
+        for i in 0..c.head_dim / 2 {
+            let (co, si) = allm_llm::model::rope_cos_sin(c.rope_theta, c.head_dim, pos, i);
+            table.extend_from_slice(&co.to_le_bytes());
+            table.extend_from_slice(&si.to_le_bytes());
+        }
+    }
+    let rope = vram.take(table.len() as u64)?;
+    st.put(gpu, rpc, rope, &table)?;
+    drop(table);
+    // Cache KV in f16, uno strato dopo l'altro.
+    let kv_layer = (ctx * kv_dim * 2) as u64;
+    let kc = vram.take(kv_layer * c.n_layer as u64)?;
+    let vc = vram.take(kv_layer * c.n_layer as u64)?;
+    let floats = |gpu: &mut Gpu, rpc: &mut Rpc, st: &mut Stager, vram: &mut VramSet, v: &[f32]| -> Result<u64, String> {
+        let b: Vec<u8> = v.iter().flat_map(|f| f.to_le_bytes()).collect();
+        let at = vram.take(b.len() as u64)?;
+        st.put(gpu, rpc, at, &b)?;
+        Ok(at)
+    };
+
+    // Embedding e uscita (la stessa matrice se sono legate).
+    let tok = upload_mat(gpu, rpc, st, vram, &m.tok_embd)?;
+    let output = if m.output.data.as_ptr() == m.tok_embd.data.as_ptr() { tok } else { upload_mat(gpu, rpc, st, vram, &m.output)? };
+    let out_norm = floats(gpu, rpc, st, vram, &m.out_norm)?;
+
+    let mut cmds: Vec<u32> = Vec::new();
+    let mut calls = 0usize;
+    let mut call = |cmds: &mut Vec<u32>, arena: &mut Arena, name: &str, args: Args, groups: u32| -> Result<(), String> {
+        cmds.extend_from_slice(&arena.launch(prog(name), &args.0, [groups.max(1), 1, 1])?);
+        cmds.extend_from_slice(&canale::barrier());
+        calls += 1;
+        Ok(())
+    };
+    let g256 = |n: usize| (n as u32).div_ceil(256);
+    // y = W x: Q8_0 con un warp per riga (8 righe per gruppo); formati K e F16 con `lpr`
+    // thread per riga (4 per blocco nei formati K, uno ogni 8 valori in F16) e 4 righe
+    // per thread.
+    let matvec = |w: &Mat, src: u64, dst: u64| -> (&'static str, Args, u32) {
+        match w.kind {
+            Kind::Q8 => (
+                "matvec_q8_u2",
+                Args::new().ptr(a(w.qs)).ptr(a(w.sc)).ptr(a(src)).ptr(dst).u(w.rows).u(w.cols),
+                w.rows.div_ceil(MATVEC_ROWS_PER_GROUP),
+            ),
+            kind => {
+                let per_row = if kind == Kind::F16 { w.cols / 8 } else { w.cols / 256 * 4 };
+                let lpr = per_row.next_power_of_two().clamp(4, 32);
+                let rows_per_group = 8 * (32 / lpr) * 4;
+                (
+                    match kind {
+                        Kind::Q4K => "matvec_q4k",
+                        Kind::Q6K => "matvec_q6k",
+                        _ => "matvec_f16",
+                    },
+                    Args::new().ptr(a(w.qs)).ptr(a(src)).ptr(dst).u(w.rows).u(w.cols).u(lpr),
+                    w.rows.div_ceil(rows_per_group),
+                )
+            }
+        }
+    };
+
+    let embd = match tok.kind {
+        Kind::Q8 => ("embed_q8", Args::new().ptr(a(tok.qs)).ptr(a(tok.sc)).ptr(a(x)).ptr(ctl_va).u(c.n_embd as u32)),
+        Kind::Q4K => ("embed_q4k", Args::new().ptr(a(tok.qs)).ptr(a(x)).ptr(ctl_va).u(c.n_embd as u32)),
+        Kind::Q6K => ("embed_q6k", Args::new().ptr(a(tok.qs)).ptr(a(x)).ptr(ctl_va).u(c.n_embd as u32)),
+        Kind::F16 => return Err(String::from("embedding F16 sulla GPU NVIDIA non ancora supportato")),
+    };
+    call(&mut cmds, &mut arena, embd.0, embd.1, g256(c.n_embd))?;
+    let rms = |src: u64, w: u64, dst: u64| Args::new().ptr(a(src)).ptr(a(w)).ptr(a(dst)).u(c.n_embd as u32).f(c.rms_eps);
+    for (l, layer) in m.layers.iter().enumerate() {
+        let wq = upload_mat(gpu, rpc, st, vram, &layer.wq)?;
+        let wk = upload_mat(gpu, rpc, st, vram, &layer.wk)?;
+        let wv = upload_mat(gpu, rpc, st, vram, &layer.wv)?;
+        let wo = upload_mat(gpu, rpc, st, vram, &layer.wo)?;
+        let wg = upload_mat(gpu, rpc, st, vram, &layer.w_gate)?;
+        let wu = upload_mat(gpu, rpc, st, vram, &layer.w_up)?;
+        let wd = upload_mat(gpu, rpc, st, vram, &layer.w_down)?;
+        let attn_norm = floats(gpu, rpc, st, vram, &layer.attn_norm)?;
+        let ffn_norm = floats(gpu, rpc, st, vram, &layer.ffn_norm)?;
+        let (qn, kn) = match (&layer.q_norm, &layer.k_norm) {
+            (Some(qn), Some(kn)) => (a(floats(gpu, rpc, st, vram, qn)?), a(floats(gpu, rpc, st, vram, kn)?)),
+            _ => (0, 0),
+        };
+        let (kcl, vcl) = (a(kc + l as u64 * kv_layer), a(vc + l as u64 * kv_layer));
+        call(&mut cmds, &mut arena, "rmsnorm", rms(x, attn_norm, xb), 1)?;
+        for (w, dst) in [(&wq, q), (&wk, k), (&wv, v)] {
+            let (n, args, gr) = matvec(w, xb, a(dst));
+            call(&mut cmds, &mut arena, n, args, gr)?;
+        }
+        // Bias di Q, K, V (Qwen2/Qwen2.5).
+        for (dst, bias) in [(q, &layer.q_bias), (k, &layer.k_bias), (v, &layer.v_bias)] {
+            if let Some(bv) = bias {
+                let at = floats(gpu, rpc, st, vram, bv)?;
+                call(&mut cmds, &mut arena, "add", Args::new().ptr(a(dst)).ptr(a(at)).u(bv.len() as u32), g256(bv.len()))?;
+            }
+        }
+        call(
+            &mut cmds,
+            &mut arena,
+            "qk_rope",
+            Args::new()
+                .ptr(a(q))
+                .ptr(a(k))
+                .ptr(a(v))
+                .ptr(qn)
+                .ptr(kn)
+                .ptr(a(rope))
+                .ptr(kcl)
+                .ptr(vcl)
+                .ptr(ctl_va)
+                .u(c.n_head as u32)
+                .u(c.n_head_kv as u32)
+                .u(c.head_dim as u32)
+                .u((c.rope == Rope::Neox) as u32)
+                .u((qn != 0) as u32)
+                .f(c.rms_eps),
+            (c.n_head + c.n_head_kv) as u32,
+        )?;
+        call(
+            &mut cmds,
+            &mut arena,
+            "attn_part",
+            Args::new()
+                .ptr(a(q))
+                .ptr(kcl)
+                .ptr(vcl)
+                .ptr(a(part_o))
+                .ptr(a(part_ms))
+                .ptr(ctl_va)
+                .u(c.n_head as u32)
+                .u(c.n_head_kv as u32)
+                .u(c.head_dim as u32)
+                .u(nch as u32)
+                .f(1.0 / sqrt(c.head_dim as f32)),
+            (c.n_head * nch) as u32,
+        )?;
+        call(
+            &mut cmds,
+            &mut arena,
+            "attn_combine",
+            Args::new().ptr(a(part_o)).ptr(a(part_ms)).ptr(a(att_out)).ptr(ctl_va).u(c.head_dim as u32).u(nch as u32),
+            c.n_head as u32,
+        )?;
+        let (n, args, gr) = matvec(&wo, att_out, a(xb2));
+        call(&mut cmds, &mut arena, n, args, gr)?;
+        call(&mut cmds, &mut arena, "add", Args::new().ptr(a(x)).ptr(a(xb2)).u(c.n_embd as u32), g256(c.n_embd))?;
+        call(&mut cmds, &mut arena, "rmsnorm", rms(x, ffn_norm, xb), 1)?;
+        let (n, args, gr) = matvec(&wg, xb, a(hb));
+        call(&mut cmds, &mut arena, n, args, gr)?;
+        let (n, args, gr) = matvec(&wu, xb, a(hb2));
+        call(&mut cmds, &mut arena, n, args, gr)?;
+        call(&mut cmds, &mut arena, "swiglu", Args::new().ptr(a(hb)).ptr(a(hb2)).u(c.n_ff as u32), g256(c.n_ff))?;
+        let (n, args, gr) = matvec(&wd, hb, a(xb2));
+        call(&mut cmds, &mut arena, n, args, gr)?;
+        call(&mut cmds, &mut arena, "add", Args::new().ptr(a(x)).ptr(a(xb2)).u(c.n_embd as u32), g256(c.n_embd))?;
+    }
+    call(&mut cmds, &mut arena, "rmsnorm", rms(x, out_norm, xb), 1)?;
+    // I logit vanno direttamente nella RAM di sistema.
+    let (n, args, gr) = matvec(&output, xb, logits_va);
+    call(&mut cmds, &mut arena, n, args, gr)?;
+    Ok((cmds, arena, ctl, logits, calls))
+}
+
+/// Radice quadrata (Newton; core non ha sqrt senza std): per la scala dell'attenzione.
+fn sqrt(x: f32) -> f32 {
+    if x <= 0.0 {
+        return 0.0;
+    }
+    let mut g = x;
+    for _ in 0..30 {
+        g = 0.5 * (g + x / g);
+    }
+    g
+}
+
+impl NvModel {
+    /// Un token alla posizione `pos`: restituisce i logit (nella RAM di sistema).
+    pub fn forward(&self, token: u32, pos: usize) -> Result<&[f32], String> {
+        if pos >= self.ctx {
+            return Err(String::from("contesto pieno"));
+        }
+        self.ctl.w32(0, pos as u32);
+        self.ctl.w32(4, token);
+        crate::arch::cpu::clflush_range(self.ctl.pa, 8);
+        {
+            let mut g = RPC.lock();
+            let rpc = g.as_mut().ok_or("GSP-RM non avviato")?;
+            let mut gl = GPU.lock();
+            let gpu = gl.as_mut().ok_or("canale di calcolo non pronto")?;
+            gpu.run(rpc, &self.cmds)?;
+        }
+        crate::arch::cpu::clflush_range(self.logits.pa, self.n_vocab as u64 * 4);
+        Ok(unsafe { core::slice::from_raw_parts(self.logits.pa as *const f32, self.n_vocab) })
     }
 }

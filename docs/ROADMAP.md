@@ -127,7 +127,7 @@ Primo modello funzionante: **Qwen3-0.6B Q8_0 sul portatile, 75 token/s su
 - Altre architetture (Qwen3.5/3.8, Gemma 3, Phi, MoE) e tokenizer SentencePiece:
   oggi sono le famiglie più scaricate su Hugging Face.
 
-## Fase 5 — GPU NVIDIA 🔨
+## Fase 5 — GPU NVIDIA 🔨 (modelli funzionanti sulla RTX 5080)
 
 Prima scheda: RTX 5080 Laptop (Blackwell GB203, 16 GB) del portatile di prova;
 poi la RTX 2080 (Turing) del PC di sviluppo, Ampere e Ada.
@@ -175,11 +175,19 @@ poi la RTX 2080 (Turing) del PC di sviluppo, Ampere e Ada.
   lanci si sovrappongono e metà dei valori è sbagliata); 540 GB/s, quanto la
   sola lettura della VRAM: il limite è la GPU, che resta nello stato P4 (GSP-RM
   la credeva a batteria) e sotto carico continuo scende a 410 GB/s.
-- Prossimi passi: gli altri programmi del modello (RMSNorm, RoPE, attenzione,
-  SwiGLU, Q4_K/Q6_K) e il motore come per la GPU AMD; a parte, le prestazioni
-  della GPU del portatile (stato P, limiti di potenza concordati con il BIOS).
-  La memoria locale degli shader servirà solo per programmi che riversano i
-  registri: `nak-compila.sh` oggi li rifiuta.
+- ✅ **Modelli sulla GPU NVIDIA (19/12/2026)**: `nvidia_llm.rs` con tutti i
+  programmi del modello in GLSL (`gpu/nvidia/inferenza.comp`: RMSNorm, RoPE con
+  la norma per testa, attenzione in due passi, SwiGLU, embedding e prodotti
+  Q8_0/Q4_K/Q6_K/F16), pesi copiati nella VRAM dal copy engine, lista dei lanci
+  di un token preparata una volta sola. Qwen3-0.6B Q8_0 a 83,5 token/s,
+  **Qwen3-8B Q4_K_M a 44,7 token/s** (CPU 11,2), 6 GB nella VRAM in 0,8 s,
+  stesse risposte della CPU; chat e API OpenAI/Ollama sulla GPU.
+- Prossimi passi: velocità (ogni lancio è seguito da una barriera completa:
+  ~23 µs per lancio, più del tempo dei pesi; lanci indipendenti insieme,
+  barriere più leggere), stato P della GPU del portatile (limiti di potenza
+  concordati con il BIOS), modelli più grandi della VRAM divisi con la CPU,
+  RTX 2080 (Turing) del PC di sviluppo. La memoria locale degli shader servirà
+  solo per programmi che riversano i registri: `nak-compila.sh` oggi li rifiuta.
 
 ## Fase 6 — GPU AMD 🔨
 

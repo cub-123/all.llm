@@ -22,7 +22,7 @@ hardware diverso:
 - **un'unica interfaccia web** sia per la chat sia per la configurazione;
 - **app create dall'AI** che girano dentro il sistema.
 
-> **Stato (dicembre 2026): i modelli girano senza sistema operativo, su CPU e su GPU AMD.**
+> **Stato (dicembre 2026): i modelli girano senza sistema operativo, su CPU, su GPU AMD e su GPU NVIDIA.**
 >
 > - **CPU**: sul portatile di prova (24 CPU) Qwen3-8B Q4_K_M a 13,5 token/s e
 >   Qwen3-0.6B a 107 token/s, con risultati confrontati con llama.cpp.
@@ -33,13 +33,20 @@ hardware diverso:
 >   **Qwen3-8B Q4_K_M gira sulla GPU a 28,5 token/s** (5,6 sulla CPU dello stesso
 >   PC), Qwen3-0.6B a 149 token/s; i modelli più grandi della VRAM si dividono fra
 >   GPU e CPU (qwen3:14b a 6 token/s, 2,4 sulla sola CPU).
+> - **GPU NVIDIA senza driver NVIDIA**: sulla RTX 5080 Laptop (Blackwell) del
+>   portatile di prova all.llm avvia il firmware GSP di NVIDIA (quello pubblico di
+>   linux-firmware) e fa da solo il resto: memoria e tabelle delle pagine della
+>   GPU, canale di calcolo, copy engine (45 GB/s dalla RAM alla VRAM). I programmi
+>   sono scritti in GLSL e compilati in SASS con NAK, il compilatore libero di Mesa.
+>   **Qwen3-8B Q4_K_M gira sulla GPU a 44,7 token/s** (11,2 sulla CPU dello stesso
+>   portatile), con le stesse risposte della CPU anche tramite le API.
 > - **Modelli**: dalla pagina web si sceglie il modello da **Hugging Face** o dal
 >   **registro Ollama** (HTTPS con verifica dei certificati), vedendo prima se è
 >   compatibile con la macchina e quanto andrà veloce. Formati: Q4_K, Q5_K, Q6_K,
 >   Q8_0, Q4_0/Q4_1/Q5_0/Q5_1, F16, BF16 sulla CPU; Q4_K, Q6_K, Q8_0, F16 sulla GPU.
 >   Architetture: Llama, Qwen2/Qwen2.5, Qwen3.
 >
-> Prossime tappe (GPU NVIDIA, più GPU insieme, archivio dei modelli su disco,
+> Prossime tappe (velocità sulla GPU NVIDIA, più GPU insieme, archivio dei modelli su disco,
 > nuove architetture, app create dall'AI): vedi [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## Cosa fa oggi
@@ -135,7 +142,9 @@ make test-ssd   # QEMU: installazione sull'SSD e aggiornamenti firmati
 ```
 
 I programmi per la GPU (`kernel/src/gpu/`) sono già compilati nel repository;
-per rigenerarli servono `llvm-mc` e `clang` (LLVM 20): `tools/gpu-programmi.sh`.
+per rigenerarli servono `llvm-mc` e `clang` (LLVM 20) per la GPU AMD
+(`tools/gpu-programmi.sh`) e una build di Mesa con NAK per la GPU NVIDIA
+(`tools/gpu-programmi-nvidia.sh`, vedi `tools/nak-compila.sh`).
 
 ## Provarlo su un PC vero
 
@@ -162,6 +171,7 @@ poi si avvia il PC dalla chiavetta, con il boot UEFI e Secure Boot disattivato.
 | `kernel/src/ai.rs` | inferenza nel kernel (CPU o GPU) |
 | `kernel/src/amdgpu.rs`, `atom.rs` | driver GPU AMD Polaris, interprete delle tabelle ATOM del VBIOS |
 | `kernel/src/amdgpu_llm.rs`, `gpu/` | inferenza sulla GPU AMD, programmi OpenCL e GCN |
+| `kernel/src/nvidia*.rs`, `gpu/nvidia/` | driver GPU NVIDIA (GSP-RM, memoria, canali) e inferenza, programmi GLSL compilati con NAK |
 | `llm/` | motore di inferenza (GGUF, tokenizer, transformer), provabile su Linux |
 | `tools/` | immagine, QEMU, chiavetta, prove remote, aggiornamenti, GPU, modelli |
 | `docs/` | roadmap, architettura, guida alle prove |

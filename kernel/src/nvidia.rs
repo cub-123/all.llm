@@ -32,6 +32,18 @@ pub struct Capture {
 #[path = "nvidia_gsp.rs"]
 mod gsp;
 
+pub use gsp::llm::NvModel;
+
+/// Il canale di calcolo è pronto: si possono caricare modelli sulla GPU NVIDIA.
+pub fn llm_ready() -> bool {
+    gsp::llm::ready()
+}
+
+/// Copia un modello nella VRAM e prepara i lanci di un token.
+pub fn llm_load(m: &allm_llm::model::Model, ctx: usize) -> Result<NvModel, String> {
+    gsp::llm::load(m, ctx)
+}
+
 static CAPTURE: Mutex<Vec<Capture>> = Mutex::new(Vec::new());
 static PCI: Mutex<Option<Pci>> = Mutex::new(None);
 /// Esiti dei passi del driver (per il rapporto).
@@ -42,7 +54,7 @@ pub fn set_pci(pci: Pci) {
 }
 
 /// Passi del driver che si possono chiedere dalla rete (POST /api/nvidia/passo).
-pub const STEP_NAMES: &[&str] = &["firmware", "gsp", "info", "copia", "copia-vram", "calcolo", "memoria", "matvec"];
+pub const STEP_NAMES: &[&str] = &["firmware", "gsp", "info", "copia", "copia-vram", "calcolo", "memoria", "matvec", "modello"];
 
 /// Esegue un passo del driver e ne registra l'esito.
 pub fn step(name: &str) {
@@ -55,6 +67,8 @@ pub fn step(name: &str) {
         "calcolo" => gsp::compute_test(),
         "memoria" => gsp::memory_test(),
         "matvec" => gsp::matvec_test(),
+        // Modello caricato: gli stessi token sulla CPU e sulla GPU (come per la GPU AMD).
+        "modello" => crate::ai::gpu_test(),
         _ => Err(format!("passo {} sconosciuto", name)),
     };
     let line = match &res {

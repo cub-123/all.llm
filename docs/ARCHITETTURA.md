@@ -82,10 +82,14 @@ manteniamo la mappatura identità della memoria.
   semaforo con il numero di sequenza. Nello stesso canale lavora il copy
   engine della grafica (GRCE, sottocanale 4): copia i pesi dalla RAM di
   sistema alla VRAM a velocità PCIe e riempie la VRAM. `nvidia_llm.rs` è
-  l'inizio del motore di inferenza sulla GPU NVIDIA: programmi compilati con
-  NAK (codice nella VRAM, parametri e QMD in un anello di posti), matrici
-  Q8_0 riordinate e il prodotto matrice-vettore, con le barriere fra i lanci
-  che dipendono l'uno dall'altro.
+  il motore di inferenza sulla GPU NVIDIA, con la stessa struttura di quello
+  AMD: i pesi vanno nella VRAM nel formato adatto (Q8_0 riordinata, Q6_K con
+  blocchi da 224 byte, Q4_K e F16 come nel file) attraverso il copy engine; la
+  lista dei lanci di un token (ognuno con il suo QMD e il suo cbuf 0, seguito
+  da una barriera) si prepara una volta sola, e per ogni token la CPU scrive
+  solo posizione e numero del token. I programmi sono in
+  `gpu/nvidia/inferenza.comp` (uno per `-DPROG_<NOME>`). `ai.rs` usa la GPU
+  pronta, AMD o NVIDIA, con lo stesso confronto con la CPU.
 - **GPU AMD**: il firmware (PSP, SMU, RLC, MEC, SDMA) è in linux-firmware, i
   registri sono documentati nel driver libero amdgpu, e i kernel di calcolo si
   compilano in anticipo con LLVM (backend AMDGPU).

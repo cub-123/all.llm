@@ -98,6 +98,8 @@ main(int argc, char **argv)
    /* Memoria condivisa per SM (init_shared_mem_sizes di Mesa): SM 12.0 come Ada. */
    static const uint16_t smem_kb[] = { 0, 8, 16, 32, 64, 100 };
    dev.sm_smem_size_count = 6;
+   /* Come nouveau_device.c da Volta in poi: l'ultima dimensione della memoria condivisa. */
+   dev.max_smem_per_wg_kB = 100;
    memcpy(dev.sm_smem_sizes_kB, smem_kb, sizeof(smem_kb));
    dev.cls_copy = 0xcab5;
    dev.cls_eng2d = 0x902d;

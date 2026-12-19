@@ -1,0 +1,600 @@
+// Programmi dell'inferenza per la GPU NVIDIA, tradotti da gpu/inferenza.cl (GPU AMD).
+// Un programma per compilazione, scelto con -DPROG_<NOME> (tools/gpu-programmi-nvidia.sh);
+// gruppi da 256 thread (8 warp da 32). Gli indirizzi nei parametri (cbuf 0) sono
+// indirizzi virtuali della GPU; ctl[0] = posizione, ctl[1] = token.
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 256) in;
+
+// Tipi di buffer: R = sola lettura (letture in cache L1), W = sola scrittura.
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32R { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32W { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer V4R { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer U4R { uvec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32R { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer H16W { float16_t v[]; };
+
+shared float tmp[8];
+
+float neg_inf() {
+    return uintBitsToFloat(0xff800000u);
+}
+
+// Somma e massimo su tutto il gruppo: prima nel warp, poi fra gli 8 warp.
+float group_sum(float v) {
+    v = subgroupAdd(v);
+    if (subgroupElect()) {
+        tmp[gl_SubgroupID] = v;
+    }
+    barrier();
+    float s = 0.0;
+    for (uint k = 0u; k < gl_NumSubgroups; k++) {
+        s += tmp[k];
+    }
+    barrier();
+    return s;
+}
+
+float group_max(float v) {
+    v = subgroupMax(v);
+    if (subgroupElect()) {
+        tmp[gl_SubgroupID] = v;
+    }
+    barrier();
+    float m = neg_inf();
+    for (uint k = 0u; k < gl_NumSubgroups; k++) {
+        m = max(m, tmp[k]);
+    }
+    barrier();
+    return m;
+}
+
+// Somma su segmenti di `lpr` thread consecutivi del warp (potenza di 2, al massimo 32).
+float seg_sum(float v, uint lpr) {
+    for (uint off = lpr >> 1; off > 0u; off >>= 1) {
+        v += subgroupShuffleXor(v, off);
+    }
+    return v;
+}
+
+uint byte_of(uvec4 v, uint i) {
+    uint w = i < 4u ? v.x : i < 8u ? v.y : i < 12u ? v.z : v.w;
+    return (w >> ((i & 3u) * 8u)) & 0xffu;
+}
+
+// Byte all'indirizzo `off` di un buffer letto a parole.
+uint byte_at(U32R b, uint off) {
+    return (b.v[off >> 2] >> ((off & 3u) * 8u)) & 0xffu;
+}
+
+int sbyte(uint b) {
+    return int(b << 24) >> 24;
+}
+
+// Scala e minimo del sotto-blocco j dei blocchi Q4_K (get_scale_min_k4 di ggml).
+void scale_min_k4(uvec4 h, uint j, out float sc, out float m) {
+    if (j < 4u) {
+        sc = float(byte_of(h, 4u + j) & 63u);
+        m = float(byte_of(h, 8u + j) & 63u);
+    } else {
+        sc = float((byte_of(h, 8u + j) & 0xfu) | ((byte_of(h, j) >> 6) << 4));
+        m = float((byte_of(h, 8u + j) >> 4) | ((byte_of(h, 4u + j) >> 6) << 4));
+    }
+}
+
+float nib4(uint w, uint s, vec4 x) {
+    return float((w >> s) & 0xfu) * x.x + float((w >> (s + 8u)) & 0xfu) * x.y + float((w >> (s + 16u)) & 0xfu) * x.z +
+           float((w >> (s + 24u)) & 0xfu) * x.w;
+}
+
+#if defined(PROG_RMSNORM)
+// y = x / sqrt(media(x^2) + eps) * w, un gruppo.
+layout(push_constant) uniform P {
+    F32R x;
+    F32R w;
+    F32W y;
+    uint n;
+    float eps;
+} p;
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    float s = 0.0;
+    for (uint i = lid; i < p.n; i += 256u) {
+        float a = p.x.v[i];
+        s += a * a;
+    }
+    s = group_sum(s);
+    float scale = 1.0 / sqrt(s / float(p.n) + p.eps);
+    for (uint i = lid; i < p.n; i += 256u) {
+        p.y.v[i] = p.x.v[i] * scale * p.w.v[i];
+    }
+}
+
+#elif defined(PROG_QK_ROPE)
+// Un gruppo per testa (prima le n_head di Q, poi le n_head_kv di K): RMSNorm della
+// testa (se norm != 0), RoPE con la tabella (cos, sin) della posizione, poi K e V
+// nella cache in f16 alla posizione.
+layout(push_constant) uniform P {
+    F32 q;
+    F32 k;
+    F32R v;
+    F32R qn;
+    F32R kn;
+    F32R rope;
+    H16W kc;
+    H16W vc;
+    U32R ctl;
+    uint n_head;
+    uint n_head_kv;
+    uint head_dim;
+    uint neox;
+    uint norm;
+    float eps;
+} p;
+
+shared float hv[256];
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint pos = p.ctl.v[0];
+    bool is_k = h >= p.n_head;
+    uint hh = is_k ? h - p.n_head : h;
+    uint base = hh * p.head_dim;
+    uint i = gl_LocalInvocationID.x;
+    float val = 0.0;
+    if (i < p.head_dim) {
+        val = is_k ? p.k.v[base + i] : p.q.v[base + i];
+    }
+    if (p.norm != 0u) {
+        float s = group_sum(val * val);
+        float w = 0.0;
+        if (i < p.head_dim) {
+            w = is_k ? p.kn.v[i] : p.qn.v[i];
+        }
+        val = val / sqrt(s / float(p.head_dim) + p.eps) * w;
+    }
+    if (i < p.head_dim) {
+        hv[i] = val;
+    }
+    barrier();
+    uint half_dim = p.head_dim >> 1;
+    if (i < p.head_dim) {
+        uint pair, j;
+        bool first;
+        if (p.neox != 0u) {
+            pair = i % half_dim;
+            first = i < half_dim;
+            j = first ? i + half_dim : i - half_dim;
+        } else {
+            pair = i >> 1;
+            first = (i & 1u) == 0u;
+            j = first ? i + 1u : i - 1u;
+        }
+        uint ro = pos * p.head_dim + 2u * pair;
+        float c = p.rope.v[ro];
+        float s = p.rope.v[ro + 1u];
+        float x0 = first ? hv[i] : hv[j];
+        float x1 = first ? hv[j] : hv[i];
+        float r = first ? x0 * c - x1 * s : x0 * s + x1 * c;
+        if (is_k) {
+            p.k.v[base + i] = r;
+            uint o = pos * p.n_head_kv * p.head_dim + base + i;
+            p.kc.v[o] = float16_t(r);
+            p.vc.v[o] = float16_t(p.v.v[base + i]);
+        } else {
+            p.q.v[base + i] = r;
+        }
+    }
+}
+
+#elif defined(PROG_ATTN_PART)
+// Attenzione per un token in due passi ("flash decoding"). Un gruppo per (testa di Q,
+// blocco di 256 posizioni); i blocchi oltre la posizione corrente escono subito. Ogni
+// gruppo lascia massimo, somma degli esponenziali e somma pesata (non normalizzata)
+// dei valori V del suo blocco. head_dim multiplo di 8 e al massimo 128.
+layout(push_constant) uniform P {
+    F32R q;
+    U4R kc;
+    U32R vc;
+    F32W part_o;
+    F32W part_ms;
+    U32R ctl;
+    uint n_head;
+    uint n_head_kv;
+    uint head_dim;
+    uint nch;
+    float scale;
+} p;
+
+shared float qs[128];
+shared float e[256];
+shared float acc[8][128];
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint h = gl_WorkGroupID.x / p.nch;
+    uint c = gl_WorkGroupID.x % p.nch;
+    uint pos = p.ctl.v[0];
+    uint t0 = c * 256u;
+    if (t0 > pos) {
+        return;
+    }
+    uint kvh = h / (p.n_head / p.n_head_kv);
+    uint kv_dim = p.n_head_kv * p.head_dim;
+    if (lid < p.head_dim) {
+        qs[lid] = p.q.v[h * p.head_dim + lid];
+    }
+    barrier();
+    uint t = t0 + lid;
+    float s = neg_inf();
+    if (t <= pos) {
+        uint kb = (t * kv_dim + kvh * p.head_dim) >> 3;
+        float d = 0.0;
+        for (uint i = 0u; i < (p.head_dim >> 3); i++) {
+            uvec4 kk = p.kc.v[kb + i];
+            vec2 a = unpackHalf2x16(kk.x);
+            vec2 b = unpackHalf2x16(kk.y);
+            vec2 cc = unpackHalf2x16(kk.z);
+            vec2 dd = unpackHalf2x16(kk.w);
+            uint o = 8u * i;
+            d += qs[o] * a.x + qs[o + 1u] * a.y + qs[o + 2u] * b.x + qs[o + 3u] * b.y + qs[o + 4u] * cc.x +
+                 qs[o + 5u] * cc.y + qs[o + 6u] * dd.x + qs[o + 7u] * dd.y;
+        }
+        s = d * p.scale;
+    }
+    float m = group_max(s);
+    float ev = t <= pos ? exp(s - m) : 0.0;
+    float sum = group_sum(ev);
+    e[lid] = ev;
+    barrier();
+    // Valori: ogni warp un ottavo delle posizioni, ogni thread quattro dimensioni.
+    uint lane = gl_SubgroupInvocationID;
+    uint wq = gl_SubgroupID;
+    if (4u * lane < p.head_dim) {
+        vec4 o = vec4(0.0);
+        uint last = min(pos - t0, 255u);
+        for (uint j = wq; j <= last; j += 8u) {
+            uint vb = (((t0 + j) * kv_dim + kvh * p.head_dim) >> 1) + 2u * lane;
+            o += e[j] * vec4(unpackHalf2x16(p.vc.v[vb]), unpackHalf2x16(p.vc.v[vb + 1u]));
+        }
+        acc[wq][4u * lane] = o.x;
+        acc[wq][4u * lane + 1u] = o.y;
+        acc[wq][4u * lane + 2u] = o.z;
+        acc[wq][4u * lane + 3u] = o.w;
+    }
+    barrier();
+    uint slot = h * p.nch + c;
+    if (lid < p.head_dim) {
+        float r = 0.0;
+        for (uint k = 0u; k < 8u; k++) {
+            r += acc[k][lid];
+        }
+        p.part_o.v[slot * p.head_dim + lid] = r;
+    }
+    if (lid == 0u) {
+        p.part_ms.v[2u * slot] = m;
+        p.part_ms.v[2u * slot + 1u] = sum;
+    }
+}
+
+#elif defined(PROG_ATTN_COMBINE)
+// Un gruppo per testa: unisce i blocchi di attn_part.
+layout(push_constant) uniform P {
+    F32R part_o;
+    F32R part_ms;
+    F32W outv;
+    U32R ctl;
+    uint head_dim;
+    uint nch;
+} p;
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint nc = p.ctl.v[0] / 256u + 1u;
+    uint ms = h * p.nch * 2u;
+    float mx = neg_inf();
+    for (uint c = 0u; c < nc; c++) {
+        mx = max(mx, p.part_ms.v[ms + 2u * c]);
+    }
+    float tot = 0.0;
+    for (uint c = 0u; c < nc; c++) {
+        tot += exp(p.part_ms.v[ms + 2u * c] - mx) * p.part_ms.v[ms + 2u * c + 1u];
+    }
+    for (uint d = gl_LocalInvocationID.x; d < p.head_dim; d += 256u) {
+        float o = 0.0;
+        for (uint c = 0u; c < nc; c++) {
+            o += exp(p.part_ms.v[ms + 2u * c] - mx) * p.part_o.v[(h * p.nch + c) * p.head_dim + d];
+        }
+        p.outv.v[h * p.head_dim + d] = o / tot;
+    }
+}
+
+#elif defined(PROG_SWIGLU)
+// g = silu(g) * u
+layout(push_constant) uniform P {
+    F32 g;
+    F32R u;
+    uint n;
+} p;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i < p.n) {
+        float x = p.g.v[i];
+        p.g.v[i] = x / (1.0 + exp(-x)) * p.u.v[i];
+    }
+}
+
+#elif defined(PROG_ADD)
+// x += y
+layout(push_constant) uniform P {
+    F32 x;
+    F32R y;
+    uint n;
+} p;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i < p.n) {
+        p.x.v[i] += p.y.v[i];
+    }
+}
+
+#elif defined(PROG_EMBED_Q8)
+// x = riga ctl[1] (il token) della matrice di embedding Q8_0 riordinata.
+layout(push_constant) uniform P {
+    U32R qs;
+    F32R sc;
+    F32W x;
+    U32R ctl;
+    uint cols;
+} p;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i < p.cols) {
+        uint row = p.ctl.v[1];
+        uint b = row * p.cols + i;
+        p.x.v[i] = p.sc.v[row * (p.cols >> 5) + (i >> 5)] * float(sbyte(byte_at(p.qs, b)));
+    }
+}
+
+#elif defined(PROG_EMBED_Q4K)
+// Embedding del token ctl[1] da una matrice Q4_K (formato GGUF, blocchi da 144 byte).
+layout(push_constant) uniform P {
+    U32R w;
+    F32W x;
+    U32R ctl;
+    uint cols;
+} p;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.cols) {
+        return;
+    }
+    uint blk = (p.ctl.v[1] * (p.cols >> 8) + (i >> 8)) * 144u;
+    uint r = i & 255u, j = r >> 6, l = r & 63u;
+    uint hw = blk >> 2;
+    uvec4 h = uvec4(p.w.v[hw], p.w.v[hw + 1u], p.w.v[hw + 2u], p.w.v[hw + 3u]);
+    float sc, m;
+    scale_min_k4(h, 2u * j + (l >> 5), sc, m);
+    uint q = byte_at(p.w, blk + 16u + 32u * j + (l & 31u));
+    q = l < 32u ? (q & 0xfu) : (q >> 4);
+    vec2 dm = unpackHalf2x16(h.x);
+    p.x.v[i] = dm.x * sc * float(q) - dm.y * m;
+}
+
+#elif defined(PROG_EMBED_Q6K)
+// Embedding del token ctl[1] da una matrice Q6_K con blocchi allargati a 224 byte.
+layout(push_constant) uniform P {
+    U32R w;
+    F32W x;
+    U32R ctl;
+    uint cols;
+} p;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.cols) {
+        return;
+    }
+    uint blk = (p.ctl.v[1] * (p.cols >> 8) + (i >> 8)) * 224u;
+    uint r = i & 255u, hf = r >> 7, rr = r & 127u, q = rr >> 5, l = rr & 31u;
+    uint ql = byte_at(p.w, blk + hf * 64u + l + (q & 1u) * 32u);
+    uint lo = (ql >> ((q >> 1) * 4u)) & 0xfu;
+    uint hi = (byte_at(p.w, blk + 128u + hf * 32u + l) >> (2u * q)) & 3u;
+    float sc = float(sbyte(byte_at(p.w, blk + 192u + hf * 8u + (l >> 4) + 2u * q)));
+    float d = unpackHalf2x16(p.w.v[(blk + 208u) >> 2]).x;
+    p.x.v[i] = d * sc * float(int(lo | (hi << 4)) - 32);
+}
+
+#elif defined(PROG_MATVEC_Q4K)
+// y = W x con W in Q4_K (formato GGUF, blocchi da 144 byte = 9 x 16). 4 thread per
+// blocco (64 valori ciascuno), `lpr` thread per riga (potenza di 2, al massimo 32);
+// ogni thread calcola 4 righe con lo stesso pezzo di x. Righe per gruppo: 8 * 32 / lpr * 4.
+layout(push_constant) uniform P {
+    U4R w;
+    V4R x;
+    F32W y;
+    uint rows;
+    uint cols;
+    uint lpr;
+} p;
+
+void main() {
+    uint lane = gl_SubgroupInvocationID;
+    uint rpw = 32u / p.lpr;
+    uint row0 = ((gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID) * rpw + lane / p.lpr) * 4u;
+    uint sub = lane & (p.lpr - 1u);
+    uint nb = p.cols >> 8;
+    vec4 acc = vec4(0.0); // vec4, non array: niente memoria locale
+    if (row0 < p.rows) {
+        uint nr = min(p.rows - row0, 4u);
+        for (uint u = sub; u < nb * 4u; u += p.lpr) {
+            uint b = u >> 2, pp = u & 3u;
+            uint xv = b * 64u + pp * 16u;
+            vec4 xa[8], xc[8];
+            float slo = 0.0, shi = 0.0;
+            for (uint k = 0u; k < 8u; k++) {
+                xa[k] = p.x.v[xv + k];
+                xc[k] = p.x.v[xv + 8u + k];
+                slo += xa[k].x + xa[k].y + xa[k].z + xa[k].w;
+                shi += xc[k].x + xc[k].y + xc[k].z + xc[k].w;
+            }
+            for (uint r = 0u; r < 4u; r++) {
+                if (r >= nr) {
+                    break;
+                }
+                uint blk = ((row0 + r) * nb + b) * 9u;
+                uvec4 h = p.w.v[blk];
+                uvec4 q0 = p.w.v[blk + 1u + 2u * pp];
+                uvec4 q1 = p.w.v[blk + 2u + 2u * pp];
+                float sc1, m1, sc2, m2;
+                scale_min_k4(h, 2u * pp, sc1, m1);
+                scale_min_k4(h, 2u * pp + 1u, sc2, m2);
+                uint qq[8] = uint[8](q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w);
+                float lo = 0.0, hi = 0.0;
+                for (uint k = 0u; k < 8u; k++) {
+                    lo += nib4(qq[k], 0u, xa[k]);
+                    hi += nib4(qq[k], 4u, xc[k]);
+                }
+                vec2 dm = unpackHalf2x16(h.x);
+                acc[r] += dm.x * (sc1 * lo + sc2 * hi) - dm.y * (m1 * slo + m2 * shi);
+            }
+        }
+    }
+    for (uint r = 0u; r < 4u; r++) {
+        float v = seg_sum(acc[r], p.lpr);
+        if (sub == 0u && row0 + r < p.rows) {
+            p.y.v[row0 + r] = v;
+        }
+    }
+}
+
+#elif defined(PROG_MATVEC_Q6K)
+// y = W x con W in Q6_K con blocchi allargati dalla CPU a 224 byte (14 x 16): ql[128],
+// qh[64], scale[16] int8, d (f16) e 14 byte vuoti. Come matvec_q4_k: 4 thread per
+// blocco, 4 righe per thread con lo stesso pezzo di x.
+layout(push_constant) uniform P {
+    U4R w;
+    V4R x;
+    F32W y;
+    uint rows;
+    uint cols;
+    uint lpr;
+} p;
+
+void main() {
+    uint lane = gl_SubgroupInvocationID;
+    uint rpw = 32u / p.lpr;
+    uint row0 = ((gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID) * rpw + lane / p.lpr) * 4u;
+    uint sub = lane & (p.lpr - 1u);
+    uint nb = p.cols >> 8;
+    vec4 acc = vec4(0.0); // vec4, non array: niente memoria locale
+    if (row0 < p.rows) {
+        uint nr = min(p.rows - row0, 4u);
+        for (uint u = sub; u < nb * 4u; u += p.lpr) {
+            uint b = u >> 2, pp = u & 3u;
+            uint hf = pp >> 1, part = pp & 1u;
+            uint xv = b * 64u + hf * 32u + part * 4u;
+            vec4 x0[4], x1[4], x2[4], x3[4];
+            for (uint k = 0u; k < 4u; k++) {
+                x0[k] = p.x.v[xv + k];
+                x1[k] = p.x.v[xv + 8u + k];
+                x2[k] = p.x.v[xv + 16u + k];
+                x3[k] = p.x.v[xv + 24u + k];
+            }
+            for (uint r = 0u; r < 4u; r++) {
+                if (r >= nr) {
+                    break;
+                }
+                uint blk = ((row0 + r) * nb + b) * 14u;
+                uvec4 qa = p.w.v[blk + hf * 4u + part];
+                uvec4 qb = p.w.v[blk + hf * 4u + 2u + part];
+                uvec4 qh = p.w.v[blk + 8u + hf * 2u + part];
+                uvec4 sv = p.w.v[blk + 12u];
+                float d = unpackHalf2x16(p.w.v[blk + 13u].x).x;
+                uint la[4] = uint[4](qa.x, qa.y, qa.z, qa.w);
+                uint lb[4] = uint[4](qb.x, qb.y, qb.z, qb.w);
+                uint lh[4] = uint[4](qh.x, qh.y, qh.z, qh.w);
+                float t0 = 0.0, t1 = 0.0, t2 = 0.0, t3 = 0.0;
+                for (uint k = 0u; k < 4u; k++) {
+                    for (uint e = 0u; e < 4u; e++) {
+                        uint sh = e * 8u;
+                        uint a = (la[k] >> sh) & 0xffu, bq = (lb[k] >> sh) & 0xffu, hh = (lh[k] >> sh) & 0xffu;
+                        t0 += float(int((a & 0xfu) | ((hh & 3u) << 4)) - 32) * x0[k][e];
+                        t1 += float(int((bq & 0xfu) | (((hh >> 2) & 3u) << 4)) - 32) * x1[k][e];
+                        t2 += float(int((a >> 4) | (((hh >> 4) & 3u) << 4)) - 32) * x2[k][e];
+                        t3 += float(int((bq >> 4) | (((hh >> 6) & 3u) << 4)) - 32) * x3[k][e];
+                    }
+                }
+                float s0 = float(sbyte(byte_of(sv, hf * 8u + part)));
+                float s1 = float(sbyte(byte_of(sv, hf * 8u + part + 2u)));
+                float s2 = float(sbyte(byte_of(sv, hf * 8u + part + 4u)));
+                float s3 = float(sbyte(byte_of(sv, hf * 8u + part + 6u)));
+                acc[r] += d * (s0 * t0 + s1 * t1 + s2 * t2 + s3 * t3);
+            }
+        }
+    }
+    for (uint r = 0u; r < 4u; r++) {
+        float v = seg_sum(acc[r], p.lpr);
+        if (sub == 0u && row0 + r < p.rows) {
+            p.y.v[row0 + r] = v;
+        }
+    }
+}
+
+#elif defined(PROG_MATVEC_F16)
+// y = W x con W in F16 (formato GGUF, righe di half). 8 valori (16 byte) per lettura,
+// `lpr` thread per riga, 4 righe per thread con lo stesso pezzo di x.
+layout(push_constant) uniform P {
+    U4R w;
+    V4R x;
+    F32W y;
+    uint rows;
+    uint cols;
+    uint lpr;
+} p;
+
+void main() {
+    uint lane = gl_SubgroupInvocationID;
+    uint rpw = 32u / p.lpr;
+    uint row0 = ((gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID) * rpw + lane / p.lpr) * 4u;
+    uint sub = lane & (p.lpr - 1u);
+    uint nc = p.cols >> 3;
+    vec4 acc = vec4(0.0); // vec4, non array: niente memoria locale
+    if (row0 < p.rows) {
+        uint nr = min(p.rows - row0, 4u);
+        for (uint u = sub; u < nc; u += p.lpr) {
+            vec4 xa = p.x.v[2u * u], xb = p.x.v[2u * u + 1u];
+            for (uint r = 0u; r < 4u; r++) {
+                if (r >= nr) {
+                    break;
+                }
+                uvec4 h = p.w.v[(row0 + r) * nc + u];
+                vec2 a = unpackHalf2x16(h.x), b = unpackHalf2x16(h.y), c = unpackHalf2x16(h.z), d = unpackHalf2x16(h.w);
+                acc[r] += dot(vec4(a, b), xa) + dot(vec4(c, d), xb);
+            }
+        }
+    }
+    for (uint r = 0u; r < 4u; r++) {
+        float v = seg_sum(acc[r], p.lpr);
+        if (sub == 0u && row0 + r < p.rows) {
+            p.y.v[row0 + r] = v;
+        }
+    }
+}
+
+#else
+#error "manca -DPROG_<NOME>"
+#endif

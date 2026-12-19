@@ -18,7 +18,7 @@ mod canale;
 #[path = "nvidia_mem.rs"]
 mod mem;
 #[path = "nvidia_llm.rs"]
-mod llm;
+pub(super) mod llm;
 
 /// Passo "copia" (primo canale con il copy engine).
 pub(super) fn copy_test(vram: bool) -> Result<String, String> {

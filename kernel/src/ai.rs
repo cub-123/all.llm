@@ -33,8 +33,89 @@ struct Engine {
     model: Model<'static>,
     tok: Tokenizer,
     state: State,
-    /// Copia dei pesi sulla GPU AMD, se caricata.
-    gpu: Option<crate::amdgpu::llm::GpuModel>,
+    /// Copia dei pesi su una GPU, se caricata.
+    gpu: Option<Gpu>,
+}
+
+/// Copia del modello su una GPU (AMD o NVIDIA).
+enum Gpu {
+    Amd(crate::amdgpu::llm::GpuModel),
+    Nvidia(crate::nvidia::NvModel),
+}
+
+impl Gpu {
+    fn name(&self) -> &'static str {
+        match self {
+            Gpu::Amd(_) => "AMD",
+            Gpu::Nvidia(_) => "NVIDIA",
+        }
+    }
+    fn ctx(&self) -> usize {
+        match self {
+            Gpu::Amd(g) => g.ctx,
+            Gpu::Nvidia(g) => g.ctx,
+        }
+    }
+    /// Primo strato calcolato dalla GPU (prima: CPU).
+    fn first_layer(&self) -> usize {
+        match self {
+            Gpu::Amd(g) => g.first_layer,
+            Gpu::Nvidia(_) => 0,
+        }
+    }
+    fn n_layer(&self) -> usize {
+        match self {
+            Gpu::Amd(g) => g.n_layer,
+            Gpu::Nvidia(g) => g.n_layer,
+        }
+    }
+    fn cpu_embed(&self) -> bool {
+        match self {
+            Gpu::Amd(g) => g.cpu_embed,
+            Gpu::Nvidia(_) => false,
+        }
+    }
+    fn vram_bytes(&self) -> u64 {
+        match self {
+            Gpu::Amd(g) => g.vram_bytes,
+            Gpu::Nvidia(g) => g.vram_bytes,
+        }
+    }
+    fn upload_ms(&self) -> u64 {
+        match self {
+            Gpu::Amd(g) => g.upload_ms,
+            Gpu::Nvidia(g) => g.upload_ms,
+        }
+    }
+    fn dispatches(&self) -> usize {
+        match self {
+            Gpu::Amd(g) => g.dispatches,
+            Gpu::Nvidia(g) => g.dispatches,
+        }
+    }
+    fn forward(&self, t: u32, pos: usize) -> Result<&[f32], String> {
+        match self {
+            Gpu::Amd(g) => g.forward(t, pos),
+            Gpu::Nvidia(g) => g.forward(t, pos),
+        }
+    }
+    fn forward_x(&self, x: &[f32], pos: usize) -> Result<&[f32], String> {
+        match self {
+            Gpu::Amd(g) => g.forward_x(x, pos),
+            Gpu::Nvidia(_) => Err(String::from("modello diviso fra CPU e GPU NVIDIA non ancora gestito")),
+        }
+    }
+}
+
+/// Carica il modello sulla GPU pronta, se c'è (prima la AMD, poi la NVIDIA).
+fn load_gpu(m: &Model, ctx: usize) -> Option<Result<Gpu, String>> {
+    if crate::amdgpu::ready() {
+        Some(crate::amdgpu::llm::load(m, ctx).map(Gpu::Amd))
+    } else if crate::nvidia::llm_ready() {
+        Some(crate::nvidia::llm_load(m, ctx).map(Gpu::Nvidia))
+    } else {
+        None
+    }
 }
 
 static ENGINE: Mutex<Option<Engine>> = Mutex::new(None);
@@ -65,7 +146,7 @@ fn publish_info(e: &Engine, tps: f64) {
         c.n_layer,
         c.n_embd,
         c.n_vocab,
-        e.gpu.as_ref().map_or(e.state.ctx, |g| g.ctx.min(e.state.ctx)),
+        e.gpu.as_ref().map_or(e.state.ctx, |g| g.ctx().min(e.state.ctx)),
         e.model.weight_bytes(),
         e.state.kv_bytes(),
         tps,
@@ -103,15 +184,16 @@ pub fn load(file_name: &str) -> Result<String, String> {
     *ENGINE.lock() = None;
     let mut e = Engine { name, file: String::from(file_name), model, tok, state, gpu: None };
     let mut summary = summary;
-    if crate::amdgpu::ready() {
-        match crate::amdgpu::llm::load(&e.model, e.state.ctx) {
+    if let Some(res) = load_gpu(&e.model, e.state.ctx) {
+        match res {
             Ok(g) => {
                 summary = format!(
-                    "{}; sulla GPU AMD: {} MiB nella VRAM in {} ms, contesto {}",
+                    "{}; sulla GPU {}: {} MiB nella VRAM in {} ms, contesto {}",
                     summary,
-                    g.vram_bytes >> 20,
-                    g.upload_ms,
-                    g.ctx
+                    g.name(),
+                    g.vram_bytes() >> 20,
+                    g.upload_ms(),
+                    g.ctx()
                 );
                 e.gpu = Some(g);
                 summary = format!("{}; calcolo: {}", summary, device(&e));
@@ -129,15 +211,15 @@ pub fn load(file_name: &str) -> Result<String, String> {
 fn gpu_forward<'g>(
     model: &Model,
     st: &mut State,
-    g: &'g crate::amdgpu::llm::GpuModel,
+    g: &'g Gpu,
     t: u32,
     pos: usize,
     par: &dyn Parallel,
     simd: Simd,
 ) -> Result<&'g [f32], String> {
-    if g.cpu_embed {
+    if g.cpu_embed() {
         st.pos = pos;
-        model.forward_head(st, t, g.first_layer, par, simd)?;
+        model.forward_head(st, t, g.first_layer(), par, simd)?;
         g.forward_x(st.hidden(), pos)
     } else {
         st.pos = pos + 1;
@@ -148,12 +230,12 @@ fn gpu_forward<'g>(
 /// Dove gira il modello, per la pagina e i messaggi.
 fn device(e: &Engine) -> String {
     match &e.gpu {
-        Some(g) if g.first_layer > 0 => {
-            let k = g.n_layer - g.first_layer;
-            format!("GPU AMD ({} {} su {}) e CPU", k, if k == 1 { "strato" } else { "strati" }, g.n_layer)
+        Some(g) if g.first_layer() > 0 => {
+            let k = g.n_layer() - g.first_layer();
+            format!("GPU {} ({} {} su {}) e CPU", g.name(), k, if k == 1 { "strato" } else { "strati" }, g.n_layer())
         }
-        Some(g) if g.cpu_embed => String::from("GPU AMD (embedding sulla CPU)"),
-        Some(_) => String::from("GPU AMD"),
+        Some(g) if g.cpu_embed() => format!("GPU {} (embedding sulla CPU)", g.name()),
+        Some(g) => format!("GPU {}", g.name()),
         None => String::from("CPU"),
     }
 }
@@ -183,7 +265,7 @@ pub fn gpu_test_bias() -> Result<String, String> {
         layer.v_bias = fake(kv_dim, l as f32 + 2.0);
     }
     e.gpu = None;
-    let res = crate::amdgpu::llm::load(&e.model, e.state.ctx).and_then(|g| {
+    let res = load_gpu(&e.model, e.state.ctx).unwrap_or_else(|| Err(String::from("nessuna GPU pronta"))).and_then(|g| {
         e.gpu = Some(g);
         gpu_test_inner(e)
     });
@@ -193,19 +275,20 @@ pub fn gpu_test_bias() -> Result<String, String> {
         layer.v_bias = None;
     }
     e.gpu = None;
-    e.gpu = crate::amdgpu::llm::load(&e.model, e.state.ctx).ok();
+    e.gpu = load_gpu(&e.model, e.state.ctx).and_then(|r| r.ok());
     res.map(|r| format!("con bias Q/K/V artificiali: {}", r))
 }
 
 fn gpu_test_inner(e: &mut Engine) -> Result<String, String> {
     let mut notes = Vec::new();
     if e.gpu.is_none() {
-        let g = crate::amdgpu::llm::load(&e.model, e.state.ctx)?;
+        let g = load_gpu(&e.model, e.state.ctx).unwrap_or_else(|| Err(String::from("nessuna GPU pronta")))?;
         notes.push(format!(
-            "pesi e cache nella VRAM: {} MiB in {} ms, {} lanci per token",
-            g.vram_bytes >> 20,
-            g.upload_ms,
-            g.dispatches
+            "pesi e cache nella VRAM della GPU {}: {} MiB in {} ms, {} lanci per token",
+            g.name(),
+            g.vram_bytes() >> 20,
+            g.upload_ms(),
+            g.dispatches()
         ));
         e.gpu = Some(g);
     }
@@ -309,7 +392,7 @@ pub fn chat(
     let prompt = tokenizer::chat_prompt_messages(&e.model.cfg.arch, &msgs);
     let ids = e.tok.encode(&prompt, e.tok.add_bos);
     // Sulla GPU il contesto può essere più corto (cache KV nella VRAM).
-    let ctx = e.gpu.as_ref().map_or(e.state.ctx, |g| g.ctx.min(e.state.ctx));
+    let ctx = e.gpu.as_ref().map_or(e.state.ctx, |g| g.ctx().min(e.state.ctx));
     if ids.len() + 1 >= ctx {
         return Err(format!("conversazione troppo lunga: {} token, contesto {}", ids.len(), ctx));
     }

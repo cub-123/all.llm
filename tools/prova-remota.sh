@@ -131,13 +131,19 @@ if wait_ip; then
     if [ -n "${ALLM_NVIDIA:-}" ]; then
         "$(dirname "$0")/gpu-nvidia.sh" "http://$aip" firmware || true
         for p in $ALLM_NVIDIA; do
-            [ "$p" = firmware ] || "$(dirname "$0")/gpu-nvidia.sh" "http://$aip" "$p" || true
+            # I passi "modello*" usano il modello caricato: dopo model_test.
+            case "$p" in firmware|modello*) continue ;; esac
+            "$(dirname "$0")/gpu-nvidia.sh" "http://$aip" "$p" || true
         done
         curl -sf --max-time 10 "http://$aip/api/nvidia" -o "$out/nvidia.txt" || true
     fi
     https_test
     if [ -n "${ALLM_MODELLO:-}" ]; then
         model_test
+        for p in ${ALLM_NVIDIA:-}; do
+            case "$p" in modello*) "$(dirname "$0")/gpu-nvidia.sh" "http://$aip" "$p" || true ;; esac
+        done
+        [ -z "${ALLM_NVIDIA:-}" ] || curl -sf --max-time 10 "http://$aip/api/nvidia" -o "$out/nvidia.txt" || true
     fi
     # Prove finite: all.llm si riavvia subito invece di aspettare tutti i secondi.
     curl -sf --max-time 5 -X POST "http://$aip/api/prova/fine" >/dev/null &&
