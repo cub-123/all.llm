@@ -551,7 +551,10 @@ const CTRL_GPU_PROMOTE_CTX: u32 = 0x2080_012b;
 const H_VASPACE_GR: u32 = 0xcaf0_0013;
 const H_CHANNEL_GR: u32 = 0xcaf0_0014;
 const H_COMPUTE: u32 = 0xcaf0_0015;
+const H_COPY_GR: u32 = 0xcaf0_0016;
 const CHID_GR: u32 = 2;
+/// Sottocanale del copy engine sui canali di GR (come NVK, SUBC_NV90B5).
+const SUBCH_COPY: u32 = 4;
 /// Anello del pushbuffer e voci del GPFIFO del canale di calcolo.
 const PB_SIZE: u64 = 256 << 10;
 const GPFIFO_ENTRIES: u32 = 512;
@@ -572,6 +575,25 @@ const M_SHARED_WINDOW: u32 = 0x2a0;
 const M_SEND_PCAS_A: u32 = 0x2b4;
 const M_SEND_SIGNALING_PCAS2_B: u32 = 0x2c0;
 const M_LOCAL_WINDOW: u32 = 0x7b0;
+// Metodi del copy engine (clcab5.h).
+const CE_SEMAPHORE_A: u32 = 0x240;
+const CE_LAUNCH_DMA: u32 = 0x300;
+const CE_OFFSET_IN_UPPER: u32 = 0x400;
+const CE_LINE_LENGTH_IN: u32 = 0x418;
+const CE_SET_REMAP_CONST_A: u32 = 0x700;
+const CE_SET_REMAP_COMPONENTS: u32 = 0x708;
+// LAUNCH_DMA: trasferimento (1:0, 1 = in coda al precedente, 2 = dopo la sua fine),
+// FLUSH_ENABLE (2), semaforo da una parola (4:3 = 1), sorgente e destinazione lineari
+// (7, 8), REMAP (10), DISABLE_PLC (26).
+const DMA_PIPELINED: u32 = 1;
+const DMA_NON_PIPELINED: u32 = 2;
+const DMA_FLUSH: u32 = 1 << 2;
+const DMA_SEMAPHORE: u32 = 1 << 3;
+const DMA_PITCH: u32 = (1 << 7) | (1 << 8);
+const DMA_REMAP: u32 = 1 << 10;
+const DMA_DISABLE_PLC: u32 = 1 << 26;
+/// Pezzo massimo di una copia (LINE_LENGTH_IN ha 32 bit).
+const COPY_CHUNK: u64 = 1 << 30;
 
 static STARTED_GR: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
@@ -654,6 +676,8 @@ pub(super) struct Gpu {
     done: u32,
     /// VRAM dei buffer di contesto (resta occupata finché la GPU è accesa).
     pub ctx_vram: u64,
+    /// Copy engine collegato al canale (sottocanale 4), o perché manca.
+    pub ce: Result<u32, String>,
     /// Eventi di GSP-RM arrivati durante le attese.
     pub events: Vec<String>,
 }
@@ -812,6 +836,33 @@ impl Gpu {
             bufs.len(),
             crate::arch::cpu::elapsed_us(t_obj) / 1000
         ));
+        // Copy engine della grafica sulla stessa runlist di GR (GRCE): le copie stanno nello
+        // stesso canale, sul sottocanale 4, senza bisogno di sincronizzare due canali.
+        let ce = match engines.iter().find(|e| (9..29).contains(&e.rm_type) && e.runlist == runlist) {
+            None => Err(format!(
+                "nessun copy engine sulla runlist {} ({})",
+                runlist,
+                engines
+                    .iter()
+                    .filter(|e| (9..29).contains(&e.rm_type))
+                    .map(|e| format!("CE{}@rl{}", e.rm_type - 9, e.runlist))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            )),
+            Some(e) => {
+                let mut cep = [0u8; 8];
+                cep[0..4].copy_from_slice(&1u32.to_le_bytes());
+                cep[4..8].copy_from_slice(&e.rm_type.to_le_bytes());
+                match rpc.alloc(hc, H_CHANNEL_GR, H_COPY_GR, BLACKWELL_DMA_COPY_B, &cep) {
+                    Ok(()) => Ok(e.rm_type - 9),
+                    Err(err) => Err(format!("oggetto copy engine CE{}: {}", e.rm_type - 9, err)),
+                }
+            }
+        };
+        out.push(match &ce {
+            Ok(n) => format!("copy engine CE{} (GRCE) nel canale, sottocanale {}", n, SUBCH_COPY),
+            Err(e) => format!("copy engine non disponibile: {}", e),
+        });
         rpc.control(hc, H_CHANNEL_GR, CTRL_GPFIFO_SCHEDULE, &[1, 0]).map_err(|e| format!("SCHEDULE: {}", e))?;
 
         let mut gpu = Gpu {
@@ -829,6 +880,7 @@ impl Gpu {
             seq: 0,
             done: 0,
             ctx_vram,
+            ce,
             events: Vec::new(),
         };
 
@@ -837,19 +889,20 @@ impl Gpu {
         // Mismatch", XID 13) e finestre della memoria condivisa (a 4 GiB da Hopper) e locale,
         // come NVK. Prima del campanello si invalida il TLB (tabelle appena scritte).
         let chram_before = gpu.chram_state();
-        let seq = gpu.submit_raw(
-            rpc,
-            &[
-                mhdr(M_SET_OBJECT, 1) | (SUBCH_COMPUTE << 13),
-                BLACKWELL_COMPUTE_B,
-                cmhdr(M_SHARED_WINDOW, 2),
-                1,
-                0,
-                cmhdr(M_LOCAL_WINDOW, 2),
-                0,
-                0xff00_0000,
-            ],
-        )?;
+        let mut first = alloc::vec![
+            mhdr(M_SET_OBJECT, 1) | (SUBCH_COMPUTE << 13),
+            BLACKWELL_COMPUTE_B,
+            cmhdr(M_SHARED_WINDOW, 2),
+            1,
+            0,
+            cmhdr(M_LOCAL_WINDOW, 2),
+            0,
+            0xff00_0000,
+        ];
+        if gpu.ce.is_ok() {
+            first.extend_from_slice(&[mhdr(M_SET_OBJECT, 1) | (SUBCH_COPY << 13), BLACKWELL_DMA_COPY_B]);
+        }
+        let seq = gpu.submit_raw(rpc, &first)?;
         let us = gpu.wait(rpc, seq, 3_000_000)?;
         out.push(format!(
             "SET_OBJECT e finestre di memoria eseguiti dal motore di calcolo in {} us (TLB invalidato prima in {} us; CHRAM {:#x} -> {:#x})",
@@ -970,6 +1023,103 @@ impl Gpu {
                 None => crate::arch::cpu::delay_us(5),
             }
         }
+    }
+
+    /// Comandi del copy engine: copia di `len` byte da `src` a `dst` (indirizzi virtuali),
+    /// a pezzi da 1 GiB; l'ultimo pezzo riscrive le cache e poi scrive `seq` nel semaforo
+    /// del copy engine (`sem` + 0x40), da aspettare con `wait_copy`.
+    fn copy_cmds(&self, src: u64, dst: u64, len: u64, seq: u32) -> Vec<u32> {
+        let ce = |addr: u32, n: u32| mhdr(addr, n) | (SUBCH_COPY << 13);
+        let sva = VA_SYS + self.sem.pa + 0x40;
+        let mut c: Vec<u32> = alloc::vec![ce(CE_SEMAPHORE_A, 3), (sva >> 32) as u32, sva as u32, seq];
+        let mut done = 0;
+        while done < len {
+            let n = (len - done).min(COPY_CHUNK);
+            let (s, d) = (src + done, dst + done);
+            let last = done + n == len;
+            let flags = DMA_PITCH
+                | DMA_DISABLE_PLC
+                | if done == 0 { DMA_NON_PIPELINED } else { DMA_PIPELINED }
+                | if last { DMA_FLUSH | DMA_SEMAPHORE } else { 0 };
+            c.extend_from_slice(&[ce(CE_OFFSET_IN_UPPER, 4), (s >> 32) as u32, s as u32, (d >> 32) as u32, d as u32]);
+            c.extend_from_slice(&[ce(CE_LINE_LENGTH_IN, 1), n as u32, ce(CE_LAUNCH_DMA, 1), flags]);
+            done += n;
+        }
+        c
+    }
+
+    /// Comandi del copy engine: riempie `len` byte (multiplo di 4) a `dst` con la parola
+    /// `value` (REMAP con la costante A), poi scrive `seq` nel semaforo del copy engine.
+    fn fill_cmds(&self, dst: u64, len: u64, value: u32, seq: u32) -> Vec<u32> {
+        let ce = |addr: u32, n: u32| mhdr(addr, n) | (SUBCH_COPY << 13);
+        let sva = VA_SYS + self.sem.pa + 0x40;
+        // Componenti da 4 byte, una sola in uscita, presa dalla costante A.
+        let mut c: Vec<u32> = alloc::vec![
+            ce(CE_SEMAPHORE_A, 3),
+            (sva >> 32) as u32,
+            sva as u32,
+            seq,
+            ce(CE_SET_REMAP_CONST_A, 1),
+            value,
+            ce(CE_SET_REMAP_COMPONENTS, 1),
+            4 | (3 << 16),
+        ];
+        let mut done = 0;
+        while done < len {
+            let n = (len - done).min(COPY_CHUNK);
+            let d = dst + done;
+            let last = done + n == len;
+            let flags = DMA_PITCH
+                | DMA_DISABLE_PLC
+                | DMA_REMAP
+                | if done == 0 { DMA_NON_PIPELINED } else { DMA_PIPELINED }
+                | if last { DMA_FLUSH | DMA_SEMAPHORE } else { 0 };
+            c.extend_from_slice(&[ce(CE_OFFSET_IN_UPPER + 8, 2), (d >> 32) as u32, d as u32]);
+            c.extend_from_slice(&[ce(CE_LINE_LENGTH_IN, 1), (n / 4) as u32, ce(CE_LAUNCH_DMA, 1), flags]);
+            done += n;
+        }
+        c
+    }
+
+    /// Copia (o riempimento) con il copy engine in un lavoro, e attesa della fine.
+    /// Restituisce i microsecondi dal campanello alla fine.
+    fn run_copy(&mut self, rpc: &mut Rpc, build: impl Fn(&Gpu, u32) -> Vec<u32>) -> Result<u64, String> {
+        if let Err(e) = &self.ce {
+            return Err(format!("copy engine non disponibile: {}", e));
+        }
+        // Il copy engine scrive nel suo semaforo il numero del lavoro che lo contiene.
+        let seq = self.seq.wrapping_add(1);
+        let cmds = build(self, seq);
+        let t0 = crate::arch::cpu::rdtsc();
+        let got = self.submit(rpc, &cmds)?;
+        debug_assert_eq!(got, seq);
+        self.wait(rpc, seq, 10_000_000)?;
+        loop {
+            crate::arch::cpu::clflush_range(self.sem.pa + 0x40, 4);
+            let v = self.sem.r32(0x40);
+            if v.wrapping_sub(seq) as i32 >= 0 {
+                return Ok(crate::arch::cpu::elapsed_us(t0));
+            }
+            if crate::arch::cpu::elapsed_us(t0) > 10_000_000 {
+                return Err(format!(
+                    "copia del lavoro {} non finita entro 10 s: semaforo del copy engine {}, {}",
+                    seq,
+                    v,
+                    mmu_fault(self.bar0)
+                ));
+            }
+            crate::arch::cpu::delay_us(5);
+        }
+    }
+
+    /// Copia `len` byte da `src` a `dst` (indirizzi virtuali della GPU) con il copy engine.
+    pub fn copy(&mut self, rpc: &mut Rpc, src: u64, dst: u64, len: u64) -> Result<u64, String> {
+        self.run_copy(rpc, |g, seq| g.copy_cmds(src, dst, len, seq))
+    }
+
+    /// Riempie `len` byte (multiplo di 4) a `dst` con la parola `value`.
+    pub fn fill(&mut self, rpc: &mut Rpc, dst: u64, len: u64, value: u32) -> Result<u64, String> {
+        self.run_copy(rpc, |g, seq| g.fill_cmds(dst, len, value, seq))
     }
 
     /// Manda un lavoro e ne aspetta la fine (al massimo 3 s).
@@ -1177,6 +1327,68 @@ pub(super) fn memory_test() -> Result<String, String> {
             PROVA_N * LAUNCHES
         );
         if bad != 0 {
+            return Err(msg);
+        }
+        out.push(msg);
+
+        // 4. Copy engine: 256 MiB dalla RAM di sistema alla VRAM e ritorno, poi riempimento.
+        if let Err(e) = &gpu.ce {
+            return Err(format!("copy engine non disponibile: {}", e));
+        }
+        const BIG: u64 = 256 << 20;
+        let src = Buf::new(BIG)?;
+        let back = Buf::new(BIG)?;
+        let pat = |i: u64| i.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0xa11_a11a_11a1_1a11;
+        for i in 0..BIG / 8 {
+            src.w64(i as usize * 8, pat(i));
+        }
+        let vbuf = mem::vram_alloc(BIG, 2 << 20)?;
+        let (src_va, back_va, vva) = (gpu.map_sys(&src)?, gpu.map_sys(&back)?, gpu.va_vram(vbuf));
+        let gbs = |us: u64| BIG as f64 / us.max(1) as f64 / 1000.0;
+        let up = gpu.copy(rpc, src_va, vva, BIG)?;
+        // Qualche parola rilette con PRAMIN: la VRAM giusta, all'indirizzo fisico giusto.
+        let vm = Mem::Vid { bar0, pa: vbuf, len: BIG };
+        let probes = [0u64, 4096, BIG / 2 + 8, BIG - 64];
+        let vram_bad = probes
+            .iter()
+            .filter(|&&o| {
+                let w = vm.read_words(o as usize, 2);
+                ((w[1] as u64) << 32 | w[0] as u64) != pat(o / 8)
+            })
+            .count();
+        let down = gpu.copy(rpc, vva, back_va, BIG)?;
+        let differ = |flush: bool| -> u64 {
+            if flush {
+                crate::arch::cpu::clflush_range(back.pa, BIG);
+            }
+            (0..BIG / 8).filter(|&i| back.r64(i as usize * 8) != pat(i)).count() as u64
+        };
+        let mut bad = differ(false);
+        let bad_noflush = bad;
+        if bad != 0 {
+            bad = differ(true);
+        }
+        let fill = gpu.fill(rpc, vva, BIG, 0xdead_beef)?;
+        let fill_bad = probes.iter().filter(|&&o| vm.read_words(o as usize, 1)[0] != 0xdead_beef).count();
+        gpu.vmm.unmap_4k(src_va, BIG);
+        gpu.vmm.unmap_4k(back_va, BIG);
+        mem::vram_free(vbuf, BIG);
+        crate::phys::free(src.pa, src.len);
+        crate::phys::free(back.pa, back.len);
+        let msg = format!(
+            "copy engine: 256 MiB RAM → VRAM in {} us ({:.1} GB/s), VRAM → RAM in {} us ({:.1} GB/s), parole diverse {}{}, controlli nella VRAM sbagliati {}; riempimento di 256 MiB in {} us ({:.1} GB/s), controlli sbagliati {}",
+            up,
+            gbs(up),
+            down,
+            gbs(down),
+            bad,
+            if bad_noflush != bad { format!(" ({} senza clflush)", bad_noflush) } else { String::new() },
+            vram_bad,
+            fill,
+            gbs(fill),
+            fill_bad
+        );
+        if bad != 0 || vram_bad != 0 || fill_bad != 0 {
             return Err(msg);
         }
         out.push(msg);

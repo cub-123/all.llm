@@ -165,10 +165,13 @@ poi la RTX 2080 (Turing) del PC di sviluppo, Ampere e Ada.
   usare la vecchia traduzione), canale di calcolo sempre pronto con lavori in
   sequenza: programma con i risultati nella VRAM, 100 lanci in un solo lavoro
   in 77 µs, tutti i valori giusti.
-- Prossimi passi: copia veloce dalla RAM di sistema alla VRAM (copy engine
-  del canale di GR o programma di copia: la finestra PRAMIN fa solo ~5 MB/s),
-  memoria locale degli shader, poi i programmi per l'inferenza (prodotti
-  matrice-vettore quantizzati, attenzione) come per la GPU AMD.
+- ✅ Copia veloce (19/12/2026): il copy engine della grafica (CE0, GRCE)
+  lavora nello stesso canale del calcolo, sul sottocanale 4: 256 MiB dalla RAM
+  di sistema alla VRAM in 6 ms (45 GB/s), ritorno a 36,5 GB/s, riempimento
+  della VRAM a 90 GB/s, dati identici (la finestra PRAMIN fa ~5 MB/s).
+- Prossimi passi: memoria locale degli shader e barriere fra lanci
+  dipendenti, poi i programmi per l'inferenza (prodotti matrice-vettore
+  quantizzati, attenzione) e il motore come per la GPU AMD.
 
 ## Fase 6 — GPU AMD 🔨
 

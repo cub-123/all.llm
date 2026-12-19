@@ -79,7 +79,9 @@ manteniamo la mappatura identità della memoria.
   TLB si invalida dai registri NV_VIRTUAL_FUNCTION_PRIV_MMU_INVALIDATE prima
   del lavoro successivo. Il canale di calcolo resta pronto dopo il passo
   "calcolo": i lavori sono pezzi di un anello di pushbuffer chiusi da un
-  semaforo con il numero di sequenza.
+  semaforo con il numero di sequenza. Nello stesso canale lavora il copy
+  engine della grafica (GRCE, sottocanale 4): copia i pesi dalla RAM di
+  sistema alla VRAM a velocità PCIe e riempie la VRAM.
 - **GPU AMD**: il firmware (PSP, SMU, RLC, MEC, SDMA) è in linux-firmware, i
   registri sono documentati nel driver libero amdgpu, e i kernel di calcolo si
   compilano in anticipo con LLVM (backend AMDGPU).
