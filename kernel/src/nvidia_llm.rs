@@ -6,6 +6,7 @@
 //! dipendenti e misura della banda della VRAM.
 
 use super::canale::{self, Gpu, GPU};
+use super::potenza;
 use super::mem::{self, VA_SYS, VA_VRAM};
 use super::*;
 use allm_llm::gguf::GgmlType;
@@ -1320,6 +1321,13 @@ pub(super) fn barrier_test() -> Result<String, String> {
 /// e dopo ciascuno misura la banda della VRAM sotto carico continuo (300 ms di
 /// letture con leggi.comp): ~540 GB/s = memoria a 9001 MHz, oltre 800 = 14001 MHz.
 pub(super) fn pstate_test() -> Result<String, String> {
+    potenza::set_auto(false);
+    let r = pstate_test_inner();
+    potenza::set_auto(true);
+    r
+}
+
+fn pstate_test_inner() -> Result<String, String> {
     let mut g = RPC.lock();
     let rpc = g.as_mut().ok_or("GSP-RM non avviato (prima i passi gsp e info)")?;
     let mut gl = GPU.lock();
@@ -1403,12 +1411,14 @@ pub(super) fn pstate_test() -> Result<String, String> {
         // vPstate massimo consentito = 0 (il più veloce), come una richiesta del BIOS.
         let r = ctl(rpc, (hic, his), 0x2080_0ad6, &0u32.to_le_bytes());
         out.push(format!("SET_VPSTATE 0 {}: {}", r, measure(gpu, rpc)?));
-        // Limite di potenza del Dynamic Boost (canale::CTRL_PMGR_DYNAMIC_BOOST_LIMIT).
-        // Il canale lo imposta già a 150 W: prima 80 W (come nvidia-powerd a riposo), poi di
-        // nuovo il valore del canale.
-        for mw in [80_000u32, canale::DYNAMIC_BOOST_MW] {
-            let p = canale::dynamic_boost_params(mw);
-            let r = ctl(rpc, (H_CLIENT, H_SUBDEVICE), canale::CTRL_PMGR_DYNAMIC_BOOST_LIMIT, &p);
+        // Limite di potenza del Dynamic Boost (potenza::set_limit): quello di riposo e quello
+        // di lavoro, con la gestione automatica spenta (altrimenti il primo lavoro della
+        // misura lo rialzerebbe).
+        for mw in [potenza::IDLE_MW, potenza::BUSY_MW] {
+            let r = match potenza::set_limit(rpc, mw) {
+                Ok(()) => String::from("ok"),
+                Err(e) => e,
+            };
             out.push(format!("limite Dynamic Boost {} W {}: {}", mw / 1000, r, measure(gpu, rpc)?));
         }
         // Boost senza il flag CUDA (che su alcune GPU limita la memoria).
@@ -1417,6 +1427,108 @@ pub(super) fn pstate_test() -> Result<String, String> {
         boost[4..8].copy_from_slice(&0xffff_ffffu32.to_le_bytes());
         let r = ctl(rpc, (H_CLIENT, H_SUBDEVICE), 0x2080_0a9a, &boost);
         out.push(format!("boost senza CUDA {}: {}", r, measure(gpu, rpc)?));
+        Ok(out)
+    })();
+    vram.free();
+    prog.free(gpu);
+    res.map(|v| v.join("; "))
+}
+
+/// Passo "potenza": sensori e stato della GPU a riposo con il limite di riposo e con
+/// quello di lavoro, banda nel tempo dopo l'inizio del carico (con il limite già alto,
+/// con il limite alzato insieme al carico come fa la gestione automatica, e con quello di
+/// riposo) e consumo sotto carico. Gestione automatica spenta durante la prova.
+pub(super) fn power_test() -> Result<String, String> {
+    potenza::set_auto(false);
+    let r = power_test_inner();
+    potenza::set_auto(true);
+    r
+}
+
+fn power_test_inner() -> Result<String, String> {
+    let mut g = RPC.lock();
+    let rpc = g.as_mut().ok_or("GSP-RM non avviato (prima i passi gsp e info)")?;
+    let mut gl = GPU.lock();
+    let gpu = gl.as_mut().ok_or("canale di calcolo non pronto (prima il passo calcolo)")?;
+    const LEN: u64 = 64 << 20;
+    const GROUPS: u32 = 600;
+    const LOAD_US: u64 = 1_500_000;
+    const REST_US: u64 = 3_000_000;
+    let threads = GROUPS * 256;
+    let mut vram = VramSet(Vec::new());
+    let mut prog = Program::new(gpu, rpc, LEGGI_CODE, LEGGI_QMD, 16)?;
+    let res = (|| -> Result<Vec<String>, String> {
+        let data = vram.take(LEN)?;
+        let ob = vram.take(threads as u64 * 4)?;
+        let mut lp = [0u8; 24];
+        lp[0..8].copy_from_slice(&(VA_VRAM + data).to_le_bytes());
+        lp[8..16].copy_from_slice(&(VA_VRAM + ob).to_le_bytes());
+        lp[16..20].copy_from_slice(&((LEN / 16) as u32).to_le_bytes());
+        lp[20..24].copy_from_slice(&threads.to_le_bytes());
+        // Carico continuo per LOAD_US: banda di ogni lavoro (4 letture da 64 MiB) con il
+        // momento in cui è finito; alla fine i sensori (aggiornati ogni 500 ms).
+        let mut load = |gpu: &mut Gpu, rpc: &mut Rpc, raise: bool| -> Result<(Vec<(u64, f64)>, String), String> {
+            let t0 = crate::arch::cpu::rdtsc();
+            if raise {
+                potenza::set_limit(rpc, potenza::BUSY_MW)?;
+            }
+            let mut v = Vec::new();
+            while crate::arch::cpu::elapsed_us(t0) < LOAD_US {
+                let mut cmds: Vec<u32> = Vec::new();
+                for _ in 0..4 {
+                    cmds.extend_from_slice(&prog.launch(&lp, [GROUPS, 1, 1]));
+                    cmds.extend_from_slice(&canale::barrier());
+                }
+                let us = gpu.run(rpc, &cmds)?;
+                v.push((crate::arch::cpu::elapsed_us(t0), LEN as f64 * 4.0 / us.max(1) as f64 / 1000.0));
+            }
+            Ok((v, potenza::sensors_text()))
+        };
+        // Banda media in finestre di tempo dall'inizio del carico.
+        let windows = |v: &[(u64, f64)]| -> String {
+            let edges = [0u64, 20_000, 50_000, 100_000, 200_000, 500_000, 1_000_000, LOAD_US];
+            let mut parts = Vec::new();
+            for w in edges.windows(2) {
+                let xs: Vec<f64> = v.iter().filter(|(t, _)| *t > w[0] && *t <= w[1]).map(|(_, b)| *b).collect();
+                if !xs.is_empty() {
+                    parts.push(format!("{}-{} ms {:.0}", w[0] / 1000, w[1] / 1000, xs.iter().sum::<f64>() / xs.len() as f64));
+                }
+            }
+            parts.join(", ")
+        };
+        let rest = || crate::arch::cpu::delay_us(REST_US);
+        let mut out = Vec::new();
+        out.push(format!("all'inizio: {}", potenza::sensors_text()));
+        potenza::set_limit(rpc, potenza::IDLE_MW)?;
+        rest();
+        out.push(format!("a riposo con {} W: {}", potenza::IDLE_MW / 1000, potenza::sensors_text()));
+        potenza::set_limit(rpc, potenza::BUSY_MW)?;
+        rest();
+        out.push(format!("a riposo con {} W: {}", potenza::BUSY_MW / 1000, potenza::sensors_text()));
+        let (v, s) = load(gpu, rpc, false)?;
+        out.push(format!("carico con il limite già a {} W: GB/s {}; sotto carico: {}", potenza::BUSY_MW / 1000, windows(&v), s));
+        potenza::set_limit(rpc, potenza::IDLE_MW)?;
+        rest();
+        let (v, s) = load(gpu, rpc, true)?;
+        out.push(format!("carico con il limite alzato all'inizio (automatico): GB/s {}; sotto carico: {}", windows(&v), s));
+        potenza::set_limit(rpc, potenza::IDLE_MW)?;
+        rest();
+        let (v, s) = load(gpu, rpc, false)?;
+        out.push(format!("carico con il limite di riposo {} W: GB/s {}; sotto carico: {}", potenza::IDLE_MW / 1000, windows(&v), s));
+        rest();
+        out.push(format!("di nuovo a riposo: {}", potenza::sensors_text()));
+        // Scansione dei limiti: banda a regime (dopo 500 ms) e consumo sotto carico.
+        let mut scan = Vec::new();
+        for w in [90u32, 100, 110, 120, 130, 150] {
+            potenza::set_limit(rpc, w * 1000)?;
+            crate::arch::cpu::delay_us(1_000_000);
+            let (v, _) = load(gpu, rpc, false)?;
+            let xs: Vec<f64> = v.iter().filter(|(t, _)| *t > 500_000).map(|(_, b)| *b).collect();
+            let gbs = xs.iter().sum::<f64>() / xs.len().max(1) as f64;
+            scan.push(format!("{} W {:.0} GB/s ({})", w, gbs, potenza::sensors_short()));
+        }
+        potenza::set_limit(rpc, potenza::IDLE_MW)?;
+        out.push(format!("scansione dei limiti: {}", scan.join(", ")));
         Ok(out)
     })();
     vram.free();

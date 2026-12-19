@@ -563,23 +563,6 @@ const CTRL_PERF_SET_POWERSTATE: u32 = 0x2080_205b;
 /// NV2080_CTRL_CMD_INTERNAL_PERF_GET_AUX_POWER_STATE e NV2080_CTRL_CMD_PERF_SET_AUX_POWER_STATE.
 const CTRL_INTERNAL_GET_AUX_POWER_STATE: u32 = 0x2080_0a81;
 const CTRL_PERF_SET_AUX_POWER_STATE: u32 = 0x2080_2092;
-/// Limite di potenza del Dynamic Boost: controllo PMGR privilegiato (categoria 0xe6, indice
-/// 0x34) assente dagli header aperti, registrato da nvidia-powerd con tools/rmtrace il
-/// 19/12/2026. Parametri da 392 byte, parole (0, 1, 0, milliwatt, 0xf7). nvidia-powerd lo
-/// manda a 80 W a riposo e a 150 W sotto carico: senza (o a 80 W) la GPU del portatile resta
-/// in P4 con la memoria a 9001 MHz (~560 GB/s), a 150 W passa a P0 (14001 MHz, ~850 GB/s),
-/// anche con il driver NVIDIA. Le protezioni termiche restano al firmware della GPU.
-pub(super) const CTRL_PMGR_DYNAMIC_BOOST_LIMIT: u32 = 0x2080_e634;
-pub(super) const DYNAMIC_BOOST_MW: u32 = 150_000;
-
-pub(super) fn dynamic_boost_params(mw: u32) -> [u8; 392] {
-    let mut p = [0u8; 392];
-    p[4..8].copy_from_slice(&1u32.to_le_bytes());
-    p[12..16].copy_from_slice(&mw.to_le_bytes());
-    p[16..20].copy_from_slice(&0xf7u32.to_le_bytes());
-    p
-}
-
 /// Sottocanale del copy engine sui canali di GR (come NVK, SUBC_NV90B5).
 const SUBCH_COPY: u32 = 4;
 /// Anello del pushbuffer e voci del GPFIFO del canale di calcolo.
@@ -1000,12 +983,9 @@ impl Gpu {
             Ok(_) => format!("prestazioni massime chieste a GSP-RM: {} -> {}", before, pstate(rpc)),
             Err(e) => format!("PERF_BOOST non riuscito ({}), stato {}", e, before),
         });
-        // Il limite di potenza che sblocca P0 (come nvidia-powerd sotto carico).
-        let res = rpc.control(hc, H_SUBDEVICE, CTRL_PMGR_DYNAMIC_BOOST_LIMIT, &dynamic_boost_params(DYNAMIC_BOOST_MW));
-        out.push(match res {
-            Ok(_) => format!("limite di potenza Dynamic Boost: {} W", DYNAMIC_BOOST_MW / 1000),
-            Err(e) => format!("limite di potenza Dynamic Boost non accettato: {}", e),
-        });
+        // Sensori e limite di potenza del Dynamic Boost: alto solo quando la GPU lavora
+        // (senza, la GPU del portatile resta in P4).
+        super::potenza::init(rpc, out);
         Ok(gpu)
     }
 
@@ -1048,6 +1028,7 @@ impl Gpu {
 
     /// Manda un lavoro così com'è, chiuso dal semaforo con il suo numero di sequenza.
     fn submit_raw(&mut self, rpc: &mut Rpc, cmds: &[u32]) -> Result<u32, String> {
+        super::potenza::busy(rpc);
         let seq = self.seq.wrapping_add(1);
         let sva = VA_SYS + self.sem.pa;
         let tail = [mhdr(M_SEM_ADDR, 4), sva as u32, (sva >> 32) as u32, seq, 0, mhdr(M_SEM_EXECUTE, 1), SEM_RELEASE_WFI];

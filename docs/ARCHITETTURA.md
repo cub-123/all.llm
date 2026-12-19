@@ -94,9 +94,12 @@ manteniamo la mappatura identità della memoria.
   primi strati (`Model::forward_head`), il copy engine porta lo stato residuo
   nella VRAM e la GPU fa gli strati che restano e l'uscita. Sui portatili la
   GPU resta nello stato P4 finché nessuno alza il limite di potenza del Dynamic
-  Boost (sotto Linux lo fa il demone `nvidia-powerd`): all'apertura del canale
-  all.llm manda lo stesso controllo (PMGR 0x2080e634, 150 W) e la memoria va a
-  piena frequenza.
+  Boost (sotto Linux lo fa il demone `nvidia-powerd`). `nvidia_potenza.rs`
+  manda lo stesso controllo (PMGR 0x2080e634): 80 W a riposo, 150 W appena la
+  GPU riceve un lavoro (la memoria va a piena frequenza in ~50 ms), di nuovo
+  80 W dopo 10 s senza lavori. I sensori (consumo, temperatura, stato P,
+  frequenze) arrivano senza RPC: come il Kernel RM, all.llm dà a GSP-RM una
+  pagina della RAM di sistema che GSP-RM aggiorna ogni 500 ms.
 - **GPU AMD**: il firmware (PSP, SMU, RLC, MEC, SDMA) è in linux-firmware, i
   registri sono documentati nel driver libero amdgpu, e i kernel di calcolo si
   compilano in anticipo con LLVM (backend AMDGPU).

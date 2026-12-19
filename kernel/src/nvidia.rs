@@ -34,6 +34,11 @@ mod gsp;
 
 pub use gsp::llm::NvModel;
 
+/// Ogni secondo dal ciclo principale: gestione del limite di potenza della GPU.
+pub fn tick() {
+    gsp::power_tick()
+}
+
 /// Il canale di calcolo è pronto: si possono caricare modelli sulla GPU NVIDIA.
 pub fn llm_ready() -> bool {
     gsp::llm::ready()
@@ -54,7 +59,7 @@ pub fn set_pci(pci: Pci) {
 }
 
 /// Passi del driver che si possono chiedere dalla rete (POST /api/nvidia/passo).
-pub const STEP_NAMES: &[&str] = &["firmware", "gsp", "info", "copia", "copia-vram", "calcolo", "memoria", "matvec", "barriere", "pstato", "modello", "modello-profilo", "barriera-0", "barriera-1", "barriera-2", "barriera-3", "barriera-4"];
+pub const STEP_NAMES: &[&str] = &["firmware", "gsp", "info", "copia", "copia-vram", "calcolo", "memoria", "matvec", "barriere", "pstato", "potenza", "modello", "modello-profilo", "barriera-0", "barriera-1", "barriera-2", "barriera-3", "barriera-4"];
 
 /// Passo che si può chiedere dalla rete: quelli di `STEP_NAMES` e "strati-N".
 pub fn is_step(name: &str) -> bool {
@@ -74,6 +79,7 @@ pub fn step(name: &str) {
         "matvec" => gsp::matvec_test(),
         "barriere" => gsp::barrier_test(),
         "pstato" => gsp::pstate_test(),
+        "potenza" => gsp::power_test(),
         n if n.starts_with("strati-") => gsp::set_max_layers(n[7..].parse().unwrap_or(0)),
         b if b.starts_with("barriera-") => gsp::set_barrier(b[9..].parse().unwrap_or(99)),
         // Modello caricato: gli stessi token sulla CPU e sulla GPU (come per la GPU AMD).
@@ -218,6 +224,9 @@ pub fn report() -> String {
     let mut r = REPORT.lock().clone();
     if !r.is_empty() && !r.ends_with('\n') {
         r.push('\n');
+    }
+    if let Some(p) = gsp::power_text() {
+        r.push_str(&format!("energia: {}\n", p));
     }
     for s in STEPS.lock().iter() {
         r.push_str(s);

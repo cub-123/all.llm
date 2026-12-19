@@ -19,6 +19,23 @@ mod canale;
 mod mem;
 #[path = "nvidia_llm.rs"]
 pub(super) mod llm;
+#[path = "nvidia_potenza.rs"]
+mod potenza;
+
+/// Ogni secondo dal ciclo principale: limite di potenza di riposo dopo un po' senza lavori.
+pub(super) fn power_tick() {
+    potenza::tick()
+}
+
+/// Sensori della GPU (consumo, temperatura, stato P, frequenze) e limite di potenza.
+pub(super) fn power_text() -> Option<String> {
+    potenza::report()
+}
+
+/// Passo "potenza" (sensori e stato con i due limiti, tempo per arrivare alla banda piena).
+pub(super) fn power_test() -> Result<String, String> {
+    llm::power_test()
+}
 
 /// Passo "copia" (primo canale con il copy engine).
 pub(super) fn copy_test(vram: bool) -> Result<String, String> {

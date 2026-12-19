@@ -23,7 +23,8 @@ passi() { curl -sf --max-time 10 "$api/api/nvidia" | grep -c '^passo ' || true; 
 passo() {
     local prima ora
     prima=$(passi)
-    curl -sf --max-time 10 -X POST --data "$1" "$api/api/nvidia/passo" >/dev/null ||
+    # La risposta arriva quando il ciclo principale riparte, cioè anche a passo finito.
+    curl -sf --max-time 900 -X POST --data "$1" "$api/api/nvidia/passo" >/dev/null ||
         { echo "passo $1: richiesta rifiutata"; return 1; }
     for _ in $(seq 1 "${ALLM_NVIDIA_ATTESA:-120}"); do
         ora=$(passi)

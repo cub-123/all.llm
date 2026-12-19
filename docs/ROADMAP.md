@@ -216,6 +216,15 @@ poi la RTX 2080 (Turing) del PC di sviluppo, Ampere e Ada.
   Qwen3-0.6B Q8_0 da 241,6 a **304,6**, stesse risposte della CPU. Strumenti: passo `pstato` (banda dopo ogni
   tentativo), `tools/vk-banda` (stessa misura con Vulkan sotto Linux, per il
   confronto fra driver), `tools/acpi-tabelle.sh` (tabelle ACPI da `GET /api/acpi`).
+- ✅ Energia della GPU NVIDIA (19/12/2026): sensori come il Kernel RM, con
+  una pagina della RAM di sistema che GSP-RM aggiorna da sola ogni 500 ms
+  (consumo, temperatura, stato P, frequenze, utilizzo, limite applicato:
+  riga `energia` in `GET /api/nvidia`). Limite di potenza variabile come
+  `nvidia-powerd`: 80 W a riposo (17 W di consumo, P4), 150 W dal primo
+  lavoro (P0 in ~50 ms), di nuovo 80 W dopo 10 s senza lavori (a riposo con
+  150 W si consumano 25 W). Qwen3-8B resta a 103 token/s. Il passo `potenza`
+  misura tutto e prova i limiti intermedi: 110-120 W danno P2 (memoria a
+  11001 MHz), da 130 W P0; sotto carico a 150 W la GPU consuma ~140 W.
 - Prossimi passi: norma e RoPE dentro l'attenzione (~3%), RTX 2080 (Turing)
   del PC di sviluppo. La memoria locale degli shader servirà
   solo per programmi che riversano i registri: `nak-compila.sh` oggi li rifiuta.
