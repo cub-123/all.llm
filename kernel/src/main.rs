@@ -698,6 +698,7 @@ extern "sysv64" fn after_exit_boot_services() -> ! {
     // Ciclo di attesa: aggiorna l'orologio di sistema nella barra di stato.
     let reboot_at = boot.auto_reboot_s.map(|t| cpu::elapsed_us(boot.boot_tsc) / 1_000_000 + t);
     if let Some(t) = boot.auto_reboot_s {
+        PROVA_ATTIVA.store(true, core::sync::atomic::Ordering::Relaxed);
         kprintln!("\x1b[93mModalità prova: riavvio automatico tra {} s.\x1b[0m", t);
         // Riavvio di sicurezza 30 s dopo, se il ciclo principale resta bloccato.
         cpu::set_watchdog(boot.boot_tsc, (cpu::elapsed_us(boot.boot_tsc) / 1_000_000 + t + 30) * 1_000_000);
@@ -720,7 +721,7 @@ extern "sysv64" fn after_exit_boot_services() -> ! {
             amdgpu::tick();
             let mut right = format!("attivo da {:02}:{:02}:{:02}", s / 3600, (s / 60) % 60, s % 60);
             if let Some(at) = reboot_at {
-                if s >= at {
+                if s >= at || PROVA_FINITA.load(core::sync::atomic::Ordering::Relaxed) {
                     kprintln!("Riavvio in corso (modalità prova)...");
                     console::with_net(|n| n.drain(300_000));
                     power::reboot();
@@ -735,6 +736,11 @@ extern "sysv64" fn after_exit_boot_services() -> ! {
         core::hint::spin_loop();
     }
 }
+
+/// Modalità prova (riavvio automatico) e richiesta di riavvio anticipato dalla rete
+/// (`POST /api/prova/fine`, quando la prova remota ha finito).
+pub static PROVA_ATTIVA: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+pub static PROVA_FINITA: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// Avvia i processori secondari e misura calcolo e banda di memoria.
 fn start_cpus_and_measure(boot: &BootState) {

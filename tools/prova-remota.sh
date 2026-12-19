@@ -139,6 +139,9 @@ if wait_ip; then
     if [ -n "${ALLM_MODELLO:-}" ]; then
         model_test
     fi
+    # Prove finite: all.llm si riavvia subito invece di aspettare tutti i secondi.
+    curl -sf --max-time 5 -X POST "http://$aip/api/prova/fine" >/dev/null &&
+        echo "Prove finite dopo $(($(date +%s) - t0)) s: all.llm si riavvia."
 fi
 
 # Attende lo spegnimento...

@@ -105,6 +105,9 @@ make prova-remota HOST=utente@indirizzo HTTPS=1    # scarica anche Qwen3-0.6B da
 Mentre all.llm è acceso, la prova interroga il catalogo dei modelli (HTTPS
 verso Hugging Face: DNS, TLS e verifica dei certificati sull'hardware vero);
 con `HTTPS=1` scarica anche un modello da Hugging Face e ne verifica lo SHA-256.
+Finite le prove, lo script chiede ad all.llm di riavviarsi subito
+(`POST /api/prova/fine`, accettato solo in modalità prova): `SECONDI` è solo il
+tempo massimo, se lo script non arriva in fondo.
 
 Per provare la chat dal browser per un po' di tempo:
 

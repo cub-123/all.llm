@@ -480,6 +480,15 @@ fn handle(
                 json_response("501 Not Implemented", "{\"ok\":false,\"errore\":\"spegnimento ACPI non disponibile su questo PC\"}")
             }
         }
+        ("POST", "/api/prova/fine") => {
+            // Solo in modalità prova (il PC si riavvierebbe comunque da solo): riavvio subito.
+            if crate::PROVA_ATTIVA.load(core::sync::atomic::Ordering::Relaxed) {
+                crate::PROVA_FINITA.store(true, core::sync::atomic::Ordering::Relaxed);
+                json_response("202 Accepted", "{\"ok\":true}")
+            } else {
+                json_response("403 Forbidden", "{\"ok\":false,\"errore\":\"non in modalità prova\"}")
+            }
+        }
         ("POST", "/api/sistema/riavvia") => {
             let firma = crate::json::parse(core::str::from_utf8(body).unwrap_or(""))
                 .ok()
