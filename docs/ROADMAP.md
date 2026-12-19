@@ -195,7 +195,9 @@ poi la RTX 2080 (Turing) del PC di sviluppo, Ampere e Ada.
   primi strati (stessa scelta automatica della GPU AMD; passo `strati-N` per le
   prove). Qwen3-8B con 20 strati su 36 sulla GPU: 26,1 token/s (sola CPU 13,8),
   stesso testo della CPU. qwen3:14b (9,3 GB, con `attn_v` in F16) entra tutto
-  nei 16 GB: **40,8 token/s** (CPU 5,5).
+  nei 16 GB: **40,8 token/s** (CPU 5,5). qwen3:32b (20 GB) diviso in
+  automatico, 46 strati su 64 sulla GPU (15,3 GB in 2 s): 6,8 token/s (sola
+  CPU 2,5), stessa risposta della CPU.
 - Prossimi passi: meno lanci per token (attenzione dimensionata sulla
   posizione, altre unioni), stato P della GPU del portatile (limiti di
   potenza concordati con il BIOS), RTX 2080 (Turing) del PC di sviluppo. La memoria locale degli shader servirà

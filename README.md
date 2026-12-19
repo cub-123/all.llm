@@ -39,8 +39,9 @@ hardware diverso:
 >   GPU, canale di calcolo, copy engine (45 GB/s dalla RAM alla VRAM). I programmi
 >   sono scritti in GLSL e compilati in SASS con NAK, il compilatore libero di Mesa.
 >   **Qwen3-8B Q4_K_M gira sulla GPU a 72,9 token/s** (11,2 sulla CPU dello stesso
->   portatile), Qwen3-0.6B a 205 token/s, con le stesse risposte della CPU anche
->   tramite le API.
+>   portatile), Qwen3-0.6B a 205 token/s, qwen3:14b a 40,8; i modelli più grandi
+>   della VRAM si dividono fra GPU e CPU (qwen3:32b a 6,8 token/s, 2,5 sulla sola
+>   CPU). Stesse risposte della CPU, anche tramite le API.
 > - **Modelli**: dalla pagina web si sceglie il modello da **Hugging Face** o dal
 >   **registro Ollama** (HTTPS con verifica dei certificati), vedendo prima se è
 >   compatibile con la macchina e quanto andrà veloce. Formati: Q4_K, Q5_K, Q6_K,
