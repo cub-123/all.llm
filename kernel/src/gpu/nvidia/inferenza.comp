@@ -10,8 +10,16 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_integer_dot_product : require
 
-layout(local_size_x = 256) in;
+// Thread per gruppo (-DWG=n, multiplo di 32) e righe per thread nei prodotti (-DROWS=1..4).
+#ifndef WG
+#define WG 256
+#endif
+#ifndef ROWS
+#define ROWS 4
+#endif
+layout(local_size_x = WG) in;
 
 // Tipi di buffer: R = sola lettura (letture in cache L1), W = sola scrittura.
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
@@ -21,8 +29,11 @@ layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer V4
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer U4R { uvec4 v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32R { uint v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer H16W { float16_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer U32W { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer I32R { int v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer I32W { int v[]; };
 
-shared float tmp[8];
+shared float tmp[WG / 32];
 
 float neg_inf() {
     return uintBitsToFloat(0xff800000u);
@@ -95,6 +106,75 @@ float nib4(uint w, uint s, vec4 x) {
            float((w >> (s + 24u)) & 0xfu) * x.w;
 }
 
+#if defined(PROG_QUANT_Q8K) || defined(PROG_SWIGLU_Q8K) || defined(PROG_ADD_RMSNORM_Q8K)
+// Attivazioni in Q8_K, come Q8K::quantize del motore della CPU (e llama.cpp): per ogni
+// blocco di 256 valori il valore di modulo massimo (il primo, a parità), q = valore
+// intero più vicino (pari a metà strada) di -127 * x / max, d = 1 / (-127 / max), somme
+// dei q a gruppi di 16. Uscite: q (int8, 4 per parola), d, somme.
+shared float wmax[WG / 32];
+shared uint wfirst[WG / 32];
+shared float bval[WG / 256];
+shared int qv[WG];
+
+// Quantizza il blocco `bi` (un valore per thread, 256 thread consecutivi per blocco).
+// Tutti i thread del gruppo la chiamano insieme (barriere); `live` = blocco esistente.
+void quant_block(uint bi, float v, bool live, U32W xq, F32W xd, I32W xs) {
+    uint lid = gl_LocalInvocationID.x;
+    uint j = lid & 255u;
+    uint w0 = (lid >> 8) * 8u;
+    float a = abs(v);
+    float wm = subgroupMax(a);
+    if (subgroupElect()) {
+        wmax[gl_SubgroupID] = wm;
+    }
+    barrier();
+    float amax = 0.0;
+    for (uint k = 0u; k < 8u; k++) {
+        amax = max(amax, wmax[w0 + k]);
+    }
+    uint cand = subgroupMin(a == amax ? j : 0xffffffffu);
+    if (subgroupElect()) {
+        wfirst[gl_SubgroupID] = cand;
+    }
+    barrier();
+    uint first = 0xffffffffu;
+    for (uint k = 0u; k < 8u; k++) {
+        first = min(first, wfirst[w0 + k]);
+    }
+    if (j == first) {
+        bval[lid >> 8] = v;
+    }
+    barrier();
+    float mx = bval[lid >> 8];
+    int q = 0;
+    float dd = 0.0;
+    if (amax != 0.0) {
+        float iscale = -127.0 / mx;
+        q = min(int(roundEven(iscale * v)), 127);
+        dd = 1.0 / iscale;
+    }
+    qv[lid] = q;
+    barrier();
+    uint q0 = lid & ~255u;
+    if (live && j < 64u) {
+        uint w = (uint(qv[q0 + 4u * j]) & 0xffu) | ((uint(qv[q0 + 4u * j + 1u]) & 0xffu) << 8) |
+                 ((uint(qv[q0 + 4u * j + 2u]) & 0xffu) << 16) | ((uint(qv[q0 + 4u * j + 3u]) & 0xffu) << 24);
+        xq.v[bi * 64u + j] = w;
+    }
+    if (live && j < 16u) {
+        int t = 0;
+        for (uint k = 0u; k < 16u; k++) {
+            t += qv[q0 + 16u * j + k];
+        }
+        xs.v[bi * 16u + j] = t;
+    }
+    if (live && j == 0u) {
+        xd.v[bi] = dd;
+    }
+    barrier();
+}
+#endif
+
 #if defined(PROG_RMSNORM)
 // y = x / sqrt(media(x^2) + eps) * w, un gruppo.
 layout(push_constant) uniform P {
@@ -108,13 +188,13 @@ layout(push_constant) uniform P {
 void main() {
     uint lid = gl_LocalInvocationID.x;
     float s = 0.0;
-    for (uint i = lid; i < p.n; i += 256u) {
+    for (uint i = lid; i < p.n; i += uint(WG)) {
         float a = p.x.v[i];
         s += a * a;
     }
     s = group_sum(s);
     float scale = 1.0 / sqrt(s / float(p.n) + p.eps);
-    for (uint i = lid; i < p.n; i += 256u) {
+    for (uint i = lid; i < p.n; i += uint(WG)) {
         p.y.v[i] = p.x.v[i] * scale * p.w.v[i];
     }
 }
@@ -349,6 +429,247 @@ void main() {
     }
 }
 
+#elif defined(PROG_INC)
+// Prova delle barriere: o = x + 1, con x letto in sola lettura (cache L1).
+layout(push_constant) uniform P {
+    F32R x;
+    F32W o;
+    uint n;
+} p;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i < p.n) {
+        p.o.v[i] = p.x.v[i] + 1.0;
+    }
+}
+
+#elif defined(PROG_QUANT_Q8K)
+// x in Q8_K: un gruppo da 256 thread per blocco.
+layout(push_constant) uniform P {
+    F32R x;
+    U32W q;
+    F32W d;
+    I32W s;
+} p;
+
+void main() {
+    uint b = gl_WorkGroupID.x;
+    quant_block(b, p.x.v[b * 256u + gl_LocalInvocationID.x], true, p.q, p.d, p.s);
+}
+
+#elif defined(PROG_SWIGLU_Q8K)
+// g = silu(g) * u, poi g in Q8_K: un gruppo da 256 thread per blocco.
+layout(push_constant) uniform P {
+    F32 g;
+    F32R u;
+    U32W q;
+    F32W d;
+    I32W s;
+} p;
+
+void main() {
+    uint b = gl_WorkGroupID.x;
+    uint i = b * 256u + gl_LocalInvocationID.x;
+    float x = p.g.v[i];
+    float r = x / (1.0 + exp(-x)) * p.u.v[i];
+    p.g.v[i] = r;
+    quant_block(b, r, true, p.q, p.d, p.s);
+}
+
+#elif defined(PROG_ADD_RMSNORM_Q8K)
+// Somma residua, RMSNorm e quantizzazione in un lancio (un gruppo da WG thread):
+// se add != 0, x += y; out = x / sqrt(media(x^2) + eps) * w; se quant != 0, out in Q8_K.
+// n al massimo 8192.
+layout(push_constant) uniform P {
+    F32 x;
+    F32R y;
+    F32R w;
+    F32W outv;
+    U32W q;
+    F32W d;
+    I32W s;
+    uint n;
+    float eps;
+    uint add;
+    uint quant;
+} p;
+
+shared float sv[8192];
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    float s2 = 0.0;
+    for (uint i = lid; i < p.n; i += uint(WG)) {
+        float v = p.x.v[i];
+        if (p.add != 0u) {
+            v += p.y.v[i];
+            p.x.v[i] = v;
+        }
+        sv[i] = v;
+        s2 += v * v;
+    }
+    s2 = group_sum(s2);
+    float scale = 1.0 / sqrt(s2 / float(p.n) + p.eps);
+    for (uint i = lid; i < p.n; i += uint(WG)) {
+        float o = sv[i] * scale * p.w.v[i];
+        p.outv.v[i] = o;
+        sv[i] = o;
+    }
+    barrier();
+    if (p.quant != 0u) {
+        uint nb = p.n >> 8;
+        uint per = uint(WG) / 256u;
+        for (uint r = 0u; r < nb; r += per) {
+            uint bi = r + (lid >> 8);
+            bool live = bi < nb;
+            float v = live ? sv[bi * 256u + (lid & 255u)] : 0.0;
+            quant_block(bi, v, live, p.q, p.d, p.s);
+        }
+    }
+}
+
+#elif defined(PROG_MATVEC_Q4K_Q8)
+// y = W x con W in Q4_K (formato GGUF) e x in Q8_K (quant_q8k), come dot_q4k della CPU:
+// somme intere con dp4a, poi d * somma(sc * acc) - dmin * somma(m * somme di x) per
+// blocco. Un warp per riga (8 righe per gruppo); ogni thread metà di due sotto-blocchi
+// (64 valori: 32 byte di pesi, 64 di x), 4 thread per blocco.
+layout(push_constant) uniform P {
+    U4R w;
+    U4R xq;
+    F32R xd;
+    I32R xs;
+    F32W y;
+    uint rows;
+    uint cols;
+} p;
+
+void main() {
+    uint row = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
+    if (row >= p.rows) {
+        return;
+    }
+    uint lane = gl_SubgroupInvocationID;
+    uint nb = p.cols >> 8;
+    uint units = nb * 4u;
+    float acc = 0.0;
+    for (uint base = 0u; base < units; base += 32u) {
+        uint u = base + lane;
+        bool ok = u < units;
+        int sumi = 0, summ = 0;
+        uint b = u >> 2, pp = u & 3u;
+        uint blk = (row * nb + b) * 9u;
+        uvec4 h = uvec4(0u);
+        if (ok) {
+            h = p.w.v[blk];
+            uvec4 q0 = p.w.v[blk + 1u + 2u * pp];
+            uvec4 q1 = p.w.v[blk + 2u + 2u * pp];
+            uint xo = (b * 256u + pp * 64u) >> 4;
+            uvec4 xa0 = p.xq.v[xo], xa1 = p.xq.v[xo + 1u], xb0 = p.xq.v[xo + 2u], xb1 = p.xq.v[xo + 3u];
+            uint qq[8] = uint[8](q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w);
+            uint xl[8] = uint[8](xa0.x, xa0.y, xa0.z, xa0.w, xa1.x, xa1.y, xa1.z, xa1.w);
+            uint xh[8] = uint[8](xb0.x, xb0.y, xb0.z, xb0.w, xb1.x, xb1.y, xb1.z, xb1.w);
+            int lo = 0, hi = 0;
+            for (uint k = 0u; k < 8u; k++) {
+                lo = dotPacked4x8AccSatEXT(int(qq[k] & 0x0f0f0f0fu), int(xl[k]), lo);
+                hi = dotPacked4x8AccSatEXT(int((qq[k] >> 4) & 0x0f0f0f0fu), int(xh[k]), hi);
+            }
+            float sc0, m0, sc1, m1;
+            scale_min_k4(h, 2u * pp, sc0, m0);
+            scale_min_k4(h, 2u * pp + 1u, sc1, m1);
+            uint so = (b * 256u + pp * 64u) >> 4;
+            sumi = int(sc0) * lo + int(sc1) * hi;
+            summ = int(m0) * (p.xs.v[so] + p.xs.v[so + 1u]) + int(m1) * (p.xs.v[so + 2u] + p.xs.v[so + 3u]);
+        }
+        // Somme intere del blocco fra i suoi 4 thread.
+        sumi += subgroupShuffleXor(sumi, 1u);
+        sumi += subgroupShuffleXor(sumi, 2u);
+        summ += subgroupShuffleXor(summ, 1u);
+        summ += subgroupShuffleXor(summ, 2u);
+        if (ok && pp == 0u) {
+            vec2 dm = unpackHalf2x16(h.x);
+            float yd = p.xd.v[b];
+            acc += dm.x * yd * float(sumi) - dm.y * yd * float(summ);
+        }
+    }
+    acc = subgroupAdd(acc);
+    if (subgroupElect()) {
+        p.y.v[row] = acc;
+    }
+}
+
+#elif defined(PROG_MATVEC_Q6K_Q8)
+// y = W x con W in Q6_K (blocchi da 224 byte) e x in Q8_K, come dot_q6k della CPU:
+// d * somma(scala * somma((q - 32) * x)) per blocco, con le somme di x per il -32.
+// Un warp per riga; ogni thread 32 valori (un quarto di metà blocco), 8 thread per blocco.
+layout(push_constant) uniform P {
+    U4R w;
+    U4R xq;
+    F32R xd;
+    I32R xs;
+    F32W y;
+    uint rows;
+    uint cols;
+} p;
+
+void main() {
+    uint row = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
+    if (row >= p.rows) {
+        return;
+    }
+    uint lane = gl_SubgroupInvocationID;
+    uint nb = p.cols >> 8;
+    uint units = nb * 8u;
+    float acc = 0.0;
+    for (uint base = 0u; base < units; base += 32u) {
+        uint u = base + lane;
+        bool ok = u < units;
+        int sumi = 0;
+        uint b = u >> 3, hf = (u >> 2) & 1u, q = u & 3u;
+        uint blk = (row * nb + b) * 14u;
+        if (ok) {
+            // ql: 32 byte da hf*64 + (q&1)*32 (nibble basso o alto secondo q>>1);
+            // qh: 32 byte da 128 + hf*32 (2 bit a 2q).
+            uint qlo = blk + (hf * 64u + (q & 1u) * 32u) / 16u;
+            uint qho = blk + (128u + hf * 32u) / 16u;
+            uvec4 l0 = p.w.v[qlo], l1 = p.w.v[qlo + 1u], h0 = p.w.v[qho], h1 = p.w.v[qho + 1u];
+            uvec4 sv = p.w.v[blk + 12u];
+            uint lw[8] = uint[8](l0.x, l0.y, l0.z, l0.w, l1.x, l1.y, l1.z, l1.w);
+            uint hw[8] = uint[8](h0.x, h0.y, h0.z, h0.w, h1.x, h1.y, h1.z, h1.w);
+            uint xo = (b * 256u + hf * 128u + q * 32u) >> 4;
+            uvec4 x0 = p.xq.v[xo], x1 = p.xq.v[xo + 1u];
+            uint xw[8] = uint[8](x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w);
+            int a0 = 0, a1 = 0;
+            uint ls = (q >> 1) * 4u, hs = 2u * q;
+            for (uint k = 0u; k < 8u; k++) {
+                uint v = ((lw[k] >> ls) & 0x0f0f0f0fu) | (((hw[k] >> hs) & 0x03030303u) << 4);
+                if (k < 4u) {
+                    a0 = dotPacked4x8AccSatEXT(int(v), int(xw[k]), a0);
+                } else {
+                    a1 = dotPacked4x8AccSatEXT(int(v), int(xw[k]), a1);
+                }
+            }
+            uint g = hf * 8u + 2u * q;
+            uint so = b * 16u + g;
+            a0 -= 32 * p.xs.v[so];
+            a1 -= 32 * p.xs.v[so + 1u];
+            sumi = sbyte(byte_of(sv, g)) * a0 + sbyte(byte_of(sv, g + 1u)) * a1;
+        }
+        // Somma intera del blocco fra i suoi 8 thread.
+        sumi += subgroupShuffleXor(sumi, 1u);
+        sumi += subgroupShuffleXor(sumi, 2u);
+        sumi += subgroupShuffleXor(sumi, 4u);
+        if (ok && (u & 7u) == 0u) {
+            float d = unpackHalf2x16(p.w.v[blk + 13u].x).x;
+            acc += d * p.xd.v[b] * float(sumi);
+        }
+    }
+    acc = subgroupAdd(acc);
+    if (subgroupElect()) {
+        p.y.v[row] = acc;
+    }
+}
+
 #elif defined(PROG_EMBED_Q8)
 // x = riga ctl[1] (il token) della matrice di embedding Q8_0 riordinata.
 layout(push_constant) uniform P {
@@ -421,7 +742,7 @@ void main() {
 #elif defined(PROG_MATVEC_Q4K)
 // y = W x con W in Q4_K (formato GGUF, blocchi da 144 byte = 9 x 16). 4 thread per
 // blocco (64 valori ciascuno), `lpr` thread per riga (potenza di 2, al massimo 32);
-// ogni thread calcola 4 righe con lo stesso pezzo di x. Righe per gruppo: 8 * 32 / lpr * 4.
+// ogni thread calcola ROWS righe con lo stesso pezzo di x. Righe per gruppo: 8 * 32 / lpr * ROWS.
 layout(push_constant) uniform P {
     U4R w;
     V4R x;
@@ -434,12 +755,12 @@ layout(push_constant) uniform P {
 void main() {
     uint lane = gl_SubgroupInvocationID;
     uint rpw = 32u / p.lpr;
-    uint row0 = ((gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID) * rpw + lane / p.lpr) * 4u;
+    uint row0 = ((gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID) * rpw + lane / p.lpr) * uint(ROWS);
     uint sub = lane & (p.lpr - 1u);
     uint nb = p.cols >> 8;
     vec4 acc = vec4(0.0); // vec4, non array: niente memoria locale
     if (row0 < p.rows) {
-        uint nr = min(p.rows - row0, 4u);
+        uint nr = min(p.rows - row0, uint(ROWS));
         for (uint u = sub; u < nb * 4u; u += p.lpr) {
             uint b = u >> 2, pp = u & 3u;
             uint xv = b * 64u + pp * 16u;
@@ -451,7 +772,7 @@ void main() {
                 slo += xa[k].x + xa[k].y + xa[k].z + xa[k].w;
                 shi += xc[k].x + xc[k].y + xc[k].z + xc[k].w;
             }
-            for (uint r = 0u; r < 4u; r++) {
+            for (uint r = 0u; r < uint(ROWS); r++) {
                 if (r >= nr) {
                     break;
                 }
@@ -473,7 +794,7 @@ void main() {
             }
         }
     }
-    for (uint r = 0u; r < 4u; r++) {
+    for (uint r = 0u; r < uint(ROWS); r++) {
         float v = seg_sum(acc[r], p.lpr);
         if (sub == 0u && row0 + r < p.rows) {
             p.y.v[row0 + r] = v;
@@ -497,12 +818,12 @@ layout(push_constant) uniform P {
 void main() {
     uint lane = gl_SubgroupInvocationID;
     uint rpw = 32u / p.lpr;
-    uint row0 = ((gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID) * rpw + lane / p.lpr) * 4u;
+    uint row0 = ((gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID) * rpw + lane / p.lpr) * uint(ROWS);
     uint sub = lane & (p.lpr - 1u);
     uint nb = p.cols >> 8;
     vec4 acc = vec4(0.0); // vec4, non array: niente memoria locale
     if (row0 < p.rows) {
-        uint nr = min(p.rows - row0, 4u);
+        uint nr = min(p.rows - row0, uint(ROWS));
         for (uint u = sub; u < nb * 4u; u += p.lpr) {
             uint b = u >> 2, pp = u & 3u;
             uint hf = pp >> 1, part = pp & 1u;
@@ -514,7 +835,7 @@ void main() {
                 x2[k] = p.x.v[xv + 16u + k];
                 x3[k] = p.x.v[xv + 24u + k];
             }
-            for (uint r = 0u; r < 4u; r++) {
+            for (uint r = 0u; r < uint(ROWS); r++) {
                 if (r >= nr) {
                     break;
                 }
@@ -546,7 +867,7 @@ void main() {
             }
         }
     }
-    for (uint r = 0u; r < 4u; r++) {
+    for (uint r = 0u; r < uint(ROWS); r++) {
         float v = seg_sum(acc[r], p.lpr);
         if (sub == 0u && row0 + r < p.rows) {
             p.y.v[row0 + r] = v;
@@ -569,15 +890,15 @@ layout(push_constant) uniform P {
 void main() {
     uint lane = gl_SubgroupInvocationID;
     uint rpw = 32u / p.lpr;
-    uint row0 = ((gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID) * rpw + lane / p.lpr) * 4u;
+    uint row0 = ((gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID) * rpw + lane / p.lpr) * uint(ROWS);
     uint sub = lane & (p.lpr - 1u);
     uint nc = p.cols >> 3;
     vec4 acc = vec4(0.0); // vec4, non array: niente memoria locale
     if (row0 < p.rows) {
-        uint nr = min(p.rows - row0, 4u);
+        uint nr = min(p.rows - row0, uint(ROWS));
         for (uint u = sub; u < nc; u += p.lpr) {
             vec4 xa = p.x.v[2u * u], xb = p.x.v[2u * u + 1u];
-            for (uint r = 0u; r < 4u; r++) {
+            for (uint r = 0u; r < uint(ROWS); r++) {
                 if (r >= nr) {
                     break;
                 }
@@ -587,7 +908,7 @@ void main() {
             }
         }
     }
-    for (uint r = 0u; r < 4u; r++) {
+    for (uint r = 0u; r < uint(ROWS); r++) {
         float v = seg_sum(acc[r], p.lpr);
         if (sub == 0u && row0 + r < p.rows) {
             p.y.v[row0 + r] = v;

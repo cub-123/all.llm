@@ -240,6 +240,19 @@ fn device(e: &Engine) -> String {
     }
 }
 
+/// Profilo di un token sulla GPU NVIDIA (tempo per programma, dai timestamp della GPU).
+pub fn gpu_profile() -> Result<String, String> {
+    let guard = ENGINE.lock();
+    let e = guard.as_ref().ok_or("nessun modello caricato (POST /api/carica)")?;
+    match &e.gpu {
+        Some(Gpu::Nvidia(g)) => {
+            let tok = e.tok.encode("Ciao", false).first().copied().unwrap_or(0);
+            g.profile(tok, 100)
+        }
+        _ => Err(String::from("profilo disponibile solo con il modello sulla GPU NVIDIA")),
+    }
+}
+
 /// Prova del motore sulla GPU: gli stessi token sulla CPU e sulla GPU, confronto
 /// dei logit; poi 32 token greedy su entrambe e velocità.
 pub fn gpu_test() -> Result<String, String> {

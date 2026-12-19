@@ -55,7 +55,7 @@ const COPY_LEN: u32 = 0x1_0000;
 static STARTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// Intestazione di metodo "incrementing", sottocanale 0.
-fn mhdr(addr: u32, n: u32) -> u32 {
+pub(super) fn mhdr(addr: u32, n: u32) -> u32 {
     0x2000_0000 | (n << 16) | (addr >> 2)
 }
 
@@ -604,7 +604,7 @@ const COPY_CHUNK: u64 = 1 << 30;
 static STARTED_GR: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// Intestazione di metodo sul sottocanale di calcolo.
-fn cmhdr(addr: u32, n: u32) -> u32 {
+pub(super) fn cmhdr(addr: u32, n: u32) -> u32 {
     mhdr(addr, n) | (SUBCH_COMPUTE << 13)
 }
 

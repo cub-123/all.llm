@@ -54,7 +54,7 @@ pub fn set_pci(pci: Pci) {
 }
 
 /// Passi del driver che si possono chiedere dalla rete (POST /api/nvidia/passo).
-pub const STEP_NAMES: &[&str] = &["firmware", "gsp", "info", "copia", "copia-vram", "calcolo", "memoria", "matvec", "modello"];
+pub const STEP_NAMES: &[&str] = &["firmware", "gsp", "info", "copia", "copia-vram", "calcolo", "memoria", "matvec", "barriere", "modello", "modello-profilo", "barriera-0", "barriera-1", "barriera-2", "barriera-3", "barriera-4"];
 
 /// Esegue un passo del driver e ne registra l'esito.
 pub fn step(name: &str) {
@@ -67,8 +67,11 @@ pub fn step(name: &str) {
         "calcolo" => gsp::compute_test(),
         "memoria" => gsp::memory_test(),
         "matvec" => gsp::matvec_test(),
+        "barriere" => gsp::barrier_test(),
+        b if b.starts_with("barriera-") => gsp::set_barrier(b[9..].parse().unwrap_or(99)),
         // Modello caricato: gli stessi token sulla CPU e sulla GPU (come per la GPU AMD).
         "modello" => crate::ai::gpu_test(),
+        "modello-profilo" => crate::ai::gpu_profile(),
         _ => Err(format!("passo {} sconosciuto", name)),
     };
     let line = match &res {

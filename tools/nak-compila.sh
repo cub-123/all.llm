@@ -36,6 +36,10 @@ fi
 [ $# -ge 2 ] || { echo "uso: tools/nak-compila.sh programma.comp uscita [sm]" >&2; exit 2; }
 # Definizioni del preprocessore facoltative: NAK_DEFINES="-DUNROLL=2 ..."
 # shellcheck disable=SC2086
-glslangValidator -V --target-env vulkan1.3 -S comp ${NAK_DEFINES:-} -o "$2.spv" "$1" >/dev/null
+# glslang scrive gli errori sull'uscita normale: mostrarli solo se la compilazione fallisce.
+if ! msg=$(glslangValidator -V --target-env vulkan1.3 -S comp ${NAK_DEFINES:-} -o "$2.spv" "$1" 2>&1); then
+    echo "$msg" >&2
+    exit 1
+fi
 "$TOOL" "$2.spv" "$2" "${3:-120}"
 rm -f "$2.spv"

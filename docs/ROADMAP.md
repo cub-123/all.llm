@@ -182,11 +182,18 @@ poi la RTX 2080 (Turing) del PC di sviluppo, Ampere e Ada.
   di un token preparata una volta sola. Qwen3-0.6B Q8_0 a 83,5 token/s,
   **Qwen3-8B Q4_K_M a 44,7 token/s** (CPU 11,2), 6 GB nella VRAM in 0,8 s,
   stesse risposte della CPU; chat e API OpenAI/Ollama sulla GPU.
-- Prossimi passi: velocità (ogni lancio è seguito da una barriera completa:
-  ~23 µs per lancio, più del tempo dei pesi; lanci indipendenti insieme,
-  barriere più leggere), stato P della GPU del portatile (limiti di potenza
-  concordati con il BIOS), modelli più grandi della VRAM divisi con la CPU,
-  RTX 2080 (Turing) del PC di sviluppo. La memoria locale degli shader servirà
+- ✅ Velocità (19/12/2026): profilo di un token con i timestamp della GPU
+  (passo `modello-profilo`), attivazioni quantizzate in Q8_K e prodotti
+  interi (dp4a) per i formati K come la CPU e llama.cpp, somma residua +
+  RMSNorm + quantizzazione e SwiGLU + quantizzazione in un lancio, logit
+  nella VRAM copiati in blocco dal copy engine, niente barriere fra lanci
+  indipendenti: Qwen3-8B Q4_K_M da 44,7 a **72,9 token/s**, Qwen3-0.6B Q8_0
+  da 83,5 a **205,6 token/s**, 32 token identici alla CPU. Ogni barriera
+  costa ~7 µs qualunque sia il tipo (passo `barriere`).
+- Prossimi passi: meno lanci per token (attenzione dimensionata sulla
+  posizione, altre unioni), stato P della GPU del portatile (limiti di
+  potenza concordati con il BIOS), modelli più grandi della VRAM divisi con
+  la CPU, RTX 2080 (Turing) del PC di sviluppo. La memoria locale degli shader servirà
   solo per programmi che riversano i registri: `nak-compila.sh` oggi li rifiuta.
 
 ## Fase 6 — GPU AMD 🔨

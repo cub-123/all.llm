@@ -35,6 +35,20 @@ pub(super) fn memory_test() -> Result<String, String> {
     canale::memory_test()
 }
 
+/// Passo "barriere" (costo e correttezza delle varianti di barriera).
+pub(super) fn barrier_test() -> Result<String, String> {
+    llm::barrier_test()
+}
+
+/// Passo "barriera-N": barriera usata dal motore (per le prove).
+pub(super) fn set_barrier(n: usize) -> Result<String, String> {
+    if n >= llm::BARRIER_NAMES.len() {
+        return Err(format!("barriera {} inesistente (0-{})", n, llm::BARRIER_NAMES.len() - 1));
+    }
+    llm::BARRIER.store(n, core::sync::atomic::Ordering::Relaxed);
+    Ok(format!("barriera del motore: {}", llm::BARRIER_NAMES[n]))
+}
+
 /// Passo "matvec" (prodotto matrice-vettore Q8_0 sulla GPU contro la CPU).
 pub(super) fn matvec_test() -> Result<String, String> {
     llm::matvec_test()

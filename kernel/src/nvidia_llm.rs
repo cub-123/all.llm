@@ -483,8 +483,9 @@ macro_rules! programma {
 }
 
 /// Programmi del motore (tools/gpu-programmi-nvidia.sh).
-static PROGRAMMI: [(&str, &[u8], &[u8; 384]); 13] = [
-    programma!("rmsnorm"),
+static PROGRAMMI: [(&str, &[u8], &[u8; 384]); 15] = [
+    programma!("add_rmsnorm_q8k"),
+    programma!("swiglu_q8k"),
     programma!("qk_rope"),
     programma!("attn_part"),
     programma!("attn_combine"),
@@ -493,8 +494,9 @@ static PROGRAMMI: [(&str, &[u8], &[u8; 384]); 13] = [
     programma!("embed_q8"),
     programma!("embed_q4k"),
     programma!("embed_q6k"),
-    programma!("matvec_q4k"),
-    programma!("matvec_q6k"),
+    programma!("quant_q8k"),
+    programma!("matvec_q4k_q8"),
+    programma!("matvec_q6k_q8"),
     programma!("matvec_f16"),
     programma!("matvec_q8_u2"),
 ];
@@ -700,9 +702,12 @@ fn upload_mat(gpu: &mut Gpu, rpc: &mut Rpc, st: &mut Stager, vram: &mut VramSet,
 
 /// Copia del modello sulla GPU NVIDIA, pronta per i token.
 pub struct NvModel {
-    cmds: Vec<u32>,
+    /// Lanci di un token e barriera dopo ciascuno (se serve).
+    cmds: Vec<Launch>,
     ctl: Buf,
     logits: Buf,
+    /// Logit scritti dalla GPU nella VRAM (indirizzo virtuale), copiati poi in `logits`.
+    logits_vram: u64,
     arena: Arena,
     codes: Vec<Code>,
     vram: VramSet,
@@ -752,7 +757,13 @@ fn sys_buf(gpu: &mut Gpu, len: u64) -> Result<(Buf, u64), String> {
 pub fn load(m: &Model, ctx: usize) -> Result<NvModel, String> {
     let t0 = crate::arch::cpu::rdtsc();
     let c = &m.cfg;
-    if c.head_dim > 128 || c.head_dim % 8 != 0 || c.n_embd % 256 != 0 || c.n_ff % 256 != 0 || c.n_head % c.n_head_kv != 0 {
+    if c.head_dim > 128
+        || c.head_dim % 8 != 0
+        || c.n_embd % 256 != 0
+        || c.n_ff % 256 != 0
+        || (c.n_head * c.head_dim) % 256 != 0
+        || c.n_head % c.n_head_kv != 0
+    {
         return Err(String::from("dimensioni del modello non gestite sulla GPU NVIDIA"));
     }
     for t in [&m.tok_embd, &m.output] {
@@ -771,7 +782,8 @@ pub fn load(m: &Model, ctx: usize) -> Result<NvModel, String> {
     let mut bufs: Vec<Buf> = Vec::new();
     let res = build(m, ctx, gpu, rpc, &mut vram, &mut codes, &mut bufs);
     match res {
-        Ok((cmds, arena, ctl, logits, dispatches)) => Ok(NvModel {
+        Ok((cmds, arena, ctl, logits, logits_vram, dispatches)) => Ok(NvModel {
+            logits_vram,
             cmds,
             ctl,
             logits,
@@ -800,7 +812,10 @@ pub fn load(m: &Model, ctx: usize) -> Result<NvModel, String> {
 }
 
 /// Risultato della preparazione: lista dei lanci, lanci, controllo, logit, numero di lanci.
-type Built = (Vec<u32>, Arena, Buf, Buf, usize);
+type Built = (Vec<Launch>, Arena, Buf, Buf, u64, usize);
+
+/// Un lancio della lista di un token: comandi, barriera dopo, programma, gruppi.
+type Launch = ([u32; 4], bool, &'static str, u32);
 
 fn build(
     m: &Model,
@@ -850,7 +865,8 @@ fn build_inner(
         Ok((b, va))
     };
     let (ctl, ctl_va) = sys(gpu, PAGE)?;
-    let (logits, logits_va) = sys(gpu, (m.output.rows as u64 * 4).next_multiple_of(PAGE))?;
+    let (logits, _logits_va) = sys(gpu, (m.output.rows as u64 * 4).next_multiple_of(PAGE))?;
+    let logits_vram = vram.take(m.output.rows as u64 * 4)?;
     let slots = 32 * c.n_layer + 64;
     let (params, params_va) = sys(gpu, (slots * PARAMS_SLOT) as u64)?;
     let (qmds, qmds_va) = sys(gpu, (slots * QMD_SLOT) as u64)?;
@@ -871,6 +887,11 @@ fn build_inner(
     let part_ms = vram.take((c.n_head * nch * 2) as u64 * 4)?;
     let hb = vram.take(c.n_ff as u64 * 4)?;
     let hb2 = vram.take(c.n_ff as u64 * 4)?;
+    // Attivazioni quantizzate in Q8_K per i prodotti nei formati K (valori, scale, somme).
+    let n_max = c.n_embd.max(q_dim).max(c.n_ff) as u64;
+    let xq = vram.take(n_max)?;
+    let xd = vram.take(n_max / 256 * 4)?;
+    let xs = vram.take(n_max / 16 * 4)?;
     // Tabella RoPE: (cos, sin) per posizione e coppia, come la CPU.
     let mut table: Vec<u8> = Vec::with_capacity(ctx * c.head_dim * 4);
     for pos in 0..ctx {
@@ -899,18 +920,21 @@ fn build_inner(
     let output = if m.output.data.as_ptr() == m.tok_embd.data.as_ptr() { tok } else { upload_mat(gpu, rpc, st, vram, &m.output)? };
     let out_norm = floats(gpu, rpc, st, vram, &m.out_norm)?;
 
-    let mut cmds: Vec<u32> = Vec::new();
-    let mut calls = 0usize;
-    let mut call = |cmds: &mut Vec<u32>, arena: &mut Arena, name: &str, args: Args, groups: u32| -> Result<(), String> {
-        cmds.extend_from_slice(&arena.launch(prog(name), &args.0, [groups.max(1), 1, 1])?);
-        cmds.extend_from_slice(&canale::barrier());
-        calls += 1;
+    // Lanci di un token; il secondo valore dice se dopo serve la barriera (il lancio
+    // successivo legge i suoi risultati). Q, K, V e gate, up sono indipendenti.
+    let mut cmds: Vec<Launch> = Vec::new();
+    let call_w = |cmds: &mut Vec<Launch>, arena: &mut Arena, name: &str, args: Args, groups: u32, wait: bool| -> Result<(), String> {
+        let label = PROGRAMMI.iter().find(|p| p.0 == name).map(|p| p.0).unwrap_or("?");
+        cmds.push((arena.launch(prog(name), &args.0, [groups.max(1), 1, 1])?, wait, label, groups));
         Ok(())
     };
+    let call = |cmds: &mut Vec<Launch>, arena: &mut Arena, name: &str, args: Args, groups: u32| -> Result<(), String> {
+        call_w(cmds, arena, name, args, groups, true)
+    };
     let g256 = |n: usize| (n as u32).div_ceil(256);
-    // y = W x: Q8_0 con un warp per riga (8 righe per gruppo); formati K e F16 con `lpr`
-    // thread per riga (4 per blocco nei formati K, uno ogni 8 valori in F16) e 4 righe
-    // per thread.
+    // y = W x. Q8_0 e formati K: un warp per riga (8 righe per gruppo); i formati K leggono
+    // x già quantizzato in Q8_K (`quant`), come la CPU. F16: `lpr` thread per riga (uno
+    // ogni 8 valori) e 4 righe per thread, con x in f32.
     let matvec = |w: &Mat, src: u64, dst: u64| -> (&'static str, Args, u32) {
         match w.kind {
             Kind::Q8 => (
@@ -918,21 +942,24 @@ fn build_inner(
                 Args::new().ptr(a(w.qs)).ptr(a(w.sc)).ptr(a(src)).ptr(dst).u(w.rows).u(w.cols),
                 w.rows.div_ceil(MATVEC_ROWS_PER_GROUP),
             ),
-            kind => {
-                let per_row = if kind == Kind::F16 { w.cols / 8 } else { w.cols / 256 * 4 };
-                let lpr = per_row.next_power_of_two().clamp(4, 32);
+            Kind::Q4K | Kind::Q6K => (
+                if w.kind == Kind::Q4K { "matvec_q4k_q8" } else { "matvec_q6k_q8" },
+                Args::new().ptr(a(w.qs)).ptr(a(xq)).ptr(a(xd)).ptr(a(xs)).ptr(dst).u(w.rows).u(w.cols),
+                w.rows.div_ceil(8),
+            ),
+            Kind::F16 => {
+                let lpr = (w.cols / 8).next_power_of_two().clamp(4, 32);
                 let rows_per_group = 8 * (32 / lpr) * 4;
-                (
-                    match kind {
-                        Kind::Q4K => "matvec_q4k",
-                        Kind::Q6K => "matvec_q6k",
-                        _ => "matvec_f16",
-                    },
-                    Args::new().ptr(a(w.qs)).ptr(a(src)).ptr(dst).u(w.rows).u(w.cols).u(lpr),
-                    w.rows.div_ceil(rows_per_group),
-                )
+                ("matvec_f16", Args::new().ptr(a(w.qs)).ptr(a(src)).ptr(dst).u(w.rows).u(w.cols).u(lpr), w.rows.div_ceil(rows_per_group))
             }
         }
+    };
+    // Quantizzazione di x in Q8_K, se qualcuno dei prodotti che seguono è in un formato K.
+    let quant = |cmds: &mut Vec<Launch>, arena: &mut Arena, ws: &[&Mat], src: u64, n: usize| -> Result<(), String> {
+        if ws.iter().any(|w| matches!(w.kind, Kind::Q4K | Kind::Q6K)) {
+            call(cmds, arena, "quant_q8k", Args::new().ptr(a(src)).ptr(a(xq)).ptr(a(xd)).ptr(a(xs)), (n / 256) as u32)?;
+        }
+        Ok(())
     };
 
     let embd = match tok.kind {
@@ -942,7 +969,23 @@ fn build_inner(
         Kind::F16 => return Err(String::from("embedding F16 sulla GPU NVIDIA non ancora supportato")),
     };
     call(&mut cmds, &mut arena, embd.0, embd.1, g256(c.n_embd))?;
-    let rms = |src: u64, w: u64, dst: u64| Args::new().ptr(a(src)).ptr(a(w)).ptr(a(dst)).u(c.n_embd as u32).f(c.rms_eps);
+    // Somma residua (x += xb2, se `add`), RMSNorm in xb e, se uno dei prodotti che seguono
+    // è in un formato K, quantizzazione di xb in Q8_K: un solo lancio.
+    let kq = |ws: &[&Mat]| ws.iter().any(|w| matches!(w.kind, Kind::Q4K | Kind::Q6K));
+    let add_rms = |w: u64, add: bool, quant: bool| {
+        Args::new()
+            .ptr(a(x))
+            .ptr(a(xb2))
+            .ptr(a(w))
+            .ptr(a(xb))
+            .ptr(a(xq))
+            .ptr(a(xd))
+            .ptr(a(xs))
+            .u(c.n_embd as u32)
+            .f(c.rms_eps)
+            .u(add as u32)
+            .u(quant as u32)
+    };
     for (l, layer) in m.layers.iter().enumerate() {
         let wq = upload_mat(gpu, rpc, st, vram, &layer.wq)?;
         let wk = upload_mat(gpu, rpc, st, vram, &layer.wk)?;
@@ -958,17 +1001,21 @@ fn build_inner(
             _ => (0, 0),
         };
         let (kcl, vcl) = (a(kc + l as u64 * kv_layer), a(vc + l as u64 * kv_layer));
-        call(&mut cmds, &mut arena, "rmsnorm", rms(x, attn_norm, xb), 1)?;
-        for (w, dst) in [(&wq, q), (&wk, k), (&wv, v)] {
+        // Dal secondo strato la somma residua dello strato precedente (x += xb2) sta qui.
+        call(&mut cmds, &mut arena, "add_rmsnorm_q8k", add_rms(attn_norm, l > 0, kq(&[&wq, &wk, &wv])), 1)?;
+        for (i, (w, dst)) in [(&wq, q), (&wk, k), (&wv, v)].into_iter().enumerate() {
             let (n, args, gr) = matvec(w, xb, a(dst));
-            call(&mut cmds, &mut arena, n, args, gr)?;
+            call_w(&mut cmds, &mut arena, n, args, gr, i == 2)?;
         }
-        // Bias di Q, K, V (Qwen2/Qwen2.5).
+        // Bias di Q, K, V (Qwen2/Qwen2.5): indipendenti fra loro, barriera dopo l'ultima.
         for (dst, bias) in [(q, &layer.q_bias), (k, &layer.k_bias), (v, &layer.v_bias)] {
             if let Some(bv) = bias {
                 let at = floats(gpu, rpc, st, vram, bv)?;
-                call(&mut cmds, &mut arena, "add", Args::new().ptr(a(dst)).ptr(a(at)).u(bv.len() as u32), g256(bv.len()))?;
+                call_w(&mut cmds, &mut arena, "add", Args::new().ptr(a(dst)).ptr(a(at)).u(bv.len() as u32), g256(bv.len()), false)?;
             }
+        }
+        if let Some(last) = cmds.last_mut() {
+            last.1 = true;
         }
         call(
             &mut cmds,
@@ -1017,24 +1064,111 @@ fn build_inner(
             Args::new().ptr(a(part_o)).ptr(a(part_ms)).ptr(a(att_out)).ptr(ctl_va).u(c.head_dim as u32).u(nch as u32),
             c.n_head as u32,
         )?;
+        quant(&mut cmds, &mut arena, &[&wo], att_out, c.n_head * c.head_dim)?;
         let (n, args, gr) = matvec(&wo, att_out, a(xb2));
         call(&mut cmds, &mut arena, n, args, gr)?;
-        call(&mut cmds, &mut arena, "add", Args::new().ptr(a(x)).ptr(a(xb2)).u(c.n_embd as u32), g256(c.n_embd))?;
-        call(&mut cmds, &mut arena, "rmsnorm", rms(x, ffn_norm, xb), 1)?;
+        call(&mut cmds, &mut arena, "add_rmsnorm_q8k", add_rms(ffn_norm, true, kq(&[&wg, &wu])), 1)?;
         let (n, args, gr) = matvec(&wg, xb, a(hb));
-        call(&mut cmds, &mut arena, n, args, gr)?;
+        call_w(&mut cmds, &mut arena, n, args, gr, false)?;
         let (n, args, gr) = matvec(&wu, xb, a(hb2));
         call(&mut cmds, &mut arena, n, args, gr)?;
-        call(&mut cmds, &mut arena, "swiglu", Args::new().ptr(a(hb)).ptr(a(hb2)).u(c.n_ff as u32), g256(c.n_ff))?;
+        if kq(&[&wd]) {
+            call(
+                &mut cmds,
+                &mut arena,
+                "swiglu_q8k",
+                Args::new().ptr(a(hb)).ptr(a(hb2)).ptr(a(xq)).ptr(a(xd)).ptr(a(xs)),
+                (c.n_ff / 256) as u32,
+            )?;
+        } else {
+            call(&mut cmds, &mut arena, "swiglu", Args::new().ptr(a(hb)).ptr(a(hb2)).u(c.n_ff as u32), g256(c.n_ff))?;
+        }
         let (n, args, gr) = matvec(&wd, hb, a(xb2));
         call(&mut cmds, &mut arena, n, args, gr)?;
-        call(&mut cmds, &mut arena, "add", Args::new().ptr(a(x)).ptr(a(xb2)).u(c.n_embd as u32), g256(c.n_embd))?;
     }
-    call(&mut cmds, &mut arena, "rmsnorm", rms(x, out_norm, xb), 1)?;
-    // I logit vanno direttamente nella RAM di sistema.
-    let (n, args, gr) = matvec(&output, xb, logits_va);
+    call(&mut cmds, &mut arena, "add_rmsnorm_q8k", add_rms(out_norm, true, kq(&[&output])), 1)?;
+    // Logit nella VRAM: alla fine del token il copy engine li porta nella RAM di sistema in
+    // un colpo (scritti uno per uno nella RAM, attraverso il PCIe, costavano 5 ms).
+    let (n, args, gr) = matvec(&output, xb, a(logits_vram));
     call(&mut cmds, &mut arena, n, args, gr)?;
-    Ok((cmds, arena, ctl, logits, calls))
+    let calls = cmds.len();
+    Ok((cmds, arena, ctl, logits, VA_VRAM + logits_vram, calls))
+}
+
+/// Barriera usata fra i lanci dipendenti del modello (indice in `BARRIER_NAMES`),
+/// scelta con il passo "barriera-N" per le prove.
+pub(super) static BARRIER: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+pub(super) const BARRIER_NAMES: [&str; 6] = [
+    "INVALIDATE_SHADER_CACHES dati+flush",
+    "INVALIDATE_SHADER_CACHES dati",
+    "WAIT_FOR_IDLE",
+    "WAIT_FOR_IDLE + invalidazione L1",
+    "WFI dell'host",
+    "nessuna",
+];
+
+/// Comandi di una variante di barriera.
+pub(super) fn barrier_words(v: usize) -> Vec<u32> {
+    // Metodi della classe di calcolo: WAIT_FOR_IDLE 0x110, INVALIDATE_SHADER_CACHES 0x21c
+    // (con attesa), INVALIDATE_SHADER_CACHES_NO_WFI 0x1698 (GLOBAL_DATA = bit 4);
+    // dell'host: WFI 0x78.
+    match v {
+        0 => alloc::vec![canale::cmhdr(0x21c, 1), 0x14],
+        1 => alloc::vec![canale::cmhdr(0x21c, 1), 0x10],
+        2 => alloc::vec![canale::cmhdr(0x110, 1), 0],
+        3 => alloc::vec![canale::cmhdr(0x110, 1), 0, canale::cmhdr(0x1698, 1), 0x10],
+        4 => alloc::vec![canale::cmhdr(0x78, 1), 0],
+        _ => Vec::new(),
+    }
+}
+
+/// Passo "barriere": 200 lanci in catena (o = x + 1, a ping-pong fra due buffer, con x
+/// letto passando dalla cache L1) per ogni variante di barriera: tempo per lancio e
+/// risultato (giusto: tutti i valori a 200).
+pub(super) fn barrier_test() -> Result<String, String> {
+    static INC_CODE: &[u8] = include_bytes!("gpu/nvidia/inc.bin");
+    static INC_QMD: &[u8; 384] = include_bytes!("gpu/nvidia/inc.qmd");
+    const N: usize = 65536;
+    const LAUNCHES: usize = 200;
+    let mut g = RPC.lock();
+    let rpc = g.as_mut().ok_or("GSP-RM non avviato (prima i passi gsp e info)")?;
+    let mut gl = GPU.lock();
+    let gpu = gl.as_mut().ok_or("canale di calcolo non pronto (prima il passo calcolo)")?;
+    let mut prog = Program::new(gpu, rpc, INC_CODE, INC_QMD, LAUNCHES + 8)?;
+    let mut vram = VramSet(Vec::new());
+    let res = (|| -> Result<Vec<String>, String> {
+        let (pb, qb) = (vram.take(N as u64 * 4)?, vram.take(N as u64 * 4)?);
+        let mut out = Vec::new();
+        for v in 0..BARRIER_NAMES.len() {
+            gpu.fill(rpc, VA_VRAM + pb, N as u64 * 4, 0)?;
+            gpu.fill(rpc, VA_VRAM + qb, N as u64 * 4, 0)?;
+            let bw = barrier_words(v);
+            let mut cmds: Vec<u32> = Vec::new();
+            for i in 0..LAUNCHES {
+                let (src, dst) = if i % 2 == 0 { (pb, qb) } else { (qb, pb) };
+                let args = Args::new().ptr(VA_VRAM + src).ptr(VA_VRAM + dst).u(N as u32);
+                cmds.extend_from_slice(&prog.launch(&args.0, [(N / 256) as u32, 1, 1]));
+                if i + 1 < LAUNCHES {
+                    cmds.extend_from_slice(&bw);
+                }
+            }
+            let us = gpu.run(rpc, &cmds)?;
+            let res = download_f32(gpu, rpc, pb, N)?;
+            let bad = res.iter().filter(|&&x| x != LAUNCHES as f32).count();
+            let min = res.iter().cloned().fold(f32::INFINITY, f32::min);
+            out.push(format!(
+                "{}: {:.1} us per lancio, {}",
+                BARRIER_NAMES[v],
+                us as f64 / LAUNCHES as f64,
+                if bad == 0 { String::from("giusto") } else { format!("{} valori sbagliati (minimo {})", bad, min) }
+            ));
+        }
+        Ok(out)
+    })();
+    vram.free();
+    prog.free(gpu);
+    res.map(|v| format!("{} lanci in catena da {} thread: {}", LAUNCHES, N, v.join("; ")))
 }
 
 /// Radice quadrata (Newton; core non ha sqrt senza std): per la scala dell'attenzione.
@@ -1050,6 +1184,70 @@ fn sqrt(x: f32) -> f32 {
 }
 
 impl NvModel {
+    /// Profilo di un token alla posizione `pos`: dopo ogni lancio una barriera e un
+    /// semaforo con il timestamp della GPU; tempi sommati per programma.
+    pub fn profile(&self, token: u32, pos: usize) -> Result<String, String> {
+        if pos >= self.ctx {
+            return Err(String::from("posizione oltre il contesto"));
+        }
+        self.ctl.w32(0, pos as u32);
+        self.ctl.w32(4, token);
+        crate::arch::cpu::clflush_range(self.ctl.pa, 8);
+        let mut g = RPC.lock();
+        let rpc = g.as_mut().ok_or("GSP-RM non avviato")?;
+        let mut gl = GPU.lock();
+        let gpu = gl.as_mut().ok_or("canale di calcolo non pronto")?;
+        let n = self.cmds.len();
+        let (ts, ts_va) = sys_buf(gpu, (n as u64 + 1) * 16)?;
+        let sem = |slot: usize| -> [u32; 7] {
+            let va = ts_va + slot as u64 * 16;
+            // SEM_EXECUTE: RELEASE, RELEASE_WFI (bit 20), RELEASE_TIMESTAMP (bit 25).
+            [canale::mhdr(0x5c, 4), va as u32, (va >> 32) as u32, slot as u32, 0, canale::mhdr(0x6c, 1), 1 | (1 << 20) | (1 << 25)]
+        };
+        let b = barrier_words(BARRIER.load(core::sync::atomic::Ordering::Relaxed));
+        let mut cmds: Vec<u32> = Vec::with_capacity(n * 14 + 8);
+        cmds.extend_from_slice(&sem(0));
+        for (i, (l, _, _, _)) in self.cmds.iter().enumerate() {
+            cmds.extend_from_slice(l);
+            cmds.extend_from_slice(&b);
+            cmds.extend_from_slice(&sem(i + 1));
+        }
+        let res = gpu.run(rpc, &cmds);
+        crate::arch::cpu::clflush_range(ts.pa, ts.len);
+        let t: Vec<u64> = (0..=n).map(|i| ts.r64(i * 16 + 8)).collect();
+        gpu.vmm.unmap_4k(ts_va, ts.len);
+        crate::phys::free(ts.pa, ts.len);
+        let us = res?;
+        // Somme per programma (e per numero di gruppi, che distingue le matrici).
+        let mut by: Vec<(String, u64, usize)> = Vec::new();
+        for (i, (_, _, name, groups)) in self.cmds.iter().enumerate() {
+            let d = t[i + 1].wrapping_sub(t[i]);
+            let key = format!("{}x{}", name, groups);
+            match by.iter_mut().find(|e| e.0 == key) {
+                Some(e) => {
+                    e.1 += d;
+                    e.2 += 1;
+                }
+                None => by.push((key, d, 1)),
+            }
+        }
+        by.sort_by(|a, b| b.1.cmp(&a.1));
+        let total = t[n].wrapping_sub(t[0]);
+        let top: Vec<String> = by
+            .iter()
+            .take(14)
+            .map(|(k, d, c)| format!("{} {} lanci {:.0} us ({:.1} us l'uno, {:.0}%)", k, c, *d as f64 / 1e3, *d as f64 / 1e3 / *c as f64, *d as f64 * 100.0 / total.max(1) as f64))
+            .collect();
+        Ok(format!(
+            "un token alla posizione {}: {} lanci, {:.0} us di GPU (timestamp), {} us in tutto; per programma (nome x gruppi): {}",
+            pos,
+            n,
+            total as f64 / 1e3,
+            us,
+            top.join("; ")
+        ))
+    }
+
     /// Un token alla posizione `pos`: restituisce i logit (nella RAM di sistema).
     pub fn forward(&self, token: u32, pos: usize) -> Result<&[f32], String> {
         if pos >= self.ctx {
@@ -1063,7 +1261,18 @@ impl NvModel {
             let rpc = g.as_mut().ok_or("GSP-RM non avviato")?;
             let mut gl = GPU.lock();
             let gpu = gl.as_mut().ok_or("canale di calcolo non pronto")?;
-            gpu.run(rpc, &self.cmds)?;
+            let b = barrier_words(BARRIER.load(core::sync::atomic::Ordering::Relaxed));
+            let mut cmds: Vec<u32> = Vec::with_capacity(self.cmds.len() * 6);
+            for (l, wait, _, _) in &self.cmds {
+                cmds.extend_from_slice(l);
+                if *wait {
+                    cmds.extend_from_slice(&b);
+                }
+            }
+            // Il lavoro del token, poi la copia dei logit nella RAM di sistema: lavori in
+            // ordine nello stesso canale, basta aspettare la copia.
+            gpu.submit(rpc, &cmds)?;
+            gpu.copy(rpc, self.logits_vram, VA_SYS + self.logits.pa, (self.n_vocab as u64 * 4).next_multiple_of(4))?;
         }
         crate::arch::cpu::clflush_range(self.logits.pa, self.n_vocab as u64 * 4);
         Ok(unsafe { core::slice::from_raw_parts(self.logits.pa as *const f32, self.n_vocab) })

@@ -5,10 +5,14 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 dir=kernel/src/gpu/nvidia
-for prog in rmsnorm qk_rope attn_part attn_combine swiglu add embed_q8 embed_q4k embed_q6k matvec_q4k matvec_q6k matvec_f16; do
+for prog in qk_rope attn_part attn_combine swiglu add inc embed_q8 embed_q4k embed_q6k quant_q8k swiglu_q8k matvec_q4k_q8 matvec_q6k_q8; do
     def=$(tr '[:lower:]' '[:upper:]' <<<"$prog")
     NAK_DEFINES="-DPROG_$def" tools/nak-compila.sh "$dir/inferenza.comp" "$dir/$prog"
 done
+# Somma residua + RMSNorm + quantizzazione: un solo gruppo da 1024 thread per vettore.
+NAK_DEFINES="-DPROG_ADD_RMSNORM_Q8K -DWG=1024" tools/nak-compila.sh "$dir/inferenza.comp" "$dir/add_rmsnorm_q8k"
+# Prodotto F16 in f32 (4 righe per thread).
+NAK_DEFINES="-DPROG_MATVEC_F16 -DROWS=4" tools/nak-compila.sh "$dir/inferenza.comp" "$dir/matvec_f16"
 for u in 1 2 4; do
     NAK_DEFINES="-DUNROLL=$u" tools/nak-compila.sh "$dir/matvec_q8.comp" "$dir/matvec_q8_u$u"
 done
