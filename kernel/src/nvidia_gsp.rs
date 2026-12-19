@@ -21,6 +21,59 @@ mod mem;
 pub(super) mod llm;
 #[path = "nvidia_potenza.rs"]
 mod potenza;
+#[path = "nvidia_fwsec.rs"]
+mod fwsec;
+
+/// BAR0 della prima GPU NVIDIA, con la decodifica della memoria e il bus master attivi.
+fn ada_bar0() -> Result<u64, String> {
+    let d = CAPTURE.lock().first().map(|c| c.dev).ok_or("nessuna GPU NVIDIA")?;
+    if let Some(pci) = PCI.lock().as_ref() {
+        pci.enable_dma(&d);
+    }
+    let arch = (rd(d.bars[0], NV_PMC_BOOT_42) >> 24) & 0x3f;
+    if !(0x16..=0x19).contains(&arch) {
+        return Err(format!("architettura {:#x}: questi passi sono per Turing, Ampere e Ada", arch));
+    }
+    Ok(d.bars[0])
+}
+
+/// Dimensioni dell'ELF di GSP-RM e del bootloader (dai firmware ricevuti, se ci sono).
+fn ada_sizes() -> (u64, u64, &'static str) {
+    let elf = mem_file(FW_GSP).ok().and_then(|g| elf_sections(g).ok().and_then(|s| elf_section(&s, ".fwimage").ok().map(|f| f.len() as u64)));
+    let bl = mem_file(FW_BOOTLOADER).ok().map(|b| le32(b, 20));
+    match (elf, bl) {
+        (Some(e), Some(b)) => (e, b, "dai firmware"),
+        _ => (0x3c9_9000, 0x9000, "valori di 570.144: firmware non ricevuti"),
+    }
+}
+
+/// Passo "avvio-stato": registri dell'avvio da Turing ad Ada (solo letture).
+pub(super) fn ada_state() -> Result<String, String> {
+    Ok(fwsec::boot_state(ada_bar0()?))
+}
+
+/// Passo "fwsec": FWSEC dalla flash e layout della VRAM, senza eseguire nulla.
+pub(super) fn ada_fwsec() -> Result<String, String> {
+    let bar0 = ada_bar0()?;
+    let f = fwsec::fwsec_from_prom(bar0)?;
+    let (elf, bl, src) = ada_sizes();
+    let l = fwsec::fb_layout(bar0, elf, bl);
+    Ok(format!("{}; layout ({}): {}", f.note, src, l.text()))
+}
+
+static FRTS_DONE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Passo "frts": FWSEC con il comando FRTS sul falcon GSP (una volta per accensione).
+pub(super) fn ada_frts() -> Result<String, String> {
+    let bar0 = ada_bar0()?;
+    if FRTS_DONE.swap(true, core::sync::atomic::Ordering::SeqCst) {
+        return Err(String::from("FWSEC-FRTS già eseguito: serve un riavvio del PC"));
+    }
+    let f = fwsec::fwsec_from_prom(bar0)?;
+    let (elf, bl, _) = ada_sizes();
+    let l = fwsec::fb_layout(bar0, elf, bl);
+    fwsec::run_frts(bar0, &f, l.frts_offset)
+}
 
 /// Ogni secondo dal ciclo principale: limite di potenza di riposo dopo un po' senza lavori.
 pub(super) fn power_tick() {

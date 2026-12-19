@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Driver GPU NVIDIA a tappe (Blackwell GB20x): firmware e passi.
+# Driver GPU NVIDIA a tappe (Blackwell GB20x; Ada AD10x in corso): firmware e passi.
 #
 # Uso: tools/gpu-nvidia.sh http://IP firmware   fa scaricare ad all.llm i firmware GSP 570.144
 #                                               (da /lib/firmware/nvidia, pacchetto linux-firmware:
@@ -13,7 +13,13 @@ set -euo pipefail
 
 api="${1:?uso: gpu-nvidia.sh http://IP firmware|PASSO|stato}"
 cmd="${2:?indica firmware, un passo o stato}"
-chip="${ALLM_NVIDIA_CHIP:-gb203}"
+# Chip: dal rapporto di all.llm ("Chip AD102 ..."), oppure ALLM_NVIDIA_CHIP.
+chip="${ALLM_NVIDIA_CHIP:-}"
+if [ -z "$chip" ]; then
+    rapporto=$(curl -sf --max-time 10 "$api/api/nvidia" || true)
+    chip=$(printf '%s\n' "$rapporto" | sed -n 's/.*[Cc]hip \([A-Z][A-Z]*[0-9][0-9]*\) .*/\1/p' | head -1 | tr 'A-Z' 'a-z')
+    chip="${chip:-gb203}"
+fi
 ver="570.144"
 src="${ALLM_FIRMWARE_DIR:-/lib/firmware/nvidia}"
 
@@ -42,17 +48,25 @@ case "$cmd" in
 firmware)
     tmp=$(mktemp -d)
     trap 'kill "${web:-}" 2>/dev/null || true; rm -rf "$tmp"' EXIT
-    for f in fmc bootloader; do
-        zstd -dqf "$src/$chip/gsp/$f-$ver.bin.zst" -o "$tmp/$f-$ver.bin"
+    # Blackwell: l'FSP avvia il GSP (fmc). Da Turing ad Ada: il booter sul SEC2.
+    case "$chip" in
+    gb*|gh*) nomi="fmc bootloader gsp" ;;
+    *) nomi="booter_load booter_unload bootloader scrubber gsp" ;;
+    esac
+    file=""
+    for f in $nomi; do
+        [ -e "$src/$chip/gsp/$f-$ver.bin.zst" ] || continue
+        zstd -dqf "$(readlink -f "$src/$chip/gsp/$f-$ver.bin.zst")" -o "$tmp/$f-$ver.bin"
+        file="$file $f-$ver.bin"
     done
-    zstd -dqf "$(readlink -f "$src/$chip/gsp/gsp-$ver.bin.zst")" -o "$tmp/gsp-$ver.bin"
+    echo "Firmware per $chip:$file"
     host="${api#*://}"
     host="${host%%[:/]*}"
     myip=$(ip -4 route get "$host" | sed -n 's/.* src \([0-9.]*\).*/\1/p')
     python3 -m http.server 18001 --bind "$myip" --directory "$tmp" >/dev/null 2>&1 &
     web=$!
     sleep 1
-    for f in "fmc-$ver.bin" "bootloader-$ver.bin" "gsp-$ver.bin"; do
+    for f in $file; do
         curl -sf --max-time 5 -X POST --data "http://$myip:18001/$f" "$api/api/scarica" >/dev/null ||
             { echo "$f: download rifiutato (file già presente?)"; continue; }
         stato=""

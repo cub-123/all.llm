@@ -78,7 +78,7 @@ pub fn set_pci(pci: Pci) {
 }
 
 /// Passi del driver che si possono chiedere dalla rete (POST /api/nvidia/passo).
-pub const STEP_NAMES: &[&str] = &["firmware", "gsp", "info", "copia", "copia-vram", "calcolo", "memoria", "matvec", "barriere", "pstato", "potenza", "modello", "modello-profilo", "modello-energia", "barriera-0", "barriera-1", "barriera-2", "barriera-3", "barriera-4"];
+pub const STEP_NAMES: &[&str] = &["firmware", "avvio-stato", "fwsec", "frts", "gsp", "info", "copia", "copia-vram", "calcolo", "memoria", "matvec", "barriere", "pstato", "potenza", "modello", "modello-profilo", "modello-energia", "barriera-0", "barriera-1", "barriera-2", "barriera-3", "barriera-4"];
 
 /// Passo che si può chiedere dalla rete: quelli di `STEP_NAMES` e "strati-N".
 pub fn is_step(name: &str) -> bool {
@@ -89,6 +89,9 @@ pub fn is_step(name: &str) -> bool {
 pub fn step(name: &str) -> bool {
     let res = match name {
         "firmware" => step_firmware(),
+        "avvio-stato" => gsp::ada_state(),
+        "fwsec" => gsp::ada_fwsec(),
+        "frts" => gsp::ada_frts(),
         "gsp" => gsp::boot(),
         "info" => gsp::info(),
         "copia" => gsp::copy_test(false),
@@ -185,7 +188,21 @@ fn elf_section<'a>(secs: &[(String, &'a [u8])], name: &str) -> Result<&'a [u8], 
 }
 
 /// Passo "firmware": controlla i tre firmware e ne descrive il contenuto.
+/// Firmware dell'avvio da Turing ad Ada: booter sul SEC2 (al posto dell'FMC dell'FSP).
+const FW_BOOTER_LOAD: &str = "booter_load-570.144.bin";
+const FW_BOOTER_UNLOAD: &str = "booter_unload-570.144.bin";
+const FW_SCRUBBER: &str = "scrubber-570.144.bin";
+
+/// Il GSP lo avvia l'FSP (Hopper, Blackwell) e non il booter sul SEC2.
+fn fsp_boot() -> bool {
+    let c = CHIP.lock();
+    c.starts_with("GB") || c.starts_with("GH")
+}
+
 fn step_firmware() -> Result<String, String> {
+    if !fsp_boot() {
+        return step_firmware_booter();
+    }
     let fmc = mem_file(FW_FMC)?;
     let secs = elf_sections(fmc)?;
     let (hash, sig, pkey, image) = (
@@ -239,6 +256,44 @@ pub fn capture(devices: &[PciDevice]) {
 /// Cartella dei firmware GSP sul volume di avvio (ESP o chiavetta), con `chip.txt` che
 /// dice per quale chip sono (`allm-prova firmware CHIP` sul PC di prova).
 const BOOT_FW_DIR: &str = "allm/firmware/nvidia";
+
+/// Passo "firmware" da Turing ad Ada: intestazioni dei file nel formato di nouveau
+/// (nvfw_bin_hdr: firma 0x10de, versione, dimensione, intestazione, dati) e sezioni
+/// dell'immagine di GSP-RM (le firme sono per famiglia: `.fwsignature_ad10x` ...).
+fn step_firmware_booter() -> Result<String, String> {
+    let mut out = Vec::new();
+    for name in [FW_BOOTER_LOAD, FW_BOOTER_UNLOAD, FW_BOOTLOADER, FW_SCRUBBER] {
+        match mem_file(name) {
+            Ok(d) if d.len() >= 24 && le32(d, 0) == 0x10de => out.push(format!(
+                "{}: {} KiB, intestazione a {:#x}, dati a {:#x} ({} byte)",
+                name,
+                d.len() >> 10,
+                le32(d, 12),
+                le32(d, 16),
+                le32(d, 20)
+            )),
+            Ok(_) => return Err(format!("{}: intestazione nvfw_bin_hdr assente", name)),
+            Err(e) if name == FW_SCRUBBER => out.push(format!("{}: {}", name, e)),
+            Err(e) => return Err(e),
+        }
+    }
+    let gsp = mem_file(FW_GSP)?;
+    let secs = elf_sections(gsp)?;
+    let image = elf_section(&secs, ".fwimage")?;
+    let ver = elf_section(&secs, ".fwversion")?;
+    let sigs: Vec<String> = secs
+        .iter()
+        .filter(|(n, _)| n.starts_with(".fwsignature"))
+        .map(|(n, d)| format!("{} {} byte", n, d.len()))
+        .collect();
+    out.push(format!(
+        "GSP-RM: immagine {} KiB, versione {}, firme: {}",
+        image.len() >> 10,
+        String::from_utf8_lossy(ver).trim_end_matches('\0'),
+        sigs.join(", ")
+    ));
+    Ok(format!("chip {}: {}", CHIP.lock(), out.join("; ")))
+}
 
 /// Firmware letti dal volume di avvio (nome, indirizzo, lunghezza) e chip dichiarato.
 static BOOT_FW: Mutex<(Vec<(&'static str, u64, usize)>, String)> = Mutex::new((Vec::new(), String::new()));
@@ -504,6 +559,24 @@ fn find_cap(pci: &Pci, d: &PciDevice, id: u8) -> Option<u16> {
         p = ((v >> 8) & 0xfc) as u16;
     }
     None
+}
+
+/// Flash della scheda letta dalla finestra PROM dei registri (BAR0 + 0x300000, 1 MiB),
+/// come nouveau: oltre alle immagini PCI (x86, EFI) che dà il firmware del PC contiene
+/// le parti che servono da Turing in poi (FWSEC per l'avvio del GSP). Solo letture, e
+/// solo con la decodifica della memoria attiva.
+pub fn prom_dump() -> Vec<u8> {
+    let Some(c) = CAPTURE.lock().first().cloned() else { return Vec::new() };
+    let d = c.dev;
+    let cmd = PCI.lock().as_ref().map_or(0, |p| p.read32(d.segment, d.bus, d.dev, d.func, 0x04));
+    if cmd & 2 == 0 || d.bars[0] == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(1 << 20);
+    for off in (0..(1u64 << 20)).step_by(4) {
+        out.extend_from_slice(&rd(d.bars[0], 0x30_0000 + off).to_le_bytes());
+    }
+    out
 }
 
 /// Legge il VBIOS dalla ROM di espansione PCI (BAR della ROM attivato per il tempo della copia).

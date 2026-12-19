@@ -458,6 +458,7 @@ fn handle(
         }
         ("GET", "/api/nvidia") => response("200 OK", "text/plain; charset=utf-8", crate::nvidia::report().as_bytes()),
         ("GET", "/api/nvidia/vbios") => response("200 OK", "application/octet-stream", &crate::nvidia::vbios()),
+        ("GET", "/api/nvidia/prom") => response("200 OK", "application/octet-stream", &crate::nvidia::prom_dump()),
         // Tabelle ACPI: elenco ("indice firma indirizzo lunghezza" per riga) e contenuto.
         ("GET", "/api/acpi") => {
             let list: String = crate::acpi::tables()
