@@ -199,93 +199,29 @@ void main() {
     }
 }
 
-#elif defined(PROG_QK_ROPE)
-// Un gruppo per testa (prima le n_head di Q, poi le n_head_kv di K): RMSNorm della
-// testa (se norm != 0), RoPE con la tabella (cos, sin) della posizione, poi K e V
-// nella cache in f16 alla posizione.
+#elif defined(PROG_ATTN_ROPE)
+// Attenzione per un token in due passi ("flash decoding"), con norma e RoPE di Q e K.
+// Un gruppo per (testa di Q, blocco di 256 posizioni); i blocchi oltre la posizione
+// corrente escono subito (la griglia di solito non li comprende). Ogni gruppo calcola
+// RMSNorm per testa (se norm != 0) e RoPE della sua testa di Q; i gruppi del blocco
+// della posizione corrente calcolano anche K e V della posizione (arrotondati a f16 come
+// nella cache) e li usano senza leggerli dalla cache, e uno per testa KV li scrive nella
+// cache per i token successivi: nessun gruppo dipende da un altro, quindi niente lancio
+// e barriera a parte per norma e RoPE. Ogni gruppo lascia massimo, somma degli
+// esponenziali e somma pesata (non normalizzata) dei valori V del suo blocco.
+// head_dim multiplo di 8 e al massimo 128.
 layout(push_constant) uniform P {
-    F32 q;
-    F32 k;
+    F32R q;
+    F32R k;
     F32R v;
     F32R qn;
     F32R kn;
     F32R rope;
-    H16W kc;
-    H16W vc;
-    U32R ctl;
-    uint n_head;
-    uint n_head_kv;
-    uint head_dim;
-    uint neox;
-    uint norm;
-    float eps;
-} p;
-
-shared float hv[256];
-
-void main() {
-    uint h = gl_WorkGroupID.x;
-    uint pos = p.ctl.v[0];
-    bool is_k = h >= p.n_head;
-    uint hh = is_k ? h - p.n_head : h;
-    uint base = hh * p.head_dim;
-    uint i = gl_LocalInvocationID.x;
-    float val = 0.0;
-    if (i < p.head_dim) {
-        val = is_k ? p.k.v[base + i] : p.q.v[base + i];
-    }
-    if (p.norm != 0u) {
-        float s = group_sum(val * val);
-        float w = 0.0;
-        if (i < p.head_dim) {
-            w = is_k ? p.kn.v[i] : p.qn.v[i];
-        }
-        val = val / sqrt(s / float(p.head_dim) + p.eps) * w;
-    }
-    if (i < p.head_dim) {
-        hv[i] = val;
-    }
-    barrier();
-    uint half_dim = p.head_dim >> 1;
-    if (i < p.head_dim) {
-        uint pair, j;
-        bool first;
-        if (p.neox != 0u) {
-            pair = i % half_dim;
-            first = i < half_dim;
-            j = first ? i + half_dim : i - half_dim;
-        } else {
-            pair = i >> 1;
-            first = (i & 1u) == 0u;
-            j = first ? i + 1u : i - 1u;
-        }
-        uint ro = pos * p.head_dim + 2u * pair;
-        float c = p.rope.v[ro];
-        float s = p.rope.v[ro + 1u];
-        float x0 = first ? hv[i] : hv[j];
-        float x1 = first ? hv[j] : hv[i];
-        float r = first ? x0 * c - x1 * s : x0 * s + x1 * c;
-        if (is_k) {
-            p.k.v[base + i] = r;
-            uint o = pos * p.n_head_kv * p.head_dim + base + i;
-            p.kc.v[o] = float16_t(r);
-            p.vc.v[o] = float16_t(p.v.v[base + i]);
-        } else {
-            p.q.v[base + i] = r;
-        }
-    }
-}
-
-#elif defined(PROG_ATTN_PART)
-// Attenzione per un token in due passi ("flash decoding"). Un gruppo per (testa di Q,
-// blocco di 256 posizioni); i blocchi oltre la posizione corrente escono subito (la
-// griglia di solito non li comprende). Ogni
-// gruppo lascia massimo, somma degli esponenziali e somma pesata (non normalizzata)
-// dei valori V del suo blocco. head_dim multiplo di 8 e al massimo 128.
-layout(push_constant) uniform P {
-    F32R q;
     U4R kc;
     U32R vc;
+    // Le stesse cache, per scrivere K e V della posizione corrente.
+    H16W kcw;
+    H16W vcw;
     F32W part_o;
     F32W part_ms;
     U32R ctl;
@@ -294,6 +230,9 @@ layout(push_constant) uniform P {
     uint head_dim;
     uint nch;
     float scale;
+    uint neox;
+    uint norm;
+    float eps;
 } p;
 
 // Con -DHEAD_DIM=n la dimensione è una costante: i cicli si srotolano e le letture della
@@ -307,6 +246,49 @@ layout(push_constant) uniform P {
 shared float qs[128];
 shared float e[256];
 shared float acc[8][128];
+shared float hv[128];
+shared float kp[128];
+shared float vp[128];
+
+// RMSNorm della testa x[base .. base + HD] con i pesi w (se norm != 0), poi RoPE alla
+// posizione `pos` come QK_ROPE: valore della dimensione `i` (0 per i >= HD). La chiamano
+// tutti i thread del gruppo (somma e barriere di gruppo).
+float norm_rope(F32R x, F32R w, uint base, uint i, uint pos) {
+    float val = i < HD ? x.v[base + i] : 0.0;
+    if (p.norm != 0u) {
+        float s = group_sum(val * val);
+        float wi = i < HD ? w.v[i] : 0.0;
+        val = val / sqrt(s / float(HD) + p.eps) * wi;
+    }
+    if (i < HD) {
+        hv[i] = val;
+    }
+    barrier();
+    float r = 0.0;
+    if (i < HD) {
+        uint half_dim = HD >> 1;
+        uint pair, j;
+        bool first;
+        if (p.neox != 0u) {
+            pair = i % half_dim;
+            first = i < half_dim;
+            j = first ? i + half_dim : i - half_dim;
+        } else {
+            pair = i >> 1;
+            first = (i & 1u) == 0u;
+            j = first ? i + 1u : i - 1u;
+        }
+        uint ro = pos * HD + 2u * pair;
+        float c = p.rope.v[ro];
+        float sn = p.rope.v[ro + 1u];
+        float x0 = first ? hv[i] : hv[j];
+        float x1 = first ? hv[j] : hv[i];
+        r = first ? x0 * c - x1 * sn : x0 * sn + x1 * c;
+    }
+    // hv si riusa nella chiamata successiva.
+    barrier();
+    return r;
+}
 
 void main() {
     uint lid = gl_LocalInvocationID.x;
@@ -321,24 +303,50 @@ void main() {
     }
     uint kvh = h / (p.n_head / p.n_head_kv);
     uint kv_dim = p.n_head_kv * HD;
+    float qv = norm_rope(p.q, p.qn, h * HD, lid, pos);
     if (lid < HD) {
-        qs[lid] = p.q.v[h * HD + lid];
+        qs[lid] = qv;
+    }
+    // Blocco della posizione corrente: K e V della posizione calcolati qui.
+    bool cur = pos - t0 < 256u;
+    if (cur) {
+        float kv = norm_rope(p.k, p.kn, kvh * HD, lid, pos);
+        if (lid < HD) {
+            float16_t k16 = float16_t(kv);
+            float16_t v16 = float16_t(p.v.v[kvh * HD + lid]);
+            kp[lid] = float(k16);
+            vp[lid] = float(v16);
+            if (h % (p.n_head / p.n_head_kv) == 0u) {
+                uint o = pos * kv_dim + kvh * HD + lid;
+                p.kcw.v[o] = k16;
+                p.vcw.v[o] = v16;
+            }
+        }
     }
     barrier();
     uint t = t0 + lid;
     float s = neg_inf();
     if (t <= pos) {
-        uint kb = (t * kv_dim + kvh * HD) >> 3;
         float d = 0.0;
-        for (uint i = 0u; i < (HD >> 3); i++) {
-            uvec4 kk = p.kc.v[kb + i];
-            vec2 a = unpackHalf2x16(kk.x);
-            vec2 b = unpackHalf2x16(kk.y);
-            vec2 cc = unpackHalf2x16(kk.z);
-            vec2 dd = unpackHalf2x16(kk.w);
-            uint o = 8u * i;
-            d += qs[o] * a.x + qs[o + 1u] * a.y + qs[o + 2u] * b.x + qs[o + 3u] * b.y + qs[o + 4u] * cc.x +
-                 qs[o + 5u] * cc.y + qs[o + 6u] * dd.x + qs[o + 7u] * dd.y;
+        if (t == pos) {
+            // Stessi conti e stesso ordine delle somme della lettura dalla cache.
+            for (uint i = 0u; i < (HD >> 3); i++) {
+                uint o = 8u * i;
+                d += qs[o] * kp[o] + qs[o + 1u] * kp[o + 1u] + qs[o + 2u] * kp[o + 2u] + qs[o + 3u] * kp[o + 3u] +
+                     qs[o + 4u] * kp[o + 4u] + qs[o + 5u] * kp[o + 5u] + qs[o + 6u] * kp[o + 6u] + qs[o + 7u] * kp[o + 7u];
+            }
+        } else {
+            uint kb = (t * kv_dim + kvh * HD) >> 3;
+            for (uint i = 0u; i < (HD >> 3); i++) {
+                uvec4 kk = p.kc.v[kb + i];
+                vec2 a = unpackHalf2x16(kk.x);
+                vec2 b = unpackHalf2x16(kk.y);
+                vec2 cc = unpackHalf2x16(kk.z);
+                vec2 dd = unpackHalf2x16(kk.w);
+                uint o = 8u * i;
+                d += qs[o] * a.x + qs[o + 1u] * a.y + qs[o + 2u] * b.x + qs[o + 3u] * b.y + qs[o + 4u] * cc.x +
+                     qs[o + 5u] * cc.y + qs[o + 6u] * dd.x + qs[o + 7u] * dd.y;
+            }
         }
         s = d * p.scale;
     }
@@ -353,11 +361,13 @@ void main() {
     if (4u * lane < HD) {
         vec4 o = vec4(0.0);
         uint last = min(pos - t0, 255u);
+        // Posizioni lette dalla cache: nel blocco corrente tutte tranne l'ultima.
+        uint nread = cur ? last : last + 1u;
         uint j = wq;
         uint vstep = (8u * kv_dim) >> 1;
         uint vb = (((t0 + j) * kv_dim + kvh * HD) >> 1) + 2u * lane;
         // Quattro posizioni per giro: prima le letture, poi i conti.
-        for (; j + 24u <= last; j += 32u) {
+        for (; j + 24u < nread; j += 32u) {
             uvec2 v0 = uvec2(p.vc.v[vb], p.vc.v[vb + 1u]);
             uvec2 v1 = uvec2(p.vc.v[vb + vstep], p.vc.v[vb + vstep + 1u]);
             uvec2 v2 = uvec2(p.vc.v[vb + 2u * vstep], p.vc.v[vb + 2u * vstep + 1u]);
@@ -368,9 +378,13 @@ void main() {
             o += e[j + 24u] * vec4(unpackHalf2x16(v3.x), unpackHalf2x16(v3.y));
             vb += 4u * vstep;
         }
-        for (; j <= last; j += 8u) {
+        for (; j < nread; j += 8u) {
             o += e[j] * vec4(unpackHalf2x16(p.vc.v[vb]), unpackHalf2x16(p.vc.v[vb + 1u]));
             vb += vstep;
+        }
+        // V della posizione corrente (l'ultima del blocco, dello stesso warp).
+        if (cur && (last & 7u) == wq) {
+            o += e[last] * vec4(vp[4u * lane], vp[4u * lane + 1u], vp[4u * lane + 2u], vp[4u * lane + 3u]);
         }
         acc[wq][4u * lane] = o.x;
         acc[wq][4u * lane + 1u] = o.y;

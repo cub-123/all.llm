@@ -484,14 +484,13 @@ macro_rules! programma {
 }
 
 /// Programmi del motore (tools/gpu-programmi-nvidia.sh).
-static PROGRAMMI: [(&str, &[u8], &[u8; 384]); 17] = [
-    programma!("attn_part_h128"),
-    programma!("attn_part_h64"),
+static PROGRAMMI: [(&str, &[u8], &[u8; 384]); 16] = [
+    programma!("attn_rope_h128"),
+    programma!("attn_rope_h64"),
+    programma!("attn_rope"),
     programma!("attn_combine_q8k"),
     programma!("add_rmsnorm_q8k"),
     programma!("swiglu_q8k"),
-    programma!("qk_rope"),
-    programma!("attn_part"),
     programma!("attn_combine"),
     programma!("swiglu"),
     programma!("add"),
@@ -1144,10 +1143,17 @@ fn build_inner(
         if let Some(last) = cmds.last_mut() {
             last.1 = true;
         }
+        // Norma e RoPE di Q e K, K e V nella cache e attenzione in un lancio (attn_rope:
+        // niente lancio e barriera di qk_rope); variante con head_dim costante, se c'è.
+        let attn = match c.head_dim {
+            128 => "attn_rope_h128",
+            64 => "attn_rope_h64",
+            _ => "attn_rope",
+        };
         call(
             &mut cmds,
             &mut arena,
-            "qk_rope",
+            attn,
             Args::new()
                 .ptr(a(q))
                 .ptr(a(k))
@@ -1157,27 +1163,6 @@ fn build_inner(
                 .ptr(a(rope))
                 .ptr(kcl)
                 .ptr(vcl)
-                .ptr(ctl_va)
-                .u(c.n_head as u32)
-                .u(c.n_head_kv as u32)
-                .u(c.head_dim as u32)
-                .u((c.rope == Rope::Neox) as u32)
-                .u((qn != 0) as u32)
-                .f(c.rms_eps),
-            (c.n_head + c.n_head_kv) as u32,
-        )?;
-        // Variante con head_dim costante, se c'è (cicli srotolati).
-        let attn_part = match c.head_dim {
-            128 => "attn_part_h128",
-            64 => "attn_part_h64",
-            _ => "attn_part",
-        };
-        call(
-            &mut cmds,
-            &mut arena,
-            attn_part,
-            Args::new()
-                .ptr(a(q))
                 .ptr(kcl)
                 .ptr(vcl)
                 .ptr(a(part_o))
@@ -1187,7 +1172,10 @@ fn build_inner(
                 .u(c.n_head_kv as u32)
                 .u(c.head_dim as u32)
                 .u(nch as u32)
-                .f(1.0 / sqrt(c.head_dim as f32)),
+                .f(1.0 / sqrt(c.head_dim as f32))
+                .u((c.rope == Rope::Neox) as u32)
+                .u((qn != 0) as u32)
+                .f(c.rms_eps),
             (c.n_head * nch) as u32,
         )?;
         attn_slots.push(arena.used - 1);

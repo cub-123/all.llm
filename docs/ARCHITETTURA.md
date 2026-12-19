@@ -88,7 +88,10 @@ manteniamo la mappatura identità della memoria.
   lista dei lanci di un token (ognuno con il suo QMD e il suo cbuf 0, seguito
   da una barriera) si prepara una volta sola, e per ogni token la CPU scrive
   solo posizione e numero del token. I programmi sono in
-  `gpu/nvidia/inferenza.comp` (uno per `-DPROG_<NOME>`). `ai.rs` usa la GPU
+  `gpu/nvidia/inferenza.comp` (uno per `-DPROG_<NOME>`). L'attenzione
+  (`attn_rope`) comprende norma per testa e RoPE di Q e K: i gruppi del blocco
+  della posizione corrente calcolano da sé K e V della posizione e uno per
+  testa KV li scrive nella cache, senza un lancio e una barriera a parte. `ai.rs` usa la GPU
   pronta, AMD o NVIDIA, con lo stesso confronto con la CPU. Un modello più
   grande della VRAM si divide come sulla GPU AMD: la CPU calcola embedding e
   primi strati (`Model::forward_head`), il copy engine porta lo stato residuo

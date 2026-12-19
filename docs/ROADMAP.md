@@ -237,7 +237,15 @@ poi la RTX 2080 (Turing) del PC di sviluppo, Ampere e Ada.
   frequenza della grafica e a 150 W la GPU è già al tetto di potenza:
   limiti più bassi tolgono velocità quasi quanto consumo, quindi resta
   150 W con la grafica libera.
-- Prossimi passi: norma e RoPE dentro l'attenzione (~3%), RTX 2080 (Turing)
+- ✅ Norma e RoPE dentro l'attenzione (19/12/2026): `attn_rope` fa in un
+  lancio quello che facevano `qk_rope` + barriera + `attn_part`. Ogni gruppo
+  calcola norma e RoPE della sua testa di Q; i gruppi del blocco della
+  posizione corrente calcolano K e V della posizione (in f16 come nella
+  cache) e uno per testa KV li scrive nella cache, così nessun gruppo
+  aspetta un altro. 36 lanci e 36 barriere in meno per token con Qwen3-8B:
+  da 103,3 a **105,0 token/s**, qwen3:14b da 56,5 a **57,4**, Qwen3-0.6B
+  da 304,6 a **325,1**; 32 token greedy uguali alla CPU per tutti e tre.
+- Prossimi passi: elaborazione della domanda a blocchi, RTX 2080 (Turing)
   del PC di sviluppo. La memoria locale degli shader servirà
   solo per programmi che riversano i registri: `nak-compila.sh` oggi li rifiuta.
 

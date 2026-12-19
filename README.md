@@ -38,8 +38,8 @@ hardware diverso:
 >   linux-firmware) e fa da solo il resto: memoria e tabelle delle pagine della
 >   GPU, canale di calcolo, copy engine (45 GB/s dalla RAM alla VRAM). I programmi
 >   sono scritti in GLSL e compilati in SASS con NAK, il compilatore libero di Mesa.
->   **Qwen3-8B Q4_K_M gira sulla GPU a 103 token/s** (11 sulla CPU dello stesso
->   portatile), Qwen3-0.6B a 304 token/s, qwen3:14b a 56,5; i modelli più grandi
+>   **Qwen3-8B Q4_K_M gira sulla GPU a 105 token/s** (11 sulla CPU dello stesso
+>   portatile), Qwen3-0.6B a 325 token/s, qwen3:14b a 57,4; i modelli più grandi
 >   della VRAM si dividono fra GPU e CPU (qwen3:32b a 6,8 token/s, 2,5 sulla sola
 >   CPU). Stesse risposte della CPU, anche tramite le API. Come fa sotto Linux il
 >   demone `nvidia-powerd`, all.llm alza il limite di potenza della GPU del
