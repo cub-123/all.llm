@@ -75,7 +75,7 @@ aggiorna-ssd: kernel
 SECONDI ?= 30
 prova-remota: kernel
 	@test -n "$(HOST)" || { echo "Indica il PC: make prova-remota HOST=utente@indirizzo"; exit 1; }
-	ALLM_HTTPS_DOWNLOAD=$(HTTPS) ALLM_NVIDIA="$(NVIDIA)" ALLM_MODELLO=$(if $(MODELLO_REMOTO),$(abspath $(MODELLO_REMOTO)),) tools/prova-remota.sh $(HOST) $(SECONDI)
+	ALLM_HTTPS_DOWNLOAD=$(HTTPS) ALLM_ACPI=$(ACPI) ALLM_NVIDIA="$(NVIDIA)" ALLM_MODELLO=$(if $(MODELLO_REMOTO),$(abspath $(MODELLO_REMOTO)),) tools/prova-remota.sh $(HOST) $(SECONDI)
 
 MINUTI ?= 20
 sessione: kernel

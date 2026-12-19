@@ -458,6 +458,19 @@ fn handle(
         }
         ("GET", "/api/nvidia") => response("200 OK", "text/plain; charset=utf-8", crate::nvidia::report().as_bytes()),
         ("GET", "/api/nvidia/vbios") => response("200 OK", "application/octet-stream", &crate::nvidia::vbios()),
+        // Tabelle ACPI: elenco ("indice firma indirizzo lunghezza" per riga) e contenuto.
+        ("GET", "/api/acpi") => {
+            let list: String = crate::acpi::tables()
+                .iter()
+                .enumerate()
+                .map(|(i, (s, a, l))| format!("{} {} {:#x} {}\n", i, crate::acpi::sig_str(s), a, l))
+                .collect();
+            response("200 OK", "text/plain; charset=utf-8", list.as_bytes())
+        }
+        ("GET", "/api/acpi/tabella") => match query_param(query, "i").parse::<usize>().ok().and_then(crate::acpi::table_bytes) {
+            Some(b) => response("200 OK", "application/octet-stream", &b),
+            None => json_response("404 Not Found", "{\"ok\":false,\"errore\":\"tabella inesistente\"}"),
+        },
         ("GET", "/api/gpu/registri") => response("200 OK", "text/plain; charset=utf-8", crate::amdgpu::registers_text().as_bytes()),
         ("GET", "/api/gpu/vbios") => response("200 OK", "application/octet-stream", &crate::amdgpu::vbios()),
         // Rapporto del driver GPU AMD (tappe di avvio della GPU).

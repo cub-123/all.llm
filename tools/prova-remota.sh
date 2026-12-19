@@ -128,6 +128,9 @@ model_test() {
 if wait_ip; then
     echo "all.llm è raggiungibile a http://$aip/"
     extra_test
+    if [ -n "${ALLM_ACPI:-}" ]; then
+        "$(dirname "$0")/acpi-tabelle.sh" "http://$aip" || echo "tabelle ACPI non scaricate"
+    fi
     if [ -n "${ALLM_NVIDIA:-}" ]; then
         "$(dirname "$0")/gpu-nvidia.sh" "http://$aip" firmware || true
         for p in $ALLM_NVIDIA; do

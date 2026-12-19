@@ -40,6 +40,25 @@ pub struct AcpiInfo {
     pub ivrs: Option<u64>,
 }
 
+/// Tabelle trovate all'avvio (firma, indirizzo fisico, lunghezza), DSDT compreso: per
+/// esportarle dalla rete (`GET /api/acpi`) e per l'interprete AML.
+static TABLES: spin::Mutex<Vec<([u8; 4], u64, u32)>> = spin::Mutex::new(Vec::new());
+
+/// Elenco delle tabelle: (firma, indirizzo, lunghezza).
+pub fn tables() -> Vec<([u8; 4], u64, u32)> {
+    TABLES.lock().clone()
+}
+
+/// Contenuto della tabella numero `i` dell'elenco. La MSDM (codice di licenza di Windows)
+/// non si esporta: l'API è aperta a tutta la rete locale.
+pub fn table_bytes(i: usize) -> Option<Vec<u8>> {
+    let (s, addr, len) = *TABLES.lock().get(i)?;
+    if &s == b"MSDM" {
+        return None;
+    }
+    Some(unsafe { core::slice::from_raw_parts(addr as *const u8, len as usize) }.to_vec())
+}
+
 fn sum(addr: u64, len: usize) -> u8 {
     (0..len).fold(0u8, |acc, i| acc.wrapping_add(unsafe { *((addr as usize + i) as *const u8) }))
 }
@@ -89,6 +108,7 @@ pub fn parse(rsdp: u64) -> Result<AcpiInfo, &'static str> {
         }
         let s = sig(addr);
         info.tables.push((s, addr));
+        TABLES.lock().push((s, addr, table_len(addr)));
         match &s {
             b"APIC" => parse_madt(addr, &mut info),
             b"MCFG" => parse_mcfg(addr, &mut info),
@@ -97,6 +117,13 @@ pub fn parse(rsdp: u64) -> Result<AcpiInfo, &'static str> {
             b"FACP" => {
                 info.fadt = Some(addr);
                 parse_fadt(addr, &mut info);
+                // DSDT: X_DSDT (offset 140, ACPI 2.0+) o DSDT (offset 40).
+                let len = table_len(addr);
+                let x = if len >= 148 { rd::<u64>(addr + 140) } else { 0 };
+                let dsdt = if x != 0 { x } else { rd::<u32>(addr + 40) as u64 };
+                if dsdt != 0 && &sig(dsdt) == b"DSDT" {
+                    TABLES.lock().push((*b"DSDT", dsdt, table_len(dsdt)));
+                }
             }
             _ => {}
         }
