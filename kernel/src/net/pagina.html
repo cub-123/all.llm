@@ -76,6 +76,12 @@
     </div>
     <div id="dlst" style="margin-top:12px"></div>
     <h3>In memoria</h3>
+    <p><label>Contesto al caricamento: <select id="ctx">
+      <option value="0">automatico (il più grande che entra, fino a quello del modello)</option>
+      <option value="4096">4096 token</option><option value="8192">8192 token</option>
+      <option value="16384">16384 token</option><option value="32768">32768 token</option>
+      <option value="65536">65536 token</option><option value="131072">131072 token</option>
+    </select></label></p>
     <table id="files"><tr><td class="dim">nessun file</td></tr></table>
     <p><small>Compatibilità: formato e architettura supportati dal motore, memoria libera e velocità stimata dalla banda della memoria (sulla GPU AMD se pronta, altrimenti sulla CPU).<br>
     API per altri programmi: OpenAI <code id="ep1">http://…/v1</code> &middot; Ollama <code id="ep2">http://…:11434</code></small></p>
@@ -170,14 +176,14 @@ async function aggiorna() {
     $('files').innerHTML = s.file.length ? s.file.map(f => {
       const active = loaded && loaded.file == f.nome, n = esc(JSON.stringify(f.nome));
       return '<tr><td>' + esc(f.nome) + '</td><td>' + mib(f.byte) + '</td><td><small>SHA-256 ' + f.sha256.slice(0, 16) + '…</small></td><td class="r">' +
-        (f.nome.endsWith('.gguf') ? (active ? '<span class="ok">in uso</span> ' : '<button class="sec" onclick="carica(' + n + ')">Carica</button> ') : '') +
+        (f.nome.endsWith('.gguf') ? (active ? '<span class="ok">in uso</span> <button class="sec" onclick="carica(' + n + ')">Ricarica</button> ' : '<button class="sec" onclick="carica(' + n + ')">Carica</button> ') : '') +
         '<button class="sec" onclick="elimina(' + n + ')">Elimina</button></td></tr>';
     }).join('') : '<tr><td class="dim">nessun file: scegline uno qui sopra</td></tr>';
   } catch (e) {}
 }
 
 async function carica(nome) {
-  await fetch('/api/carica', {method:'POST', body: nome});
+  await fetch('/api/carica', {method:'POST', body: JSON.stringify({file: nome, contesto: +$('ctx').value})});
   $('mod').textContent = 'caricamento di ' + nome + '…';
 }
 async function elimina(nome) {

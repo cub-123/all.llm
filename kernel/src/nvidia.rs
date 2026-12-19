@@ -64,8 +64,8 @@ pub fn llm_ready() -> bool {
 }
 
 /// Copia un modello nella VRAM e prepara i lanci di un token.
-pub fn llm_load(m: &allm_llm::model::Model, ctx: usize) -> Result<NvModel, String> {
-    gsp::llm::load(m, ctx)
+pub fn llm_load(m: &allm_llm::model::Model, ctx: usize, exact: bool) -> Result<NvModel, String> {
+    gsp::llm::load(m, ctx, exact)
 }
 
 static CAPTURE: Mutex<Vec<Capture>> = Mutex::new(Vec::new());
@@ -78,7 +78,7 @@ pub fn set_pci(pci: Pci) {
 }
 
 /// Passi del driver che si possono chiedere dalla rete (POST /api/nvidia/passo).
-pub const STEP_NAMES: &[&str] = &["firmware", "avvio-stato", "fwsec", "frts", "gsp", "info", "copia", "copia-vram", "calcolo", "memoria", "matvec", "barriere", "pstato", "potenza", "modello", "modello-profilo", "modello-energia", "barriera-0", "barriera-1", "barriera-2", "barriera-3", "barriera-4"];
+pub const STEP_NAMES: &[&str] = &["firmware", "avvio-stato", "fwsec", "frts", "gsp", "info", "copia", "copia-vram", "calcolo", "memoria", "matvec", "barriere", "pstato", "potenza", "modello", "modello-profilo", "modello-energia", "modello-lungo", "barriera-0", "barriera-1", "barriera-2", "barriera-3", "barriera-4"];
 
 /// Passo che si può chiedere dalla rete: quelli di `STEP_NAMES` e "strati-N".
 pub fn is_step(name: &str) -> bool {
@@ -108,6 +108,7 @@ pub fn step(name: &str) -> bool {
         "modello" => crate::ai::gpu_test(),
         "modello-profilo" => crate::ai::gpu_profile(),
         "modello-energia" => crate::ai::gpu_energy(),
+        "modello-lungo" => crate::ai::gpu_long_test(),
         _ => Err(format!("passo {} sconosciuto", name)),
     };
     let ok = res.is_ok();

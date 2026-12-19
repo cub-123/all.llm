@@ -844,10 +844,11 @@ fn layer_bytes(l: &allm_llm::model::Layer) -> Option<u64> {
 }
 
 /// Come dividere il modello: primo strato sulla GPU e contesto. Se tutto il modello ci
-/// sta con il contesto chiesto (almeno 4096), va tutto sulla GPU; altrimenti la GPU prende
-/// gli ultimi strati che ci stanno (con la cache KV per il contesto chiesto) e l'uscita,
-/// la CPU l'embedding e i primi strati.
-fn plan(m: &Model, ctx: usize, free: u64) -> Result<(usize, usize), String> {
+/// sta con almeno 4096 posizioni (o il contesto voluto, se è minore), va tutto sulla GPU
+/// con il contesto più grande che entra, fino a quello voluto; altrimenti la GPU prende
+/// gli ultimi strati che ci stanno e l'uscita, la CPU l'embedding e i primi strati, con al
+/// massimo 8192 posizioni (più strati sulla GPU) salvo un contesto chiesto (`exact`).
+fn plan(m: &Model, ctx: usize, exact: bool, free: u64) -> Result<(usize, usize), String> {
     let c = &m.cfg;
     let n = c.n_layer;
     // Margine per programmi, buffer di lavoro, tabelle e frammentazione.
@@ -857,13 +858,14 @@ fn plan(m: &Model, ctx: usize, free: u64) -> Result<(usize, usize), String> {
     let embd_w = if tied { Some(0) } else { Some(mat_bytes(&m.tok_embd)).filter(|&b| b > 0) };
     let layers: Vec<Option<u64>> = m.layers.iter().map(layer_bytes).collect();
     let kv_pos = (c.n_head_kv * c.head_dim * 2 * 2) as u64; // K e V in f16, per strato e posizione
-    // Per posizione fuori dagli strati: tabella RoPE e risultati parziali dell'attenzione.
-    let pos_fixed = (c.head_dim * 4 + c.n_head * c.head_dim * 4 / 256 + 16) as u64;
+    // Per posizione fuori dagli strati: tabella RoPE e risultati parziali dell'attenzione
+    // (un token e i NB della domanda a blocchi: o e massimo/somma per pezzo da 256 posizioni).
+    let pos_fixed = (c.head_dim * 4 + (1 + NB) * (c.n_head * c.head_dim * 4 + c.n_head * 8) / 256 + 16) as u64;
     let max_layers = match MAX_LAYERS.load(core::sync::atomic::Ordering::Relaxed) {
         0 => n,
         k => k.min(n),
     };
-    let want = (ctx.min(8192) / 256 * 256).max(256);
+    let want = (ctx / 256 * 256).max(256);
     if let (Some(ew), true, true) = (embd_w, layers.iter().all(|l| l.is_some()), max_layers == n) {
         let w = ew + out_w + layers.iter().map(|l| l.unwrap()).sum::<u64>();
         let per_pos = n as u64 * kv_pos + pos_fixed;
@@ -872,6 +874,7 @@ fn plan(m: &Model, ctx: usize, free: u64) -> Result<(usize, usize), String> {
             return Ok((0, ctx_full));
         }
     }
+    let want = if exact { want } else { want.min(8192) };
     let mut used = out_w + want as u64 * pos_fixed;
     let mut first = n;
     for l in (0..n).rev() {
@@ -891,7 +894,7 @@ fn plan(m: &Model, ctx: usize, free: u64) -> Result<(usize, usize), String> {
 
 /// Carica i pesi nella VRAM e prepara la lista dei lanci di un token. Se il modello non
 /// ci sta tutto, la GPU prende gli ultimi strati e l'uscita (`first_layer`, `cpu_embed`).
-pub fn load(m: &Model, ctx: usize) -> Result<NvModel, String> {
+pub fn load(m: &Model, ctx: usize, exact: bool) -> Result<NvModel, String> {
     let t0 = crate::arch::cpu::rdtsc();
     let c = &m.cfg;
     if c.head_dim > 128
@@ -912,9 +915,9 @@ pub fn load(m: &Model, ctx: usize) -> Result<NvModel, String> {
     let rpc = g.as_mut().ok_or("GSP-RM non avviato")?;
     let mut gl = GPU.lock();
     let gpu = gl.as_mut().ok_or("canale di calcolo non pronto (passo calcolo)")?;
-    // Contesto: multiplo di 256 (blocchi dell'attenzione), al massimo 8192.
+    // Contesto: multiplo di 256 (blocchi dell'attenzione), secondo la VRAM libera.
     let free = mem::VRAM.lock().as_ref().map_or(0, |v| v.free_total());
-    let (first, ctx) = plan(m, ctx, free)?;
+    let (first, ctx) = plan(m, ctx, exact, free)?;
     let mut vram = VramSet(Vec::new());
     let mut codes: Vec<Code> = Vec::new();
     let mut bufs: Vec<Buf> = Vec::new();

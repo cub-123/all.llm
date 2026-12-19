@@ -415,7 +415,7 @@ fn assign(
     Some((idx, parts))
 }
 
-fn plan(m: &Model, ctx: usize, cards: &[(usize, u64)]) -> Result<Plan, String> {
+fn plan(m: &Model, ctx: usize, exact: bool, cards: &[(usize, u64)]) -> Result<Plan, String> {
     let c = &m.cfg;
     let n = c.n_layer;
     let tied = m.output.data.as_ptr() == m.tok_embd.data.as_ptr();
@@ -430,7 +430,7 @@ fn plan(m: &Model, ctx: usize, cards: &[(usize, u64)]) -> Result<Plan, String> {
         0 => n,
         k => k.min(n),
     };
-    let want_ctx = (ctx.min(8192) / 256 * 256).max(256);
+    let want_ctx = (ctx / 256 * 256).max(256);
     // 1) Tutto sulla GPU, con il minor numero di schede: prima con il contesto chiesto,
     //    poi con meno posizioni (fino a 4096).
     if max_layers == n && layers.iter().all(|l| l.is_some()) {
@@ -456,8 +456,9 @@ fn plan(m: &Model, ctx: usize, cards: &[(usize, u64)]) -> Result<Plan, String> {
             }
         }
     }
-    // 2) Altrimenti la CPU fa l'embedding e i primi strati, le schede gli ultimi
-    //    (cache KV per `want_ctx` posizioni).
+    // 2) Altrimenti la CPU fa l'embedding e i primi strati, le schede gli ultimi, con al
+    //    massimo 8192 posizioni (più strati sulle schede) salvo un contesto chiesto.
+    let want_ctx = if exact { want_ctx } else { want_ctx.min(8192) };
     match assign(cards, &layers, want_ctx as u64, kv_dim, hd, out_w, None, max_layers) {
         Some((first, parts)) if first < n => Ok(Plan { ctx: want_ctx, cpu_embed: true, parts }),
         _ => Err(String::from("il modello non entra nella VRAM nemmeno in parte")),
@@ -468,7 +469,7 @@ fn plan(m: &Model, ctx: usize, cards: &[(usize, u64)]) -> Result<Plan, String> {
 /// è diviso a strati: ogni scheda calcola i suoi e passa lo stato residuo alla
 /// successiva attraverso la RAM di sistema. Se non ci sta tutto, le schede prendono
 /// gli ultimi strati e l'uscita; embedding e primi strati restano alla CPU.
-pub fn load(m: &Model, ctx: usize) -> Result<GpuModel, String> {
+pub fn load(m: &Model, ctx: usize, exact: bool) -> Result<GpuModel, String> {
     let t0 = crate::arch::cpu::rdtsc();
     let c = &m.cfg;
     if c.head_dim > 128 || c.head_dim % 8 != 0 || c.n_embd % 256 != 0 || c.n_ff % 256 != 0 {
@@ -489,7 +490,7 @@ pub fn load(m: &Model, ctx: usize) -> Result<GpuModel, String> {
     if cards.is_empty() {
         return Err(String::from("GPU non pronta (motore di calcolo fermo)"));
     }
-    let p = plan(m, ctx, &cards)?;
+    let p = plan(m, ctx, exact, &cards)?;
     let n = c.n_layer;
     let staging = crate::phys::alloc(STAGING, 2 << 20, Some(AGP_END)).ok_or("RAM per il buffer di appoggio non disponibile")?;
     let n_vocab = m.output.rows;

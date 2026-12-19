@@ -35,6 +35,8 @@ struct Engine {
     state: State,
     /// Copia dei pesi su una GPU, se caricata.
     gpu: Option<Gpu>,
+    /// Contesto chiesto al caricamento (0 = il più grande che entra, fino a quello nativo).
+    ctx_req: usize,
 }
 
 /// Copia del modello su una GPU (AMD o NVIDIA).
@@ -151,15 +153,33 @@ fn gpu_prompt(g: &Gpu, ids: &[u32], logits: &mut [f32]) -> Result<(), String> {
 }
 
 /// Carica il modello sulla GPU pronta, se c'è: prima la NVIDIA (RTX 40/50, molto più veloce
-/// delle RX 580), poi le AMD.
-fn load_gpu(m: &Model, ctx: usize) -> Option<Result<Gpu, String>> {
+/// delle RX 580), poi le AMD. `ctx` è il contesto voluto: con `exact` (chiesto
+/// dall'utente) anche quando il modello va diviso con la CPU; altrimenti, se non entra
+/// tutto, la divisione usa al massimo 8192 posizioni (più strati sulla GPU).
+fn load_gpu(m: &Model, ctx: usize, exact: bool) -> Option<Result<Gpu, String>> {
     if crate::nvidia::llm_ready() {
-        Some(crate::nvidia::llm_load(m, ctx).map(Gpu::Nvidia))
+        Some(crate::nvidia::llm_load(m, ctx, exact).map(Gpu::Nvidia))
     } else if crate::amdgpu::ready() {
-        Some(crate::amdgpu::llm::load(m, ctx).map(Gpu::Amd))
+        Some(crate::amdgpu::llm::load(m, ctx, exact).map(Gpu::Amd))
     } else {
         None
     }
+}
+
+/// Contesto massimo accettato in ogni caso.
+const CTX_MAX: usize = 131_072;
+
+/// Posizioni che la RAM consente per la cache KV della CPU di `layers` strati, al massimo
+/// `want` (multiplo di 256). Le allocazioni grandi vanno in un blocco fisico contiguo: conta
+/// il blocco libero più grande (K e V insieme, con un margine).
+fn cpu_ctx(cfg: &allm_llm::model::Config, want: usize, layers: usize) -> usize {
+    if layers == 0 {
+        return want;
+    }
+    let (total, largest) = crate::phys::stats();
+    let per_pos = State::kv_bytes_for(cfg, 1, layers).max(1) as u64;
+    let fit = (total.saturating_sub(1 << 30) / per_pos).min(largest.saturating_sub(256 << 20) / per_pos);
+    (want as u64).min(fit) as usize / 256 * 256
 }
 
 static ENGINE: Mutex<Option<Engine>> = Mutex::new(None);
@@ -197,22 +217,49 @@ fn publish_info(e: &Engine, tps: f64) {
         device(e)
     ));
     *http::MODEL_NAME.lock() = Some(e.name.clone());
+    http::MODEL_CTX.store(e.state.ctx, Ordering::Relaxed);
 }
 
-/// Carica un file GGUF già scaricato in memoria.
-pub fn load(file_name: &str) -> Result<String, String> {
+/// Carica un file GGUF già scaricato in memoria. `ctx_req`: contesto chiesto (0 = il
+/// più grande che entra nella memoria, fino a quello nativo del modello).
+pub fn load(file_name: &str, ctx_req: usize) -> Result<String, String> {
     let f = http::FILES.lock().iter().find(|f| f.name == file_name).cloned().ok_or("file non trovato")?;
     // Il file resta in memoria finché il modello è caricato.
     let bytes: &'static [u8] = unsafe { core::slice::from_raw_parts(f.addr as *const u8, f.len as usize) };
     let g = Gguf::parse(bytes).map_err(|e| e.0)?;
     let model = Model::load(&g)?;
     let tok = Tokenizer::load(&g)?;
-    let ctx = model.cfg.ctx_train.clamp(512, 8192);
-    let state = State::new(&model.cfg, ctx, smp::online());
+    let native = model.cfg.ctx_train.clamp(512, CTX_MAX);
+    let want = if ctx_req > 0 { ctx_req.clamp(512, native) } else { native } / 256 * 256;
+    // Il modello precedente (e la sua copia nella VRAM) va liberato prima.
+    *ENGINE.lock() = None;
+    // Prima la GPU (decide contesto e strati), poi la cache KV della CPU solo per gli strati
+    // che restano alla CPU.
+    let (gpu, gpu_note) = match load_gpu(&model, want, ctx_req > 0) {
+        Some(Ok(g)) => (Some(g), String::new()),
+        Some(Err(err)) => (None, format!("; GPU non usata: {}", err)),
+        None => (None, String::new()),
+    };
     let c = &model.cfg;
+    let (ctx, kv_layers) = match &gpu {
+        Some(g) => (g.ctx(), if g.cpu_embed() { g.first_layer() } else { 0 }),
+        // Sulla sola CPU, in automatico, al massimo 8192 posizioni: oltre la generazione è
+        // comunque lentissima e la cache KV occuperebbe gigabyte di RAM.
+        None => (cpu_ctx(c, if ctx_req > 0 { want } else { want.min(8192) }, c.n_layer), c.n_layer),
+    };
+    if ctx < 512 || cpu_ctx(c, ctx, kv_layers) < ctx {
+        return Err(format!(
+            "RAM insufficiente per la cache KV di {} strati sulla CPU (contesto {}, {} MiB){}",
+            kv_layers,
+            ctx.max(512),
+            State::kv_bytes_for(c, ctx.max(512), kv_layers) >> 20,
+            gpu_note
+        ));
+    }
+    let state = State::with_layers(c, ctx, smp::online(), kv_layers);
     let name = if c.name.is_empty() { String::from(file_name) } else { c.name.clone() };
-    let summary = format!(
-        "{} ({}): {} strati, dimensione {}, {} teste ({} KV), vocabolario {}, pesi {} MiB, contesto {} (cache KV {} MiB)",
+    let mut summary = format!(
+        "{} ({}): {} strati, dimensione {}, {} teste ({} KV), vocabolario {}, pesi {} MiB, contesto {} (nativo {}{}), cache KV sulla CPU {} MiB{}",
         name,
         c.arch,
         c.n_layer,
@@ -222,29 +269,23 @@ pub fn load(file_name: &str) -> Result<String, String> {
         c.n_vocab,
         model.weight_bytes() >> 20,
         ctx,
-        state.kv_bytes() >> 20
+        native,
+        if ctx_req > 0 { format!(", chiesto {}", ctx_req) } else { String::new() },
+        state.kv_bytes() >> 20,
+        gpu_note
     );
-    // Il modello precedente (e la sua copia nella VRAM) va liberato prima.
-    *ENGINE.lock() = None;
-    let mut e = Engine { name, file: String::from(file_name), model, tok, state, gpu: None };
-    let mut summary = summary;
-    if let Some(res) = load_gpu(&e.model, e.state.ctx) {
-        match res {
-            Ok(g) => {
-                summary = format!(
-                    "{}; sulla GPU {}: {} MiB nella VRAM{} in {} ms, contesto {}",
-                    summary,
-                    g.name(),
-                    g.vram_bytes() >> 20,
-                    g.split(),
-                    g.upload_ms(),
-                    g.ctx()
-                );
-                e.gpu = Some(g);
-                summary = format!("{}; calcolo: {}", summary, device(&e));
-            }
-            Err(err) => summary = format!("{}; GPU non usata: {}", summary, err),
-        }
+    let mut e = Engine { name, file: String::from(file_name), model, tok, state, gpu: None, ctx_req };
+    if let Some(g) = gpu {
+        summary = format!(
+            "{}; sulla GPU {}: {} MiB nella VRAM{} in {} ms",
+            summary,
+            g.name(),
+            g.vram_bytes() >> 20,
+            g.split(),
+            g.upload_ms()
+        );
+        e.gpu = Some(g);
+        summary = format!("{}; calcolo: {}", summary, device(&e));
     }
     publish_info(&e, 0.0);
     *ENGINE.lock() = Some(e);
@@ -283,6 +324,78 @@ fn device(e: &Engine) -> String {
         Some(g) => format!("GPU {}", g.name()),
         None => String::from("CPU"),
     }
+}
+
+/// Passo "modello-lungo": il contesto lungo sulla GPU, con il modello tutto sulla GPU e la
+/// domanda a blocchi. (1) A 4096 posizioni i due percorsi indipendenti, un token alla volta
+/// (attn_rope) e a blocchi (attn_part_b), devono dare gli stessi logit (la CPU sarebbe
+/// troppo lenta su tante posizioni). (2) "Ago nel pagliaio": un codice all'inizio di un
+/// testo che riempie quasi tutto il contesto, chiesto alla fine; velocità della domanda e
+/// della generazione a quella profondità.
+pub fn gpu_long_test() -> Result<String, String> {
+    let mut notes = Vec::new();
+    let (ctx, filler_ids) = {
+        let guard = ENGINE.lock();
+        let e = guard.as_ref().ok_or("nessun modello caricato (POST /api/carica)")?;
+        let g = e.gpu.as_ref().ok_or("modello non sulla GPU")?;
+        if g.batch() == 0 || g.cpu_embed() {
+            return Err(String::from("serve il modello tutto sulla GPU con la domanda a blocchi"));
+        }
+        let unit = e.tok.encode(" Il fiume scorreva lento fra i campi di grano, e nessuno ricordava più da quanto tempo.", false);
+        // (1) Coerenza dei due percorsi a 4096 posizioni (o meno, se il contesto è piccolo).
+        let n = 4096usize.min(g.ctx().saturating_sub(1));
+        let toks: Vec<u32> = (0..n).map(|i| unit[i % unit.len()]).collect();
+        let t0 = cpu::rdtsc();
+        let mut one = Vec::new();
+        for (i, &t) in toks.iter().enumerate() {
+            one = g.forward(t, i)?.to_vec();
+            if i % 64 == 0 {
+                net::poll();
+            }
+        }
+        let one_us = cpu::elapsed_us(t0);
+        let mut lb = alloc::vec![0f32; one.len()];
+        let t0 = cpu::rdtsc();
+        gpu_prompt(g, &toks, &mut lb)?;
+        let b_us = cpu::elapsed_us(t0);
+        let d = lb.iter().zip(&one).map(|(a, b)| (a - b).abs()).fold(0f32, |m, d| if d.is_nan() { f32::INFINITY } else { m.max(d) });
+        let am = |v: &[f32]| v.iter().enumerate().fold((0, f32::NEG_INFINITY), |b, (i, &x)| if x > b.1 { (i, x) } else { b }).0;
+        notes.push(format!(
+            "{} posizioni: uno alla volta {:.0} token/s, a blocchi {:.0} token/s; differenza massima dei logit finali {:.4}, stesso token più probabile: {}",
+            n,
+            n as f64 * 1e6 / one_us.max(1) as f64,
+            n as f64 * 1e6 / b_us.max(1) as f64,
+            d,
+            if am(&lb) == am(&one) { "sì" } else { "no" }
+        ));
+        (g.ctx(), unit)
+    };
+    // (2) Ago nel pagliaio, con la chat vera (modello di conversazione, generazione greedy).
+    let unit_text = " Il fiume scorreva lento fra i campi di grano, e nessuno ricordava più da quanto tempo.";
+    let reps = (ctx.saturating_sub(400) / filler_ids.len().max(1)).max(1);
+    let mut text = String::from("Ricorda bene: il codice segreto è 4729.");
+    for _ in 0..reps {
+        text.push_str(unit_text);
+    }
+    text.push_str("\n\nQual è il codice segreto scritto all'inizio? Rispondi solo con il numero.");
+    let mut answer = String::new();
+    let r = chat(&[(String::from("user"), text)], 64, 0.0, 1.0, |t| {
+        answer.push_str(t);
+        true
+    })?;
+    let found = answer.contains("4729");
+    notes.push(format!(
+        "ago nel pagliaio a {} token (contesto {}): domanda {:.1} s ({:.0} token/s), generazione {:.1} token/s, risposta {:?}: codice {}",
+        r.prompt_tokens,
+        ctx,
+        r.prompt_ns as f64 / 1e9,
+        r.prompt_tokens as f64 / (r.prompt_ns as f64 / 1e9).max(1e-9),
+        r.tokens_per_s,
+        answer.trim(),
+        if found { "trovato" } else { "NON trovato" }
+    ));
+    let msg = notes.join("; ");
+    if found { Ok(msg) } else { Err(msg) }
 }
 
 /// Profilo di un token sulla GPU NVIDIA (tempo per programma, dai timestamp della GPU).
@@ -339,7 +452,7 @@ pub fn gpu_test_bias() -> Result<String, String> {
         layer.v_bias = fake(kv_dim, l as f32 + 2.0);
     }
     e.gpu = None;
-    let res = load_gpu(&e.model, e.state.ctx).unwrap_or_else(|| Err(String::from("nessuna GPU pronta"))).and_then(|g| {
+    let res = load_gpu(&e.model, e.state.ctx, true).unwrap_or_else(|| Err(String::from("nessuna GPU pronta"))).and_then(|g| {
         e.gpu = Some(g);
         gpu_test_inner(e)
     });
@@ -349,14 +462,14 @@ pub fn gpu_test_bias() -> Result<String, String> {
         layer.v_bias = None;
     }
     e.gpu = None;
-    e.gpu = load_gpu(&e.model, e.state.ctx).and_then(|r| r.ok());
+    e.gpu = load_gpu(&e.model, e.state.ctx, true).and_then(|r| r.ok());
     res.map(|r| format!("con bias Q/K/V artificiali: {}", r))
 }
 
 fn gpu_test_inner(e: &mut Engine) -> Result<String, String> {
     let mut notes = Vec::new();
     if e.gpu.is_none() {
-        let g = load_gpu(&e.model, e.state.ctx).unwrap_or_else(|| Err(String::from("nessuna GPU pronta")))?;
+        let g = load_gpu(&e.model, e.state.ctx, true).unwrap_or_else(|| Err(String::from("nessuna GPU pronta")))?;
         notes.push(format!(
             "pesi e cache nella VRAM della GPU {}: {} MiB{} in {} ms, {} lanci per token",
             g.name(),
@@ -372,30 +485,32 @@ fn gpu_test_inner(e: &mut Engine) -> Result<String, String> {
     let par = SmpPar;
     let simd = simd();
     e.state.pos = 0;
+    // Riferimento sulla CPU in uno stato a parte, con la cache KV di tutti gli strati: quello
+    // del motore ce l'ha solo per gli strati che la CPU calcola (nessuno se il modello sta
+    // tutto sulla GPU).
+    let mut cs = State::new(&e.model.cfg, e.state.ctx.min(1024), smp::online());
     let argmax = |v: &[f32]| v.iter().enumerate().fold((0, f32::NEG_INFINITY), |b, (i, &x)| if x > b.1 { (i, x) } else { b }).0;
     let (mut max_diff, mut max_logit, mut same) = (0f32, 0f32, 0usize);
     let (mut cpu_us, mut gpu_us) = (0u64, 0u64);
     let mut gpu_last: Vec<f32> = Vec::new();
     for (i, &tk) in ids.iter().enumerate() {
         let t0 = cpu::rdtsc();
-        e.model.forward(&mut e.state, tk, &par, simd)?;
+        e.model.forward(&mut cs, tk, &par, simd)?;
         cpu_us += cpu::elapsed_us(t0);
         let t0 = cpu::rdtsc();
-        let cpu_logits = e.state.logits.clone();
         let lg = gpu_forward(&e.model, &mut e.state, g, tk, i, &par, simd)?;
         gpu_us += cpu::elapsed_us(t0);
         if i + 1 == ids.len() {
             gpu_last = lg.to_vec();
         }
-        e.state.logits.copy_from_slice(&cpu_logits);
-        for (a, b) in lg.iter().zip(e.state.logits.iter()) {
+        for (a, b) in lg.iter().zip(cs.logits.iter()) {
             let d = (a - b).abs();
             if !(d <= max_diff) {
                 max_diff = if d.is_nan() { f32::INFINITY } else { d };
             }
             max_logit = max_logit.max(b.abs());
         }
-        if argmax(lg) == argmax(&e.state.logits) {
+        if argmax(lg) == argmax(&cs.logits) {
             same += 1;
         }
         net::poll();
@@ -425,8 +540,8 @@ fn gpu_test_inner(e: &mut Engine) -> Result<String, String> {
             us as f64 / 1e3,
             gpu_us as f64 / 1e3,
             diff(&lb, &gpu_last),
-            diff(&lb, &e.state.logits),
-            diff(&gpu_last, &e.state.logits),
+            diff(&lb, &cs.logits),
+            diff(&gpu_last, &cs.logits),
             if argmax(&lb) == argmax(&gpu_last) { "sì" } else { "no" }
         ));
     } else {
@@ -436,12 +551,12 @@ fn gpu_test_inner(e: &mut Engine) -> Result<String, String> {
     let n = 32;
     let start = ids.len();
     let mut cpu_ids = Vec::new();
-    let mut next = argmax(&e.state.logits) as u32;
+    let mut next = argmax(&cs.logits) as u32;
     let t0 = cpu::rdtsc();
     for _ in 0..n {
         cpu_ids.push(next);
-        e.model.forward(&mut e.state, next, &par, simd)?;
-        next = argmax(&e.state.logits) as u32;
+        e.model.forward(&mut cs, next, &par, simd)?;
+        next = argmax(&cs.logits) as u32;
     }
     let cpu_tps = n as f64 / (cpu::elapsed_us(t0) as f64 / 1e6);
     let mut gpu_ids = Vec::new();
@@ -487,22 +602,22 @@ fn gpu_test_inner(e: &mut Engine) -> Result<String, String> {
         // fine (anche a blocchi), per sapere quale sbaglia e da dove.
         if max_d > 5.0 {
             let dmax = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, |m, d| if d.is_nan() { f32::INFINITY } else { m.max(d) });
-            e.state.pos = 0;
+            cs.pos = 0;
             let mut checks = Vec::new();
             let mut cpu_at: Vec<(usize, Vec<f32>)> = Vec::new();
             let marks = [32usize, 64, 96, 128, 224, 256, 288, 320, 448];
             for (i, &t) in toks.iter().enumerate() {
-                e.model.forward(&mut e.state, t, &par, simd)?;
+                e.model.forward(&mut cs, t, &par, simd)?;
                 let gl = g.forward(t, i)?.to_vec();
                 if (i + 1) % 64 == 0 || i + 1 == toks.len() {
-                    checks.push(format!("{}: {:.2}", i + 1, dmax(&gl, &e.state.logits)));
+                    checks.push(format!("{}: {:.2}", i + 1, dmax(&gl, &cs.logits)));
                 }
                 if marks.contains(&(i + 1)) {
-                    cpu_at.push((i + 1, e.state.logits.clone()));
+                    cpu_at.push((i + 1, cs.logits.clone()));
                 }
                 net::poll();
             }
-            let end = dmax(&lb, &e.state.logits);
+            let end = dmax(&lb, &cs.logits);
             // A blocchi su prefissi: ultimo token contro la CPU.
             let mut pre = Vec::new();
             for (len, cl) in &cpu_at {
@@ -660,10 +775,10 @@ pub fn chat(
 /// Esegue un lavoro chiesto via rete (dal ciclo principale).
 pub fn run_job(job: http::Action) {
     match job {
-        http::Action::Load(name) => {
+        http::Action::Load(name, ctx) => {
             crate::section!("Modello");
             crate::info!("Caricamento di {} ...", name);
-            match load(&name) {
+            match load(&name, ctx) {
                 Ok(s) => {
                     crate::ok!("Modello pronto: {}", s);
                     // Prova: una domanda breve, con la risposta mostrata a schermo.
@@ -707,6 +822,8 @@ pub fn run_job(job: http::Action) {
 /// Richiesta di generazione già interpretata, comune alle API.
 struct Request {
     model: String,
+    /// Contesto chiesto (options.num_ctx di Ollama; 0 = quello del modello caricato).
+    num_ctx: usize,
     messages: Vec<(String, String)>,
     max_tokens: usize,
     temperature: f32,
@@ -747,6 +864,7 @@ fn parse_request(body: &[u8], api: http::Api) -> Result<Request, String> {
     let ollama = api != http::Api::OpenAiChat;
     Ok(Request {
         model: String::from(req.get("model").and_then(Json::as_str).unwrap_or("")),
+        num_ctx: if ollama { opt("num_ctx").filter(|v| *v > 0.0).unwrap_or(0.0) as usize } else { 0 },
         messages,
         max_tokens: if ollama {
             opt("num_predict").filter(|v| *v > 0.0).unwrap_or(1024.0) as usize
@@ -760,17 +878,20 @@ fn parse_request(body: &[u8], api: http::Api) -> Result<Request, String> {
     })
 }
 
-/// Se il client chiede un modello scaricato ma non caricato, lo si carica.
-fn ensure_model(requested: &str) -> Result<(), String> {
+/// Se il client chiede un modello scaricato ma non caricato, lo si carica; come Ollama, un
+/// contesto diverso (options.num_ctx) ricarica il modello con quel contesto.
+fn ensure_model(requested: &str, num_ctx: usize) -> Result<(), String> {
     let loaded = loaded_file();
+    let loaded_req = ENGINE.lock().as_ref().map_or(0, |e| e.ctx_req);
     let wanted = http::FILES
         .lock()
         .iter()
         .find(|f| !requested.is_empty() && (f.name == requested || http::model_id(&f.name) == requested))
         .map(|f| f.name.clone());
     match (loaded, wanted) {
-        (Some(l), Some(w)) if l != w => load(&w).map(|_| ()),
-        (None, Some(w)) => load(&w).map(|_| ()),
+        (Some(l), Some(w)) if l != w => load(&w, num_ctx).map(|_| ()),
+        (None, Some(w)) => load(&w, num_ctx).map(|_| ()),
+        (Some(l), _) if num_ctx > 0 && num_ctx != loaded_req => load(&l, num_ctx).map(|_| ()),
         (Some(_), _) => Ok(()),
         (None, None) => Err(String::from("nessun modello caricato: scaricalo e caricalo prima")),
     }
@@ -792,7 +913,7 @@ fn serve_chat(conn: usize, epoch: u64, body: &[u8], api: http::Api) {
         Ok(r) => r,
         Err(e) => return net::respond(conn, epoch, api_error(api, "400 Bad Request", &e)),
     };
-    if let Err(e) = ensure_model(&req.model) {
+    if let Err(e) = ensure_model(&req.model, req.num_ctx) {
         return net::respond(conn, epoch, api_error(api, "404 Not Found", &e));
     }
     let model = http::MODEL_NAME.lock().clone().unwrap_or_default();

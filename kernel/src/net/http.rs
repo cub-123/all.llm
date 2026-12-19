@@ -95,7 +95,8 @@ pub enum Action {
     /// Passo del driver NVIDIA (avvio del GSP con i firmware scaricati).
     NvidiaStep(String),
     /// Carica un modello già scaricato (nome del file).
-    Load(String),
+    /// Carica un modello: file e contesto chiesto (0 = automatico).
+    Load(String, usize),
     /// Richiesta di generazione: la risposta arriva più tardi su `conn`.
     Chat { conn: usize, epoch: u64, body: Vec<u8>, api: Api },
 }
@@ -126,6 +127,8 @@ enum Reply {
 /// sul motore: la pagina di stato deve rispondere anche durante la generazione).
 pub static MODEL_INFO: Mutex<Option<String>> = Mutex::new(None);
 pub static MODEL_NAME: Mutex<Option<String>> = Mutex::new(None);
+/// Contesto del modello caricato (per /api/show e /api/ps di Ollama).
+pub static MODEL_CTX: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 pub struct Server {
     conns: Vec<Conn>,
@@ -384,8 +387,15 @@ fn handle(
         ("GET", "/api/stato") => response("200 OK", "application/json", status.as_bytes()),
         ("POST", "/api/carica") => {
             let name = body_text_or_field(body, "file");
+            // Contesto facoltativo: {"file": ..., "contesto": 32768} (0 o assente = automatico).
+            let ctx = core::str::from_utf8(body)
+                .ok()
+                .and_then(|t| crate::json::parse(t.trim()).ok())
+                .and_then(|j| j.get("contesto").and_then(|v| v.as_f64()))
+                .filter(|v| *v > 0.0)
+                .unwrap_or(0.0) as usize;
             if FILES.lock().iter().any(|f| f.name == name) {
-                actions.push(Action::Load(name));
+                actions.push(Action::Load(name, ctx));
                 json_response("202 Accepted", "{\"ok\":true}")
             } else {
                 json_response("404 Not Found", "{\"ok\":false,\"errore\":\"file non trovato: scaricalo prima\"}")
@@ -562,14 +572,21 @@ fn handle(
         ("GET", "/api/tags") => json_response("200 OK", &ollama_tags()),
         ("GET", "/api/ps") => {
             let items = match MODEL_NAME.lock().as_ref() {
-                Some(n) => format!("{{\"name\":\"{n}\",\"model\":\"{n}\",\"size\":0,\"digest\":\"\",\"expires_at\":\"\"}}", n = json_escape(n)),
+                Some(n) => format!(
+                    "{{\"name\":\"{n}\",\"model\":\"{n}\",\"size\":0,\"digest\":\"\",\"expires_at\":\"\",\"context_length\":{c}}}",
+                    n = json_escape(n),
+                    c = MODEL_CTX.load(core::sync::atomic::Ordering::Relaxed)
+                ),
                 None => String::new(),
             };
             json_response("200 OK", &format!("{{\"models\":[{}]}}", items))
         }
         ("POST", "/api/show") => json_response(
             "200 OK",
-            "{\"modelfile\":\"\",\"parameters\":\"\",\"template\":\"\",\"details\":{\"format\":\"gguf\"},\"model_info\":{},\"capabilities\":[\"completion\"]}",
+            &format!(
+                "{{\"modelfile\":\"\",\"parameters\":\"num_ctx {c}\",\"template\":\"\",\"details\":{{\"format\":\"gguf\"}},\"model_info\":{{\"general.context_length\":{c}}},\"capabilities\":[\"completion\"]}}",
+                c = MODEL_CTX.load(core::sync::atomic::Ordering::Relaxed)
+            ),
         ),
         ("POST", "/api/chat") => return later(actions, Api::OllamaChat),
         ("POST", "/api/generate") => return later(actions, Api::OllamaGenerate),

@@ -158,6 +158,9 @@ impl<'a> Model<'a> {
 pub struct State {
     pub ctx: usize,
     pub pos: usize,
+    /// Strati con la cache KV sulla CPU (i primi): tutti, o quelli che la CPU calcola
+    /// quando il resto del modello sta sulla GPU (0 se ci sta tutto).
+    pub kv_layers: usize,
     /// Cache KV in f16, come llama.cpp: metà memoria, stessi arrotondamenti.
     k_cache: Vec<u16>,
     v_cache: Vec<u16>,
@@ -176,6 +179,17 @@ pub struct State {
 
 impl State {
     pub fn new(cfg: &Config, ctx: usize, threads: usize) -> Self {
+        Self::with_layers(cfg, ctx, threads, cfg.n_layer)
+    }
+
+    /// Byte della cache KV (f16) per `layers` strati e `ctx` posizioni.
+    pub fn kv_bytes_for(cfg: &Config, ctx: usize, layers: usize) -> usize {
+        2 * layers * ctx * cfg.n_head_kv * cfg.head_dim * 2
+    }
+
+    /// Stato con la cache KV solo per i primi `kv_layers` strati.
+    pub fn with_layers(cfg: &Config, ctx: usize, threads: usize, kv_layers: usize) -> Self {
+        let kv_layers = kv_layers.min(cfg.n_layer);
         let kv = cfg.n_head_kv * cfg.head_dim;
         let qd = cfg.n_head * cfg.head_dim;
         let max_cols = cfg.n_embd.max(cfg.n_ff).max(qd);
@@ -183,8 +197,9 @@ impl State {
         State {
             ctx,
             pos: 0,
-            k_cache: vec![0; cfg.n_layer * ctx * kv],
-            v_cache: vec![0; cfg.n_layer * ctx * kv],
+            kv_layers,
+            k_cache: vec![0; kv_layers * ctx * kv],
+            v_cache: vec![0; kv_layers * ctx * kv],
             x: vec![0.0; cfg.n_embd],
             xb: vec![0.0; cfg.n_embd.max(qd)],
             q: vec![0.0; qd],
@@ -363,6 +378,9 @@ impl Model<'_> {
         let c = &self.cfg;
         if st.pos >= st.ctx {
             return Err(String::from("contesto pieno"));
+        }
+        if n > st.kv_layers {
+            return Err(format!("cache KV della CPU solo per {} strati su {}", st.kv_layers, n));
         }
         if token as usize >= c.n_vocab {
             return Err(String::from("token fuori dal vocabolario"));

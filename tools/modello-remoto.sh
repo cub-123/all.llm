@@ -30,10 +30,15 @@ if ! stato | grep -q "\"nome\":\"$name\""; then
     done
 fi
 kill $web 2>/dev/null || true
-curl -s --max-time 10 -X POST --data "$name" "$api/api/carica" >/dev/null
-for _ in $(seq 1 300); do
+# Contesto facoltativo: CONTESTO=32768 tools/modello-remoto.sh ... (0 = automatico).
+ctx="${CONTESTO:-0}"
+modello() { python3 -c 'import json,sys; print(json.dumps(json.loads(sys.argv[1]).get("modello")))' "$1"; }
+prima=$(modello "$(stato)")
+if [ "$ctx" = 0 ]; then body="$name"; else body="{\"file\":\"$name\",\"contesto\":$ctx}"; fi
+curl -s --max-time 10 -X POST --data "$body" "$api/api/carica" >/dev/null
+for _ in $(seq 1 600); do
     s=$(stato)
-    grep -q "\"file\":\"$name\"" <<<"$s" && break
+    if grep -q "\"file\":\"$name\"" <<<"$s" && [ "$(modello "$s")" != "$prima" ]; then break; fi
     sleep 1
 done
 python3 -c 'import json,sys; m=json.loads(sys.argv[1]).get("modello") or {}; print("Caricato:", m.get("nome"), "su", m.get("dispositivo"), "- contesto", m.get("contesto"))' "$s"
