@@ -1263,6 +1263,9 @@ fn sys_words(b: &Buf, n: usize) -> Vec<u32> {
 
 /// Passo "calcolo": canale di calcolo pronto e primo programma eseguito.
 pub(super) fn compute_test() -> Result<String, String> {
+    if GPU.lock().is_some() {
+        return Ok(String::from("canale di calcolo già pronto"));
+    }
     if STARTED_GR.swap(true, core::sync::atomic::Ordering::SeqCst) {
         return Err(String::from("canale di calcolo già preparato: per rifarlo serve un riavvio"));
     }

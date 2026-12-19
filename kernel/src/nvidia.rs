@@ -85,8 +85,8 @@ pub fn is_step(name: &str) -> bool {
     STEP_NAMES.contains(&name) || name.strip_prefix("strati-").is_some_and(|n| n.parse::<usize>().is_ok())
 }
 
-/// Esegue un passo del driver e ne registra l'esito.
-pub fn step(name: &str) {
+/// Esegue un passo del driver e ne registra l'esito (true se riuscito).
+pub fn step(name: &str) -> bool {
     let res = match name {
         "firmware" => step_firmware(),
         "gsp" => gsp::boot(),
@@ -107,6 +107,7 @@ pub fn step(name: &str) {
         "modello-energia" => crate::ai::gpu_energy(),
         _ => Err(format!("passo {} sconosciuto", name)),
     };
+    let ok = res.is_ok();
     let line = match &res {
         Ok(s) => {
             crate::ok!("GPU NVIDIA, passo {}: {}", name, s);
@@ -118,6 +119,7 @@ pub fn step(name: &str) {
         }
     };
     STEPS.lock().push(line);
+    ok
 }
 
 // ---------------------------------------------------------------------------
@@ -220,14 +222,95 @@ fn step_firmware() -> Result<String, String> {
 static REPORT: Mutex<String> = Mutex::new(String::new());
 static VBIOS: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 
-/// Prima di ExitBootServices: VBIOS e BAR delle GPU NVIDIA.
+/// Prima di ExitBootServices: VBIOS e BAR delle GPU NVIDIA, e i firmware GSP dal volume
+/// di avvio se ci sono.
 pub fn capture(devices: &[PciDevice]) {
     let mut out = Vec::new();
     for d in devices.iter().filter(|d| d.vendor == 0x10de && d.class == 0x03) {
         let (rom, bar_len) = crate::efi::pci_rom_and_bars(d.segment, d.bus, d.dev, d.func).unwrap_or((Vec::new(), [0; 6]));
         out.push(Capture { dev: *d, rom, bar_len });
     }
+    if !out.is_empty() {
+        read_boot_firmware();
+    }
     *CAPTURE.lock() = out;
+}
+
+/// Cartella dei firmware GSP sul volume di avvio (ESP o chiavetta), con `chip.txt` che
+/// dice per quale chip sono (`allm-prova firmware CHIP` sul PC di prova).
+const BOOT_FW_DIR: &str = "allm/firmware/nvidia";
+
+/// Firmware letti dal volume di avvio (nome, indirizzo, lunghezza) e chip dichiarato.
+static BOOT_FW: Mutex<(Vec<(&'static str, u64, usize)>, String)> = Mutex::new((Vec::new(), String::new()));
+/// Chip trovato dall'esplorazione (per esempio "GB203").
+static CHIP: Mutex<String> = Mutex::new(String::new());
+
+/// Prima di ExitBootServices: legge i tre firmware (tutti o nessuno).
+fn read_boot_firmware() {
+    let mut files: Vec<(&'static str, u64, usize)> = Vec::new();
+    for name in [FW_FMC, FW_BOOTLOADER, FW_GSP] {
+        match crate::efi::read_boot_file_pages(&format!("{}/{}", BOOT_FW_DIR, name), 256 << 20) {
+            Some((a, l)) => files.push((name, a, l)),
+            None => {
+                for (_, a, l) in files {
+                    crate::efi::free_boot_file(a, l);
+                }
+                return;
+            }
+        }
+    }
+    let chip = crate::efi::read_boot_file(&format!("{}/chip.txt", BOOT_FW_DIR))
+        .map(|d| String::from_utf8_lossy(&d[..d.len().min(64)]).trim().to_ascii_uppercase())
+        .unwrap_or_default();
+    *BOOT_FW.lock() = (files, chip);
+}
+
+/// Dopo l'esplorazione: con i firmware GSP sul volume di avvio (per questo chip) prepara
+/// da sola la GPU per l'inferenza, come i passi firmware, gsp, info e calcolo della prova
+/// remota. I firmware compaiono fra i file in memoria come quelli scaricati.
+pub fn auto_start() {
+    let (files, chip) = {
+        let g = BOOT_FW.lock();
+        (g.0.clone(), g.1.clone())
+    };
+    if files.is_empty() {
+        crate::info!("Firmware GSP non presenti sul volume di avvio ({}): GPU NVIDIA non preparata", BOOT_FW_DIR);
+        return;
+    }
+    let found = CHIP.lock().clone();
+    if !chip.is_empty() && chip != found {
+        crate::warn!("Firmware GSP sul volume di avvio per {}, ma la GPU è {}: GPU NVIDIA non preparata", chip, found);
+        return;
+    }
+    {
+        let mut fl = crate::net::http::FILES.lock();
+        for (name, addr, len) in &files {
+            if fl.iter().any(|f| f.name == *name) {
+                continue;
+            }
+            let data = unsafe { core::slice::from_raw_parts(*addr as *const u8, *len) };
+            let mut h = crate::sha256::Sha256::new();
+            h.update(data);
+            fl.push(crate::net::http::MemFile {
+                name: String::from(*name),
+                addr: *addr,
+                len: *len as u64,
+                sha256: crate::sha256::hex(&h.finish()),
+            });
+        }
+    }
+    crate::info!(
+        "Firmware GSP dal volume di avvio: {} MiB",
+        files.iter().map(|(_, _, l)| *l).sum::<usize>() >> 20
+    );
+    let t0 = crate::arch::cpu::rdtsc();
+    for s in ["firmware", "gsp", "info", "calcolo"] {
+        if !step(s) {
+            crate::warn!("GPU NVIDIA non pronta: passo {} non riuscito, l'inferenza usa la CPU", s);
+            return;
+        }
+    }
+    crate::ok!("GPU NVIDIA pronta in {:.1} s", crate::arch::cpu::elapsed_us(t0) as f64 / 1e6);
 }
 
 pub fn has_gpu() -> bool {
@@ -604,6 +687,12 @@ pub fn explore(pci: &Pci) {
         let range = rd(bar0, NV_PFB_PRI_MMU_LOCAL_MEMORY_RANGE);
         let range_mib = ((range >> 4) & 0x3f) << (range & 0xf);
         let gfw = rd(bar0, NV_PGC6_AON_SECURE_SCRATCH_GROUP_05_0_GFW_BOOT);
+        {
+            let mut c = CHIP.lock();
+            if c.is_empty() {
+                *c = chip_name(arch, imp);
+            }
+        }
         crate::ok!(
             "Chip {} ({}), revisione {:x}.{:x}; VRAM {} MiB (registro Ampere+) / {} MiB (registro Turing)",
             chip_name(arch, imp),

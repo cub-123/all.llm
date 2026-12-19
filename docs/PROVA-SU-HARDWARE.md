@@ -119,6 +119,21 @@ Lo script mostra l'indirizzo di all.llm (`all.llm è raggiungibile a http://…/
 aprilo da qualsiasi dispositivo della rete. Allo scadere dei minuti il PC torna
 a Linux da solo.
 
+### GPU NVIDIA pronta da sola
+
+Con i firmware GSP sul volume di avvio, all.llm prepara la GPU NVIDIA da solo
+all'accensione (meno di 2 secondi) e i modelli caricati girano subito sulla GPU,
+senza i passi di `tools/gpu-nvidia.sh`. Sul PC di prova li copia `allm-prova`,
+prendendoli da `/lib/firmware/nvidia` di Linux e decomprimendoli nella
+partizione EFI (`allm/firmware/nvidia`, con `chip.txt` per il controllo del chip):
+
+```sh
+sudo allm-prova firmware gb203          # chip della GPU (gb203: RTX 5080 Laptop), versione 570.144
+```
+
+Sulla chiavetta basta copiare gli stessi file in `allm/firmware/nvidia/`
+(`fmc-570.144.bin`, `bootloader-570.144.bin`, `gsp-570.144.bin`, `chip.txt`).
+
 Per eliminare tutto dal PC di prova: `sudo allm-prova rimuovi`, poi
 `sudo rm /usr/local/sbin/allm-prova /etc/sudoers.d/allm-prova`.
 

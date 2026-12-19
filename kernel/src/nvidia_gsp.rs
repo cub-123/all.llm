@@ -678,6 +678,10 @@ fn run_sequencer(bar0: u64, params: &[u8]) -> Result<usize, String> {
 
 /// Passo "gsp": avvio di GSP-RM fino a INIT_DONE.
 pub(super) fn boot() -> Result<String, String> {
+    // Già fatto (per esempio dall'avvio automatico): i passi si possono richiedere di nuovo.
+    if RPC.lock().is_some() {
+        return Ok(String::from("GSP-RM già avviato"));
+    }
     if STARTED.swap(true, core::sync::atomic::Ordering::SeqCst) {
         return Err(String::from("avvio del GSP già tentato: dopo un tentativo serve un riavvio del PC"));
     }
@@ -986,6 +990,9 @@ const H_SUBDEVICE: u32 = 0xcaf0_0002;
 pub(super) fn info() -> Result<String, String> {
     let mut g = RPC.lock();
     let rpc = g.as_mut().ok_or("GSP-RM non avviato (prima il passo gsp)")?;
+    if rpc.internal.is_some() {
+        return Ok(String::from("informazioni e oggetti RM già pronti"));
+    }
     let mut out: Vec<String> = Vec::new();
 
     // SET_GUEST_SYSTEM_INFO: versione VGX 0x29.0x0C e nome del driver.

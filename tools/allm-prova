@@ -12,6 +12,12 @@
 #   sudo allm-prova annulla           annulla il prossimo avvio di all.llm (BootNext)
 #   sudo allm-prova registro          stampa il registro dell'ultimo avvio di all.llm
 #   sudo allm-prova rimuovi           elimina la voce di avvio e i file dalla ESP
+#   sudo allm-prova firmware CHIP [VERSIONE]
+#                                     copia sulla ESP (allm/firmware/nvidia) i firmware
+#                                     GSP della GPU NVIDIA presi da /lib/firmware/nvidia/
+#                                     CHIP/gsp (per esempio gb203, versione 570.144),
+#                                     decompressi: all.llm li legge all'avvio e prepara
+#                                     da solo la GPU
 #   allm-prova stato                  mostra voce di avvio e file presenti
 #
 # Se all.llm si blocca, basta spegnere il PC tenendo premuto il pulsante di
@@ -110,12 +116,42 @@ rimuovi)
     rm -rf "$esp/EFI/allm" "$esp/allm"
     echo "File di all.llm rimossi dalla ESP."
     ;;
+firmware)
+    need_root firmware
+    chip="${2:-}"
+    ver="${3:-570.144}"
+    [[ "$chip" =~ ^(tu|ga|gh|ad|gb)[0-9]{3}$ ]] || { echo "Chip non valido: $chip (per esempio gb203)" >&2; exit 1; }
+    [[ "$ver" =~ ^[0-9]{3}\.[0-9]{1,3}$ ]] || { echo "Versione non valida: $ver" >&2; exit 1; }
+    src="/lib/firmware/nvidia/$chip/gsp"
+    dst="$esp/allm/firmware/nvidia"
+    mkdir -p "$dst"
+    for f in fmc bootloader gsp; do
+        name="$f-$ver.bin"
+        if [ -f "$src/$name" ]; then
+            cp "$src/$name" "$dst/$name.tmp"
+        elif [ -f "$src/$name.zst" ]; then
+            zstd -q -d -f "$src/$name.zst" -o "$dst/$name.tmp"
+        elif [ -f "$src/$name.xz" ]; then
+            xz -dc "$src/$name.xz" > "$dst/$name.tmp"
+        else
+            rm -f "$dst"/*.tmp
+            echo "Manca $src/$name (anche compresso)" >&2
+            exit 1
+        fi
+        mv -f "$dst/$name.tmp" "$dst/$name"
+    done
+    printf '%s\n' "$chip" > "$dst/chip.txt"
+    sync
+    echo "Firmware GSP di $chip ($ver) sulla ESP:"
+    ls -la "$dst"
+    ;;
 stato)
     efibootmgr | grep -E "^(BootCurrent|BootNext|BootOrder)|$label" || true
     ls -la "$esp/allm" 2>/dev/null || echo "Nessun file di all.llm sulla ESP."
+    ls -la "$esp/allm/firmware/nvidia" 2>/dev/null || true
     ;;
 *)
-    sed -n '2,21p' "$0"
+    sed -n '2,27p' "$0"
     exit 2
     ;;
 esac

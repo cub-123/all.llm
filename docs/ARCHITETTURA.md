@@ -98,7 +98,12 @@ manteniamo la mappatura identità della memoria.
   token e le sue attivazioni per 4 righe), gli altri programmi con il token
   in `gl_WorkGroupID.y` (`-DBATCH`); norma, RoPE e cache in un lancio
   (`qk_rope_b`), poi una barriera e l'attenzione di tutti i token del blocco
-  (`attn_part_b`). Solo l'ultimo blocco calcola i logit, dell'ultimo token. `ai.rs` usa la GPU
+  (`attn_part_b`). Solo l'ultimo blocco calcola i logit, dell'ultimo token.
+  All'accensione, prima di uscire dal firmware UEFI, `nvidia::capture` legge
+  i firmware GSP dal volume di avvio (`allm/firmware/nvidia`, in pagine
+  LoaderData che restano di all.llm); dopo l'esplorazione `nvidia::auto_start`
+  controlla il chip (`chip.txt`), li registra fra i file in memoria ed esegue
+  i passi firmware, gsp, info e calcolo. `ai.rs` usa la GPU
   pronta, AMD o NVIDIA, con lo stesso confronto con la CPU. Un modello più
   grande della VRAM si divide come sulla GPU AMD: la CPU calcola embedding e
   primi strati (`Model::forward_head`), il copy engine porta lo stato residuo

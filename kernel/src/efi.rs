@@ -652,6 +652,57 @@ fn boot_volume_root() -> Option<*mut FileProtocol> {
     if is_error(st) || root.is_null() { None } else { Some(root) }
 }
 
+/// Legge un file grande del volume di avvio in pagine LoaderData (restano di all.llm anche
+/// dopo ExitBootServices, senza passare dall'heap): indirizzo e lunghezza; None se manca,
+/// è vuoto, supera `max_len` o non si legge.
+pub fn read_boot_file_pages(path: &str, max_len: u64) -> Option<(u64, usize)> {
+    let root = boot_volume_root()?;
+    unsafe {
+        let name = utf16z(path);
+        let mut f: *mut FileProtocol = null_mut();
+        let st = ((*root).open)(root, &mut f, name.as_ptr(), FILE_MODE_READ, 0);
+        ((*root).close)(root);
+        if is_error(st) || f.is_null() {
+            return None;
+        }
+        // Dimensione da EFI_FILE_INFO (FileSize all'offset 8).
+        let mut info = [0u64; 128];
+        let mut isz = core::mem::size_of_val(&info);
+        let st = ((*f).get_info)(f, &FILE_INFO_GUID, &mut isz, info.as_mut_ptr() as *mut c_void);
+        let len = info[1];
+        if is_error(st) || len == 0 || len > max_len {
+            ((*f).close)(f);
+            return None;
+        }
+        let len = len as usize;
+        let pages = len.div_ceil(4096);
+        let Some(p) = allocate_pages(pages) else {
+            ((*f).close)(f);
+            return None;
+        };
+        // A pezzi: alcuni firmware non leggono blocchi molto grandi in una volta.
+        let mut off = 0usize;
+        while off < len {
+            let mut n = (len - off).min(16 << 20);
+            let st = ((*f).read)(f, &mut n, p.add(off) as *mut c_void);
+            if is_error(st) || n == 0 {
+                ((*f).close)(f);
+                free_pages(p, pages);
+                return None;
+            }
+            off += n;
+        }
+        ((*f).close)(f);
+        Some((p as u64, len))
+    }
+}
+
+/// Libera le pagine di un file letto con `read_boot_file_pages` (solo prima di
+/// ExitBootServices).
+pub fn free_boot_file(addr: u64, len: usize) {
+    free_pages(addr as *mut u8, len.div_ceil(4096));
+}
+
 /// Scrive (sovrascrivendo) un file sul volume di avvio, creando le cartelle.
 pub fn write_boot_file(path: &str, data: &[u8]) -> Result<(), Status> {
     let root = boot_volume_root().ok_or(NOT_FOUND)?;

@@ -47,6 +47,7 @@ hardware diverso:
 >   riabbassa a riposo; consumo, temperatura e frequenze si vedono nella pagina.
 >   La domanda (e nella chat tutta la conversazione) si elabora a blocchi di 32
 >   token: 652 token/s con Qwen3-8B, 6 volte più in fretta di un token alla volta.
+>   Con i firmware GSP sul disco di avvio la GPU è pronta da sola all'accensione.
 > - **Modelli**: dalla pagina web si sceglie il modello da **Hugging Face** o dal
 >   **registro Ollama** (HTTPS con verifica dei certificati), vedendo prima se è
 >   compatibile con la macchina e quanto andrà veloce. Formati: Q4_K, Q5_K, Q6_K,

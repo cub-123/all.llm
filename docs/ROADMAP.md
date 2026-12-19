@@ -257,6 +257,12 @@ poi la RTX 2080 (Turing) del PC di sviluppo, Ampere e Ada.
   vengono sempre dall'ultimo posto. Domanda di 512 token: Qwen3-8B da 104 a
   **652 token/s**, qwen3:14b da 58 a **306**, Qwen3-0.6B da 333 a **1675**;
   stesse risposte, logit vicini alla CPU quanto un token alla volta.
+- ✅ GPU NVIDIA pronta da sola all'accensione (19/12/2026): con i firmware
+  GSP sul volume di avvio (`allm/firmware/nvidia`, letti prima dell'uscita
+  dal firmware UEFI; sul portatile li copia `sudo allm-prova firmware gb203`)
+  all.llm esegue da solo i passi firmware, gsp, info e calcolo: GPU pronta
+  in 1,7 s e modelli subito sulla GPU. I passi si possono chiedere di nuovo
+  (rispondono "già fatto").
 - Prossimi passi: prodotti della domanda con i tensor core (oggi ~15% dei
   dp4a possibili), RTX 2080 (Turing)
   del PC di sviluppo. La memoria locale degli shader servirà
