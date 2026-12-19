@@ -88,12 +88,12 @@ echo "OK firma sbagliata rifiutata"
 fw="$build/ssd-firmware"
 rm -rf "$fw"; mkdir -p "$fw"
 for f in polaris10_k_smc.bin polaris10_smc_sk.bin polaris10_rlc.bin polaris10_ce_2.bin polaris10_pfp_2.bin \
-         polaris10_me_2.bin polaris10_mec_2.bin polaris10_sdma.bin polaris10_sdma1.bin; do
+         polaris10_me_2.bin polaris10_mec_2.bin polaris10_sdma.bin polaris10_sdma1.bin polaris10_mc.bin; do
     head -c $((RANDOM * 4 + 1000)) /dev/urandom > "$fw/$f"
 done
 ALLM_CHIAVE="$key" ALLM_SERVE_BIND=127.0.0.1 ALLM_SERVE_HOST=10.0.2.2 ALLM_FIRMWARE_DIR="$fw" \
     "$here/gpu-amd.sh" "$api" firmware >/dev/null || fail "invio dei firmware non riuscito"
-wait_log "passo salva: 9 firmware salvati sull'SSD" 30
+wait_log "passo salva: 10 firmware salvati sull'SSD" 30
 echo "OK firmware della GPU salvati sull'SSD"
 
 # 3) Aggiornamento di prova.
@@ -102,7 +102,7 @@ wait_exit 30
 boot prova
 wait_log "Rete configurata via DHCP" 60
 grep -q "Kernel avviato dal posto B (prova)" "$log" || fail "il kernel di prova non è partito dal posto B"
-grep -q "Firmware salvati sull'SSD: 9" "$log" || fail "firmware della GPU non ritrovati sull'SSD dopo il riavvio"
+grep -q "Firmware salvati sull'SSD: 10" "$log" || fail "firmware della GPU non ritrovati sull'SSD dopo il riavvio"
 wait_exit 60
 echo "OK kernel di prova: avviato una volta dal posto B, poi riavvio automatico"
 
