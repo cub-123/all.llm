@@ -69,6 +69,17 @@ manteniamo la mappatura identità della memoria.
   sul PC di sviluppo in SASS con NAK, il compilatore libero di Mesa
   (`tools/nak-compila.sh`): ne escono il codice (`.bin`) e un QMD di
   riferimento (`.qmd`) che all.llm completa con indirizzi e griglia al lancio.
+  `nvidia_mem.rs` gestisce la memoria: un allocatore della VRAM (regione
+  utilizzabile data da GSP-RM, primi 256 MiB lasciati al firmware della
+  scheda) e indirizzi virtuali fissi, base di una finestra + indirizzo fisico,
+  quindi senza un allocatore di indirizzi: tutta la VRAM a `VA_VRAM` con pagine
+  da 2 MiB, la RAM di sistema a `VA_SYS` con pagine da 4 KiB mappate quando
+  servono, i buffer di contesto a `VA_PRIV` (tutto sotto 1 TiB, il limite delle
+  voci del GPFIFO). Quando una voce cambia dopo che la GPU ha già lavorato, il
+  TLB si invalida dai registri NV_VIRTUAL_FUNCTION_PRIV_MMU_INVALIDATE prima
+  del lavoro successivo. Il canale di calcolo resta pronto dopo il passo
+  "calcolo": i lavori sono pezzi di un anello di pushbuffer chiusi da un
+  semaforo con il numero di sequenza.
 - **GPU AMD**: il firmware (PSP, SMU, RLC, MEC, SDMA) è in linux-firmware, i
   registri sono documentati nel driver libero amdgpu, e i kernel di calcolo si
   compilano in anticipo con LLVM (backend AMDGPU).

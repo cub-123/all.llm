@@ -42,7 +42,7 @@ pub fn set_pci(pci: Pci) {
 }
 
 /// Passi del driver che si possono chiedere dalla rete (POST /api/nvidia/passo).
-pub const STEP_NAMES: &[&str] = &["firmware", "gsp", "info", "copia", "copia-vram", "calcolo"];
+pub const STEP_NAMES: &[&str] = &["firmware", "gsp", "info", "copia", "copia-vram", "calcolo", "memoria"];
 
 /// Esegue un passo del driver e ne registra l'esito.
 pub fn step(name: &str) {
@@ -53,6 +53,7 @@ pub fn step(name: &str) {
         "copia" => gsp::copy_test(false),
         "copia-vram" => gsp::copy_test(true),
         "calcolo" => gsp::compute_test(),
+        "memoria" => gsp::memory_test(),
         _ => Err(format!("passo {} sconosciuto", name)),
     };
     let line = match &res {

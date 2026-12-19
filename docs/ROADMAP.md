@@ -159,7 +159,14 @@ poi la RTX 2080 (Turing) del PC di sviluppo, Ampere e Ada.
   (`tools/nak-compila.sh`, che usa una build di Mesa senza modificarla), QMD
   generato da NAK e completato da all.llm, lancio con SEND_PCAS: 4096 valori
   giusti su 4096 in 21 µs.
-- Prossimi passi: invalidazione del TLB e allocatore della memoria della GPU,
+- ✅ Memoria della GPU (19/12/2026): allocatore della VRAM (15,6 GiB
+  utilizzabili), tutta la VRAM mappata con pagine da 2 MiB, RAM di sistema
+  mappata quando serve, invalidazione del TLB (4 µs; senza, la GPU continua a
+  usare la vecchia traduzione), canale di calcolo sempre pronto con lavori in
+  sequenza: programma con i risultati nella VRAM, 100 lanci in un solo lavoro
+  in 77 µs, tutti i valori giusti.
+- Prossimi passi: copia veloce dalla RAM di sistema alla VRAM (copy engine
+  del canale di GR o programma di copia: la finestra PRAMIN fa solo ~5 MB/s),
   memoria locale degli shader, poi i programmi per l'inferenza (prodotti
   matrice-vettore quantizzati, attenzione) come per la GPU AMD.
 

@@ -15,6 +15,8 @@ use super::*;
 
 #[path = "nvidia_canale.rs"]
 mod canale;
+#[path = "nvidia_mem.rs"]
+mod mem;
 
 /// Passo "copia" (primo canale con il copy engine).
 pub(super) fn copy_test(vram: bool) -> Result<String, String> {
@@ -24,6 +26,11 @@ pub(super) fn copy_test(vram: bool) -> Result<String, String> {
 /// Passo "calcolo" (canale sul motore GR con l'oggetto di calcolo).
 pub(super) fn compute_test() -> Result<String, String> {
     canale::compute_test()
+}
+
+/// Passo "memoria" (allocatore della VRAM, rimappature e invalidazione del TLB).
+pub(super) fn memory_test() -> Result<String, String> {
+    canale::memory_test()
 }
 
 const PAGE: u64 = 4096;
@@ -847,6 +854,15 @@ pub(super) fn info() -> Result<String, String> {
             format!("{:#x}-{:#x}{}", base, limit, if reserved != 0 { " (riservata)" } else { "" })
         })
         .collect();
+    // Allocatore della VRAM sulla regione utilizzabile più grande.
+    if let Some((base, end)) = (0..nreg)
+        .map(|i| 0x160 + i * 0x30)
+        .filter(|&r| le64(&si, r + 0x10) == 0 && le64(&si, r + 8) > le64(&si, r))
+        .map(|r| (le64(&si, r), le64(&si, r + 8) + 1))
+        .max_by_key(|(b, e)| e - b)
+    {
+        mem::init_vram(base, end);
+    }
     out.push(format!(
         "{}{}; VRAM {} MiB; regioni: {}; UUID GPU-{}-{}-{}-{}-{}; handle interni {:#x}/{:#x}/{:#x}; WPR: heap non-WPR {:#x}, FRTS {:#x}",
         name,
