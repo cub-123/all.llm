@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 
 /// Architetture che il motore sa eseguire (con tokenizer BPE come Qwen e Llama 3).
 pub fn arch_supported(arch: &str) -> bool {
-    matches!(arch, "llama" | "qwen2" | "qwen3")
+    matches!(arch, "llama" | "qwen2" | "qwen3" | "qwen4exp")
 }
 
 /// Formato di quantizzazione dal nome del file (convenzione di llama.cpp).
@@ -41,7 +41,10 @@ pub fn compat(arch: Option<&str>, quant: Option<&str>, size: u64) -> Compat {
     let need = size + size / 10 + (1u64 << 30);
     // GiB con la virgola decimale, come nella pagina.
     let gib = |b: u64| format!("{:.1} GiB", b as f64 / (1u64 << 30) as f64).replace('.', ",");
-    let tps = if size > 0 { info.mem_bw_gbs * 0.8 / (size as f64 / 1e9) } else { 0.0 };
+    // Byte letti per token: tutto il file per i modelli densi; Qwen4-35B-A3B (a esperti, con la
+    // tabella a n-grammi) ne legge circa l'8% (3,3 miliardi di parametri attivi su ~55).
+    let per_token = if arch == Some("qwen4exp") { size as f64 * 0.08 } else { size as f64 };
+    let tps = if size > 0 { info.mem_bw_gbs * 0.8 / (per_token / 1e9) } else { 0.0 };
     let mut reasons: Vec<String> = Vec::new();
     match arch {
         Some(a) if !arch_supported(a) => reasons.push(format!("architettura {} non ancora supportata", a)),
@@ -57,7 +60,8 @@ pub fn compat(arch: Option<&str>, quant: Option<&str>, size: u64) -> Compat {
     }
     let ok = reasons.is_empty();
     // Sulla GPU AMD: formati Q8_0, Q4_K (con Q6_K) e almeno 512 posizioni di cache KV.
-    let gpu_quant = matches!(quant, Some("Q8_0" | "Q4_K_M" | "Q4_K_S" | "Q4_K" | "Q6_K"));
+    // Qwen4 (qwen4exp) per ora gira solo sulla CPU.
+    let gpu_quant = matches!(quant, Some("Q8_0" | "Q4_K_M" | "Q4_K_S" | "Q4_K" | "Q6_K")) && arch != Some("qwen4exp");
     // Stima: tutto nella VRAM, oppure gli ultimi strati sulla GPU e gli altri sulla CPU
     // (il tempo per token è la somma delle due parti).
     let gpu = match crate::amdgpu::model_vram() {

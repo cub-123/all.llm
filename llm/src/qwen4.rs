@@ -12,8 +12,10 @@
 //! - allo strato 1 il blocco PLE: righe di una tabella enorme scelte con un hash dei
 //!   bigrammi e trigrammi dei token, con una conv causale dilatata.
 //!
-//! Prima versione: attenzione QSA densa (uguale alla selezione dell'indicizzatore fino a
-//! 2051 posizioni), niente MTP. I pesi delle norme nel GGUF hanno già il +1.
+//! Attenzione QSA con l'indicizzatore: fino a `top_k + blocco − 1` = 2051 celle densa,
+//! oltre sulle celle dei blocchi da 4 con il punteggio più alto (regola del motore
+//! principale di Strata e di llama.cpp). Niente MTP. I pesi delle norme nel GGUF hanno già
+//! il +1.
 
 use crate::gguf::Gguf;
 use crate::model::{exp, libm_sqrt, ln_f64, rope_cos_sin, tensor, vector};
@@ -24,8 +26,6 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-/// Celle oltre le quali l'attenzione QSA usa l'indicizzatore (prima: tutte).
-pub const DENSE_LIMIT: usize = 2051;
 
 #[derive(Clone, Debug)]
 pub struct Config4 {
@@ -42,6 +42,11 @@ pub struct Config4 {
     pub rope_dims: usize,
     pub rope_theta: f32,
     pub full_interval: usize,
+    // Indicizzatore della QSA.
+    pub idx_heads: usize,
+    pub idx_dim: usize,
+    pub idx_topk: usize,
+    pub idx_block: usize,
     // Gated DeltaNet.
     pub gdn_hk: usize,
     pub gdn_hv: usize,
@@ -68,6 +73,10 @@ impl Config4 {
     /// Strato con attenzione piena (gli altri sono Gated DeltaNet).
     pub fn is_qsa(&self, l: usize) -> bool {
         l % self.full_interval == self.full_interval - 1
+    }
+    /// Celle fino alle quali l'attenzione QSA è densa (poi sceglie l'indicizzatore).
+    pub fn dense_limit(&self) -> usize {
+        self.idx_topk + self.idx_block - 1
     }
 }
 
@@ -99,6 +108,10 @@ enum Mixer<'a> {
         q_norm: Vec<f32>,
         k_norm: Vec<f32>,
         out: Tensor<'a>,
+        idx_q: Tensor<'a>,
+        idx_k: Tensor<'a>,
+        idx_qn: Vec<f32>,
+        idx_kn: Vec<f32>,
     },
 }
 
@@ -210,6 +223,15 @@ impl<'a> Model4<'a> {
             rope_dims: u("rope.dimension_count")?,
             rope_theta: g.get_f32(&k("rope.freq_base")).unwrap_or(1e7),
             full_interval: u("full_attention_interval")?,
+            idx_heads: u("attention.indexer.head_count")?,
+            idx_dim: u("attention.indexer.key_length")?,
+            idx_topk: u("attention.indexer.top_k")?,
+            // Blocco dell'indicizzatore: il valore non nullo di attention.compress_ratios.
+            idx_block: g
+                .get(&k("attention.compress_ratios"))
+                .and_then(|v| v.as_arr())
+                .and_then(|a| a.iter().filter_map(|v| v.as_u64()).find(|&x| x > 0))
+                .unwrap_or(4) as usize,
             gdn_hk: u("ssm.group_count")?,
             gdn_hv: u("ssm.time_step_rank")?,
             gdn_s: u("ssm.state_size")?,
@@ -252,6 +274,10 @@ impl<'a> Model4<'a> {
                     q_norm: vector(g, &b("attn_q_norm.weight"))?,
                     k_norm: vector(g, &b("attn_k_norm.weight"))?,
                     out: tensor(g, &b("attn_output.weight"))?,
+                    idx_q: tensor(g, &b("indexer.q_proj.weight"))?,
+                    idx_k: tensor(g, &b("indexer.k_proj.weight"))?,
+                    idx_qn: vector(g, &b("indexer.q_norm.weight"))?,
+                    idx_kn: vector(g, &b("indexer.k_norm.weight"))?,
                 }
             } else {
                 let qkvg = tensor(g, &b("attn_qkv_gate.weight"))?;
@@ -327,6 +353,10 @@ pub struct State4 {
     /// Cache K e V in f16 per strato QSA: [posizione][testa kv][dim].
     kc: Vec<Vec<u16>>,
     vc: Vec<Vec<u16>>,
+    /// Indicizzatore, per strato QSA: chiavi dei blocchi completi (f32) e chiavi grezze
+    /// del blocco in corso (arrotondate a f16, come llama.cpp).
+    idx_pooled: Vec<Vec<f32>>,
+    idx_tail: Vec<Vec<f32>>,
     /// Ultime 9 righe della norma della conv del PLE (la più vecchia prima).
     ple_hist: Vec<f32>,
     /// Ultimi due token (per l'hash del PLE), il più recente prima; -1 = nessuno.
@@ -350,6 +380,8 @@ impl State4 {
             gdn_hist: (0..n_gdn).map(|_| vec![0.0; 3 * conv_ch]).collect(),
             kc: (0..n_qsa).map(|_| vec![0; ctx * c.n_head_kv * c.head_dim]).collect(),
             vc: (0..n_qsa).map(|_| vec![0; ctx * c.n_head_kv * c.head_dim]).collect(),
+            idx_pooled: (0..n_qsa).map(|_| vec![0.0; ctx.div_ceil(c.idx_block) * c.idx_dim]).collect(),
+            idx_tail: (0..n_qsa).map(|_| vec![0.0; c.idx_block * c.idx_dim]).collect(),
             ple_hist: vec![0.0; 9 * c.hc * c.d],
             prev: [-1, -1],
             logits: vec![0.0; c.n_vocab],
@@ -371,7 +403,7 @@ impl State4 {
     pub fn state_bytes(&self) -> usize {
         let f = |v: &Vec<Vec<f32>>| v.iter().map(|x| x.len() * 4).sum::<usize>();
         let h = |v: &Vec<Vec<u16>>| v.iter().map(|x| x.len() * 2).sum::<usize>();
-        f(&self.gdn_state) + f(&self.gdn_hist) + h(&self.kc) + h(&self.vc) + self.ple_hist.len() * 4
+        f(&self.gdn_state) + f(&self.gdn_hist) + h(&self.kc) + h(&self.vc) + f(&self.idx_pooled) + self.ple_hist.len() * 4
     }
 }
 
@@ -570,16 +602,13 @@ impl Model4<'_> {
         o
     }
 
-    /// Attenzione piena QSA, densa su tutte le posizioni (§3.5).
+    /// Attenzione piena QSA con l'indicizzatore (§3.5).
     #[allow(clippy::too_many_arguments)]
     fn qsa(&self, mx: &Mixer, st: &mut State4, qi: usize, x: &[f32], par: &dyn Parallel, simd: Simd) -> Result<Vec<f32>, String> {
-        let Mixer::Qsa { q, k, v, q_norm, k_norm, out } = mx else { unreachable!() };
+        let Mixer::Qsa { q, k, v, q_norm, k_norm, out, idx_q, idx_k, idx_qn, idx_kn } = mx else { unreachable!() };
         let c = &self.cfg;
         let (nh, nkv, hd) = (c.n_head, c.n_head_kv, c.head_dim);
         let pos = st.pos;
-        if pos + 1 > DENSE_LIMIT {
-            return Err(format!("contesto oltre {} posizioni: serve l'indicizzatore (non ancora fatto)", DENSE_LIMIT));
-        }
         let mut qg = vec![0.0; nh * 2 * hd];
         quant::matvec(par, simd, q, x, &mut qg, &mut st.scratch);
         let mut kk = vec![0.0; nkv * hd];
@@ -602,21 +631,53 @@ impl Model4<'_> {
             st.kc[qi][base + i] = f32_to_f16(kn[i]);
             st.vc[qi][base + i] = f32_to_f16(vv[i]);
         }
+        // Indicizzatore: query del token (norma e RoPE per testa), chiave grezza nella coda
+        // del blocco; a blocco completo la media, normalizzata e ruotata alla prima cella.
+        let (ih, id, blk) = (c.idx_heads, c.idx_dim, c.idx_block);
+        let mut iq = vec![0.0; ih * id];
+        quant::matvec(par, simd, idx_q, x, &mut iq, &mut st.scratch);
+        let mut iqn = vec![0.0; ih * id];
+        for h in 0..ih {
+            rms_blocks(&iq[h * id..(h + 1) * id], idx_qn, id, c.eps, &mut iqn[h * id..(h + 1) * id]);
+            rope_partial(&mut iqn[h * id..(h + 1) * id], c.rope_dims, pos, c.rope_theta);
+        }
+        let mut raw = vec![0.0; id];
+        quant::matvec(par, simd, idx_k, x, &mut raw, &mut st.scratch);
+        let slot = pos % blk;
+        for i in 0..id {
+            st.idx_tail[qi][slot * id + i] = quant::f16_to_f32(f32_to_f16(raw[i]));
+        }
+        if slot == blk - 1 {
+            let b = pos / blk;
+            let mut mean = vec![0.0; id];
+            for s in 0..blk {
+                for i in 0..id {
+                    mean[i] += st.idx_tail[qi][s * id + i];
+                }
+            }
+            for m in mean.iter_mut() {
+                *m /= blk as f32;
+            }
+            let pk = &mut st.idx_pooled[qi][b * id..(b + 1) * id];
+            rms_blocks(&mean, idx_kn, id, c.eps, pk);
+            rope_partial(pk, c.rope_dims, b * blk, c.rope_theta);
+        }
         let n_kv = pos + 1;
+        let cells = self.select_cells(&st.idx_pooled[qi], &iqn, n_kv);
         let scale = 1.0 / libm_sqrt(hd as f32);
         let mut att = vec![0.0; nh * hd];
         let ap = SyncPtr(att.as_mut_ptr());
         let (kc, vc) = (&st.kc[qi], &st.vc[qi]);
-        let (qh, qg) = (&qh, &qg);
+        let (qh, qg, cells) = (&qh, &qg, &cells);
         let per = nh.div_ceil(par.threads().max(1));
         par.run(&|t| {
             let ap = ap;
             for h in t * per..((t + 1) * per).min(nh) {
                 let g = h / (nh / nkv);
                 let qv = &qh[h * hd..(h + 1) * hd];
-                let mut sc = vec![0.0f32; n_kv];
+                let mut sc = vec![0.0f32; cells.len()];
                 let mut mx = f32::NEG_INFINITY;
-                for (j, s) in sc.iter_mut().enumerate() {
+                for (s, &j) in sc.iter_mut().zip(cells.iter()) {
                     let kr = &kc[(j * nkv + g) * hd..(j * nkv + g + 1) * hd];
                     let d: f32 = (0..hd).map(|i| qv[i] * f16_fast(kr[i])).sum();
                     *s = d * scale;
@@ -628,7 +689,7 @@ impl Model4<'_> {
                     sum += *s;
                 }
                 let o = unsafe { core::slice::from_raw_parts_mut(ap.0.add(h * hd), hd) };
-                for (j, w) in sc.iter().enumerate() {
+                for (w, &j) in sc.iter().zip(cells.iter()) {
                     let vr = &vc[(j * nkv + g) * hd..(j * nkv + g + 1) * hd];
                     let w = w / sum;
                     for i in 0..hd {
@@ -643,6 +704,45 @@ impl Model4<'_> {
         let mut o = vec![0.0; c.d];
         quant::matvec(par, simd, out, &att, &mut o, &mut st.scratch);
         Ok(o)
+    }
+
+    /// Celle su cui fare l'attenzione, in ordine crescente. Fino a `dense_limit` celle tutte;
+    /// oltre, la coda del blocco incompleto più le celle dei blocchi con il punteggio
+    /// Σ_teste relu(chiave del blocco · query) più alto (parità: indice più basso), fino a
+    /// `dense_limit` celle; dell'ultimo blocco preso, se non entra tutto, le prime celle.
+    fn select_cells(&self, pooled: &[f32], iq: &[f32], n_kv: usize) -> Vec<usize> {
+        let c = &self.cfg;
+        let width = n_kv.min(c.dense_limit());
+        if n_kv <= width {
+            return (0..n_kv).collect();
+        }
+        let (blk, id) = (c.idx_block, c.idx_dim);
+        let n_bid = n_kv / blk;
+        let mut score: Vec<(f32, usize)> = (0..n_bid)
+            .map(|b| {
+                let pk = &pooled[b * id..(b + 1) * id];
+                let s: f32 = (0..c.idx_heads)
+                    .map(|h| {
+                        let d: f32 = (0..id).map(|i| pk[i] * iq[h * id + i]).sum();
+                        d.max(0.0)
+                    })
+                    .sum();
+                (s, b)
+            })
+            .collect();
+        score.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(core::cmp::Ordering::Equal).then(a.1.cmp(&b.1)));
+        let mut cells: Vec<usize> = (n_bid * blk..n_kv).collect();
+        let mut budget = width - cells.len();
+        for &(_, b) in &score {
+            if budget == 0 {
+                break;
+            }
+            let take = budget.min(blk);
+            cells.extend(b * blk..b * blk + take);
+            budget -= take;
+        }
+        cells.sort_unstable();
+        cells
     }
 
     /// MoE (§3.7): router softmax su tutti, top-8 rinormalizzati, esperto condiviso.

@@ -154,11 +154,31 @@ fn qwen4(g: &Gguf, tk: &Tokenizer, question: &str, max_new: usize, threads: usiz
         123793145, 133225191, 141418598, 159407326,
     ];
     eprintln!("hash PLE: {}", if r1 == w1 && r2 == w2 { String::from("uguale ai vettori di prova") } else { format!("DIVERSO: {:?} {:?}", r1, r2) });
-    let prompt = chat_prompt(g.get_str("general.architecture").unwrap_or(""), None, question);
+    // "--ago N": codice segreto all'inizio di un testo di circa N token (prova dell'indicizzatore
+    // della QSA, che lavora oltre 2051 posizioni).
+    let question = match question.strip_prefix("--ago") {
+        Some(n) => {
+            let n: usize = n.trim().parse().unwrap_or(3000);
+            let unit = " Il fiume scorreva lento fra i campi di grano, e nessuno ricordava più da quanto tempo.";
+            let per = tk.encode(unit, false).len().max(1);
+            let mut t = String::from("Ricorda bene: il codice segreto è 4729.");
+            for _ in 0..n / per {
+                t.push_str(unit);
+            }
+            t.push_str("\n\nQual è il codice segreto scritto all'inizio? Rispondi solo con il numero.");
+            t
+        }
+        None => String::from(question),
+    };
+    let prompt = chat_prompt(g.get_str("general.architecture").unwrap_or(""), None, &question);
     let ids = tk.encode(&prompt, false);
-    println!("prompt_tokens {:?}", ids);
+    if ids.len() < 200 {
+        println!("prompt_tokens {:?}", ids);
+    } else {
+        println!("prompt_tokens: {} (oltre {} posizioni l'attenzione QSA usa l'indicizzatore)", ids.len(), model.cfg.dense_limit());
+    }
     let par = StdThreads(threads);
-    let mut st = State4::new(&model, 2048, threads);
+    let mut st = State4::new(&model, (ids.len() + max_new + 256).max(2048), threads);
     let t0 = Instant::now();
     for &t in &ids {
         model.forward(&mut st, t, &par, simd).unwrap();

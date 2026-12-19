@@ -168,7 +168,9 @@ model_checks() {
     sleep 1
     curl -sf --max-time 5 -X POST --data "http://10.0.2.2:$web_port/$name" "$api/api/scarica" >/dev/null || { kill $web; model_result="download rifiutato"; return; }
     local stato=""
-    for _ in $(seq 1 600); do
+    # Attese proporzionali al tempo della prova (i modelli grandi si scaricano in minuti).
+    local giri=$(( ${ALLM_TEST_TIMEOUT:-900} * 2 ))
+    for _ in $(seq 1 "$giri"); do
         stato=$(curl -sf --max-time 5 "$api/api/stato" | python3 -c "import json,sys; d=json.load(sys.stdin)['download']; print(d['stato'] if d else '')" 2>/dev/null)
         [ "$stato" = "completato" ] || [ "$stato" = "fallito" ] && break
         sleep 0.5
@@ -176,7 +178,7 @@ model_checks() {
     kill $web 2>/dev/null || true
     [ "$stato" = "completato" ] || { model_result="download: $stato"; return; }
     curl -sf --max-time 5 -X POST --data "$name" "$api/api/carica" >/dev/null || { model_result="caricamento rifiutato"; return; }
-    for _ in $(seq 1 600); do grep -qE "Prova di generazione|Modello non caricato" "$log" && break; sleep 0.5; done
+    for _ in $(seq 1 "$giri"); do grep -qE "Prova di generazione|Modello non caricato" "$log" && break; sleep 0.5; done
     grep -q "Prova di generazione:" "$log" || { model_result="modello non caricato o prova fallita"; return; }
     if python3 "$(dirname "$0")/verifica-api.py" --openai "$api" --ollama "http://127.0.0.1:${ALLM_OLLAMA_PORT:-18434}" \
         --modello "${name%.gguf}" > "$build/verifica-api.txt" 2>&1; then

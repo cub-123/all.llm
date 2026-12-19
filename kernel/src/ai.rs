@@ -15,6 +15,9 @@ use allm_llm::{Parallel, Simd};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use spin::Mutex;
 
+#[path = "ai_qwen4.rs"]
+mod qwen4;
+
 /// Le CPU del sistema come esecutore parallelo per il motore.
 struct SmpPar;
 
@@ -188,7 +191,7 @@ static REQUESTS: AtomicU64 = AtomicU64::new(0);
 
 /// File del modello caricato (per scegliere il modello chiesto da un client).
 pub fn loaded_file() -> Option<String> {
-    ENGINE.lock().as_ref().map(|e| e.file.clone())
+    ENGINE.lock().as_ref().map(|e| e.file.clone()).or_else(|| qwen4::ENGINE4.lock().as_ref().map(|e| e.file.clone()))
 }
 
 pub fn set_simd(avx2: bool) {
@@ -227,6 +230,13 @@ pub fn load(file_name: &str, ctx_req: usize) -> Result<String, String> {
     // Il file resta in memoria finché il modello è caricato.
     let bytes: &'static [u8] = unsafe { core::slice::from_raw_parts(f.addr as *const u8, f.len as usize) };
     let g = Gguf::parse(bytes).map_err(|e| e.0)?;
+    // Qwen4 (qwen4exp) ha un motore suo (ai_qwen4.rs); un modello alla volta.
+    if g.get_str("general.architecture") == Some("qwen4exp") {
+        *ENGINE.lock() = None;
+        qwen4::unload();
+        return qwen4::load(file_name, bytes, ctx_req);
+    }
+    qwen4::unload();
     let model = Model::load(&g)?;
     let tok = Tokenizer::load(&g)?;
     let native = model.cfg.ctx_train.clamp(512, CTX_MAX);
@@ -665,6 +675,9 @@ pub fn chat(
     top_p: f32,
     mut on_text: impl FnMut(&str) -> bool,
 ) -> Result<ChatResult, String> {
+    if qwen4::loaded() {
+        return qwen4::chat(messages, max_tokens, temperature, top_p, &mut on_text);
+    }
     let mut guard = ENGINE.lock();
     let e = guard.as_mut().ok_or("nessun modello caricato")?;
     let msgs: Vec<(&str, &str)> = messages.iter().map(|(r, c)| (r.as_str(), c.as_str())).collect();
@@ -804,6 +817,7 @@ pub fn run_job(job: http::Action) {
         http::Action::Delete(name) => {
             if loaded_file().as_deref() == Some(name.as_str()) {
                 *ENGINE.lock() = None;
+                qwen4::unload();
                 *http::MODEL_INFO.lock() = None;
                 *http::MODEL_NAME.lock() = None;
                 crate::kprintln!("         Modello {} scaricato dalla memoria", name);
@@ -882,7 +896,7 @@ fn parse_request(body: &[u8], api: http::Api) -> Result<Request, String> {
 /// contesto diverso (options.num_ctx) ricarica il modello con quel contesto.
 fn ensure_model(requested: &str, num_ctx: usize) -> Result<(), String> {
     let loaded = loaded_file();
-    let loaded_req = ENGINE.lock().as_ref().map_or(0, |e| e.ctx_req);
+    let loaded_req = ENGINE.lock().as_ref().map(|e| e.ctx_req).or_else(|| qwen4::ENGINE4.lock().as_ref().map(|e| e.ctx_req)).unwrap_or(0);
     let wanted = http::FILES
         .lock()
         .iter()
