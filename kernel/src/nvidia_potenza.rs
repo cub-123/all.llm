@@ -49,6 +49,38 @@ pub(super) const BUSY_MW: u32 = 150_000;
 /// Secondi senza lavori dopo i quali il limite torna a quello di riposo.
 const IDLE_AFTER_S: u64 = 10;
 
+/// Limiti di prestazione (controllo PERF privilegiato 0x2080e0af, non negli header aperti,
+/// registrato da `nvidia-smi -lgc` e `-rgc` con tools/rmtrace il 19/12/2026): 8 byte
+/// d'intestazione (numero di limiti, 0) e 256 voci da 316 byte (id del limite, tipo, 0,
+/// valore, dominio). `-lgc F,F` manda i limiti 0x79 e 0x76 (minimo e massimo della
+/// grafica) con tipo 2, F in kHz e dominio 1; `-rgc` gli stessi con tipo 0 (tolti).
+const CTRL_PERF_LIMITS_SET: u32 = 0x2080_e0af;
+const PERF_LIMIT_SIZE: usize = 316;
+const PERF_LIMITS_PARAMS: usize = 8 + 256 * PERF_LIMIT_SIZE;
+const PERF_LIMIT_GPC_MIN: u32 = 0x79;
+const PERF_LIMIT_GPC_MAX: u32 = 0x76;
+
+/// Frequenza della grafica bloccata in MHz (0 = libera).
+static GFX_MHZ: AtomicU32 = AtomicU32::new(0);
+
+/// Blocca la frequenza della grafica a `mhz` (minimo e massimo), o la libera con None.
+pub(super) fn set_gfx_clock(rpc: &mut Rpc, mhz: Option<u32>) -> Result<(), String> {
+    let mut p = alloc::vec![0u8; PERF_LIMITS_PARAMS];
+    p[0..4].copy_from_slice(&2u32.to_le_bytes());
+    for (k, id) in [PERF_LIMIT_GPC_MIN, PERF_LIMIT_GPC_MAX].into_iter().enumerate() {
+        let o = 8 + k * PERF_LIMIT_SIZE;
+        p[o..o + 4].copy_from_slice(&id.to_le_bytes());
+        if let Some(m) = mhz {
+            p[o + 4..o + 8].copy_from_slice(&2u32.to_le_bytes());
+            p[o + 0xc..o + 0x10].copy_from_slice(&(m * 1000).to_le_bytes());
+            p[o + 0x10..o + 0x14].copy_from_slice(&1u32.to_le_bytes());
+        }
+    }
+    rpc.control(H_CLIENT, H_SUBDEVICE, CTRL_PERF_LIMITS_SET, &p)?;
+    GFX_MHZ.store(mhz.unwrap_or(0), Relaxed);
+    Ok(())
+}
+
 /// Indirizzo fisico della pagina dei sensori (0 = non disponibile).
 static RUSD_PA: AtomicU64 = AtomicU64::new(0);
 /// Limite impostato ora in mW (0 = mai impostato).
@@ -246,6 +278,24 @@ pub(super) fn sensors_text() -> String {
     v.join(", ")
 }
 
+/// Sensori per la pagina (JSON; null i valori non ancora scritti da GSP-RM).
+pub(super) fn sensors_json() -> Option<String> {
+    let s = sensors()?;
+    let n = |v: Option<u32>| v.map(|x| format!("{}", x)).unwrap_or_else(|| String::from("null"));
+    let w = |v: Option<u32>| v.map(|x| format!("{:.1}", x as f32 / 1000.0)).unwrap_or_else(|| String::from("null"));
+    let limit = SUPPORTED.load(Relaxed).then(|| LIMIT_MW.load(Relaxed));
+    Some(format!(
+        "{{\"temperatura_c\":{},\"consumo_w\":{},\"stato_p\":{},\"grafica_mhz\":{},\"memoria_mhz\":{},\"utilizzo_pct\":{},\"limite_w\":{}}}",
+        s.temp_c.map(|t| format!("{:.0}", t)).unwrap_or_else(|| String::from("null")),
+        w(s.avg_mw.filter(|a| *a > 0).or(s.gpu_mw)),
+        n(s.pstate),
+        n(s.gfx_mhz),
+        n(s.mem_mhz),
+        n(s.busy_pct),
+        w(limit)
+    ))
+}
+
 /// Consumo, stato P, frequenze e temperatura in breve.
 pub(super) fn sensors_short() -> String {
     let Some(s) = sensors() else { return String::from("?") };
@@ -273,10 +323,15 @@ pub(super) fn limit_text() -> String {
     if !SUPPORTED.load(Relaxed) {
         return String::from("limite di potenza: non gestito");
     }
+    let gfx = match GFX_MHZ.load(Relaxed) {
+        0 => String::new(),
+        m => format!(", grafica bloccata a {} MHz", m),
+    };
     format!(
-        "limite di potenza Dynamic Boost {} W ({}, {} cambi)",
+        "limite di potenza Dynamic Boost {} W ({}, {} cambi){}",
         LIMIT_MW.load(Relaxed) / 1000,
         if AUTO.load(Relaxed) { "automatico" } else { "a mano" },
-        CHANGES.load(Relaxed)
+        CHANGES.load(Relaxed),
+        gfx
     )
 }

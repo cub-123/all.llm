@@ -123,6 +123,8 @@ impl VramAlloc {
 }
 
 pub(super) static VRAM: Mutex<Option<VramAlloc>> = Mutex::new(None);
+/// VRAM della scheda in byte, dalle informazioni statiche di GSP-RM (0 = non ancora nota).
+pub(super) static VRAM_TOTAL: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// Regione utilizzabile della VRAM, dalle informazioni statiche di GSP-RM (passo "info").
 pub(super) fn init_vram(base: u64, end: u64) {

@@ -733,8 +733,12 @@ pub struct NvModel {
     pub dispatches: usize,
 }
 
+/// VRAM occupata dal modello caricato (per la pagina).
+pub(super) static MODEL_VRAM: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 impl Drop for NvModel {
     fn drop(&mut self) {
+        MODEL_VRAM.store(0, core::sync::atomic::Ordering::Relaxed);
         self.vram.free();
         for c in &self.codes {
             mem::vram_free(c.pa, c.len);
@@ -878,7 +882,10 @@ pub fn load(m: &Model, ctx: usize) -> Result<NvModel, String> {
             xin: b.xin,
             x_vram: b.x_vram,
             codes,
-            vram_bytes: vram.total(),
+            vram_bytes: {
+                MODEL_VRAM.store(vram.total(), core::sync::atomic::Ordering::Relaxed);
+                vram.total()
+            },
             vram,
             n_vocab: m.output.rows,
             n_embd: c.n_embd,
@@ -1574,6 +1581,58 @@ impl NvModel {
             us(2),
             us(3)
         ))
+    }
+
+    /// Energia dell'inferenza: token al secondo, consumo e frequenze con vari limiti di
+    /// potenza (4 s di generazione per limite dopo 1 s di riscaldamento, posizioni da 100),
+    /// con la gestione automatica del limite spenta.
+    pub fn energy(&self, token: u32) -> Result<String, String> {
+        potenza::set_auto(false);
+        let r = self.energy_inner(token);
+        potenza::set_auto(true);
+        r
+    }
+
+    fn energy_inner(&self, token: u32) -> Result<String, String> {
+        let span = self.ctx.saturating_sub(101).clamp(1, 300);
+        let set = |mw: u32, gfx: Option<u32>| -> Result<(), String> {
+            let mut g = RPC.lock();
+            let rpc = g.as_mut().ok_or("GSP-RM non avviato")?;
+            potenza::set_limit(rpc, mw)?;
+            potenza::set_gfx_clock(rpc, gfx)
+        };
+        let mut i = 0usize;
+        let mut out = Vec::new();
+        // Limite di potenza in W e frequenza della grafica bloccata (None = libera).
+        let configs: [(u32, Option<u32>); 6] = [(150, None), (130, None), (150, Some(2600)), (150, Some(2400)), (150, Some(2100)), (150, Some(1800))];
+        for (w, gfx) in configs {
+            if let Err(e) = set(w * 1000, gfx) {
+                out.push(format!("{} W, grafica {:?}: {}", w, gfx, e));
+                continue;
+            }
+            let mut run = |us: u64| -> Result<usize, String> {
+                let t0 = crate::arch::cpu::rdtsc();
+                let mut n = 0;
+                while crate::arch::cpu::elapsed_us(t0) < us {
+                    self.forward(token, 100 + i % span)?;
+                    i += 1;
+                    n += 1;
+                }
+                Ok(n)
+            };
+            run(1_000_000)?;
+            let t0 = crate::arch::cpu::rdtsc();
+            let n = run(4_000_000)?;
+            let tps = n as f64 * 1e6 / crate::arch::cpu::elapsed_us(t0).max(1) as f64;
+            let joule = potenza::sensors()
+                .and_then(|s| s.avg_mw.filter(|a| *a > 0).or(s.gpu_mw))
+                .map(|mw| format!(", {:.2} J/token", mw as f64 / 1000.0 / tps))
+                .unwrap_or_default();
+            let label = gfx.map(|m| format!(", grafica a {} MHz", m)).unwrap_or_default();
+            out.push(format!("{} W{}: {:.1} token/s ({}{})", w, label, tps, potenza::sensors_short(), joule));
+        }
+        set(potenza::IDLE_MW, None)?;
+        Ok(out.join("; "))
     }
 
     /// Profilo di un token alla posizione `pos`: dopo ogni lancio una barriera e un

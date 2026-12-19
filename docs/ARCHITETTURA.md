@@ -99,7 +99,9 @@ manteniamo la mappatura identità della memoria.
   GPU riceve un lavoro (la memoria va a piena frequenza in ~50 ms), di nuovo
   80 W dopo 10 s senza lavori. I sensori (consumo, temperatura, stato P,
   frequenze) arrivano senza RPC: come il Kernel RM, all.llm dà a GSP-RM una
-  pagina della RAM di sistema che GSP-RM aggiorna ogni 500 ms.
+  pagina della RAM di sistema che GSP-RM aggiorna ogni 500 ms, e la pagina web
+  li mostra. Gli RPC più grandi di un elemento della coda (64 KiB) partono a
+  pezzi con i record di continuazione, e la risposta torna allo stesso modo.
 - **GPU AMD**: il firmware (PSP, SMU, RLC, MEC, SDMA) è in linux-firmware, i
   registri sono documentati nel driver libero amdgpu, e i kernel di calcolo si
   compilano in anticipo con LLVM (backend AMDGPU).

@@ -44,7 +44,7 @@ hardware diverso:
 >   CPU). Stesse risposte della CPU, anche tramite le API. Come fa sotto Linux il
 >   demone `nvidia-powerd`, all.llm alza il limite di potenza della GPU del
 >   portatile solo mentre lavora (la memoria va alla frequenza massima) e lo
->   riabbassa a riposo; consumo e temperatura si leggono in `/api/nvidia`.
+>   riabbassa a riposo; consumo, temperatura e frequenze si vedono nella pagina.
 > - **Modelli**: dalla pagina web si sceglie il modello da **Hugging Face** o dal
 >   **registro Ollama** (HTTPS con verifica dei certificati), vedendo prima se è
 >   compatibile con la macchina e quanto andrà veloce. Formati: Q4_K, Q5_K, Q6_K,

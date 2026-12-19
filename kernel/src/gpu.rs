@@ -126,7 +126,7 @@ pub fn probe(bus: &Pci, devices: &[PciDevice]) -> Vec<GpuInfo> {
         let note = if integrated {
             "usa la RAM di sistema"
         } else if d.vendor == 0x10de || d.vendor == 0x1002 {
-            "driver in sviluppo: l'inferenza usa la CPU"
+            "driver di all.llm non avviato: l'inferenza usa la CPU"
         } else {
             "non supportata"
         };
@@ -150,22 +150,46 @@ pub fn json(gpus: &[GpuInfo]) -> String {
     let items: Vec<String> = gpus
         .iter()
         .map(|g| {
-            // VRAM usata: nota solo per la GPU AMD governata dal driver di all.llm.
-            let used = if g.vendor == 0x1002 { crate::amdgpu::vram_used().unwrap_or((0, 0)) } else { (0, 0) };
+            // VRAM usata e sensori: noti solo per le GPU governate dal driver di all.llm.
+            let nv = if g.vendor == 0x10de { crate::nvidia::page_info() } else { None };
+            // Con il driver avviato la scheda è attiva e la VRAM la dice GSP-RM.
+            let (vram, active) = match &nv {
+                Some(n) if n.vram_total > 0 => (n.vram_total, true),
+                _ => (g.vram, g.active),
+            };
+            let used = match (g.vendor, &nv) {
+                (0x1002, _) => crate::amdgpu::vram_used().unwrap_or((0, 0)),
+                (0x10de, Some(n)) => match n.vram_free {
+                    Some(free) if vram > free => (vram - free, n.vram_model),
+                    _ => (0, 0),
+                },
+                _ => (0, 0),
+            };
+            let sensors = match (g.vendor, &nv) {
+                (0x1002, _) => crate::amdgpu::sensors_json(),
+                (0x10de, Some(n)) => n.sensors.clone(),
+                _ => None,
+            };
+            let state = match (g.vendor, &nv) {
+                (0x1002, _) => crate::amdgpu::summary(),
+                (0x10de, Some(n)) => Some(n.state.clone()),
+                _ => None,
+            };
             format!(
                 "{{\"nome\":\"{}\",\"famiglia\":\"{}\",\"pci\":\"{}\",\"id\":\"{:04x}:{:04x}\",\"vram_byte\":{},\"vram_usata_byte\":{},\"vram_modello_byte\":{},\
-                 \"integrata\":{},\"attiva\":{},\"stato\":\"{}\"}}",
+                 \"integrata\":{},\"attiva\":{},\"stato\":\"{}\",\"sensori\":{}}}",
                 crate::net::http::json_escape(&g.name),
                 g.family,
                 g.pci,
                 g.vendor,
                 g.device,
-                g.vram,
+                vram,
                 used.0,
                 used.1,
                 g.integrated,
-                g.active,
-                crate::net::http::json_escape(&if g.vendor == 0x1002 { crate::amdgpu::summary() } else { None }.unwrap_or_else(|| String::from(g.note)))
+                active,
+                crate::net::http::json_escape(&state.unwrap_or_else(|| String::from(g.note))),
+                sensors.unwrap_or_else(|| String::from("null"))
             )
         })
         .collect();

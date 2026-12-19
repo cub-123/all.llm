@@ -148,6 +148,8 @@ if wait_ip; then
         done
         [ -z "${ALLM_NVIDIA:-}" ] || curl -sf --max-time 10 "http://$aip/api/nvidia" -o "$out/nvidia.txt" || true
     fi
+    # Stato come lo vede la pagina (GPU con VRAM usata e sensori).
+    curl -sf --max-time 10 "http://$aip/api/stato" -o "$out/stato.json" || true
     # Prove finite: all.llm si riavvia subito invece di aspettare tutti i secondi.
     curl -sf --max-time 5 -X POST "http://$aip/api/prova/fine" >/dev/null &&
         echo "Prove finite dopo $(($(date +%s) - t0)) s: all.llm si riavvia."

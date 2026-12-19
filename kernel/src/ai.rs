@@ -254,6 +254,17 @@ pub fn gpu_profile() -> Result<String, String> {
     }
 }
 
+/// Energia dell'inferenza sulla GPU NVIDIA con vari limiti di potenza (passo
+/// "modello-energia").
+pub fn gpu_energy() -> Result<String, String> {
+    let guard = ENGINE.lock();
+    let e = guard.as_ref().ok_or("nessun modello caricato (POST /api/carica)")?;
+    match &e.gpu {
+        Some(Gpu::Nvidia(g)) => g.energy(e.tok.encode("Ciao", false).first().copied().unwrap_or(0)),
+        _ => Err(String::from("misura disponibile solo con il modello sulla GPU NVIDIA")),
+    }
+}
+
 /// Prova del motore sulla GPU: gli stessi token sulla CPU e sulla GPU, confronto
 /// dei logit; poi 32 token greedy su entrambe e velocità.
 pub fn gpu_test() -> Result<String, String> {

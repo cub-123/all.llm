@@ -225,6 +225,18 @@ poi la RTX 2080 (Turing) del PC di sviluppo, Ampere e Ada.
   150 W si consumano 25 W). Qwen3-8B resta a 103 token/s. Il passo `potenza`
   misura tutto e prova i limiti intermedi: 110-120 W danno P2 (memoria a
   11001 MHz), da 130 W P0; sotto carico a 150 W la GPU consuma ~140 W.
+- ✅ Sensori nella pagina e scelta del limite (19/12/2026): la scheda GPU
+  della pagina mostra VRAM usata, temperatura, consumo, stato P, frequenze,
+  utilizzo e limite (NVIDIA), temperatura e ventola (RX 580). RPC più
+  grandi di 64 KiB con i record di continuazione, come il Kernel RM; con
+  questi, il blocco della frequenza della grafica (controllo registrato da
+  `nvidia-smi -lgc`). Il passo `modello-energia` misura l'inferenza vera:
+  Qwen3-8B a 150 W 102 token/s, 138 W, 1,35 J/token; a 130 W 97 token/s,
+  1,30 J/token; grafica bloccata a 2100 MHz 93 token/s, 1,31 J/token, a
+  1800 MHz 84 token/s, 1,26 J/token. Anche l'inferenza dipende dalla
+  frequenza della grafica e a 150 W la GPU è già al tetto di potenza:
+  limiti più bassi tolgono velocità quasi quanto consumo, quindi resta
+  150 W con la grafica libera.
 - Prossimi passi: norma e RoPE dentro l'attenzione (~3%), RTX 2080 (Turing)
   del PC di sviluppo. La memoria locale degli shader servirà
   solo per programmi che riversano i registri: `nak-compila.sh` oggi li rifiuta.

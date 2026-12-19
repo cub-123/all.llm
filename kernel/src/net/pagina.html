@@ -130,7 +130,21 @@ async function aggiorna() {
           (x.vram_modello_byte ? ' (modello ' + gib(x.vram_modello_byte) + ')' : '') + ', ' + gib(x.vram_byte - used) + ' liberi su ' + gib(x.vram_byte)
           : gib(x.vram_byte) + ' <small class="dim">(uso non noto: GPU non governata dal driver)</small>') + '</div>';
       } else mem = '<div class="dim">VRAM da rilevare' + (x.attiva ? '' : ' (scheda non ancora attivata)') + '</div>';
-      return '<div class="gpu"><b>' + esc(x.nome) + '</b><small>' + esc(x.famiglia) + ' &middot; PCI ' + x.pci + '</small>' + mem + '<small>' + esc(x.stato) + '</small></div>';
+      // Sensori (solo per le GPU governate dal driver di all.llm): solo i valori noti.
+      const se = x.sensori, p = [];
+      if (se) {
+        const w = v => (v >= 100 ? v.toFixed(0) : v.toFixed(1).replace('.', ',')) + ' W';
+        if (se.temperatura_c != null) p.push(se.temperatura_c + ' °C');
+        if (se.consumo_w != null) p.push(w(se.consumo_w));
+        if (se.ventola_pct != null) p.push('ventola ' + se.ventola_pct + '%');
+        if (se.stato_p != null) p.push('stato P' + se.stato_p);
+        if (se.grafica_mhz != null) p.push('grafica ' + se.grafica_mhz + ' MHz');
+        if (se.memoria_mhz != null) p.push('memoria ' + se.memoria_mhz + ' MHz');
+        if (se.utilizzo_pct != null) p.push('occupata ' + se.utilizzo_pct + '%');
+        if (se.limite_w != null) p.push('limite ' + Math.round(se.limite_w) + ' W');
+      }
+      const sens = p.length ? '<div>' + p.join(' &middot; ') + '</div>' : '';
+      return '<div class="gpu"><b>' + esc(x.nome) + '</b><small>' + esc(x.famiglia) + ' &middot; PCI ' + x.pci + '</small>' + mem + sens + '<small>' + esc(x.stato) + '</small></div>';
     }).join('') : 'nessuna GPU';
     const host = location.hostname;
     $('ep1').textContent = 'http://' + host + '/v1'; $('ep2').textContent = 'http://' + host + ':11434';

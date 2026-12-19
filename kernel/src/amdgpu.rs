@@ -2410,6 +2410,17 @@ pub fn model_vram() -> Option<u64> {
 }
 
 /// Stato per la pagina web (vuoto se il driver non governa la scheda).
+/// Temperatura e ventola per la pagina (JSON), solo con lo SMC avviato e la ventola
+/// governata dal driver (prima i registri dello SMC non vanno letti).
+pub fn sensors_json() -> Option<String> {
+    if !COOLING.try_lock()?.on {
+        return None;
+    }
+    let t = target().ok()?;
+    let (temp, fan) = thermal(&t.regs);
+    Some(format!("{{\"temperatura_c\":{},\"ventola_pct\":{}}}", temp, fan))
+}
+
 pub fn summary() -> Option<String> {
     let s = SUMMARY.lock();
     if s.is_empty() { None } else { Some(format!("driver all.llm: {}", s)) }

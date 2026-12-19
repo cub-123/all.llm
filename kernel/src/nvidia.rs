@@ -34,6 +34,25 @@ mod gsp;
 
 pub use gsp::llm::NvModel;
 
+/// Stato della GPU NVIDIA per la pagina.
+pub struct PageInfo {
+    /// Riassunto per l'utente.
+    pub state: String,
+    /// VRAM della scheda (0 = non nota).
+    pub vram_total: u64,
+    /// VRAM ancora libera per l'allocatore di all.llm.
+    pub vram_free: Option<u64>,
+    /// VRAM del modello caricato.
+    pub vram_model: u64,
+    /// Sensori (JSON).
+    pub sensors: Option<String>,
+}
+
+/// Stato per la pagina; None se GSP-RM non è avviato.
+pub fn page_info() -> Option<PageInfo> {
+    gsp::page_info()
+}
+
 /// Ogni secondo dal ciclo principale: gestione del limite di potenza della GPU.
 pub fn tick() {
     gsp::power_tick()
@@ -59,7 +78,7 @@ pub fn set_pci(pci: Pci) {
 }
 
 /// Passi del driver che si possono chiedere dalla rete (POST /api/nvidia/passo).
-pub const STEP_NAMES: &[&str] = &["firmware", "gsp", "info", "copia", "copia-vram", "calcolo", "memoria", "matvec", "barriere", "pstato", "potenza", "modello", "modello-profilo", "barriera-0", "barriera-1", "barriera-2", "barriera-3", "barriera-4"];
+pub const STEP_NAMES: &[&str] = &["firmware", "gsp", "info", "copia", "copia-vram", "calcolo", "memoria", "matvec", "barriere", "pstato", "potenza", "modello", "modello-profilo", "modello-energia", "barriera-0", "barriera-1", "barriera-2", "barriera-3", "barriera-4"];
 
 /// Passo che si può chiedere dalla rete: quelli di `STEP_NAMES` e "strati-N".
 pub fn is_step(name: &str) -> bool {
@@ -85,6 +104,7 @@ pub fn step(name: &str) {
         // Modello caricato: gli stessi token sulla CPU e sulla GPU (come per la GPU AMD).
         "modello" => crate::ai::gpu_test(),
         "modello-profilo" => crate::ai::gpu_profile(),
+        "modello-energia" => crate::ai::gpu_energy(),
         _ => Err(format!("passo {} sconosciuto", name)),
     };
     let line = match &res {

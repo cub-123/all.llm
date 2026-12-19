@@ -32,6 +32,38 @@ pub(super) fn power_text() -> Option<String> {
     potenza::report()
 }
 
+/// Stato per la pagina (senza aspettare i lock: la pagina si serve anche mentre la GPU
+/// lavora).
+pub(super) fn page_info() -> Option<PageInfo> {
+    let gsp = match RPC.try_lock() {
+        Some(g) => g.is_some(),
+        None => true,
+    };
+    if !gsp {
+        return None;
+    }
+    let ready = match canale::GPU.try_lock() {
+        Some(g) => g.is_some(),
+        None => true,
+    };
+    let free = mem::VRAM.try_lock().and_then(|v| v.as_ref().map(|v| v.free_total()));
+    let model = llm::MODEL_VRAM.load(core::sync::atomic::Ordering::Relaxed);
+    let state = if model > 0 {
+        "driver all.llm: modello sulla GPU"
+    } else if ready {
+        "driver all.llm: pronta per l'inferenza"
+    } else {
+        "driver all.llm: GSP-RM avviato"
+    };
+    Some(PageInfo {
+        state: String::from(state),
+        vram_total: mem::VRAM_TOTAL.load(core::sync::atomic::Ordering::Relaxed),
+        vram_free: free,
+        vram_model: model,
+        sensors: potenza::sensors_json(),
+    })
+}
+
 /// Passo "potenza" (sensori e stato con i due limiti, tempo per arrivare alla banda piena).
 pub(super) fn power_test() -> Result<String, String> {
     llm::power_test()
@@ -159,6 +191,11 @@ const FN_SET_GUEST_SYSTEM_INFO: u32 = 1;
 const FN_GET_GSP_STATIC_INFO: u32 = 65;
 const FN_GSP_RM_CONTROL: u32 = 76;
 const FN_GSP_RM_ALLOC: u32 = 103;
+/// Seguito di un RPC più grande di un elemento della coda (rpc.c, _issueRpcAndWaitLarge).
+const FN_CONTINUATION_RECORD: u32 = 71;
+/// Byte di un RPC (intestazione da 0x20 compresa) in un elemento della coda:
+/// GSP_MSG_QUEUE_RPC_SIZE_MAX = 16 pagine meno l'intestazione dell'elemento.
+const RPC_MAX: usize = 16 * MSG_SIZE - ELEM_HDR;
 const EV_GSP_INIT_DONE: u32 = 0x1001;
 const EV_RC_TRIGGERED: u32 = 0x1004;
 const EV_MMU_FAULT_QUEUED: u32 = 0x1005;
@@ -375,7 +412,80 @@ impl Rpc {
 
     /// RPC sincrono: manda e aspetta la risposta con la stessa funzione.
     fn call(&mut self, function: u32, params: &[u8], counted: usize) -> Result<Msg, String> {
-        self.send(function, params, counted, true)?;
+        // Un RPC più grande di un elemento della coda si manda a pezzi: il primo con la
+        // funzione vera, gli altri come record di continuazione; la risposta torna con lo
+        // stesso numero di record (come il Kernel RM per i controlli).
+        let chunk = RPC_MAX - 0x20;
+        let mut records = 0usize;
+        if params.len() > chunk {
+            if counted != params.len() {
+                return Err(format!("RPC {} troppo grande con parametri non contati", function));
+            }
+            self.send(function, &params[..chunk], chunk, true)?;
+            let mut off = chunk;
+            while off < params.len() {
+                let n = (params.len() - off).min(chunk);
+                self.send_waiting(FN_CONTINUATION_RECORD, &params[off..off + n])?;
+                off += n;
+                records += 1;
+            }
+        } else {
+            self.send(function, params, counted, true)?;
+        }
+        let m = self.wait_reply(function)?;
+        if records == 0 {
+            return Ok(m);
+        }
+        self.recv_continuations(m, records)
+    }
+
+    /// Manda un record di continuazione, aspettando (al massimo 1 s) che GSP-RM liberi
+    /// spazio nella coda dei comandi.
+    fn send_waiting(&mut self, function: u32, params: &[u8]) -> Result<(), String> {
+        let t0 = crate::arch::cpu::rdtsc();
+        loop {
+            match self.send(function, params, params.len(), true) {
+                Err(e) if e == "coda dei comandi piena" && crate::arch::cpu::elapsed_us(t0) < 1_000_000 => crate::arch::cpu::delay_us(50),
+                r => return r,
+            }
+        }
+    }
+
+    /// I record di continuazione di una risposta, attaccati ai suoi parametri.
+    fn recv_continuations(&mut self, mut m: Msg, records: usize) -> Result<Msg, String> {
+        let mut data = m.data[..m.len].to_vec();
+        let mut got = 0;
+        let t0 = crate::arch::cpu::rdtsc();
+        while got < records {
+            match self.recv() {
+                None => {
+                    if crate::arch::cpu::elapsed_us(t0) > 10_000_000 {
+                        return Err(format!("RPC {}: {} record di continuazione su {} entro 10 s", m.function, got, records));
+                    }
+                    crate::arch::cpu::delay_us(50);
+                }
+                Some(Err(e)) => self.notes.push(e),
+                Some(Ok(c)) if c.function == FN_CONTINUATION_RECORD => {
+                    data.extend_from_slice(c.params());
+                    got += 1;
+                }
+                Some(Ok(c)) => {
+                    if let Some(e) = self.event(&c)? {
+                        if self.notes.len() < 32 {
+                            self.notes.push(e);
+                        }
+                    }
+                }
+            }
+        }
+        m.len = data.len();
+        m.data = data;
+        Ok(m)
+    }
+
+    /// Aspetta la risposta all'RPC `function` (gli eventi che arrivano nel frattempo
+    /// finiscono nelle note).
+    fn wait_reply(&mut self, function: u32) -> Result<Msg, String> {
         let t0 = crate::arch::cpu::rdtsc();
         loop {
             match self.recv() {
@@ -897,6 +1007,7 @@ pub(super) fn info() -> Result<String, String> {
     }
     let name = cstr(&si[0x4ec..0x52c]);
     let fb = le64(&si, 0x4c8);
+    mem::VRAM_TOTAL.store(fb, core::sync::atomic::Ordering::Relaxed);
     let (hic, hid, his) = (le32(&si, 0x640) as u32, le32(&si, 0x644) as u32, le32(&si, 0x648) as u32);
     rpc.internal = Some((hic, his));
     let uuid: String = si[0x24..0x34].iter().map(|b| format!("{:02x}", b)).collect();
