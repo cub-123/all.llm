@@ -198,9 +198,17 @@ poi la RTX 2080 (Turing) del PC di sviluppo, Ampere e Ada.
   nei 16 GB: **40,8 token/s** (CPU 5,5). qwen3:32b (20 GB) diviso in
   automatico, 46 strati su 64 sulla GPU (15,3 GB in 2 s): 6,8 token/s (sola
   CPU 2,5), stessa risposta della CPU.
-- Prossimi passi: meno lanci per token (attenzione dimensionata sulla
-  posizione, altre unioni), stato P della GPU del portatile (limiti di
-  potenza concordati con il BIOS), RTX 2080 (Turing) del PC di sviluppo. La memoria locale degli shader servirà
+- ✅ Altra velocità (19/12/2026): griglia dell'attenzione aggiornata a ogni
+  token sulla posizione, attn_combine + quantizzazione in un lancio,
+  RMSNorm su 16 gruppi con il residuo a turno fra due buffer, cicli
+  srotolati: Qwen3-8B **80 token/s**, Qwen3-0.6B Q8_0 **241,6 token/s**. Il
+  costo lato CPU di un token è ~85 µs; i prodotti grandi sono al limite della
+  memoria nello stato attuale della GPU, che parte con frequenze basse e le
+  alza sotto carico.
+- Prossimi passi: stato P della GPU del portatile (resta P4; i limiti di
+  potenza li concorda il BIOS con il driver via ACPI: riferimento dal driver
+  NVIDIA su Linux), norma e RoPE dentro l'attenzione (~3%), RTX 2080 (Turing)
+  del PC di sviluppo. La memoria locale degli shader servirà
   solo per programmi che riversano i registri: `nak-compila.sh` oggi li rifiuta.
 
 ## Fase 6 — GPU AMD 🔨

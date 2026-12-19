@@ -247,7 +247,8 @@ pub fn gpu_profile() -> Result<String, String> {
     match &e.gpu {
         Some(Gpu::Nvidia(g)) => {
             let tok = e.tok.encode("Ciao", false).first().copied().unwrap_or(0);
-            g.profile(tok, 100)
+            let t = g.time_tokens(tok, 100)?;
+            Ok(format!("{}; {}", t, g.profile(tok, 100)?))
         }
         _ => Err(String::from("profilo disponibile solo con il modello sulla GPU NVIDIA")),
     }

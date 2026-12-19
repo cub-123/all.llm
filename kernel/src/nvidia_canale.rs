@@ -559,6 +559,10 @@ const CTRL_PERF_BOOST_SET_2X: u32 = 0x2080_0a9a;
 const CTRL_PERF_GET_CURRENT_PSTATE: u32 = 0x2080_2068;
 const CTRL_PERF_GET_POWERSTATE: u32 = 0x2080_205a;
 const CTRL_PERF_SET_POWERSTATE: u32 = 0x2080_205b;
+/// Livello ausiliario di prestazioni (D-notifier del BIOS: D1 = P0 ... D5 = P4):
+/// NV2080_CTRL_CMD_INTERNAL_PERF_GET_AUX_POWER_STATE e NV2080_CTRL_CMD_PERF_SET_AUX_POWER_STATE.
+const CTRL_INTERNAL_GET_AUX_POWER_STATE: u32 = 0x2080_0a81;
+const CTRL_PERF_SET_AUX_POWER_STATE: u32 = 0x2080_2092;
 /// Sottocanale del copy engine sui canali di GR (come NVK, SUBC_NV90B5).
 const SUBCH_COPY: u32 = 4;
 /// Anello del pushbuffer e voci del GPFIFO del canale di calcolo.
@@ -953,6 +957,23 @@ impl Gpu {
             Err(e) => format!("SET_POWERSTATE: {}", e),
         };
         out.push(format!("alimentazione secondo GSP-RM: {} ({})", power, set_ac));
+        // Livello ausiliario: sui portatili lo decide il BIOS con i D-notifier (ACPI), che
+        // il driver Linux traduce in SET_AUX_POWER_STATE (D1 = P0 quando è alimentato).
+        // Senza driver nessuno lo manda: si imposta P0 come per D1. Le protezioni termiche
+        // restano al firmware della GPU.
+        let aux = match rpc.control(hic, his, CTRL_INTERNAL_GET_AUX_POWER_STATE, &[0u8; 4]) {
+            Ok(c) => format!("P{}", le32(&c, 0)),
+            Err(e) => format!("? ({})", e),
+        };
+        let set_aux = match rpc.control(hc, H_SUBDEVICE, CTRL_PERF_SET_AUX_POWER_STATE, &0u32.to_le_bytes()) {
+            Ok(_) => String::from("impostato P0"),
+            Err(e) => format!("SET_AUX_POWER_STATE: {}", e),
+        };
+        let aux_after = match rpc.control(hic, his, CTRL_INTERNAL_GET_AUX_POWER_STATE, &[0u8; 4]) {
+            Ok(c) => format!("P{}", le32(&c, 0)),
+            Err(e) => format!("? ({})", e),
+        };
+        out.push(format!("livello ausiliario di prestazioni: {} ({}, ora {})", aux, set_aux, aux_after));
         let mut boost = [0u8; 8];
         boost[0] = 0x12;
         boost[4..8].copy_from_slice(&0xffff_ffffu32.to_le_bytes());

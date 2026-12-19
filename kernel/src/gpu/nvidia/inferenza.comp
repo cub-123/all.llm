@@ -106,7 +106,7 @@ float nib4(uint w, uint s, vec4 x) {
            float((w >> (s + 24u)) & 0xfu) * x.w;
 }
 
-#if defined(PROG_QUANT_Q8K) || defined(PROG_SWIGLU_Q8K) || defined(PROG_ADD_RMSNORM_Q8K)
+#if defined(PROG_QUANT_Q8K) || defined(PROG_SWIGLU_Q8K) || defined(PROG_ADD_RMSNORM_Q8K) || defined(PROG_ATTN_COMBINE_Q8K)
 // Attivazioni in Q8_K, come Q8K::quantize del motore della CPU (e llama.cpp): per ogni
 // blocco di 256 valori il valore di modulo massimo (il primo, a parità), q = valore
 // intero più vicino (pari a metà strada) di -127 * x / max, d = 1 / (-127 / max), somme
@@ -278,7 +278,8 @@ void main() {
 
 #elif defined(PROG_ATTN_PART)
 // Attenzione per un token in due passi ("flash decoding"). Un gruppo per (testa di Q,
-// blocco di 256 posizioni); i blocchi oltre la posizione corrente escono subito. Ogni
+// blocco di 256 posizioni); i blocchi oltre la posizione corrente escono subito (la
+// griglia di solito non li comprende). Ogni
 // gruppo lascia massimo, somma degli esponenziali e somma pesata (non normalizzata)
 // dei valori V del suo blocco. head_dim multiplo di 8 e al massimo 128.
 layout(push_constant) uniform P {
@@ -295,31 +296,41 @@ layout(push_constant) uniform P {
     float scale;
 } p;
 
+// Con -DHEAD_DIM=n la dimensione è una costante: i cicli si srotolano e le letture della
+// cache K e V partono tutte insieme (il programma è limitato dalla latenza).
+#ifdef HEAD_DIM
+#define HD uint(HEAD_DIM)
+#else
+#define HD p.head_dim
+#endif
+
 shared float qs[128];
 shared float e[256];
 shared float acc[8][128];
 
 void main() {
     uint lid = gl_LocalInvocationID.x;
-    uint h = gl_WorkGroupID.x / p.nch;
-    uint c = gl_WorkGroupID.x % p.nch;
+    // Testa che varia più in fretta: la griglia (n_head * blocchi fino alla posizione)
+    // la aggiorna la CPU a ogni token.
+    uint h = gl_WorkGroupID.x % p.n_head;
+    uint c = gl_WorkGroupID.x / p.n_head;
     uint pos = p.ctl.v[0];
     uint t0 = c * 256u;
     if (t0 > pos) {
         return;
     }
     uint kvh = h / (p.n_head / p.n_head_kv);
-    uint kv_dim = p.n_head_kv * p.head_dim;
-    if (lid < p.head_dim) {
-        qs[lid] = p.q.v[h * p.head_dim + lid];
+    uint kv_dim = p.n_head_kv * HD;
+    if (lid < HD) {
+        qs[lid] = p.q.v[h * HD + lid];
     }
     barrier();
     uint t = t0 + lid;
     float s = neg_inf();
     if (t <= pos) {
-        uint kb = (t * kv_dim + kvh * p.head_dim) >> 3;
+        uint kb = (t * kv_dim + kvh * HD) >> 3;
         float d = 0.0;
-        for (uint i = 0u; i < (p.head_dim >> 3); i++) {
+        for (uint i = 0u; i < (HD >> 3); i++) {
             uvec4 kk = p.kc.v[kb + i];
             vec2 a = unpackHalf2x16(kk.x);
             vec2 b = unpackHalf2x16(kk.y);
@@ -339,12 +350,27 @@ void main() {
     // Valori: ogni warp un ottavo delle posizioni, ogni thread quattro dimensioni.
     uint lane = gl_SubgroupInvocationID;
     uint wq = gl_SubgroupID;
-    if (4u * lane < p.head_dim) {
+    if (4u * lane < HD) {
         vec4 o = vec4(0.0);
         uint last = min(pos - t0, 255u);
-        for (uint j = wq; j <= last; j += 8u) {
-            uint vb = (((t0 + j) * kv_dim + kvh * p.head_dim) >> 1) + 2u * lane;
+        uint j = wq;
+        uint vstep = (8u * kv_dim) >> 1;
+        uint vb = (((t0 + j) * kv_dim + kvh * HD) >> 1) + 2u * lane;
+        // Quattro posizioni per giro: prima le letture, poi i conti.
+        for (; j + 24u <= last; j += 32u) {
+            uvec2 v0 = uvec2(p.vc.v[vb], p.vc.v[vb + 1u]);
+            uvec2 v1 = uvec2(p.vc.v[vb + vstep], p.vc.v[vb + vstep + 1u]);
+            uvec2 v2 = uvec2(p.vc.v[vb + 2u * vstep], p.vc.v[vb + 2u * vstep + 1u]);
+            uvec2 v3 = uvec2(p.vc.v[vb + 3u * vstep], p.vc.v[vb + 3u * vstep + 1u]);
+            o += e[j] * vec4(unpackHalf2x16(v0.x), unpackHalf2x16(v0.y));
+            o += e[j + 8u] * vec4(unpackHalf2x16(v1.x), unpackHalf2x16(v1.y));
+            o += e[j + 16u] * vec4(unpackHalf2x16(v2.x), unpackHalf2x16(v2.y));
+            o += e[j + 24u] * vec4(unpackHalf2x16(v3.x), unpackHalf2x16(v3.y));
+            vb += 4u * vstep;
+        }
+        for (; j <= last; j += 8u) {
             o += e[j] * vec4(unpackHalf2x16(p.vc.v[vb]), unpackHalf2x16(p.vc.v[vb + 1u]));
+            vb += vstep;
         }
         acc[wq][4u * lane] = o.x;
         acc[wq][4u * lane + 1u] = o.y;
@@ -353,12 +379,12 @@ void main() {
     }
     barrier();
     uint slot = h * p.nch + c;
-    if (lid < p.head_dim) {
+    if (lid < HD) {
         float r = 0.0;
         for (uint k = 0u; k < 8u; k++) {
             r += acc[k][lid];
         }
-        p.part_o.v[slot * p.head_dim + lid] = r;
+        p.part_o.v[slot * HD + lid] = r;
     }
     if (lid == 0u) {
         p.part_ms.v[2u * slot] = m;
@@ -478,12 +504,16 @@ void main() {
 }
 
 #elif defined(PROG_ADD_RMSNORM_Q8K)
-// Somma residua, RMSNorm e quantizzazione in un lancio (un gruppo da WG thread):
-// se add != 0, x += y; out = x / sqrt(media(x^2) + eps) * w; se quant != 0, out in Q8_K.
-// n al massimo 8192.
+// Somma residua, RMSNorm e quantizzazione in un lancio, un gruppo da 256 thread per
+// blocco di 256 valori: ogni gruppo calcola da solo la somma dei quadrati di tutto il
+// vettore (letture dalla cache), poi normalizza e quantizza il suo blocco.
+// Se add != 0: v = xin + y, scritto in xout (un altro buffer: nessun gruppo legge valori
+// già aggiornati da un altro); altrimenti v = xin. out = v / sqrt(media(v^2) + eps) * w;
+// se quant != 0, out in Q8_K.
 layout(push_constant) uniform P {
-    F32 x;
+    F32R xin;
     F32R y;
+    F32W xout;
     F32R w;
     F32W outv;
     U32W q;
@@ -495,38 +525,77 @@ layout(push_constant) uniform P {
     uint quant;
 } p;
 
-shared float sv[8192];
-
 void main() {
     uint lid = gl_LocalInvocationID.x;
     float s2 = 0.0;
-    for (uint i = lid; i < p.n; i += uint(WG)) {
-        float v = p.x.v[i];
+    uint i0 = lid;
+    // Quattro valori per giro: le letture partono insieme.
+    for (; i0 + 768u < p.n; i0 += 1024u) {
+        vec4 v = vec4(p.xin.v[i0], p.xin.v[i0 + 256u], p.xin.v[i0 + 512u], p.xin.v[i0 + 768u]);
         if (p.add != 0u) {
-            v += p.y.v[i];
-            p.x.v[i] = v;
+            v += vec4(p.y.v[i0], p.y.v[i0 + 256u], p.y.v[i0 + 512u], p.y.v[i0 + 768u]);
         }
-        sv[i] = v;
+        s2 += dot(v, v);
+    }
+    for (; i0 < p.n; i0 += 256u) {
+        float v = p.xin.v[i0];
+        if (p.add != 0u) {
+            v += p.y.v[i0];
+        }
         s2 += v * v;
     }
     s2 = group_sum(s2);
     float scale = 1.0 / sqrt(s2 / float(p.n) + p.eps);
-    for (uint i = lid; i < p.n; i += uint(WG)) {
-        float o = sv[i] * scale * p.w.v[i];
-        p.outv.v[i] = o;
-        sv[i] = o;
+    uint b = gl_WorkGroupID.x;
+    uint i = b * 256u + lid;
+    float v = p.xin.v[i];
+    if (p.add != 0u) {
+        v += p.y.v[i];
+        p.xout.v[i] = v;
     }
-    barrier();
+    float o = v * scale * p.w.v[i];
+    p.outv.v[i] = o;
     if (p.quant != 0u) {
-        uint nb = p.n >> 8;
-        uint per = uint(WG) / 256u;
-        for (uint r = 0u; r < nb; r += per) {
-            uint bi = r + (lid >> 8);
-            bool live = bi < nb;
-            float v = live ? sv[bi * 256u + (lid & 255u)] : 0.0;
-            quant_block(bi, v, live, p.q, p.d, p.s);
-        }
+        quant_block(b, o, true, p.q, p.d, p.s);
     }
+}
+
+#elif defined(PROG_ATTN_COMBINE_Q8K)
+// attn_combine e quantizzazione in Q8_K in un lancio: un gruppo da 256 thread per blocco
+// di 256 valori dell'uscita (256 / head_dim teste), un valore per thread.
+layout(push_constant) uniform P {
+    F32R part_o;
+    F32R part_ms;
+    F32W outv;
+    U32R ctl;
+    U32W q;
+    F32W d;
+    I32W s;
+    uint head_dim;
+    uint nch;
+} p;
+
+void main() {
+    uint b = gl_WorkGroupID.x;
+    uint oi = b * 256u + gl_LocalInvocationID.x;
+    uint h = oi / p.head_dim;
+    uint dd = oi % p.head_dim;
+    uint nc = p.ctl.v[0] / 256u + 1u;
+    uint ms = h * p.nch * 2u;
+    float mx = neg_inf();
+    for (uint c = 0u; c < nc; c++) {
+        mx = max(mx, p.part_ms.v[ms + 2u * c]);
+    }
+    float tot = 0.0;
+    float o = 0.0;
+    for (uint c = 0u; c < nc; c++) {
+        float e = exp(p.part_ms.v[ms + 2u * c] - mx);
+        tot += e * p.part_ms.v[ms + 2u * c + 1u];
+        o += e * p.part_o.v[(h * p.nch + c) * p.head_dim + dd];
+    }
+    o = o / tot;
+    p.outv.v[oi] = o;
+    quant_block(b, o, true, p.q, p.d, p.s);
 }
 
 #elif defined(PROG_MATVEC_Q4K_Q8)
