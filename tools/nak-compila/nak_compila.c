@@ -153,6 +153,12 @@ main(int argc, char **argv)
             nir_metadata_control_flow, NULL);
    NIR_PASS(_, nir, nir_opt_large_constants, NULL, 32);
    NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
+   /* Come NVK: le letture dai buffer readonly diventano riordinabili (ACCESS_CAN_REORDER),
+    * e NAK le fa con ld.global.constant, che passano dalla cache L1. */
+   nir_opt_access_options opt_access_options = {
+      .is_vulkan = true,
+   };
+   NIR_PASS(_, nir, nir_opt_access, &opt_access_options);
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_global,
             nir_address_format_64bit_global);
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_ssbo,
@@ -172,6 +178,14 @@ main(int argc, char **argv)
    struct nak_shader_bin *bin = nak_compile_shader(nir, true, nak, 0, NULL, false);
    if (!bin) {
       fprintf(stderr, "errore interno di NAK\n");
+      return 1;
+   }
+
+   /* all.llm non prepara ancora la memoria locale degli shader (SET_SHADER_LOCAL_MEMORY):
+    * un programma che ne ha bisogno (registri riversati, array locali) andrebbe in fault. */
+   if (bin->info.slm_size > 0) {
+      fprintf(stderr, "il programma usa %u byte di memoria locale per thread (non ancora gestita da all.llm)\n",
+              bin->info.slm_size);
       return 1;
    }
 

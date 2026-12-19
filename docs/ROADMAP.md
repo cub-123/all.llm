@@ -169,9 +169,17 @@ poi la RTX 2080 (Turing) del PC di sviluppo, Ampere e Ada.
   lavora nello stesso canale del calcolo, sul sottocanale 4: 256 MiB dalla RAM
   di sistema alla VRAM in 6 ms (45 GB/s), ritorno a 36,5 GB/s, riempimento
   della VRAM a 90 GB/s, dati identici (la finestra PRAMIN fa ~5 MB/s).
-- Prossimi passi: memoria locale degli shader e barriere fra lanci
-  dipendenti, poi i programmi per l'inferenza (prodotti matrice-vettore
-  quantizzati, attenzione) e il motore come per la GPU AMD.
+- ✅ Primo programma di inferenza (19/12/2026): prodotto matrice-vettore con
+  pesi Q8_0 (riordinati come per la GPU AMD) in GLSL compilato con NAK,
+  uguale alla CPU (errore 2·10⁻⁶); barriera fra lanci dipendenti (senza, i
+  lanci si sovrappongono e metà dei valori è sbagliata); 540 GB/s, quanto la
+  sola lettura della VRAM: il limite è la GPU, che resta nello stato P4 (GSP-RM
+  la credeva a batteria) e sotto carico continuo scende a 410 GB/s.
+- Prossimi passi: gli altri programmi del modello (RMSNorm, RoPE, attenzione,
+  SwiGLU, Q4_K/Q6_K) e il motore come per la GPU AMD; a parte, le prestazioni
+  della GPU del portatile (stato P, limiti di potenza concordati con il BIOS).
+  La memoria locale degli shader servirà solo per programmi che riversano i
+  registri: `nak-compila.sh` oggi li rifiuta.
 
 ## Fase 6 — GPU AMD 🔨
 

@@ -553,6 +553,12 @@ const H_CHANNEL_GR: u32 = 0xcaf0_0014;
 const H_COMPUTE: u32 = 0xcaf0_0015;
 const H_COPY_GR: u32 = 0xcaf0_0016;
 const CHID_GR: u32 = 2;
+/// NV2080_CTRL_CMD_INTERNAL_PERF_BOOST_SET_2X (quello che Kernel RM manda a GSP-RM per
+/// NV2080_CTRL_CMD_PERF_BOOST) e NV2080_CTRL_CMD_PERF_GET_CURRENT_PSTATE.
+const CTRL_PERF_BOOST_SET_2X: u32 = 0x2080_0a9a;
+const CTRL_PERF_GET_CURRENT_PSTATE: u32 = 0x2080_2068;
+const CTRL_PERF_GET_POWERSTATE: u32 = 0x2080_205a;
+const CTRL_PERF_SET_POWERSTATE: u32 = 0x2080_205b;
 /// Sottocanale del copy engine sui canali di GR (come NVK, SUBC_NV90B5).
 const SUBCH_COPY: u32 = 4;
 /// Anello del pushbuffer e voci del GPFIFO del canale di calcolo.
@@ -602,8 +608,15 @@ fn cmhdr(addr: u32, n: u32) -> u32 {
     mhdr(addr, n) | (SUBCH_COMPUTE << 13)
 }
 
+/// Barriera fra lanci dipendenti nello stesso lavoro: INVALIDATE_SHADER_CACHES (che
+/// aspetta la fine dei lanci precedenti, come in NVK) con i dati riscritti in memoria e la
+/// cache dei dati invalidata, così il lancio successivo legge i risultati nuovi.
+pub(super) fn barrier() -> [u32; 2] {
+    [cmhdr(M_INVALIDATE_SHADER_CACHES, 1), INV_FLUSH_DATA]
+}
+
 /// Comandi che lanciano il programma descritto dal QMD a `qmd_va` (allineato a 256 byte).
-fn launch(qmd_va: u64) -> [u32; 4] {
+pub(super) fn launch(qmd_va: u64) -> [u32; 4] {
     // SEND_PCAS_A = indirizzo del QMD >> 8, poi SEND_SIGNALING_PCAS2_B = INVALIDATE_COPY_SCHEDULE.
     [cmhdr(M_SEND_PCAS_A, 1), (qmd_va >> 8) as u32, cmhdr(M_SEND_SIGNALING_PCAS2_B, 1), 3]
 }
@@ -612,7 +625,7 @@ fn launch(qmd_va: u64) -> [u32; 4] {
 /// cbuf 0 (parametri) e la griglia. Posizioni dei campi del QMD V05 date da nak_compila
 /// (kernel/src/gpu/nvidia/prova.txt): indirizzo del programma >> 4 dal bit 1024, griglia
 /// dai bit 1248/1280/1312, indirizzo del cbuf 0 >> 6 dal bit 1344.
-fn qmd(template: &[u8; 384], code_va: u64, cbuf_va: u64, grid: [u32; 3]) -> [u32; 96] {
+pub(super) fn qmd(template: &[u8; 384], code_va: u64, cbuf_va: u64, grid: [u32; 3]) -> [u32; 96] {
     let mut q = [0u32; 96];
     for (i, w) in q.iter_mut().enumerate() {
         *w = u32::from_le_bytes(template[i * 4..i * 4 + 4].try_into().unwrap());
@@ -627,6 +640,17 @@ fn qmd(template: &[u8; 384], code_va: u64, cbuf_va: u64, grid: [u32; 3]) -> [u32
     q[42] = cb6 as u32;
     q[43] = (q[43] & !0x7ffff) | ((cb6 >> 32) as u32 & 0x7ffff);
     q
+}
+
+/// Stato P attuale della GPU ("P0" = prestazioni massime).
+pub(super) fn pstate(rpc: &mut Rpc) -> String {
+    match rpc.control(H_CLIENT, H_SUBDEVICE, CTRL_PERF_GET_CURRENT_PSTATE, &[0u8; 4]) {
+        Ok(c) => {
+            let p = le32(&c, 0) as u32;
+            if p == 0 { String::from("P?") } else { format!("P{}", p.trailing_zeros()) }
+        }
+        Err(e) => format!("P? ({})", e),
+    }
 }
 
 /// Ultimo fault MMU registrato (registri leggibili dalla CPU su GB20x).
@@ -911,6 +935,33 @@ impl Gpu {
             chram_before,
             gpu.chram_state()
         ));
+        // Prestazioni massime, come quando si apre un contesto CUDA: BOOST_TO_MAX (1:0 = 2) e
+        // CUDA (bit 4), durata infinita. Senza, la GPU resta in P4.
+        let before = pstate(rpc);
+        // Alimentazione secondo GSP-RM (PERF_GET_POWERSTATE: 0 AC, 1 batteria): il driver
+        // Linux gliela comunica dagli eventi ACPI; a batteria le prestazioni sono limitate.
+        let power = match rpc.control(hc, H_SUBDEVICE, CTRL_PERF_GET_POWERSTATE, &[0u8; 4]) {
+            Ok(c) => match le32(&c, 0) {
+                0 => String::from("AC"),
+                1 => String::from("batteria"),
+                v => format!("{}", v),
+            },
+            Err(e) => format!("? ({})", e),
+        };
+        let set_ac = match rpc.control(hc, H_SUBDEVICE, CTRL_PERF_SET_POWERSTATE, &0u32.to_le_bytes()) {
+            Ok(_) => String::from("impostata AC"),
+            Err(e) => format!("SET_POWERSTATE: {}", e),
+        };
+        out.push(format!("alimentazione secondo GSP-RM: {} ({})", power, set_ac));
+        let mut boost = [0u8; 8];
+        boost[0] = 0x12;
+        boost[4..8].copy_from_slice(&0xffff_ffffu32.to_le_bytes());
+        let res = rpc.control(hc, H_SUBDEVICE, CTRL_PERF_BOOST_SET_2X, &boost);
+        crate::arch::cpu::delay_us(20_000);
+        out.push(match res {
+            Ok(_) => format!("prestazioni massime chieste a GSP-RM: {} -> {}", before, pstate(rpc)),
+            Err(e) => format!("PERF_BOOST non riuscito ({}), stato {}", e, before),
+        });
         Ok(gpu)
     }
 

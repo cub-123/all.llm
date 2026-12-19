@@ -1,0 +1,78 @@
+// y = W x con W in Q8_0 riordinata dalla CPU (come per la GPU AMD): prima tutti i
+// valori int8 riga dopo riga, poi le scale in f32 (una ogni 32 valori); x e y in f32.
+// Un warp (32 thread) per riga, 8 righe per gruppo; ogni thread legge 16 valori per
+// volta (16 byte consecutivi: le letture del warp sono contigue), poi somma nel warp.
+// Il passo per riga presuppone gl_SubgroupSize = 32 (sempre sulle GPU NVIDIA).
+// Compilato con tools/nak-compila.sh (GLSL -> SPIR-V -> SASS con NAK di Mesa).
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Valori { uvec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Scale { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Ingresso { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer Uscita { float v[]; };
+
+layout(push_constant) uniform Parametri {
+    Valori qs;
+    Scale sc;
+    Ingresso x;
+    Uscita y;
+    uint rows;
+    uint cols;
+} p;
+
+// Pezzi da 16 valori letti insieme da ogni thread a ogni giro (con -DUNROLL=n).
+#ifndef UNROLL
+#define UNROLL 1
+#endif
+
+// Quattro valori int8 di una parola per quattro valori di x.
+float dot4(uint q, vec4 x) {
+    int s = int(q);
+    return float(bitfieldExtract(s, 0, 8)) * x.x + float(bitfieldExtract(s, 8, 8)) * x.y +
+           float(bitfieldExtract(s, 16, 8)) * x.z + float(s >> 24) * x.w;
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
+    if (row >= p.rows) {
+        return;
+    }
+    uint n16 = p.cols >> 4;
+    uint base = row * n16;
+    uint sbase = row * (p.cols >> 5);
+    float acc = 0.0;
+    uint c = gl_SubgroupInvocationID;
+    // Giri da UNROLL pezzi: prima tutte le letture dei pesi, poi i conti, così le latenze
+    // della memoria si sovrappongono.
+    for (; c + (UNROLL - 1) * 32u < n16; c += UNROLL * 32u) {
+        uvec4 q[UNROLL];
+        for (uint u = 0u; u < UNROLL; u++) {
+            q[u] = p.qs.v[base + c + u * 32u];
+        }
+        for (uint u = 0u; u < UNROLL; u++) {
+            uint cc = c + u * 32u;
+            uint xi = cc * 4u;
+            float s = dot4(q[u].x, p.x.v[xi]) + dot4(q[u].y, p.x.v[xi + 1u]) + dot4(q[u].z, p.x.v[xi + 2u]) +
+                      dot4(q[u].w, p.x.v[xi + 3u]);
+            acc += p.sc.v[sbase + (cc >> 1)] * s;
+        }
+    }
+    // Pezzi rimasti (righe non multiple di UNROLL * 512 valori).
+    for (; c < n16; c += 32u) {
+        uvec4 q = p.qs.v[base + c];
+        uint xi = c * 4u;
+        float s = dot4(q.x, p.x.v[xi]) + dot4(q.y, p.x.v[xi + 1u]) + dot4(q.z, p.x.v[xi + 2u]) +
+                  dot4(q.w, p.x.v[xi + 3u]);
+        acc += p.sc.v[sbase + (c >> 1)] * s;
+    }
+    acc = subgroupAdd(acc);
+    if (subgroupElect()) {
+        p.y.v[row] = acc;
+    }
+}

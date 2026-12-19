@@ -17,6 +17,8 @@ use super::*;
 mod canale;
 #[path = "nvidia_mem.rs"]
 mod mem;
+#[path = "nvidia_llm.rs"]
+mod llm;
 
 /// Passo "copia" (primo canale con il copy engine).
 pub(super) fn copy_test(vram: bool) -> Result<String, String> {
@@ -31,6 +33,11 @@ pub(super) fn compute_test() -> Result<String, String> {
 /// Passo "memoria" (allocatore della VRAM, rimappature e invalidazione del TLB).
 pub(super) fn memory_test() -> Result<String, String> {
     canale::memory_test()
+}
+
+/// Passo "matvec" (prodotto matrice-vettore Q8_0 sulla GPU contro la CPU).
+pub(super) fn matvec_test() -> Result<String, String> {
+    llm::matvec_test()
 }
 
 const PAGE: u64 = 4096;

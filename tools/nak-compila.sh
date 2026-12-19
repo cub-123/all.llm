@@ -34,6 +34,8 @@ for e in json.load(open(sys.argv[1])):
         -Wl,--start-group "${libs[@]}" -Wl,--end-group -lSPIRV-Tools -lzstd -lz -lm -lpthread -ldl -lstdc++
 fi
 [ $# -ge 2 ] || { echo "uso: tools/nak-compila.sh programma.comp uscita [sm]" >&2; exit 2; }
-glslangValidator -V --target-env vulkan1.3 -S comp -o "$2.spv" "$1" >/dev/null
+# Definizioni del preprocessore facoltative: NAK_DEFINES="-DUNROLL=2 ..."
+# shellcheck disable=SC2086
+glslangValidator -V --target-env vulkan1.3 -S comp ${NAK_DEFINES:-} -o "$2.spv" "$1" >/dev/null
 "$TOOL" "$2.spv" "$2" "${3:-120}"
 rm -f "$2.spv"
