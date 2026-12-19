@@ -456,6 +456,10 @@ fn target_of(i: usize) -> Result<Target, String> {
     let caps = CAPTURE.lock();
     let c = caps.get(i).ok_or("nessuna GPU AMD Polaris (scheda scelta)")?;
     let regs = Regs(c.dev.bars[5]);
+    // Decodifica della memoria spenta (scheda non attivata): i registri leggono tutti 1.
+    if regs.r(CONFIG_MEMSIZE) == 0xffff_ffff {
+        return Err(String::from("la scheda non risponde (registri a 0xffffffff): prima il passo attiva"));
+    }
     let fb = regs.r(MC_VM_FB_LOCATION);
     Ok(Target { card: i, fb_base: ((fb & 0xffff) as u64) << 24, regs, vram_bar: c.dev.bars[0], device: c.dev.device, revision: c.dev.revision })
 }
@@ -3112,29 +3116,30 @@ pub fn auto_start() {
         let t0 = crate::arch::cpu::rdtsc();
         SEL.store(card, core::sync::atomic::Ordering::Relaxed);
         let mut steps: Vec<&str> = Vec::new();
-        if card > 0 {
-            let dev = CAPTURE.lock()[card].dev;
-            let cmd = PCI.lock().as_ref().map_or(0, |p| p.read32(dev.segment, dev.bus, dev.dev, dev.func, 0x04) & 0xffff);
-            if cmd & 2 == 0 {
-                steps.push("attiva");
-            }
-            // Registri letti solo con la decodifica della memoria attiva (o dopo "attiva").
-            if cmd & 2 == 0 || Regs(dev.bars[5]).r(BIOS_SCRATCH_7) & ATOM_S7_ASIC_INIT_COMPLETE == 0 {
-                steps.push("post");
-            }
+        // Anche la prima scheda può non essere preparata dal firmware: per esempio quando lo
+        // schermo è collegato a una GPU di un'altra marca.
+        let dev = CAPTURE.lock()[card].dev;
+        let cmd = PCI.lock().as_ref().map_or(0, |p| p.read32(dev.segment, dev.bus, dev.dev, dev.func, 0x04) & 0xffff);
+        if cmd & 2 == 0 {
+            steps.push("attiva");
+        }
+        // Registri letti solo con la decodifica della memoria attiva (o dopo "attiva"); niente
+        // secondo POST su una scheda che ha già la memoria configurata (quella dello schermo).
+        if cmd & 2 == 0 || {
+            let r = Regs(dev.bars[5]);
+            r.r(BIOS_SCRATCH_7) & ATOM_S7_ASIC_INIT_COMPLETE == 0 && r.r(CONFIG_MEMSIZE) == 0
+        } {
+            steps.push("post");
         }
         // "mc" e "vm" (microcodice della memoria e cache L2 come Linux) restano passi a mano:
         // provati solo a freddo, dove non bastano.
         steps.extend(["hdp", "tabelle", "smc", "golden", "carica", "calcolo", "ventola", "clock", "clock-memoria", "misura"]);
         match steps.iter().find(|s| !step(s)) {
-            Some(s) => crate::warn!("GPU AMD {} non pronta: passo {} non riuscito{}", card, s, if card == 0 { ", l'inferenza usa la CPU" } else { "" }),
+            Some(s) => crate::warn!("GPU AMD {} non pronta: passo {} non riuscito", card, s),
             None => {
                 tick_card(card);
                 crate::ok!("GPU AMD {} pronta in {:.1} s", card, crate::arch::cpu::elapsed_us(t0) as f64 / 1e6);
             }
-        }
-        if card == 0 && !card_ready(0) {
-            break;
         }
     }
     SEL.store(0, core::sync::atomic::Ordering::Relaxed);
