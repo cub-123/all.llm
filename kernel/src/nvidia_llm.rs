@@ -1316,6 +1316,89 @@ pub(super) fn barrier_test() -> Result<String, String> {
     res.map(|v| format!("{} lanci in catena da {} thread: {}", LAUNCHES, N, v.join("; ")))
 }
 
+/// Passo "pstato": prova i controlli che potrebbero far uscire la GPU dallo stato P4
+/// e dopo ciascuno misura la banda della VRAM sotto carico continuo (300 ms di
+/// letture con leggi.comp): ~540 GB/s = memoria a 9001 MHz, oltre 800 = 14001 MHz.
+pub(super) fn pstate_test() -> Result<String, String> {
+    let mut g = RPC.lock();
+    let rpc = g.as_mut().ok_or("GSP-RM non avviato (prima i passi gsp e info)")?;
+    let mut gl = GPU.lock();
+    let gpu = gl.as_mut().ok_or("canale di calcolo non pronto (prima il passo calcolo)")?;
+    let (hic, his) = rpc.internal.ok_or("prima il passo info")?;
+    const LEN: u64 = 256 << 20;
+    const GROUPS: u32 = 600;
+    let threads = GROUPS * 256;
+    let mut vram = VramSet(Vec::new());
+    let mut prog = Program::new(gpu, rpc, LEGGI_CODE, LEGGI_QMD, 16)?;
+    let res = (|| -> Result<Vec<String>, String> {
+        let data = vram.take(LEN)?;
+        let ob = vram.take(threads as u64 * 4)?;
+        let mut lp = [0u8; 24];
+        lp[0..8].copy_from_slice(&(VA_VRAM + data).to_le_bytes());
+        lp[8..16].copy_from_slice(&(VA_VRAM + ob).to_le_bytes());
+        lp[16..20].copy_from_slice(&((LEN / 16) as u32).to_le_bytes());
+        lp[20..24].copy_from_slice(&threads.to_le_bytes());
+        // Banda media degli ultimi 10 lavori su 300 ms di letture continue.
+        let mut measure = |gpu: &mut Gpu, rpc: &mut Rpc| -> Result<String, String> {
+            let t0 = crate::arch::cpu::rdtsc();
+            let mut last: Vec<f64> = Vec::new();
+            while crate::arch::cpu::elapsed_us(t0) < 300_000 {
+                let mut cmds: Vec<u32> = Vec::new();
+                for _ in 0..8 {
+                    cmds.extend_from_slice(&prog.launch(&lp, [GROUPS, 1, 1]));
+                    cmds.extend_from_slice(&canale::barrier());
+                }
+                let us = gpu.run(rpc, &cmds)?;
+                last.push(LEN as f64 * 8.0 / us.max(1) as f64 / 1000.0);
+                if last.len() > 10 {
+                    last.remove(0);
+                }
+            }
+            let avg = last.iter().sum::<f64>() / last.len().max(1) as f64;
+            Ok(format!("{:.0} GB/s, {}", avg, canale::pstate(rpc)))
+        };
+        let ctl = |rpc: &mut Rpc, h: (u32, u32), cmd: u32, p: &[u8]| -> String {
+            match rpc.control(h.0, h.1, cmd, p) {
+                Ok(_) => String::from("ok"),
+                Err(e) => e,
+            }
+        };
+        let mut out = Vec::new();
+        out.push(format!("all'inizio: {}", measure(gpu, rpc)?));
+        // Informazioni sul vPstate (GET_VPSTATE_INFO) e mappatura P-state -> vPstate.
+        let info = match rpc.control(hic, his, 0x2080_0ad4, &[0u8; 8]) {
+            Ok(c) => format!("PS2.0 {}, vPstate più alto {}", c[0], le32(&c, 4)),
+            Err(e) => e,
+        };
+        let maps: Vec<String> = (0..5u32)
+            .map(|ps| match rpc.control(hic, his, 0x2080_0ad5, &[ps.to_le_bytes(), [0; 4]].concat()) {
+                Ok(c) => format!("P{}->{}", ps, le32(&c, 4)),
+                Err(_) => format!("P{}->?", ps),
+            })
+            .collect();
+        out.push(format!("vPstate: {}; mappatura {}", info, maps.join(" ")));
+        // Notifiche di Kernel RM alla gestione di potenza (PMGR_LOAD) e termica (THERM_INIT).
+        let mut sync = [0u8; 16];
+        let a = ctl(rpc, (hic, his), 0x2080_0acc, &sync);
+        sync[0] = 1;
+        let b = ctl(rpc, (hic, his), 0x2080_0acd, &sync);
+        out.push(format!("PMGR_LOAD {}, THERM_INIT {}: {}", a, b, measure(gpu, rpc)?));
+        // vPstate massimo consentito = 0 (il più veloce), come una richiesta del BIOS.
+        let r = ctl(rpc, (hic, his), 0x2080_0ad6, &0u32.to_le_bytes());
+        out.push(format!("SET_VPSTATE 0 {}: {}", r, measure(gpu, rpc)?));
+        // Boost senza il flag CUDA (che su alcune GPU limita la memoria).
+        let mut boost = [0u8; 8];
+        boost[0] = 0x02;
+        boost[4..8].copy_from_slice(&0xffff_ffffu32.to_le_bytes());
+        let r = ctl(rpc, (H_CLIENT, H_SUBDEVICE), 0x2080_0a9a, &boost);
+        out.push(format!("boost senza CUDA {}: {}", r, measure(gpu, rpc)?));
+        Ok(out)
+    })();
+    vram.free();
+    prog.free(gpu);
+    res.map(|v| v.join("; "))
+}
+
 /// Radice quadrata (Newton; core non ha sqrt senza std): per la scala dell'attenzione.
 fn sqrt(x: f32) -> f32 {
     if x <= 0.0 {

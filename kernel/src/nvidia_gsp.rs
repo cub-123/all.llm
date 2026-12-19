@@ -35,6 +35,11 @@ pub(super) fn memory_test() -> Result<String, String> {
     canale::memory_test()
 }
 
+/// Passo "pstato" (controlli per lo stato P e banda della VRAM dopo ciascuno).
+pub(super) fn pstate_test() -> Result<String, String> {
+    llm::pstate_test()
+}
+
 /// Passo "barriere" (costo e correttezza delle varianti di barriera).
 pub(super) fn barrier_test() -> Result<String, String> {
     llm::barrier_test()

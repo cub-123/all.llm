@@ -205,9 +205,10 @@ poi la RTX 2080 (Turing) del PC di sviluppo, Ampere e Ada.
   costo lato CPU di un token è ~85 µs; i prodotti grandi sono al limite della
   memoria nello stato attuale della GPU, che parte con frequenze basse e le
   alza sotto carico.
-- Prossimi passi: stato P della GPU del portatile (resta P4; i limiti di
-  potenza li concorda il BIOS con il driver via ACPI: riferimento dal driver
-  NVIDIA su Linux), norma e RoPE dentro l'attenzione (~3%), RTX 2080 (Turing)
+- Prossimi passi: stato P della GPU del portatile (resta P4, con la memoria a
+  9001 MHz invece di 14001: i prodotti fanno già i 577 GB/s possibili a quella
+  frequenza; sotto Linux il driver NVIDIA la porta in P0; per capire perché
+  servono i log di GSP-RM), norma e RoPE dentro l'attenzione (~3%), RTX 2080 (Turing)
   del PC di sviluppo. La memoria locale degli shader servirà
   solo per programmi che riversano i registri: `nak-compila.sh` oggi li rifiuta.
 
