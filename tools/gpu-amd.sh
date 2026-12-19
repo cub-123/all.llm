@@ -18,6 +18,8 @@
 #      tools/gpu-amd.sh http://IP scheda-N   i passi successivi lavorano sulla scheda N (0 = la prima)
 #      tools/gpu-amd.sh http://IP attiva     attiva nel comando PCI la scheda scelta (decodifica e bus mastering) e ne legge lo stato
 #      tools/gpu-amd.sh http://IP post      inizializza la scheda scelta con la tabella ATOM ASIC_Init del suo VBIOS
+#      tools/gpu-amd.sh http://IP hdp|golden|mc|vm   passi come Linux: registri surface dell'HDP, golden registers,
+#                                            microcodice della memoria (polaris10_mc.bin), cache L2 della memoria virtuale
 #      tools/gpu-amd.sh http://IP flat|riduci   prove di diagnosi (istruzioni flat, riduzioni LDS/ds_bpermute)
 #      tools/gpu-amd.sh http://IP salva      firmware sull'SSD: all'avvio la GPU si prepara da sola
 #                                            (succede da solo dopo "firmware" su un PC installato)
@@ -36,7 +38,7 @@ key_file="${ALLM_CHIAVE:-$HOME/.config/all.llm/chiave-aggiornamenti}"
 port="${ALLM_SERVE_PORT:-18000}"
 src="${ALLM_FIRMWARE_DIR:-/lib/firmware/amdgpu}"
 files=(polaris10_k_smc.bin polaris10_smc_sk.bin polaris10_rlc.bin polaris10_ce_2.bin polaris10_pfp_2.bin
-       polaris10_me_2.bin polaris10_mec_2.bin polaris10_sdma.bin polaris10_sdma1.bin)
+       polaris10_me_2.bin polaris10_mec_2.bin polaris10_sdma.bin polaris10_sdma1.bin polaris10_mc.bin)
 
 nonce() { curl -sf --max-time 5 "$api/api/sistema" | python3 -c "import json,sys; print(json.load(sys.stdin)['nonce'])"; }
 firma() {
@@ -78,7 +80,7 @@ firmware)
     done
     echo "Firmware in all.llm: $got"
     ;;
-smc|carica|calcolo|tabelle|misura|clock|clock-memoria|ventola|carico|sistema|flat|matvec|matvec-k|attenzione|riduci|modello|modello-bias|salva|dimentica|vram|registri|grafica|kiq|strati-*|scheda-*|attiva|post)
+smc|carica|calcolo|tabelle|misura|clock|clock-memoria|ventola|carico|sistema|flat|matvec|matvec-k|attenzione|riduci|modello|modello-bias|salva|dimentica|vram|registri|grafica|kiq|strati-*|scheda-*|attiva|post|golden|hdp|mc|vm)
     before=$(rapporto | grep -c "^passo " || true)
     f=$(firma "gpu-passo|$cmd|$(nonce)")
     # La risposta arriva quando il ciclo principale riparte, cioè anche a passo finito.

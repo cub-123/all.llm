@@ -565,6 +565,190 @@ fn step_post() -> Result<String, String> {
     }
 }
 
+const VM_L2_CNTL: u32 = 0x500;
+const VM_L2_CNTL2: u32 = 0x501;
+const VM_L2_CNTL3: u32 = 0x502;
+const VM_L2_CNTL4: u32 = 0x578;
+
+/// Passo "vm": cache L2 della memoria virtuale come gmc_v8_0_gart_enable di Linux (valori
+/// letti nella sua traccia su questa scheda: cache accesa, invalidazione, banchi e
+/// frammenti). Dopo un'accensione a freddo il VBIOS la lascia spenta (VM_L2_CNTL bit 0).
+/// Il resto (contesto 0 e GART) resta com'è: all.llm usa l'apertura AGP.
+fn step_vm() -> Result<String, String> {
+    let t = target()?;
+    let r = &t.regs;
+    let before = [r.r(VM_L2_CNTL), r.r(VM_L2_CNTL2), r.r(VM_L2_CNTL3), r.r(VM_L2_CNTL4)];
+    r.w(VM_L2_CNTL, 0x0c0b_8e03);
+    r.w(VM_L2_CNTL2, 0x3);
+    r.w(VM_L2_CNTL3, 0x8014_8009);
+    r.w(VM_L2_CNTL4, 0x1);
+    Ok(format!(
+        "VM_L2_CNTL {:#x} -> {:#x}, CNTL2 {:#x} -> {:#x}, CNTL3 {:#x} -> {:#x}, CNTL4 {:#x} -> {:#x}",
+        before[0],
+        r.r(VM_L2_CNTL),
+        before[1],
+        r.r(VM_L2_CNTL2),
+        before[2],
+        r.r(VM_L2_CNTL3),
+        before[3],
+        r.r(VM_L2_CNTL4)
+    ))
+}
+
+const MC_SEQ_SUP_CNTL: u32 = 0xa32;
+const MC_SEQ_SUP_PGM: u32 = 0xa33;
+const MC_SEQ_IO_DEBUG_INDEX: u32 = 0xa91;
+const MC_SEQ_IO_DEBUG_DATA: u32 = 0xa92;
+const MC_FIRMWARE: &str = "polaris10_mc.bin";
+
+/// Passo "mc": microcodice del sequencer della memoria da polaris10_mc.bin, come
+/// gmc_v8_0_polaris_mc_load_microcode di Linux (che lo carica a ogni avvio, al posto di
+/// quello messo dal VBIOS): registri IO del file, poi il microcodice, poi l'attesa della
+/// fine dell'addestramento (MC_SEQ_MISC0 bit 7). Senza il file il passo non fa nulla.
+fn step_mc() -> Result<String, String> {
+    let t = target()?;
+    let r = &t.regs;
+    let u = match ucode(MC_FIRMWARE) {
+        Ok(u) => u,
+        Err(_) => return Ok(format!("{} assente: resta il microcodice del VBIOS", MC_FIRMWARE)),
+    };
+    let rd32 = |o: usize| if o + 4 <= u.raw.len() { u32::from_le_bytes(u.raw[o..o + 4].try_into().unwrap()) } else { 0 };
+    let (io_size, io_off) = (rd32(32) as usize, rd32(36) as usize);
+    if io_off + io_size > u.raw.len() {
+        return Err(format!("{}: tabella dei registri IO fuori dal file", MC_FIRMWARE));
+    }
+    let before = r.r(MC_SEQ_MISC0);
+    r.w(MC_SEQ_MISC0, before & !0x40);
+    for pair in u.raw[io_off..io_off + io_size].chunks_exact(8) {
+        r.w(MC_SEQ_IO_DEBUG_INDEX, u32::from_le_bytes(pair[0..4].try_into().unwrap()));
+        r.w(MC_SEQ_IO_DEBUG_DATA, u32::from_le_bytes(pair[4..8].try_into().unwrap()));
+    }
+    r.w(MC_SEQ_SUP_CNTL, 0x8);
+    r.w(MC_SEQ_SUP_CNTL, 0x10);
+    for w in u.data.chunks_exact(4) {
+        r.w(MC_SEQ_SUP_PGM, u32::from_le_bytes(w.try_into().unwrap()));
+    }
+    r.w(MC_SEQ_SUP_CNTL, 0x8);
+    r.w(MC_SEQ_SUP_CNTL, 0x4);
+    r.w(MC_SEQ_SUP_CNTL, 0x1);
+    let t0 = crate::arch::cpu::rdtsc();
+    let trained = crate::drivers::mmio::wait_until(100_000, || r.r(MC_SEQ_MISC0) & 0x80 != 0);
+    Ok(format!(
+        "{} (versione {:#x}): {} registri IO, {} parole di microcodice; MC_SEQ_MISC0 {:#x} -> {:#x}, addestramento {} ({} us)",
+        MC_FIRMWARE,
+        rd32(16),
+        io_size / 8,
+        u.data.len() / 4,
+        before,
+        r.r(MC_SEQ_MISC0),
+        if trained { "finito" } else { "NON finito" },
+        crate::arch::cpu::elapsed_us(t0)
+    ))
+}
+
+/// Registri "surface" dell'HDP (il percorso con cui la CPU legge e scrive la VRAM
+/// attraverso il BAR): 32 gruppi da 5 registri da 0xb05, a passi di 6.
+const HDP_SURFACE_BASE: u32 = 0xb05;
+const HDP_REG_COHERENCY_FLUSH_CNTL: u32 = 0x1528;
+
+/// Passo "hdp": azzera i registri surface dell'HDP come gmc_v8_0_mc_program di Linux
+/// ("Initialize HDP"). Non hanno reset hardware: dopo un'accensione a freddo valgono a
+/// caso e possono trasformare in certe zone della VRAM le scritture della CPU attraverso
+/// il BAR (firmware dei motori, anelli, MQD), mentre la rilettura per la stessa strada
+/// sembra giusta. Da fare prima di ogni scrittura del driver nella VRAM.
+fn step_hdp() -> Result<String, String> {
+    let t = target()?;
+    let r = &t.regs;
+    let mut dirty = 0;
+    let mut first: Option<(u32, u32)> = None;
+    for i in 0..32u32 {
+        for k in 0..5u32 {
+            let reg = HDP_SURFACE_BASE + 6 * i + k;
+            let v = r.r(reg);
+            if v != 0 {
+                dirty += 1;
+                first.get_or_insert((reg, v));
+            }
+            r.w(reg, 0);
+        }
+    }
+    r.w(HDP_REG_COHERENCY_FLUSH_CNTL, 0);
+    Ok(match first {
+        Some((reg, v)) => format!("registri surface dell'HDP azzerati: {} su 160 erano diversi da zero (il primo {:#x} = {:#x})", dirty, reg, v),
+        None => String::from("registri surface dell'HDP già tutti a zero (160)"),
+    })
+}
+
+/// Registri "golden" di Polaris 10 (registro, maschera, valore), come
+/// amdgpu_device_program_register_sequence di Linux (famiglia VI: con maschera piena si
+/// scrive il valore, altrimenti (vecchio & !maschera) | valore). Grafica
+/// (gfx_v8_0.c: golden_settings_polaris10_a11 e polaris10_golden_common_all) e
+/// controller di memoria (gmc_v8_0.c: golden_settings_polaris10_a11). Sono in gran parte
+/// registri senza reset hardware: dopo un'accensione a freddo hanno valori qualsiasi.
+const GOLDEN_POLARIS10: [(u32, u32, u32); 28] = [
+    (0xcd4, 0x000c0fc0, 0x000c0200),  // ATC_MISC_CG
+    (0x2684, 0x0001f3cf, 0x00007208), // CB_HW_CONTROL
+    (0x2686, 0x0f000000, 0x0f000000), // CB_HW_CONTROL_2
+    (0x2683, 0x000001ff, 0x00000040), // CB_HW_CONTROL_3
+    (0x260d, 0xf00fffff, 0x00000400), // DB_DEBUG2
+    (0x22fc, 0xffffffff, 0x20000001), // PA_SC_ENHANCE
+    (0xc281, 0x0000ff0f, 0x00000000), // PA_SC_LINE_STIPPLE_STATE
+    (0xa0d4, 0x3f3fffff, 0x16000012), // PA_SC_RASTER_CONFIG
+    (0xa0d5, 0x0000003f, 0x0000002a), // PA_SC_RASTER_CONFIG_1
+    (0xec49, 0x00000003, 0x0001003c), // RLC_CGCG_CGLS_CTRL
+    (0xec9d, 0xffffffff, 0x0001003c), // RLC_CGCG_CGLS_CTRL_3D
+    (0x2300, 0x07f80000, 0x07180000), // SQ_CONFIG
+    (0x2542, 0x000f000f, 0x000b0000), // TA_CNTL_AUX
+    (0x2b80, 0x00100000, 0xf31fff7f), // TCC_CTRL
+    (0x2b05, 0x000003ff, 0x000000f7), // TCP_ADDR_CONFIG
+    (0x2b04, 0xffffffff, 0x00000000), // TCP_CHAN_STEER_HI
+    (0x2232, 0x00000004, 0x00000004), // VGT_RESET_DEBUG
+    (0xc200, 0xffffffff, 0xe0000000), // GRBM_GFX_INDEX
+    (0xa0d4, 0xffffffff, 0x16000012), // PA_SC_RASTER_CONFIG
+    (0xa0d5, 0xffffffff, 0x0000002a), // PA_SC_RASTER_CONFIG_1
+    (0x263e, 0xffffffff, 0x22011003), // GB_ADDR_CONFIG
+    (0x31dc, 0xffffffff, 0x00000800), // SPI_RESOURCE_RESERVE_CU_0
+    (0x31dd, 0xffffffff, 0x00000800), // SPI_RESOURCE_RESERVE_CU_1
+    (0x31e6, 0xffffffff, 0x00ff7fbf), // SPI_RESOURCE_RESERVE_EN_CU_0
+    (0x31e7, 0xffffffff, 0x00ff7faf), // SPI_RESOURCE_RESERVE_EN_CU_1
+    (0x9e1, 0x00000003, 0x00000000),  // MC_ARB_WTM_GRPWT_RD
+    (0x52c, 0x0fffffff, 0x0fffffff),  // VM_PRT_APERTURE0_LOW_ADDR
+    (0x52d, 0x0fffffff, 0x0fffffff),  // VM_PRT_APERTURE1_LOW_ADDR (2 e 3 sotto)
+];
+const GOLDEN_POLARIS10_VM: [u32; 2] = [0x52e, 0x52f]; // VM_PRT_APERTURE2/3_LOW_ADDR
+/// CG_ACLK_CNTL (registro dello SMC): divisore di ACLK 0x18, come Linux per Polaris 10.
+const IX_CG_ACLK_CNTL: u32 = 0xc050_00dc;
+
+/// Passo "golden": i registri che Linux imposta prima di avviare l'RLC (vedi
+/// GOLDEN_POLARIS10) e il divisore di ACLK. Dopo il passo smc (CG_ACLK_CNTL è un registro
+/// dello SMC, da non toccare prima che lo SMC sia avviato), prima di carica.
+fn step_golden() -> Result<String, String> {
+    let t = target()?;
+    let r = &t.regs;
+    if !r.smc_running() {
+        return Err(String::from("prima il passo smc"));
+    }
+    let mut changed = 0;
+    let seq = GOLDEN_POLARIS10.iter().copied().chain(GOLDEN_POLARIS10_VM.iter().map(|&reg| (reg, 0x0fff_ffff, 0x0fff_ffff)));
+    for (reg, and, or) in seq {
+        let old = r.r(reg);
+        let v = if and == 0xffff_ffff { or } else { (old & !and) | or };
+        if v != old {
+            changed += 1;
+        }
+        r.w(reg, v);
+    }
+    let aclk = r.smc(IX_CG_ACLK_CNTL);
+    r.smc_w(IX_CG_ACLK_CNTL, (aclk & !0x7f) | 0x18);
+    Ok(format!(
+        "{} registri golden ({} cambiati); CG_ACLK_CNTL {:#x} -> {:#x}",
+        GOLDEN_POLARIS10.len() + GOLDEN_POLARIS10_VM.len(),
+        changed,
+        aclk,
+        r.smc(IX_CG_ACLK_CNTL)
+    ))
+}
+
 /// Tappa 2: avvio del firmware dello SMC (come polaris10_start_smu).
 fn step_smc() -> Result<String, String> {
     let t = target()?;
@@ -1012,6 +1196,10 @@ pub fn step(name: &str) -> bool {
         n if n.starts_with("scheda-") => step_select(&n[7..]),
         "attiva" => step_activate(),
         "post" => step_post(),
+        "golden" => step_golden(),
+        "hdp" => step_hdp(),
+        "mc" => step_mc(),
+        "vm" => step_vm(),
         "smc" => step_smc(),
         "carica" => step_load(),
         "calcolo" => step_compute(),
@@ -2617,7 +2805,9 @@ pub fn auto_start() {
         set_firmware(&n, d);
     }
     let t0 = crate::arch::cpu::rdtsc();
-    for s in ["tabelle", "smc", "carica", "calcolo", "ventola", "clock", "clock-memoria", "misura"] {
+    // "mc" e "vm" (microcodice della memoria e cache L2 come Linux) restano passi a mano:
+    // provati solo a freddo, dove non bastano.
+    for s in ["hdp", "tabelle", "smc", "golden", "carica", "calcolo", "ventola", "clock", "clock-memoria", "misura"] {
         if !step(s) {
             crate::warn!("GPU AMD non pronta: passo {} non riuscito, l'inferenza usa la CPU", s);
             return;
