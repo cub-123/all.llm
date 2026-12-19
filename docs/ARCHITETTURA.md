@@ -89,7 +89,10 @@ manteniamo la mappatura identità della memoria.
   da una barriera) si prepara una volta sola, e per ogni token la CPU scrive
   solo posizione e numero del token. I programmi sono in
   `gpu/nvidia/inferenza.comp` (uno per `-DPROG_<NOME>`). `ai.rs` usa la GPU
-  pronta, AMD o NVIDIA, con lo stesso confronto con la CPU.
+  pronta, AMD o NVIDIA, con lo stesso confronto con la CPU. Un modello più
+  grande della VRAM si divide come sulla GPU AMD: la CPU calcola embedding e
+  primi strati (`Model::forward_head`), il copy engine porta lo stato residuo
+  nella VRAM e la GPU fa gli strati che restano e l'uscita.
 - **GPU AMD**: il firmware (PSP, SMU, RLC, MEC, SDMA) è in linux-firmware, i
   registri sono documentati nel driver libero amdgpu, e i kernel di calcolo si
   compilano in anticipo con LLVM (backend AMDGPU).

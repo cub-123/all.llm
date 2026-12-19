@@ -40,6 +40,17 @@ pub(super) fn barrier_test() -> Result<String, String> {
     llm::barrier_test()
 }
 
+/// Passo "strati-N": al massimo N strati sulla GPU dal prossimo caricamento (0 = in base
+/// alla VRAM), per provare il modello diviso fra GPU e CPU.
+pub(super) fn set_max_layers(n: usize) -> Result<String, String> {
+    llm::MAX_LAYERS.store(n, core::sync::atomic::Ordering::Relaxed);
+    Ok(if n == 0 {
+        String::from("strati sulla GPU scelti in base alla VRAM (dal prossimo caricamento)")
+    } else {
+        format!("al massimo {} {} sulla GPU (dal prossimo caricamento)", n, if n == 1 { "strato" } else { "strati" })
+    })
+}
+
 /// Passo "barriera-N": barriera usata dal motore (per le prove).
 pub(super) fn set_barrier(n: usize) -> Result<String, String> {
     if n >= llm::BARRIER_NAMES.len() {

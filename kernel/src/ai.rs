@@ -60,7 +60,7 @@ impl Gpu {
     fn first_layer(&self) -> usize {
         match self {
             Gpu::Amd(g) => g.first_layer,
-            Gpu::Nvidia(_) => 0,
+            Gpu::Nvidia(g) => g.first_layer,
         }
     }
     fn n_layer(&self) -> usize {
@@ -72,7 +72,7 @@ impl Gpu {
     fn cpu_embed(&self) -> bool {
         match self {
             Gpu::Amd(g) => g.cpu_embed,
-            Gpu::Nvidia(_) => false,
+            Gpu::Nvidia(g) => g.cpu_embed,
         }
     }
     fn vram_bytes(&self) -> u64 {
@@ -102,7 +102,7 @@ impl Gpu {
     fn forward_x(&self, x: &[f32], pos: usize) -> Result<&[f32], String> {
         match self {
             Gpu::Amd(g) => g.forward_x(x, pos),
-            Gpu::Nvidia(_) => Err(String::from("modello diviso fra CPU e GPU NVIDIA non ancora gestito")),
+            Gpu::Nvidia(g) => g.forward_x(x, pos),
         }
     }
 }

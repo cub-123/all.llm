@@ -449,7 +449,7 @@ fn handle(
         // (li verifica la GPU), come il caricamento di un modello non chiedono la firma.
         ("POST", "/api/nvidia/passo") => {
             let passo = String::from(core::str::from_utf8(body).unwrap_or("").trim());
-            if crate::nvidia::STEP_NAMES.contains(&passo.as_str()) {
+            if crate::nvidia::is_step(&passo) {
                 actions.push(Action::NvidiaStep(passo));
                 json_response("202 Accepted", "{\"ok\":true}")
             } else {

@@ -190,10 +190,15 @@ poi la RTX 2080 (Turing) del PC di sviluppo, Ampere e Ada.
   indipendenti: Qwen3-8B Q4_K_M da 44,7 a **72,9 token/s**, Qwen3-0.6B Q8_0
   da 83,5 a **205,6 token/s**, 32 token identici alla CPU. Ogni barriera
   costa ~7 µs qualunque sia il tipo (passo `barriere`).
+- ✅ Modelli divisi fra GPU NVIDIA e CPU (19/12/2026): se il modello non entra
+  nella VRAM la GPU prende gli ultimi strati e l'uscita, la CPU l'embedding e i
+  primi strati (stessa scelta automatica della GPU AMD; passo `strati-N` per le
+  prove). Qwen3-8B con 20 strati su 36 sulla GPU: 26,1 token/s (sola CPU 13,8),
+  stesso testo della CPU. qwen3:14b (9,3 GB, con `attn_v` in F16) entra tutto
+  nei 16 GB: **40,8 token/s** (CPU 5,5).
 - Prossimi passi: meno lanci per token (attenzione dimensionata sulla
   posizione, altre unioni), stato P della GPU del portatile (limiti di
-  potenza concordati con il BIOS), modelli più grandi della VRAM divisi con
-  la CPU, RTX 2080 (Turing) del PC di sviluppo. La memoria locale degli shader servirà
+  potenza concordati con il BIOS), RTX 2080 (Turing) del PC di sviluppo. La memoria locale degli shader servirà
   solo per programmi che riversano i registri: `nak-compila.sh` oggi li rifiuta.
 
 ## Fase 6 — GPU AMD 🔨
