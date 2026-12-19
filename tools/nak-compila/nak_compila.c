@@ -10,7 +10,8 @@
  * diventano letture dal buffer di costanti 0 (cbuf 0), che all.llm collega al blocco
  * dei parametri; i buffer sono indirizzi a 64 bit (GL_EXT_buffer_reference).
  *
- * Uso: nak_compila programma.spv uscita [sm]   (sm 120 = Blackwell consumer, GB20x)
+ * Uso: nak_compila programma.spv uscita [sm]   (sm 120 = Blackwell consumer, GB20x;
+ *      sm 89 = Ada, AD10x)
  * Scrive uscita.bin (codice), uscita.qmd (QMD di riferimento) e uscita.txt.
  */
 #include <stdio.h>
@@ -84,14 +85,16 @@ main(int argc, char **argv)
    }
    unsigned sm = argc > 3 ? atoi(argv[3]) : 120;
 
-   /* Dispositivo: per ora la RTX 5080 Laptop (GB203, SM 12.0). */
+   /* Dispositivo: RTX 5080 Laptop (GB203, SM 12.0) o, con sm 89, RTX 4090 (AD102, Ada).
+    * Le classi decidono il formato del QMD (V05 da Blackwell, V03 da Ampere ad Ada). */
+   int ada = sm < 90;
    struct nv_device_info dev;
    memset(&dev, 0, sizeof(dev));
    dev.type = NV_DEVICE_TYPE_DIS;
-   dev.chipset = 0x1b3;
+   dev.chipset = ada ? 0x192 : 0x1b3;
    dev.sm = sm;
-   dev.gpc_count = 6;
-   dev.tpc_count = 25;
+   dev.gpc_count = ada ? 11 : 6;
+   dev.tpc_count = ada ? 64 : 25;
    dev.mp_per_tpc = 2;
    dev.max_warps_per_mp = 48;
    dev.max_blocks_per_mp = 32;
@@ -101,11 +104,11 @@ main(int argc, char **argv)
    /* Come nouveau_device.c da Volta in poi: l'ultima dimensione della memoria condivisa. */
    dev.max_smem_per_wg_kB = 100;
    memcpy(dev.sm_smem_sizes_kB, smem_kb, sizeof(smem_kb));
-   dev.cls_copy = 0xcab5;
+   dev.cls_copy = ada ? 0xc7b5 : 0xcab5;
    dev.cls_eng2d = 0x902d;
-   dev.cls_eng3d = 0xce97;
-   dev.cls_compute = 0xcec0;
-   dev.cls_gpfifo = 0xca6f;
+   dev.cls_eng3d = ada ? 0xc997 : 0xce97;
+   dev.cls_compute = ada ? 0xc9c0 : 0xcec0;
+   dev.cls_gpfifo = ada ? 0xc56f : 0xca6f;
 
    glsl_type_singleton_init_or_ref();
    struct nak_compiler *nak = nak_compiler_create(&dev);

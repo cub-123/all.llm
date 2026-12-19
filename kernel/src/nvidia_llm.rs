@@ -11,15 +11,37 @@ use super::mem::{self, VA_SYS, VA_VRAM};
 use super::*;
 use allm_llm::gguf::GgmlType;
 
+/// Codice e QMD di riferimento di un programma per i due chip: SM 12.0 (Blackwell, QMD V05,
+/// in gpu/nvidia/) e SM 8.9 (Ada, QMD V03, in gpu/nvidia/sm89/), da tools/gpu-programmi-nvidia.sh.
+macro_rules! bins {
+    ($nome:literal) => {
+        Bins {
+            code: include_bytes!(concat!("gpu/nvidia/", $nome, ".bin")),
+            qmd: include_bytes!(concat!("gpu/nvidia/", $nome, ".qmd")),
+            code89: include_bytes!(concat!("gpu/nvidia/sm89/", $nome, ".bin")),
+            qmd89: include_bytes!(concat!("gpu/nvidia/sm89/", $nome, ".qmd")),
+        }
+    };
+}
+
+pub(super) struct Bins {
+    code: &'static [u8],
+    qmd: &'static [u8],
+    code89: &'static [u8],
+    qmd89: &'static [u8],
+}
+
+impl Bins {
+    /// Codice e QMD per il chip della GPU.
+    pub fn get(&self) -> (&'static [u8], &'static [u8]) {
+        if ada() { (self.code89, self.qmd89) } else { (self.code, self.qmd) }
+    }
+}
+
 /// Varianti di matvec_q8.comp: pezzi da 16 valori letti insieme da ogni thread (UNROLL).
-static MATVEC_Q8: [(u32, &[u8], &[u8; 384]); 3] = [
-    (1, include_bytes!("gpu/nvidia/matvec_q8_u1.bin"), include_bytes!("gpu/nvidia/matvec_q8_u1.qmd")),
-    (2, include_bytes!("gpu/nvidia/matvec_q8_u2.bin"), include_bytes!("gpu/nvidia/matvec_q8_u2.qmd")),
-    (4, include_bytes!("gpu/nvidia/matvec_q8_u4.bin"), include_bytes!("gpu/nvidia/matvec_q8_u4.qmd")),
-];
+static MATVEC_Q8: [(u32, Bins); 3] = [(1, bins!("matvec_q8_u1")), (2, bins!("matvec_q8_u2")), (4, bins!("matvec_q8_u4"))];
 /// Misura della banda della VRAM con sole letture.
-static LEGGI_CODE: &[u8] = include_bytes!("gpu/nvidia/leggi.bin");
-static LEGGI_QMD: &[u8; 384] = include_bytes!("gpu/nvidia/leggi.qmd");
+static LEGGI: Bins = bins!("leggi");
 /// Righe per gruppo di matvec_q8 (256 thread, un warp per riga).
 const MATVEC_ROWS_PER_GROUP: u32 = 8;
 /// Domanda a blocchi: token per blocco e token per piastrella dei prodotti nei formati K
@@ -37,7 +59,7 @@ pub(super) struct Program {
     code_pa: u64,
     code_len: u64,
     code_va: u64,
-    template: &'static [u8; 384],
+    template: &'static [u8],
     params: Buf,
     params_va: u64,
     qmds: Buf,
@@ -47,7 +69,7 @@ pub(super) struct Program {
 }
 
 impl Program {
-    pub fn new(gpu: &mut Gpu, rpc: &mut Rpc, code: &[u8], template: &'static [u8; 384], slots: usize) -> Result<Program, String> {
+    pub fn new(gpu: &mut Gpu, rpc: &mut Rpc, code: &[u8], template: &'static [u8], slots: usize) -> Result<Program, String> {
         // Codice nella VRAM (con 1 KiB di zeri dopo, per le letture anticipate delle istruzioni).
         let code_len = (code.len() as u64 + 1024).next_multiple_of(256);
         let mut padded = alloc::vec![0u8; code_len as usize];
@@ -256,7 +278,8 @@ pub(super) fn matvec_test() -> Result<String, String> {
     let gpu = gl.as_mut().ok_or("canale di calcolo non pronto (prima il passo calcolo)")?;
     let mut out: Vec<String> = Vec::new();
     let mut progs: Vec<Program> = Vec::new();
-    for (_, code, qmd) in MATVEC_Q8.iter() {
+    for (_, b) in MATVEC_Q8.iter() {
+        let (code, qmd) = b.get();
         match Program::new(gpu, rpc, code, qmd, 64) {
             Ok(p) => progs.push(p),
             Err(e) => {
@@ -386,7 +409,7 @@ pub(super) fn matvec_test() -> Result<String, String> {
         let threads = GROUPS * 256;
         let ob = mem::vram_alloc(threads as u64 * 4, 0)?;
         vecs.push((ob, threads as u64 * 4));
-        let mut rp = Program::new(gpu, rpc, LEGGI_CODE, LEGGI_QMD, 16)?;
+        let mut rp = Program::new(gpu, rpc, LEGGI.get().0, LEGGI.get().1, 16)?;
         let qs_bytes = mats[2].rows as u64 * mats[2].cols as u64;
         let mut lp = [0u8; 24];
         lp[0..8].copy_from_slice(&gpu.va_vram(mats[2].qs).to_le_bytes());
@@ -479,16 +502,12 @@ use allm_llm::quant::Tensor;
 
 macro_rules! programma {
     ($nome:literal) => {
-        (
-            $nome,
-            include_bytes!(concat!("gpu/nvidia/", $nome, ".bin")) as &[u8],
-            include_bytes!(concat!("gpu/nvidia/", $nome, ".qmd")),
-        )
+        ($nome, bins!($nome))
     };
 }
 
 /// Programmi del motore (tools/gpu-programmi-nvidia.sh).
-static PROGRAMMI: [(&str, &[u8], &[u8; 384]); 33] = [
+static PROGRAMMI: [(&str, Bins); 33] = [
     // Domanda a blocchi (un token per gl_WorkGroupID.y, prodotti K a piastrelle).
     programma!("matmul_q4k_q8"),
     programma!("matmul_q6k_q8"),
@@ -530,7 +549,7 @@ struct Code {
     pa: u64,
     len: u64,
     va: u64,
-    template: &'static [u8; 384],
+    template: &'static [u8],
 }
 
 /// Parametri (cbuf 0) e QMD dei lanci di un token, nella RAM di sistema.
@@ -1005,7 +1024,8 @@ fn build(
     bufs: &mut Vec<Buf>,
 ) -> Result<Built, String> {
     // Programmi nella VRAM.
-    for (_, code, template) in PROGRAMMI.iter() {
+    for (_, b) in PROGRAMMI.iter() {
+        let (code, template) = b.get();
         let len = (code.len() as u64 + 1024).next_multiple_of(256);
         let mut padded = alloc::vec![0u8; len as usize];
         padded[..code.len()].copy_from_slice(code);
@@ -1662,15 +1682,14 @@ pub(super) fn barrier_words(v: usize) -> Vec<u32> {
 /// letto passando dalla cache L1) per ogni variante di barriera: tempo per lancio e
 /// risultato (giusto: tutti i valori a 200).
 pub(super) fn barrier_test() -> Result<String, String> {
-    static INC_CODE: &[u8] = include_bytes!("gpu/nvidia/inc.bin");
-    static INC_QMD: &[u8; 384] = include_bytes!("gpu/nvidia/inc.qmd");
+    static INC: Bins = bins!("inc");
     const N: usize = 65536;
     const LAUNCHES: usize = 200;
     let mut g = RPC.lock();
     let rpc = g.as_mut().ok_or("GSP-RM non avviato (prima i passi gsp e info)")?;
     let mut gl = GPU.lock();
     let gpu = gl.as_mut().ok_or("canale di calcolo non pronto (prima il passo calcolo)")?;
-    let mut prog = Program::new(gpu, rpc, INC_CODE, INC_QMD, LAUNCHES + 8)?;
+    let mut prog = Program::new(gpu, rpc, INC.get().0, INC.get().1, LAUNCHES + 8)?;
     let mut vram = VramSet(Vec::new());
     let res = (|| -> Result<Vec<String>, String> {
         let (pb, qb) = (vram.take(N as u64 * 4)?, vram.take(N as u64 * 4)?);
@@ -1726,7 +1745,7 @@ fn pstate_test_inner() -> Result<String, String> {
     const GROUPS: u32 = 600;
     let threads = GROUPS * 256;
     let mut vram = VramSet(Vec::new());
-    let mut prog = Program::new(gpu, rpc, LEGGI_CODE, LEGGI_QMD, 16)?;
+    let mut prog = Program::new(gpu, rpc, LEGGI.get().0, LEGGI.get().1, 16)?;
     let res = (|| -> Result<Vec<String>, String> {
         let data = vram.take(LEN)?;
         let ob = vram.take(threads as u64 * 4)?;
@@ -1845,7 +1864,7 @@ fn power_test_inner() -> Result<String, String> {
     const REST_US: u64 = 3_000_000;
     let threads = GROUPS * 256;
     let mut vram = VramSet(Vec::new());
-    let mut prog = Program::new(gpu, rpc, LEGGI_CODE, LEGGI_QMD, 16)?;
+    let mut prog = Program::new(gpu, rpc, LEGGI.get().0, LEGGI.get().1, 16)?;
     let res = (|| -> Result<Vec<String>, String> {
         let data = vram.take(LEN)?;
         let ob = vram.take(threads as u64 * 4)?;
@@ -2140,7 +2159,7 @@ impl NvModel {
         crate::arch::cpu::clflush_range(b.ctl.pa, (16 + 4 * NB) as u64);
         let groups = (self.n_head * (last / 256 + 1)) as u32;
         for &slot in &b.attn_slots {
-            let off = slot * QMD_SLOT + 39 * 4;
+            let off = slot * QMD_SLOT + canale::QMD_GRID_X[ada() as usize] * 4;
             b.arena.qmds.w32(off, groups);
             crate::arch::cpu::clflush_range(b.arena.qmds.pa + off as u64, 4);
         }
@@ -2242,7 +2261,7 @@ impl NvModel {
         crate::arch::cpu::clflush_range(self.ctl.pa, 8);
         let groups = (self.n_head * (pos / 256 + 1)) as u32;
         for &slot in &self.attn_slots {
-            let off = slot * QMD_SLOT + 39 * 4;
+            let off = slot * QMD_SLOT + canale::QMD_GRID_X[ada() as usize] * 4;
             self.arena.qmds.w32(off, groups);
             crate::arch::cpu::clflush_range(self.arena.qmds.pa + off as u64, 4);
         }

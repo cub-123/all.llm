@@ -1,5 +1,5 @@
-//! Memoria della GPU NVIDIA: allocatore della VRAM, tabelle delle pagine (MMU ver3) e
-//! invalidazione del TLB.
+//! Memoria della GPU NVIDIA: allocatore della VRAM, tabelle delle pagine (MMU ver3 da
+//! Hopper, ver2 fino ad Ada) e invalidazione del TLB.
 //!
 //! Gli indirizzi virtuali della GPU sono fissi: base di una finestra + indirizzo fisico,
 //! così non serve un allocatore di indirizzi virtuali (la stessa idea dell'apertura AGP
@@ -42,6 +42,35 @@ pub(super) const PTE_VID_PRIV_RW: u64 = 0x611;
 pub(super) const PTE_VID_PRIV_RO: u64 = 0x631;
 
 const MIB2: u64 = 2 << 20;
+
+/// Voce di una tabella delle pagine per l'indirizzo fisico `pa` con i flag `flags` (una delle
+/// costanti ver3 qui sopra). In ver3 l'indirizzo sta al suo posto (bit 51:12); in ver2 (MMU
+/// di GP100-Ada, dev_mmu.h e nouveau vmmgp100.c) l'indirizzo >> 12 va dal bit 8 (cioè
+/// `pa >> 4`), l'apertura nei bit 2:1 (directory: 1 VRAM, 2 RAM di sistema coerente; pagine:
+/// 0 VRAM, 2 RAM coerente), VOL (niente cache) nel bit 3, PRIV nel 5, sola lettura nel 6,
+/// KIND 0 (lineare).
+pub(super) fn entry(pa: u64, flags: u64) -> u64 {
+    if !super::ada() {
+        return pa | flags;
+    }
+    let f = match flags {
+        PDE_SYS => (2 << 1) | (1 << 3),
+        PDE_VID => 1 << 1,
+        PTE_SYS => 1 | (2 << 1) | (1 << 3),
+        PTE_VID => 1 | (1 << 3),
+        PTE_VID_CACHED => 1,
+        PTE_VID_PRIV_RW => 1 | (1 << 5),
+        PTE_VID_PRIV_RO => 1 | (1 << 5) | (1 << 6),
+        other => other,
+    };
+    (pa >> 4) | f
+}
+
+/// Voci della radice delle tabelle (per SET_PAGE_DIRECTORY): PD4 di ver3 copre il bit 56
+/// (2 voci), PD3 di ver2 i bit 48:47 (4 voci).
+pub(super) fn root_entries() -> u32 {
+    if super::ada() { 4 } else { 2 }
+}
 
 // ---------------------------------------------------------------------------
 // Allocatore della VRAM
@@ -150,21 +179,33 @@ pub(super) fn vram_range() -> Option<(u64, u64)> {
 }
 
 // ---------------------------------------------------------------------------
-// Tabelle delle pagine (MMU ver3, 5 livelli)
+// Tabelle delle pagine (MMU ver3: 6 livelli; ver2: 5 livelli)
 // ---------------------------------------------------------------------------
 
-/// Bit dell'indice per livello: PD4, PD3, PD2, PD1, PD0, tabella delle pagine da 4 KiB.
-const SHIFT: [u32; 6] = [56, 47, 38, 29, 21, 12];
-const LVL_PD0: usize = 4;
-const LVL_PT: usize = 5;
+/// Bit dell'indice per livello. ver3: PD4, PD3, PD2, PD1, PD0, tabella delle pagine da
+/// 4 KiB; ver2: PD3, PD2, PD1, PD0, tabella (la radice copre i bit 48:47).
+const SHIFT3: [u32; 6] = [56, 47, 38, 29, 21, 12];
+const SHIFT2: [u32; 5] = [47, 38, 29, 21, 12];
+
+fn shift(lvl: usize) -> u32 {
+    if super::ada() { SHIFT2[lvl] } else { SHIFT3[lvl] }
+}
+fn lvl_pd0() -> usize {
+    if super::ada() { 3 } else { 4 }
+}
+fn lvl_pt() -> usize {
+    lvl_pd0() + 1
+}
 
 fn index(lvl: usize, va: u64) -> u64 {
-    let mask = match lvl {
-        0 => 0x1,
-        LVL_PD0 => 0xff,
-        _ => 0x1ff,
+    let mask = if lvl == 0 {
+        if super::ada() { 0x3 } else { 0x1 }
+    } else if lvl == lvl_pd0() {
+        0xff
+    } else {
+        0x1ff
     };
-    (va >> SHIFT[lvl]) & mask
+    (va >> shift(lvl)) & mask
 }
 
 /// Scrive una voce nella RAM di sistema (indirizzo fisico = virtuale) e la riscrive in RAM.
@@ -204,13 +245,13 @@ impl Vmm {
         Ok(Vmm { root: Buf::new(PAGE)?, tables: BTreeMap::new(), dirty: false, invalidations: 0, last_invalidate_us: 0 })
     }
 
-    /// Indirizzo fisico della tabella di livello `lvl` (1 = PD3 ... 5 = pagine da 4 KiB)
-    /// che copre `va`; se manca la crea e la collega al livello superiore.
+    /// Indirizzo fisico della tabella di livello `lvl` (dalla radice, 0, alla tabella delle
+    /// pagine da 4 KiB) che copre `va`; se manca la crea e la collega al livello superiore.
     fn table(&mut self, lvl: usize, va: u64) -> Result<u64, String> {
         if lvl == 0 {
             return Ok(self.root.pa);
         }
-        let key = (lvl, va >> SHIFT[lvl - 1]);
+        let key = (lvl, va >> shift(lvl - 1));
         if let Some(t) = self.tables.get(&key) {
             return Ok(t.pa);
         }
@@ -218,16 +259,16 @@ impl Vmm {
         let t = Buf::new(PAGE)?;
         let pa = t.pa;
         let i = index(lvl - 1, va);
-        if lvl == LVL_PT {
+        if lvl == lvl_pt() {
             // PD0: voce doppia da 16 byte; la metà bassa è la tabella delle pagine grandi
             // (o una pagina da 2 MiB), la metà alta la tabella delle pagine da 4 KiB.
             let e = parent + i * 16;
             if get64(e) & 1 != 0 {
                 return Err(format!("{:#x}: c'è già una pagina da 2 MiB", va));
             }
-            put64(e + 8, pa | PDE_SYS);
+            put64(e + 8, entry(pa, PDE_SYS));
         } else {
-            put64(parent + i * 8, pa | PDE_SYS);
+            put64(parent + i * 8, entry(pa, PDE_SYS));
         }
         self.tables.insert(key, t);
         self.dirty = true;
@@ -241,8 +282,8 @@ impl Vmm {
         }
         for p in 0..len / PAGE {
             let v = va + p * PAGE;
-            let pt = self.table(LVL_PT, v)?;
-            put64(pt + index(LVL_PT, v) * 8, (pa + p * PAGE) | flags);
+            let pt = self.table(lvl_pt(), v)?;
+            put64(pt + index(lvl_pt(), v) * 8, entry(pa + p * PAGE, flags));
         }
         self.dirty = true;
         Ok(())
@@ -252,8 +293,8 @@ impl Vmm {
     pub fn unmap_4k(&mut self, va: u64, len: u64) {
         for p in 0..len.div_ceil(PAGE) {
             let v = va + p * PAGE;
-            if let Some(t) = self.tables.get(&(LVL_PT, v >> SHIFT[LVL_PD0])) {
-                put64(t.pa + index(LVL_PT, v) * 8, 0);
+            if let Some(t) = self.tables.get(&(lvl_pt(), v >> shift(lvl_pd0()))) {
+                put64(t.pa + index(lvl_pt(), v) * 8, 0);
             }
         }
         self.dirty = true;
@@ -266,13 +307,13 @@ impl Vmm {
         }
         for p in 0..len / MIB2 {
             let v = va + p * MIB2;
-            if self.tables.contains_key(&(LVL_PT, v >> SHIFT[LVL_PD0])) {
+            if self.tables.contains_key(&(lvl_pt(), v >> shift(lvl_pd0()))) {
                 return Err(format!("{:#x}: c'è già una tabella di pagine da 4 KiB", v));
             }
-            let pd0 = self.table(LVL_PD0, v)?;
-            let e = pd0 + index(LVL_PD0, v) * 16;
+            let pd0 = self.table(lvl_pd0(), v)?;
+            let e = pd0 + index(lvl_pd0(), v) * 16;
             put64(e + 8, 0);
-            put64(e, (pa + p * MIB2) | flags);
+            put64(e, entry(pa + p * MIB2, flags));
         }
         self.dirty = true;
         Ok(())

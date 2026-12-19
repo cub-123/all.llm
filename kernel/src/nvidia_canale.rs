@@ -1,7 +1,7 @@
 //! Primo canale della GPU NVIDIA con GSP-RM: copy engine (passo "copia").
 //!
 //! all.llm fa la parte di Kernel RM (driver Linux in modalità client GSP): tiene
-//! le tabelle delle pagine della GPU (formato MMU ver3, in RAM di sistema),
+//! le tabelle delle pagine della GPU (formato MMU ver3, ver2 su Ada, in RAM di sistema),
 //! l'instance block del canale (in VRAM, scritto con la finestra PRAMIN), USERD,
 //! GPFIFO e pushbuffer; GSP-RM riceve gli indirizzi con le allocazioni RM
 //! (VA space "esterno" + SET_PAGE_DIRECTORY, canale GPFIFO, oggetto copy engine)
@@ -9,15 +9,24 @@
 //! (doorbell) della regione usermode.
 
 use super::mem::{
-    Vmm, PDE_SYS, PDE_VID, PTE_SYS, PTE_VID, PTE_VID_CACHED, PTE_VID_PRIV_RO, PTE_VID_PRIV_RW, VA_PRIV, VA_SYS,
+    entry, root_entries, Vmm, PDE_SYS, PDE_VID, PTE_SYS, PTE_VID, PTE_VID_CACHED, PTE_VID_PRIV_RO, PTE_VID_PRIV_RW, VA_PRIV, VA_SYS,
     VA_TEST, VA_VRAM, WINDOW,
 };
 use super::*;
 
 // Classi e controlli RM.
 const FERMI_VASPACE_A: u32 = 0x90f1;
-const BLACKWELL_CHANNEL_GPFIFO_B: u32 = 0xca6f;
-const BLACKWELL_DMA_COPY_B: u32 = 0xcab5;
+// Classi del canale, del copy engine e del calcolo: Blackwell (clca6f, clcab5, clcec0) o
+// Ada (AMPERE_CHANNEL_GPFIFO_A clc56f, AMPERE_DMA_COPY_B clc7b5, ADA_COMPUTE_A clc9c0).
+fn class_channel() -> u32 {
+    if ada() { 0xc56f } else { 0xca6f }
+}
+fn class_copy() -> u32 {
+    if ada() { 0xc7b5 } else { 0xcab5 }
+}
+pub(super) fn class_compute() -> u32 {
+    if ada() { 0xc9c0 } else { 0xcec0 }
+}
 const CTRL_DMA_SET_PAGE_DIRECTORY: u32 = 0x0080_1813;
 const CTRL_FIFO_GET_DEVICE_INFO_TABLE: u32 = 0x2080_1112;
 const CTRL_CE_GET_ALL_PHYSICAL_CAPS: u32 = 0x2080_2a0b;
@@ -32,7 +41,11 @@ const H_COPY: u32 = 0xcaf0_0005;
 const CHID: u32 = 1;
 
 // Registri.
-const NV_XAL_EP_BAR0_WINDOW: u64 = 0x10_fd40;
+/// Finestra PRAMIN: NV_XAL_EP_BAR0_WINDOW da Hopper (indirizzo >> 16 nei bit 22:0),
+/// NV_PBUS_BAR0_WINDOW fino ad Ada (bit 23:0, destinazione VRAM nei bit 25:24 = 0).
+fn bar0_window() -> (u64, u32) {
+    if ada() { (0x1700, 0xff_ffff) } else { (0x10_fd40, 0x7f_ffff) }
+}
 const NV_PRAMIN: u64 = 0x70_0000;
 const NV_VF_DOORBELL: u64 = 0xbb_0090;
 /// Maschera dei GRCE (dev_ce.h di GB202).
@@ -61,14 +74,15 @@ pub(super) fn mhdr(addr: u32, n: u32) -> u32 {
 
 /// Scrive nella VRAM con la finestra PRAMIN (1 MiB a BAR0 + 0x700000).
 fn pramin_write(bar0: u64, vram: u64, words: &[u32]) -> Result<(), String> {
-    let old = rd(bar0, NV_XAL_EP_BAR0_WINDOW);
-    wr(bar0, NV_XAL_EP_BAR0_WINDOW, (old & !0x7f_ffff) | (vram >> 16) as u32);
+    let (reg, mask) = bar0_window();
+    let old = rd(bar0, reg);
+    wr(bar0, reg, (old & !mask) | (vram >> 16) as u32);
     let base = NV_PRAMIN + (vram & 0xffff);
     for (i, w) in words.iter().enumerate() {
         wr(bar0, base + i as u64 * 4, *w);
     }
     let check = if words.is_empty() { 0 } else { rd(bar0, base) };
-    wr(bar0, NV_XAL_EP_BAR0_WINDOW, old);
+    wr(bar0, reg, old);
     if !words.is_empty() && check != words[0] {
         return Err(format!("PRAMIN: scritto {:#x}, riletto {:#x}", words[0], check));
     }
@@ -77,11 +91,12 @@ fn pramin_write(bar0: u64, vram: u64, words: &[u32]) -> Result<(), String> {
 
 /// Legge dalla VRAM con la finestra PRAMIN.
 fn pramin_read(bar0: u64, vram: u64, n: usize) -> Vec<u32> {
-    let old = rd(bar0, NV_XAL_EP_BAR0_WINDOW);
-    wr(bar0, NV_XAL_EP_BAR0_WINDOW, (old & !0x7f_ffff) | (vram >> 16) as u32);
+    let (reg, mask) = bar0_window();
+    let old = rd(bar0, reg);
+    wr(bar0, reg, (old & !mask) | (vram >> 16) as u32);
     let base = NV_PRAMIN + (vram & 0xffff);
     let v = (0..n).map(|i| rd(bar0, base + i as u64 * 4)).collect();
-    wr(bar0, NV_XAL_EP_BAR0_WINDOW, old);
+    wr(bar0, reg, old);
     v
 }
 
@@ -170,12 +185,12 @@ impl Mem {
             }
         }
     }
-    /// Voce PDE/PTE (ver3) verso questa memoria: apertura di sistema coerente o VRAM.
+    /// Voce PDE/PTE verso questa memoria: apertura di sistema coerente o VRAM.
     fn pde(&self) -> u64 {
-        self.pa() | if self.vid() { PDE_VID } else { PDE_SYS }
+        entry(self.pa(), if self.vid() { PDE_VID } else { PDE_SYS })
     }
     fn pte(&self, page: u64) -> u64 {
-        (self.pa() + page * PAGE) | if self.vid() { PTE_VID } else { PTE_SYS }
+        entry(self.pa() + page * PAGE, if self.vid() { PTE_VID } else { PTE_SYS })
     }
 }
 
@@ -241,7 +256,8 @@ pub(super) fn copy_test(vram: bool) -> Result<String, String> {
     // funzionano da soli come copy engine asincroni (nouveau li scarta): con CE1 il PBDMA
     // andava in fault UNBOUND_INST_BLOCK. Le capacità di GSP-RM, se le dà (sul portatile
     // "present" arriva a 0), dicono anche chi legge la RAM di sistema.
-    let grce = rd(bar0, NV_CE_GRCE_MASK) & 0x3ff;
+    // Su Ada il registro non c'è: bastano le capacità di GSP-RM.
+    let grce = if ada() { 0 } else { rd(bar0, NV_CE_GRCE_MASK) & 0x3ff };
     for n in 0..20u32 {
         let eng = engines.iter().find(|e| e.rm_type == 9 + n);
         if eng.is_none() && present & (1 << n) == 0 {
@@ -313,7 +329,8 @@ pub(super) fn copy_test(vram: bool) -> Result<String, String> {
     let src = new_mem(COPY_LEN as u64)?;
     let dst = new_mem(COPY_LEN as u64)?;
     let mthd = Buf::new(mb_size)?;
-    pd4.w64(0, pd3.pde());
+    // ver2 (Ada): la radice è la PD3 (niente PD4).
+    let root = if ada() { &pd3 } else { pd4.w64(0, pd3.pde()); &pd4 };
     pd3.w64(0, pd2.pde());
     pd2.w64(0, pd1.pde());
     pd1.w64(((VA_BASE >> 29) & 0x1ff) as usize * 8, pd0.pde());
@@ -349,8 +366,8 @@ pub(super) fn copy_test(vram: bool) -> Result<String, String> {
     // flags: APERTURE (1:0) 0 VIDMEM / 1 SYSMEM_COH, ALL_CHANNELS (bit 3).
     let pd_flags: u32 = if vram { 0x8 } else { 0x9 };
     let mut spd = [0u8; 0x20];
-    spd[0..8].copy_from_slice(&pd4.pa().to_le_bytes());
-    spd[8..12].copy_from_slice(&2u32.to_le_bytes()); // numEntries: PD4 ha 2 voci (bit 56)
+    spd[0..8].copy_from_slice(&root.pa().to_le_bytes());
+    spd[8..12].copy_from_slice(&root_entries().to_le_bytes()); // voci della radice
     spd[12..16].copy_from_slice(&pd_flags.to_le_bytes());
     spd[16..20].copy_from_slice(&H_VASPACE.to_le_bytes());
     rpc.control(hc, hd, CTRL_DMA_SET_PAGE_DIRECTORY, &spd).map_err(|e| format!("SET_PAGE_DIRECTORY: {}", e))?;
@@ -375,14 +392,14 @@ pub(super) fn copy_test(vram: bool) -> Result<String, String> {
     w32(&mut ch, 0xf4, 0x15); // privilegio ADMIN (come nouveau), niente notificatori
     w32(&mut ch, 0x128, 0xffff_ffff);
     crate::arch::cpu::wbinvd();
-    rpc.alloc(hc, hd, H_CHANNEL, BLACKWELL_CHANNEL_GPFIFO_B, &ch).map_err(|e| format!("canale: {}", e))?;
+    rpc.alloc(hc, hd, H_CHANNEL, class_channel(), &ch).map_err(|e| format!("canale: {}", e))?;
     // Canale legato al copy engine, come kchannelBindToRunlist di Kernel RM in modalità client
     // GSP (e come nvidia-push e lo scrubber): senza, il PBDMA va in fault al primo lavoro.
     rpc.control(hc, H_CHANNEL, CTRL_GPFIFO_BIND, &(9 + ce).to_le_bytes()).map_err(|e| format!("BIND: {}", e))?;
     let mut cep = [0u8; 8];
     cep[0..4].copy_from_slice(&1u32.to_le_bytes());
     cep[4..8].copy_from_slice(&(9 + ce).to_le_bytes());
-    rpc.alloc(hc, H_CHANNEL, H_COPY, BLACKWELL_DMA_COPY_B, &cep).map_err(|e| format!("oggetto copy engine: {}", e))?;
+    rpc.alloc(hc, H_CHANNEL, H_COPY, class_copy(), &cep).map_err(|e| format!("oggetto copy engine: {}", e))?;
     rpc.control(hc, H_CHANNEL, CTRL_GPFIFO_SCHEDULE, &[1, 0]).map_err(|e| format!("SCHEDULE: {}", e))?;
     let chram_before = if chram != 0 { rd(bar0, chram as u64 + 4 * CHID as u64) } else { 0 };
 
@@ -397,7 +414,7 @@ pub(super) fn copy_test(vram: bool) -> Result<String, String> {
         mhdr(0x06c, 1),
         1,
         mhdr(0x000, 1),
-        BLACKWELL_DMA_COPY_B,
+        class_copy(),
         mhdr(0x400, 4),
         (VA_SRC >> 32) as u32,
         VA_SRC as u32,
@@ -416,15 +433,21 @@ pub(super) fn copy_test(vram: bool) -> Result<String, String> {
     gpfifo.w32(0, VA_PB as u32 & !3);
     gpfifo.w32(4, ((VA_PB >> 32) as u32 & 0xff) | ((cmds.len() as u32) << 10));
     // Token del campanello calcolato da GSP-RM (NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN).
-    let ours = (runlist << 16) | (1 << 30) | CHID;
+    let mut ours = (runlist << 16) | (1 << 30) | CHID;
     let token = match rpc.control(hc, H_CHANNEL, CTRL_GET_WORK_SUBMIT_TOKEN, &[0u8; 4]) {
         Ok(r) => le32(&r, 0) as u32,
         Err(e) => {
             out.push(format!("token del campanello non dato: {}", e));
-            ours
+            ours & !(1 << 30)
         }
     };
     out.push(format!("token del campanello {:#x} (nostro {:#x})", token, ours));
+    // Su Ada (con GSP-RM) la forma di Turing senza il bit 30 (nouveau rm/ad10x.c,
+    // tu102_chan_doorbell_handle); su Blackwell serve il bit 30. Il token di GSP-RM ha solo
+    // il numero del canale.
+    if ada() {
+        ours &= !(1 << 30);
+    }
     crate::arch::cpu::wbinvd();
     userd.w32(0x8c, 1);
     if !vram {
@@ -504,12 +527,13 @@ pub(super) fn copy_test(vram: bool) -> Result<String, String> {
             .collect();
         out.push(format!("registri MMU cambiati: [{}]", changed.join(" ")));
         return Err(format!(
-            "{}; il lavoro non finisce entro 3 s: {}; dopo 10 s: CHRAM {:#x}, eventi: [{}]; indirizzi: PD4 {:#x} USERD {:#x} GPFIFO {:#x} PB {:#x} mthd {:#x}; instance block: {}",
+            "{}; il lavoro non finisce entro 3 s: {}; dopo 10 s: CHRAM {:#x}, eventi: [{}]; {}; indirizzi: radice {:#x} USERD {:#x} GPFIFO {:#x} PB {:#x} mthd {:#x}; instance block: {}",
             out.join("; "),
             state,
             if chram != 0 { rd(bar0, chram as u64 + 4 * CHID as u64) } else { 0 },
             events.join(" | "),
-            pd4.pa(),
+            mmu_fault(bar0),
+            root.pa(),
             userd.pa(),
             gpfifo.pa(),
             pb.pa(),
@@ -531,7 +555,7 @@ pub(super) fn copy_test(vram: bool) -> Result<String, String> {
 }
 
 // ---------------------------------------------------------------------------
-// Canale di calcolo (motore GR, classe BLACKWELL_COMPUTE_B): passi "calcolo" e "memoria"
+// Canale di calcolo (motore GR, classe di calcolo del chip): passi "calcolo" e "memoria"
 // ---------------------------------------------------------------------------
 //
 // Come nouveau (r535_gr_oneinit, r535_gr_promote_ctx): GSP-RM dice dimensioni e
@@ -543,7 +567,6 @@ pub(super) fn copy_test(vram: bool) -> Result<String, String> {
 // in un anello nella RAM di sistema, ciascuno chiuso da un semaforo con un numero di
 // sequenza che la GPU scrive dopo aver finito tutto (attesa di GR inattivo).
 
-const BLACKWELL_COMPUTE_B: u32 = 0xcec0;
 /// Sottocanale della classe di calcolo sui canali di GR.
 const SUBCH_COMPUTE: u32 = 1;
 const CTRL_GR_CONTEXT_BUFFERS_INFO: u32 = 0x2080_0a32;
@@ -625,14 +648,30 @@ pub(super) fn launch(qmd_va: u64) -> [u32; 4] {
     [cmhdr(M_SEND_PCAS_A, 1), (qmd_va >> 8) as u32, cmhdr(M_SEND_SIGNALING_PCAS2_B, 1), 3]
 }
 
+/// Parola del QMD con la larghezza della griglia: [QMD V05 di Blackwell, QMD V03 di Ada]
+/// (per chi la cambia direttamente in un QMD già scritto).
+pub(super) const QMD_GRID_X: [usize; 2] = [39, 12];
+
 /// QMD di un programma compilato con NAK, completato con l'indirizzo del codice, quello del
-/// cbuf 0 (parametri) e la griglia. Posizioni dei campi del QMD V05 date da nak_compila
-/// (kernel/src/gpu/nvidia/prova.txt): indirizzo del programma >> 4 dal bit 1024, griglia
-/// dai bit 1248/1280/1312, indirizzo del cbuf 0 >> 6 dal bit 1344.
-pub(super) fn qmd(template: &[u8; 384], code_va: u64, cbuf_va: u64, grid: [u32; 3]) -> [u32; 96] {
+/// cbuf 0 (parametri) e la griglia. Posizioni dei campi date da nak_compila (file .txt dei
+/// programmi). QMD V05 (Blackwell, 384 byte): indirizzo del programma >> 4 dal bit 1024,
+/// griglia dai bit 1248/1280/1312, indirizzo del cbuf 0 >> 6 dal bit 1344. QMD V03 (Ada,
+/// 256 byte, clc6c0qmd.h): griglia dai bit 384/416/448, cbuf 0 dal bit 1024 (17 bit alti),
+/// programma dal bit 1536 (17 bit alti), indirizzi interi.
+pub(super) fn qmd(template: &[u8], code_va: u64, cbuf_va: u64, grid: [u32; 3]) -> [u32; 96] {
     let mut q = [0u32; 96];
-    for (i, w) in q.iter_mut().enumerate() {
+    for (i, w) in q.iter_mut().enumerate().take(template.len() / 4) {
         *w = u32::from_le_bytes(template[i * 4..i * 4 + 4].try_into().unwrap());
+    }
+    if template.len() == 256 {
+        q[12] = grid[0];
+        q[13] = (q[13] & !0xffff) | (grid[1] & 0xffff);
+        q[14] = (q[14] & !0xffff) | (grid[2] & 0xffff);
+        q[32] = cbuf_va as u32;
+        q[33] = (q[33] & !0x1_ffff) | ((cbuf_va >> 32) as u32 & 0x1_ffff);
+        q[48] = code_va as u32;
+        q[49] = (q[49] & !0x1_ffff) | ((code_va >> 32) as u32 & 0x1_ffff);
+        return q;
     }
     let pa4 = code_va >> 4;
     q[32] = pa4 as u32;
@@ -657,11 +696,17 @@ pub(super) fn pstate(rpc: &mut Rpc) -> String {
     }
 }
 
-/// Ultimo fault MMU registrato (registri leggibili dalla CPU su GB20x).
+/// Ultimo fault MMU registrato (registri leggibili dalla CPU: GB20x a 0x1fa54c, Ada nella
+/// copia della funzione virtuale a 0xb83080, nouveau fault/tu102.c).
 fn mmu_fault(bar0: u64) -> String {
-    let info = rd(bar0, 0x1f_a55c);
-    let addr = ((rd(bar0, 0x1f_a550) as u64) << 32) | rd(bar0, 0x1f_a54c) as u64;
-    let inst = ((rd(bar0, 0x1f_a558) as u64) << 32) | rd(bar0, 0x1f_a554) as u64;
+    let (a_lo, a_hi, i_lo, i_hi, inf) = if ada() {
+        (0xb8_3080, 0xb8_3084, 0xb8_3088, 0xb8_308c, 0xb8_3090)
+    } else {
+        (0x1f_a54c, 0x1f_a550, 0x1f_a554, 0x1f_a558, 0x1f_a55c)
+    };
+    let info = rd(bar0, inf);
+    let addr = ((rd(bar0, a_hi) as u64) << 32) | rd(bar0, a_lo) as u64;
+    let inst = ((rd(bar0, i_hi) as u64) << 32) | rd(bar0, i_lo) as u64;
     format!(
         "ultimo fault MMU: indirizzo {:#x}, instance {:#x}, tipo {}, client {:#x}, accesso {} (info {:#x})",
         addr,
@@ -687,7 +732,8 @@ struct CtxBuf {
 /// Canale di calcolo pronto per i lavori.
 pub(super) struct Gpu {
     bar0: u64,
-    runlist: u32,
+    /// Valore da scrivere nel campanello per questo canale.
+    doorbell: u32,
     chram: u32,
     pub vmm: Vmm,
     pb: Buf,
@@ -813,7 +859,7 @@ impl Gpu {
         rpc.alloc(hc, hd, H_VASPACE_GR, FERMI_VASPACE_A, &vas).map_err(|e| format!("VA space: {}", e))?;
         let mut spd = [0u8; 0x20];
         spd[0..8].copy_from_slice(&vmm.root.pa.to_le_bytes());
-        spd[8..12].copy_from_slice(&2u32.to_le_bytes());
+        spd[8..12].copy_from_slice(&root_entries().to_le_bytes());
         spd[12..16].copy_from_slice(&0x9u32.to_le_bytes());
         spd[16..20].copy_from_slice(&H_VASPACE_GR.to_le_bytes());
         rpc.control(hc, hd, CTRL_DMA_SET_PAGE_DIRECTORY, &spd).map_err(|e| format!("SET_PAGE_DIRECTORY: {}", e))?;
@@ -831,7 +877,7 @@ impl Gpu {
         memdesc(&mut ch, 0xd8, mthd.pa, mthd.len, 1, 0);
         w32(&mut ch, 0xf4, 0x15);
         w32(&mut ch, 0x128, 0xffff_ffff);
-        rpc.alloc(hc, hd, H_CHANNEL_GR, BLACKWELL_CHANNEL_GPFIFO_B, &ch).map_err(|e| format!("canale: {}", e))?;
+        rpc.alloc(hc, hd, H_CHANNEL_GR, class_channel(), &ch).map_err(|e| format!("canale: {}", e))?;
         rpc.control(hc, H_CHANNEL_GR, CTRL_GPFIFO_BIND, &1u32.to_le_bytes()).map_err(|e| format!("BIND: {}", e))?;
 
         // 5. Promozione dei buffer di contesto (tutti allocati, come per il contesto "golden").
@@ -856,12 +902,13 @@ impl Gpu {
 
         // 6. Oggetto di calcolo: GSP-RM crea il contesto golden alla prima allocazione.
         let t_obj = crate::arch::cpu::rdtsc();
-        rpc.alloc(hc, H_CHANNEL_GR, H_COMPUTE, BLACKWELL_COMPUTE_B, &[]).map_err(|e| format!("oggetto di calcolo: {}", e))?;
+        rpc.alloc(hc, H_CHANNEL_GR, H_COMPUTE, class_compute(), &[]).map_err(|e| format!("oggetto di calcolo: {}", e))?;
         out.push(format!(
-            "canale {} su GR (runlist {}), {} buffer promossi, oggetto BLACKWELL_COMPUTE_B creato in {} ms",
+            "canale {} su GR (runlist {}), {} buffer promossi, oggetto di calcolo {:#x} creato in {} ms",
             CHID_GR,
             runlist,
             bufs.len(),
+            class_compute(),
             crate::arch::cpu::elapsed_us(t_obj) / 1000
         ));
         // Copy engine della grafica sulla stessa runlist di GR (GRCE): le copie stanno nello
@@ -881,7 +928,7 @@ impl Gpu {
                 let mut cep = [0u8; 8];
                 cep[0..4].copy_from_slice(&1u32.to_le_bytes());
                 cep[4..8].copy_from_slice(&e.rm_type.to_le_bytes());
-                match rpc.alloc(hc, H_CHANNEL_GR, H_COPY_GR, BLACKWELL_DMA_COPY_B, &cep) {
+                match rpc.alloc(hc, H_CHANNEL_GR, H_COPY_GR, class_copy(), &cep) {
                     Ok(()) => Ok(e.rm_type - 9),
                     Err(err) => Err(format!("oggetto copy engine CE{}: {}", e.rm_type - 9, err)),
                 }
@@ -892,10 +939,14 @@ impl Gpu {
             Err(e) => format!("copy engine non disponibile: {}", e),
         });
         rpc.control(hc, H_CHANNEL_GR, CTRL_GPFIFO_SCHEDULE, &[1, 0]).map_err(|e| format!("SCHEDULE: {}", e))?;
+        // Campanello: runlist e canale; su Blackwell anche il bit 30 (dev_vm.h di GB202), su
+        // Ada no (nouveau rm/ad10x.c, tu102_chan_doorbell_handle).
+        let doorbell = (runlist << 16) | if ada() { 0 } else { 1 << 30 } | CHID_GR;
+        out.push(format!("campanello {:#x}", doorbell));
 
         let mut gpu = Gpu {
             bar0,
-            runlist,
+            doorbell,
             chram,
             vmm,
             pb,
@@ -917,18 +968,20 @@ impl Gpu {
         // Mismatch", XID 13) e finestre della memoria condivisa (a 4 GiB da Hopper) e locale,
         // come NVK. Prima del campanello si invalida il TLB (tabelle appena scritte).
         let chram_before = gpu.chram_state();
+        // Memoria condivisa: a 4 GiB da Hopper, a 0xfe000000 prima (NVK).
+        let shared = if ada() { [0, 0xfe00_0000] } else { [1, 0] };
         let mut first = alloc::vec![
             mhdr(M_SET_OBJECT, 1) | (SUBCH_COMPUTE << 13),
-            BLACKWELL_COMPUTE_B,
+            class_compute(),
             cmhdr(M_SHARED_WINDOW, 2),
-            1,
-            0,
+            shared[0],
+            shared[1],
             cmhdr(M_LOCAL_WINDOW, 2),
             0,
             0xff00_0000,
         ];
         if gpu.ce.is_ok() {
-            first.extend_from_slice(&[mhdr(M_SET_OBJECT, 1) | (SUBCH_COPY << 13), BLACKWELL_DMA_COPY_B]);
+            first.extend_from_slice(&[mhdr(M_SET_OBJECT, 1) | (SUBCH_COPY << 13), class_copy()]);
         }
         let seq = gpu.submit_raw(rpc, &first)?;
         let us = gpu.wait(rpc, seq, 3_000_000)?;
@@ -1065,7 +1118,7 @@ impl Gpu {
         self.userd.w32(0x8c, self.gp_put);
         crate::arch::cpu::clflush_range(self.userd.pa + 0x8c, 4);
         // Campanello: forma di dev_vm.h di GB202 (RUNLIST_ID 22:16 + RUNLIST_DOORBELL, bit 30).
-        wr(self.bar0, NV_VF_DOORBELL, (self.runlist << 16) | (1 << 30) | CHID_GR);
+        wr(self.bar0, NV_VF_DOORBELL, self.doorbell);
         self.seq = seq;
         Ok(seq)
     }
@@ -1213,7 +1266,14 @@ impl Gpu {
 /// Primo programma per la GPU NVIDIA (compilato con tools/nak-compila.sh):
 /// out[i] = i * 3 + k, in blocchi da 64 thread.
 static PROVA_CODE: &[u8] = include_bytes!("gpu/nvidia/prova.bin");
-static PROVA_QMD: &[u8; 384] = include_bytes!("gpu/nvidia/prova.qmd");
+static PROVA_QMD: &[u8] = include_bytes!("gpu/nvidia/prova.qmd");
+static PROVA_CODE_SM89: &[u8] = include_bytes!("gpu/nvidia/sm89/prova.bin");
+static PROVA_QMD_SM89: &[u8] = include_bytes!("gpu/nvidia/sm89/prova.qmd");
+
+/// Programma di prova del chip (codice, QMD di riferimento).
+fn prova_bins() -> (&'static [u8], &'static [u8]) {
+    if ada() { (PROVA_CODE_SM89, PROVA_QMD_SM89) } else { (PROVA_CODE, PROVA_QMD) }
+}
 const PROVA_GROUPS: u32 = 64;
 const PROVA_N: usize = PROVA_GROUPS as usize * 64;
 
@@ -1230,7 +1290,7 @@ struct Prova {
 impl Prova {
     fn new(gpu: &mut Gpu, slots: usize) -> Result<Prova, String> {
         let code = Buf::new(PAGE)?;
-        code.put(0, PROVA_CODE);
+        code.put(0, prova_bins().0);
         let params = Buf::new(slots as u64 * 256)?;
         let qmds = Buf::new(slots as u64 * 512)?;
         let code_va = gpu.map_sys(&code)?;
@@ -1243,7 +1303,7 @@ impl Prova {
     fn launch(&self, slot: usize, out_va: u64, k: u32) -> [u32; 4] {
         self.params.w64(slot * 256, out_va);
         self.params.w32(slot * 256 + 8, k);
-        let q = qmd(PROVA_QMD, self.code_va, self.params_va + slot as u64 * 256, [PROVA_GROUPS, 1, 1]);
+        let q = qmd(prova_bins().1, self.code_va, self.params_va + slot as u64 * 256, [PROVA_GROUPS, 1, 1]);
         for (i, w) in q.iter().enumerate() {
             self.qmds.w32(slot * 512 + i * 4, *w);
         }
@@ -1287,7 +1347,7 @@ pub(super) fn compute_test() -> Result<String, String> {
         let wrong = prova_wrong(&sys_words(&outb, PROVA_N), k);
         let msg = format!(
             "programma prova ({} byte di SASS, {} blocchi da 64 thread): {} valori su {} giusti in {} us",
-            PROVA_CODE.len(),
+            prova_bins().0.len(),
             PROVA_GROUPS,
             PROVA_N - wrong,
             PROVA_N,

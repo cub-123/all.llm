@@ -150,12 +150,13 @@ fn gpu_prompt(g: &Gpu, ids: &[u32], logits: &mut [f32]) -> Result<(), String> {
     Ok(())
 }
 
-/// Carica il modello sulla GPU pronta, se c'è (prima la AMD, poi la NVIDIA).
+/// Carica il modello sulla GPU pronta, se c'è: prima la NVIDIA (RTX 40/50, molto più veloce
+/// delle RX 580), poi le AMD.
 fn load_gpu(m: &Model, ctx: usize) -> Option<Result<Gpu, String>> {
-    if crate::amdgpu::ready() {
-        Some(crate::amdgpu::llm::load(m, ctx).map(Gpu::Amd))
-    } else if crate::nvidia::llm_ready() {
+    if crate::nvidia::llm_ready() {
         Some(crate::nvidia::llm_load(m, ctx).map(Gpu::Nvidia))
+    } else if crate::amdgpu::ready() {
+        Some(crate::amdgpu::llm::load(m, ctx).map(Gpu::Amd))
     } else {
         None
     }
@@ -482,6 +483,39 @@ fn gpu_test_inner(e: &mut Engine) -> Result<String, String> {
         gpu_prompt(g, &toks, &mut lb)?;
         let b_us = cpu::elapsed_us(t0);
         let max_d = lb.iter().zip(&one).map(|(a, b)| (a - b).abs()).fold(0f32, |m, d| if d.is_nan() { f32::INFINITY } else { m.max(d) });
+        // Percorsi diversi: confronto con la CPU ogni 64 posizioni (uno alla volta) e alla
+        // fine (anche a blocchi), per sapere quale sbaglia e da dove.
+        if max_d > 5.0 {
+            let dmax = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, |m, d| if d.is_nan() { f32::INFINITY } else { m.max(d) });
+            e.state.pos = 0;
+            let mut checks = Vec::new();
+            let mut cpu_at: Vec<(usize, Vec<f32>)> = Vec::new();
+            let marks = [32usize, 64, 96, 128, 224, 256, 288, 320, 448];
+            for (i, &t) in toks.iter().enumerate() {
+                e.model.forward(&mut e.state, t, &par, simd)?;
+                let gl = g.forward(t, i)?.to_vec();
+                if (i + 1) % 64 == 0 || i + 1 == toks.len() {
+                    checks.push(format!("{}: {:.2}", i + 1, dmax(&gl, &e.state.logits)));
+                }
+                if marks.contains(&(i + 1)) {
+                    cpu_at.push((i + 1, e.state.logits.clone()));
+                }
+                net::poll();
+            }
+            let end = dmax(&lb, &e.state.logits);
+            // A blocchi su prefissi: ultimo token contro la CPU.
+            let mut pre = Vec::new();
+            for (len, cl) in &cpu_at {
+                gpu_prompt(g, &toks[..*len], &mut lb)?;
+                pre.push(format!("{}: {:.2}", len, dmax(&lb, cl)));
+            }
+            notes.push(format!(
+                "confronto con la CPU, differenza massima dei logit uno alla volta per posizione [{}]; a blocchi alla fine {:.2}, sui prefissi [{}]",
+                checks.join(", "),
+                end,
+                pre.join(", ")
+            ));
+        }
         notes.push(format!(
             "domanda di {} token: uno alla volta {:.0} ms ({:.0} token/s), a blocchi {:.0} ms ({:.0} token/s, {:.1} volte più veloce); differenza massima dei logit finali {:.4}, stesso token più probabile: {}",
             long,

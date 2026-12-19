@@ -116,6 +116,12 @@ pub(super) fn init(rpc: &mut Rpc, out: &mut Vec<String>) {
         Ok(()) => format!("sensori aggiornati da GSP-RM ogni {} ms", POLL_MS),
         Err(e) => format!("sensori non disponibili: {}", e),
     });
+    // Il Dynamic Boost è dei portatili: su una scheda da tavolo (Ada) un limite di 80/150 W
+    // la strozzerebbe, se GSP-RM lo accettasse.
+    if super::ada() {
+        out.push(String::from("limite di potenza Dynamic Boost: non usato (scheda da tavolo)"));
+        return;
+    }
     out.push(match set_limit(rpc, IDLE_MW) {
         Ok(()) => {
             SUPPORTED.store(true, Relaxed);

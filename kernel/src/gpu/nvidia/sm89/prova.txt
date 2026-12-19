@@ -1,0 +1,29 @@
+sm 89
+codice 208 byte
+registri 24
+barriere 0
+istruzioni 13
+memoria locale 0
+memoria condivisa 0
+crs 0
+locale 64 1 1
+qmd 256 byte
+griglia x 384-416 y 416-432 z 448-464
+cbuf0 spostamento 0 basso 1024-1056 alto 1056-1073
+indirizzo del programma, bit che cambiano: 1544 1545 1546 1547 1548 1549 1550 1551 1552 1553 1554 1555 1556 1557 1558 1559 1560 1561 1562 1563 1564 1565 1566 1567 1568 1569 1570 1571 1572 1573 1574 1575 1576 1577 1578 1579
+
+block.u 0 L0 [] -> {
+ ur0 = s2r sr[0x25]                                   // delay=1 wr:0
+ r0  = s2r sr[0x21]                                   // delay=1 wr:1
+ r1  = mov ur0                                        // delay=4 wt=000001
+ r0  = lea r1 6 r0                                    // delay=1 wt=000010
+ r2  = mov c[0x0][0x8]                                // delay=3
+ r1  = prmt r0 [0xbbbb] rZ                            // delay=1
+ ur1 = ldc.b32 c[0x0][+0x4]                           // delay=1 wr:0
+ r2  = imad r0 0x3 r2                                 // delay=1
+ r4  = shf.l.w.u64 r0 rZ 0x2                          // delay=1
+ r5  = shf.l.w.u64.hi r0 r1 0x2                       // delay=3
+ ur0 = ldc.b32 c[0x0][+0x0]                           // delay=2 wr:1
+       st.global.a64.strong.gpu.b32 [r4..6+ur0..2] r2 // delay=2 wt=000011 rd:0
+       exit                                           // delay=1 wt=000001
+} -> []

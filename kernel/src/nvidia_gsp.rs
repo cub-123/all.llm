@@ -260,6 +260,12 @@ const EV_GSP_LOCKDOWN_NOTICE: u32 = 0x101c;
 const EV_GSP_POST_NOCAT_RECORD: u32 = 0x1020;
 
 static STARTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// GPU Ada (AD10x): GSP avviato con FWSEC e booter, MMU ver2, classi di Ampere/Ada.
+static ADA: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+pub(super) fn ada() -> bool {
+    ADA.load(core::sync::atomic::Ordering::Relaxed)
+}
 /// Per l'operazione di ripresa del sequencer: indirizzo degli argomenti di LibOS e
 /// appVersion del bootloader.
 static SEQ_BOOT: Mutex<(u64, u32)> = Mutex::new((0, 0));
@@ -795,6 +801,7 @@ pub(super) fn boot() -> Result<String, String> {
     // Blackwell GB20x: il GSP lo avvia l'FSP (messaggio COT). Ada AD10x: FWSEC-FRTS dal
     // VBIOS sul falcon GSP, poi il booter sul falcon SEC2 (nvidia_fwsec.rs).
     let fsp = arch == 0x1b;
+    ADA.store(arch == 0x19, core::sync::atomic::Ordering::Relaxed);
     if !fsp && arch != 0x19 {
         return Err(format!("architettura {:#x}: per ora Blackwell GB20x e Ada AD10x", arch));
     }
