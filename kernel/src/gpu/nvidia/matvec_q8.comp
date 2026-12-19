@@ -26,6 +26,13 @@ layout(push_constant) uniform Parametri {
     uint cols;
 } p;
 
+// Con -DBATCH un token per gl_WorkGroupID.y (domanda a blocchi): x e y dei token uno dopo
+// l'altro.
+#ifdef BATCH
+#define TB gl_WorkGroupID.y
+#else
+#define TB 0u
+#endif
 // Pezzi da 16 valori letti insieme da ogni thread a ogni giro (con -DUNROLL=n).
 #ifndef UNROLL
 #define UNROLL 1
@@ -48,6 +55,8 @@ void main() {
     uint sbase = row * (p.cols >> 5);
     float acc = 0.0;
     uint c = gl_SubgroupInvocationID;
+    // x del token, in vec4.
+    uint xb = TB * (p.cols >> 2);
     // Giri da UNROLL pezzi: prima tutte le letture dei pesi, poi i conti, così le latenze
     // della memoria si sovrappongono.
     for (; c + (UNROLL - 1) * 32u < n16; c += UNROLL * 32u) {
@@ -57,7 +66,7 @@ void main() {
         }
         for (uint u = 0u; u < UNROLL; u++) {
             uint cc = c + u * 32u;
-            uint xi = cc * 4u;
+            uint xi = xb + cc * 4u;
             float s = dot4(q[u].x, p.x.v[xi]) + dot4(q[u].y, p.x.v[xi + 1u]) + dot4(q[u].z, p.x.v[xi + 2u]) +
                       dot4(q[u].w, p.x.v[xi + 3u]);
             acc += p.sc.v[sbase + (cc >> 1)] * s;
@@ -66,13 +75,13 @@ void main() {
     // Pezzi rimasti (righe non multiple di UNROLL * 512 valori).
     for (; c < n16; c += 32u) {
         uvec4 q = p.qs.v[base + c];
-        uint xi = c * 4u;
+        uint xi = xb + c * 4u;
         float s = dot4(q.x, p.x.v[xi]) + dot4(q.y, p.x.v[xi + 1u]) + dot4(q.z, p.x.v[xi + 2u]) +
                   dot4(q.w, p.x.v[xi + 3u]);
         acc += p.sc.v[sbase + (c >> 1)] * s;
     }
     acc = subgroupAdd(acc);
     if (subgroupElect()) {
-        p.y.v[row] = acc;
+        p.y.v[TB * p.rows + row] = acc;
     }
 }

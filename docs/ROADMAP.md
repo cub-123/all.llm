@@ -245,7 +245,20 @@ poi la RTX 2080 (Turing) del PC di sviluppo, Ampere e Ada.
   aspetta un altro. 36 lanci e 36 barriere in meno per token con Qwen3-8B:
   da 103,3 a **105,0 token/s**, qwen3:14b da 56,5 a **57,4**, Qwen3-0.6B
   da 304,6 a **325,1**; 32 token greedy uguali alla CPU per tutti e tre.
-- Prossimi passi: elaborazione della domanda a blocchi, RTX 2080 (Turing)
+- ✅ Domanda a blocchi sulla GPU NVIDIA (19/12/2026): la domanda (e nella
+  chat tutta la conversazione) passa in blocchi di 32 token, ognuno in un
+  lavoro con la stessa struttura del passo di un token. Prodotti Q4_K e Q6_K
+  a piastrelle (`matmul_*`: 4 righe per warp e 8 token per thread, dp4a
+  senza saturazione: con la saturazione NAK genera 3-4 istruzioni per dp4a),
+  Q8_0 e F16 con un token per `gl_WorkGroupID.y`, programmi piccoli con la
+  variante `-DBATCH`; dentro un blocco `qk_rope_b` scrive K e V di tutti i
+  token nella cache e `attn_part_b` legge da lì. I token di un blocco non
+  pieno stanno negli ultimi posti, così i logit (solo nell'ultimo blocco)
+  vengono sempre dall'ultimo posto. Domanda di 512 token: Qwen3-8B da 104 a
+  **652 token/s**, qwen3:14b da 58 a **306**, Qwen3-0.6B da 333 a **1675**;
+  stesse risposte, logit vicini alla CPU quanto un token alla volta.
+- Prossimi passi: prodotti della domanda con i tensor core (oggi ~15% dei
+  dp4a possibili), RTX 2080 (Turing)
   del PC di sviluppo. La memoria locale degli shader servirà
   solo per programmi che riversano i registri: `nak-compila.sh` oggi li rifiuta.
 

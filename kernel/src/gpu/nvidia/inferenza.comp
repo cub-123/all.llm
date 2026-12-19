@@ -11,6 +11,7 @@
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_control_flow_attributes : require
 
 // Thread per gruppo (-DWG=n, multiplo di 32) e righe per thread nei prodotti (-DROWS=1..4).
 #ifndef WG
@@ -34,6 +35,35 @@ layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer I32
 layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer I32W { int v[]; };
 
 shared float tmp[WG / 32];
+
+// Più token insieme (-DBATCH, per la domanda): gl_WorkGroupID.y = posto del token nel
+// blocco, i buffer dei token stanno uno dopo l'altro. ctl del blocco: [0] posizione del
+// primo token, [1] primo posto usato (nei blocchi non pieni i token stanno in fondo:
+// l'ultimo è sempre nell'ultimo posto), [2] posizione dell'ultimo token, [4 + posto]
+// token. Senza BATCH: ctl[0] posizione, ctl[1] token.
+#ifdef BATCH
+#define TB gl_WorkGroupID.y
+uint tok_of(U32R ctl) {
+    return ctl.v[4u + TB];
+}
+uint pos_of(U32R ctl) {
+    return ctl.v[0] + TB - ctl.v[1];
+}
+bool slot_used(U32R ctl) {
+    return TB >= ctl.v[1];
+}
+#else
+#define TB 0u
+uint tok_of(U32R ctl) {
+    return ctl.v[1];
+}
+uint pos_of(U32R ctl) {
+    return ctl.v[0];
+}
+bool slot_used(U32R ctl) {
+    return true;
+}
+#endif
 
 float neg_inf() {
     return uintBitsToFloat(0xff800000u);
@@ -196,6 +226,426 @@ void main() {
     float scale = 1.0 / sqrt(s / float(p.n) + p.eps);
     for (uint i = lid; i < p.n; i += uint(WG)) {
         p.y.v[i] = p.x.v[i] * scale * p.w.v[i];
+    }
+}
+
+#elif defined(PROG_QK_ROPE)
+// Per la domanda a blocchi (-DBATCH): un gruppo per (testa, token), prima le n_head teste
+// di Q e poi le n_head_kv di K: RMSNorm della testa (se norm != 0), RoPE con la tabella
+// (cos, sin) della posizione del token, poi K e V nella cache in f16. Dopo una barriera
+// attn_part trova nella cache anche K e V degli altri token del blocco.
+layout(push_constant) uniform P {
+    F32 q;
+    F32 k;
+    F32R v;
+    F32R qn;
+    F32R kn;
+    F32R rope;
+    H16W kc;
+    H16W vc;
+    U32R ctl;
+    uint n_head;
+    uint n_head_kv;
+    uint head_dim;
+    uint neox;
+    uint norm;
+    float eps;
+} p;
+
+shared float hv[256];
+
+void main() {
+    if (!slot_used(p.ctl)) {
+        return;
+    }
+    uint h = gl_WorkGroupID.x;
+    uint pos = pos_of(p.ctl);
+    bool is_k = h >= p.n_head;
+    uint hh = is_k ? h - p.n_head : h;
+    // Vettori del token: Q ha n_head teste, K e V n_head_kv.
+    uint base = ((is_k ? p.n_head_kv : p.n_head) * TB + hh) * p.head_dim;
+    uint vbase = (p.n_head_kv * TB + hh) * p.head_dim;
+    uint i = gl_LocalInvocationID.x;
+    float val = 0.0;
+    if (i < p.head_dim) {
+        val = is_k ? p.k.v[base + i] : p.q.v[base + i];
+    }
+    if (p.norm != 0u) {
+        float s = group_sum(val * val);
+        float w = 0.0;
+        if (i < p.head_dim) {
+            w = is_k ? p.kn.v[i] : p.qn.v[i];
+        }
+        val = val / sqrt(s / float(p.head_dim) + p.eps) * w;
+    }
+    if (i < p.head_dim) {
+        hv[i] = val;
+    }
+    barrier();
+    uint half_dim = p.head_dim >> 1;
+    if (i < p.head_dim) {
+        uint pair, j;
+        bool first;
+        if (p.neox != 0u) {
+            pair = i % half_dim;
+            first = i < half_dim;
+            j = first ? i + half_dim : i - half_dim;
+        } else {
+            pair = i >> 1;
+            first = (i & 1u) == 0u;
+            j = first ? i + 1u : i - 1u;
+        }
+        uint ro = pos * p.head_dim + 2u * pair;
+        float c = p.rope.v[ro];
+        float s = p.rope.v[ro + 1u];
+        float x0 = first ? hv[i] : hv[j];
+        float x1 = first ? hv[j] : hv[i];
+        float r = first ? x0 * c - x1 * s : x0 * s + x1 * c;
+        if (is_k) {
+            p.k.v[base + i] = r;
+            uint o = (pos * p.n_head_kv + hh) * p.head_dim + i;
+            p.kc.v[o] = float16_t(r);
+            p.vc.v[o] = float16_t(p.v.v[vbase + i]);
+        } else {
+            p.q.v[base + i] = r;
+        }
+    }
+}
+
+#elif defined(PROG_ATTN_PART)
+// Attenzione della domanda a blocchi (-DBATCH), dopo QK_ROPE: K e V di tutte le
+// posizioni sono nella cache. Un gruppo per (testa di Q, blocco di 256 posizioni) e per
+// token (gl_WorkGroupID.y); ogni token vede le posizioni fino alla sua; i blocchi oltre
+// la sua posizione escono subito. Ogni
+// gruppo lascia massimo, somma degli esponenziali e somma pesata (non normalizzata)
+// dei valori V del suo blocco. head_dim multiplo di 8 e al massimo 128.
+layout(push_constant) uniform P {
+    F32R q;
+    U4R kc;
+    U32R vc;
+    F32W part_o;
+    F32W part_ms;
+    U32R ctl;
+    uint n_head;
+    uint n_head_kv;
+    uint head_dim;
+    uint nch;
+    float scale;
+} p;
+
+// Con -DHEAD_DIM=n la dimensione è una costante: i cicli si srotolano e le letture della
+// cache K e V partono tutte insieme (il programma è limitato dalla latenza).
+#ifdef HEAD_DIM
+#define HD uint(HEAD_DIM)
+#else
+#define HD p.head_dim
+#endif
+
+shared float qs[128];
+shared float e[256];
+shared float acc[8][128];
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    // Testa che varia più in fretta: la griglia (n_head * blocchi fino alla posizione)
+    // la aggiorna la CPU a ogni token.
+    uint h = gl_WorkGroupID.x % p.n_head;
+    uint c = gl_WorkGroupID.x / p.n_head;
+    uint pos = pos_of(p.ctl);
+    uint t0 = c * 256u;
+    if (!slot_used(p.ctl) || t0 > pos) {
+        return;
+    }
+    // Testa fra quelle di tutti i token del blocco.
+    uint ht = TB * p.n_head + h;
+    uint kvh = h / (p.n_head / p.n_head_kv);
+    uint kv_dim = p.n_head_kv * HD;
+    if (lid < HD) {
+        qs[lid] = p.q.v[ht * HD + lid];
+    }
+    barrier();
+    uint t = t0 + lid;
+    float s = neg_inf();
+    if (t <= pos) {
+        uint kb = (t * kv_dim + kvh * HD) >> 3;
+        float d = 0.0;
+        for (uint i = 0u; i < (HD >> 3); i++) {
+            uvec4 kk = p.kc.v[kb + i];
+            vec2 a = unpackHalf2x16(kk.x);
+            vec2 b = unpackHalf2x16(kk.y);
+            vec2 cc = unpackHalf2x16(kk.z);
+            vec2 dd = unpackHalf2x16(kk.w);
+            uint o = 8u * i;
+            d += qs[o] * a.x + qs[o + 1u] * a.y + qs[o + 2u] * b.x + qs[o + 3u] * b.y + qs[o + 4u] * cc.x +
+                 qs[o + 5u] * cc.y + qs[o + 6u] * dd.x + qs[o + 7u] * dd.y;
+        }
+        s = d * p.scale;
+    }
+    float m = group_max(s);
+    float ev = t <= pos ? exp(s - m) : 0.0;
+    float sum = group_sum(ev);
+    e[lid] = ev;
+    barrier();
+    // Valori: ogni warp un ottavo delle posizioni, ogni thread quattro dimensioni.
+    uint lane = gl_SubgroupInvocationID;
+    uint wq = gl_SubgroupID;
+    if (4u * lane < HD) {
+        vec4 o = vec4(0.0);
+        uint last = min(pos - t0, 255u);
+        uint j = wq;
+        uint vstep = (8u * kv_dim) >> 1;
+        uint vb = (((t0 + j) * kv_dim + kvh * HD) >> 1) + 2u * lane;
+        // Quattro posizioni per giro: prima le letture, poi i conti.
+        for (; j + 24u <= last; j += 32u) {
+            uvec2 v0 = uvec2(p.vc.v[vb], p.vc.v[vb + 1u]);
+            uvec2 v1 = uvec2(p.vc.v[vb + vstep], p.vc.v[vb + vstep + 1u]);
+            uvec2 v2 = uvec2(p.vc.v[vb + 2u * vstep], p.vc.v[vb + 2u * vstep + 1u]);
+            uvec2 v3 = uvec2(p.vc.v[vb + 3u * vstep], p.vc.v[vb + 3u * vstep + 1u]);
+            o += e[j] * vec4(unpackHalf2x16(v0.x), unpackHalf2x16(v0.y));
+            o += e[j + 8u] * vec4(unpackHalf2x16(v1.x), unpackHalf2x16(v1.y));
+            o += e[j + 16u] * vec4(unpackHalf2x16(v2.x), unpackHalf2x16(v2.y));
+            o += e[j + 24u] * vec4(unpackHalf2x16(v3.x), unpackHalf2x16(v3.y));
+            vb += 4u * vstep;
+        }
+        for (; j <= last; j += 8u) {
+            o += e[j] * vec4(unpackHalf2x16(p.vc.v[vb]), unpackHalf2x16(p.vc.v[vb + 1u]));
+            vb += vstep;
+        }
+        acc[wq][4u * lane] = o.x;
+        acc[wq][4u * lane + 1u] = o.y;
+        acc[wq][4u * lane + 2u] = o.z;
+        acc[wq][4u * lane + 3u] = o.w;
+    }
+    barrier();
+    uint slot = ht * p.nch + c;
+    if (lid < HD) {
+        float r = 0.0;
+        for (uint k = 0u; k < 8u; k++) {
+            r += acc[k][lid];
+        }
+        p.part_o.v[slot * HD + lid] = r;
+    }
+    if (lid == 0u) {
+        p.part_ms.v[2u * slot] = m;
+        p.part_ms.v[2u * slot + 1u] = sum;
+    }
+}
+
+#elif defined(PROG_MATMUL_Q4K_Q8) || defined(PROG_MATMUL_Q6K_Q8)
+// y = W x per i token della domanda a blocchi, W nei formati K e x in Q8_K (attivazioni e
+// uscite dei token una dopo l'altra). Ogni warp fa RW righe consecutive per NT token
+// (gl_WorkGroupID.y = gruppo di NT token): ogni pezzo di attivazioni letto serve RW righe
+// e ogni pezzo di pesi NT token. I parziali di ogni thread restano in float e si sommano
+// nel warp solo alla fine (niente shuffle per blocco): stessi conti interi della CPU per
+// ogni pezzo, somme in float in un ordine un po' diverso da MATVEC_*.
+#ifndef NT
+#define NT 8
+#endif
+#define RW 4
+layout(push_constant) uniform P {
+    U4R w;
+    U4R xq;
+    F32R xd;
+    I32R xs;
+    F32W y;
+    uint rows;
+    uint cols;
+} p;
+
+// Accumulatori: riga r, token t (t < 4 in a, gli altri in b).
+#define ACC(a, b, t, v) \
+    if ((t) < 4u) {     \
+        a[t] += v;      \
+    } else {            \
+        b[(t)-4u] += v; \
+    }
+
+#if defined(PROG_MATMUL_Q4K_Q8)
+// Pezzo di un thread: un quarto di blocco Q4_K (due sotto-blocchi da 32 valori).
+struct WP {
+    uvec4 q0, q1;
+    float sc0, m0, sc1, m1, d, dmin;
+};
+
+WP load_w(uint row, uint b, uint pp, uint nb, bool ok) {
+    WP w;
+    w.q0 = uvec4(0u);
+    w.q1 = uvec4(0u);
+    w.sc0 = 0.0;
+    w.m0 = 0.0;
+    w.sc1 = 0.0;
+    w.m1 = 0.0;
+    w.d = 0.0;
+    w.dmin = 0.0;
+    if (ok) {
+        uint blk = (row * nb + b) * 9u;
+        uvec4 h = p.w.v[blk];
+        w.q0 = p.w.v[blk + 1u + 2u * pp];
+        w.q1 = p.w.v[blk + 2u + 2u * pp];
+        scale_min_k4(h, 2u * pp, w.sc0, w.m0);
+        scale_min_k4(h, 2u * pp + 1u, w.sc1, w.m1);
+        vec2 dm = unpackHalf2x16(h.x);
+        w.d = dm.x;
+        w.dmin = dm.y;
+    }
+    return w;
+}
+
+float part(WP w, uvec4 xa0, uvec4 xa1, uvec4 xb0, uvec4 xb1, ivec4 xsv, float yd) {
+    uint qq[8] = uint[8](w.q0.x, w.q0.y, w.q0.z, w.q0.w, w.q1.x, w.q1.y, w.q1.z, w.q1.w);
+    uint xl[8] = uint[8](xa0.x, xa0.y, xa0.z, xa0.w, xa1.x, xa1.y, xa1.z, xa1.w);
+    uint xh[8] = uint[8](xb0.x, xb0.y, xb0.z, xb0.w, xb1.x, xb1.y, xb1.z, xb1.w);
+    int lo = 0, hi = 0;
+    for (uint k = 0u; k < 8u; k++) {
+        lo = lo + dotPacked4x8EXT(int(qq[k] & 0x0f0f0f0fu), int(xl[k]));
+        hi = hi + dotPacked4x8EXT(int((qq[k] >> 4) & 0x0f0f0f0fu), int(xh[k]));
+    }
+    int sumi = int(w.sc0) * lo + int(w.sc1) * hi;
+    int summ = int(w.m0) * (xsv.x + xsv.y) + int(w.m1) * (xsv.z + xsv.w);
+    return w.d * yd * float(sumi) - w.dmin * yd * float(summ);
+}
+
+void main() {
+    uint row0 = (gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID) * uint(RW);
+    if (row0 >= p.rows) {
+        return;
+    }
+    uint lane = gl_SubgroupInvocationID;
+    uint nb = p.cols >> 8;
+    uint units = nb * 4u;
+    uint t0 = gl_WorkGroupID.y * uint(NT);
+    vec4 a0 = vec4(0.0), b0 = vec4(0.0), a1 = vec4(0.0), b1 = vec4(0.0);
+    vec4 a2 = vec4(0.0), b2 = vec4(0.0), a3 = vec4(0.0), b3 = vec4(0.0);
+    for (uint base = 0u; base < units; base += 32u) {
+        uint u = base + lane;
+        bool ok = u < units;
+        uint b = u >> 2, pp = u & 3u;
+        WP w0 = load_w(row0, b, pp, nb, ok);
+        WP w1 = load_w(row0 + 1u, b, pp, nb, ok && row0 + 1u < p.rows);
+        WP w2 = load_w(row0 + 2u, b, pp, nb, ok && row0 + 2u < p.rows);
+        WP w3 = load_w(row0 + 3u, b, pp, nb, ok && row0 + 3u < p.rows);
+        if (!ok) {
+            continue;
+        }
+        uint xo = (b * 256u + pp * 64u) >> 4;
+        [[unroll]] for (uint t = 0u; t < uint(NT); t++) {
+            uint tk = t0 + t;
+            uint xt = tk * (p.cols >> 4) + xo;
+            uvec4 xa0 = p.xq.v[xt], xa1 = p.xq.v[xt + 1u], xb0 = p.xq.v[xt + 2u], xb1 = p.xq.v[xt + 3u];
+            ivec4 xsv = ivec4(p.xs.v[xt], p.xs.v[xt + 1u], p.xs.v[xt + 2u], p.xs.v[xt + 3u]);
+            float yd = p.xd.v[tk * nb + b];
+            ACC(a0, b0, t, part(w0, xa0, xa1, xb0, xb1, xsv, yd));
+            ACC(a1, b1, t, part(w1, xa0, xa1, xb0, xb1, xsv, yd));
+            ACC(a2, b2, t, part(w2, xa0, xa1, xb0, xb1, xsv, yd));
+            ACC(a3, b3, t, part(w3, xa0, xa1, xb0, xb1, xsv, yd));
+        }
+    }
+#else
+// Pezzo di un thread: 32 valori di un blocco Q6_K (blocchi allargati a 224 byte).
+struct WP {
+    uvec4 v0, v1;
+    int s0, s1;
+    float d;
+};
+
+WP load_w(uint row, uint b, uint hf, uint q, uint nb, bool ok) {
+    WP w;
+    w.v0 = uvec4(0u);
+    w.v1 = uvec4(0u);
+    w.s0 = 0;
+    w.s1 = 0;
+    w.d = 0.0;
+    if (ok) {
+        uint blk = (row * nb + b) * 14u;
+        // ql: 32 byte da hf*64 + (q&1)*32 (nibble basso o alto secondo q>>1);
+        // qh: 32 byte da 128 + hf*32 (2 bit a 2q).
+        uint qlo = blk + (hf * 64u + (q & 1u) * 32u) / 16u;
+        uint qho = blk + (128u + hf * 32u) / 16u;
+        uvec4 l0 = p.w.v[qlo], l1 = p.w.v[qlo + 1u], h0 = p.w.v[qho], h1 = p.w.v[qho + 1u];
+        uint ls = (q >> 1) * 4u, hs = 2u * q;
+        w.v0 = ((l0 >> ls) & 0x0f0f0f0fu) | (((h0 >> hs) & 0x03030303u) << 4);
+        w.v1 = ((l1 >> ls) & 0x0f0f0f0fu) | (((h1 >> hs) & 0x03030303u) << 4);
+        uvec4 sv = p.w.v[blk + 12u];
+        uint g = hf * 8u + 2u * q;
+        w.s0 = sbyte(byte_of(sv, g));
+        w.s1 = sbyte(byte_of(sv, g + 1u));
+        w.d = unpackHalf2x16(p.w.v[blk + 13u].x).x;
+    }
+    return w;
+}
+
+float part(WP w, uvec4 x0, uvec4 x1, int xs0, int xs1, float yd) {
+    int a0 = 0, a1 = 0;
+    a0 = a0 + dotPacked4x8EXT(int(w.v0.x), int(x0.x));
+    a0 = a0 + dotPacked4x8EXT(int(w.v0.y), int(x0.y));
+    a0 = a0 + dotPacked4x8EXT(int(w.v0.z), int(x0.z));
+    a0 = a0 + dotPacked4x8EXT(int(w.v0.w), int(x0.w));
+    a1 = a1 + dotPacked4x8EXT(int(w.v1.x), int(x1.x));
+    a1 = a1 + dotPacked4x8EXT(int(w.v1.y), int(x1.y));
+    a1 = a1 + dotPacked4x8EXT(int(w.v1.z), int(x1.z));
+    a1 = a1 + dotPacked4x8EXT(int(w.v1.w), int(x1.w));
+    a0 -= 32 * xs0;
+    a1 -= 32 * xs1;
+    return w.d * yd * float(w.s0 * a0 + w.s1 * a1);
+}
+
+void main() {
+    uint row0 = (gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID) * uint(RW);
+    if (row0 >= p.rows) {
+        return;
+    }
+    uint lane = gl_SubgroupInvocationID;
+    uint nb = p.cols >> 8;
+    uint units = nb * 8u;
+    uint t0 = gl_WorkGroupID.y * uint(NT);
+    vec4 a0 = vec4(0.0), b0 = vec4(0.0), a1 = vec4(0.0), b1 = vec4(0.0);
+    vec4 a2 = vec4(0.0), b2 = vec4(0.0), a3 = vec4(0.0), b3 = vec4(0.0);
+    for (uint base = 0u; base < units; base += 32u) {
+        uint u = base + lane;
+        bool ok = u < units;
+        uint b = u >> 3, hf = (u >> 2) & 1u, q = u & 3u;
+        WP w0 = load_w(row0, b, hf, q, nb, ok);
+        WP w1 = load_w(row0 + 1u, b, hf, q, nb, ok && row0 + 1u < p.rows);
+        WP w2 = load_w(row0 + 2u, b, hf, q, nb, ok && row0 + 2u < p.rows);
+        WP w3 = load_w(row0 + 3u, b, hf, q, nb, ok && row0 + 3u < p.rows);
+        if (!ok) {
+            continue;
+        }
+        uint xo = (b * 256u + hf * 128u + q * 32u) >> 4;
+        uint g = hf * 8u + 2u * q;
+        [[unroll]] for (uint t = 0u; t < uint(NT); t++) {
+            uint tk = t0 + t;
+            uint xt = tk * (p.cols >> 4) + xo;
+            uvec4 x0 = p.xq.v[xt], x1 = p.xq.v[xt + 1u];
+            uint so = tk * (p.cols >> 4) + b * 16u + g;
+            int xs0 = p.xs.v[so], xs1 = p.xs.v[so + 1u];
+            float yd = p.xd.v[tk * nb + b];
+            ACC(a0, b0, t, part(w0, x0, x1, xs0, xs1, yd));
+            ACC(a1, b1, t, part(w1, x0, x1, xs0, xs1, yd));
+            ACC(a2, b2, t, part(w2, x0, x1, xs0, xs1, yd));
+            ACC(a3, b3, t, part(w3, x0, x1, xs0, xs1, yd));
+        }
+    }
+#endif
+    // Somme nel warp e uscite: token t, righe row0 .. row0 + RW - 1.
+    [[unroll]] for (uint t = 0u; t < uint(NT); t++) {
+        float s0 = subgroupAdd(t < 4u ? a0[t] : b0[t - 4u]);
+        float s1 = subgroupAdd(t < 4u ? a1[t] : b1[t - 4u]);
+        float s2 = subgroupAdd(t < 4u ? a2[t] : b2[t - 4u]);
+        float s3 = subgroupAdd(t < 4u ? a3[t] : b3[t - 4u]);
+        if (subgroupElect()) {
+            uint o = (t0 + t) * p.rows + row0;
+            p.y.v[o] = s0;
+            if (row0 + 1u < p.rows) {
+                p.y.v[o + 1u] = s1;
+            }
+            if (row0 + 2u < p.rows) {
+                p.y.v[o + 2u] = s2;
+            }
+            if (row0 + 3u < p.rows) {
+                p.y.v[o + 3u] = s3;
+            }
+        }
     }
 }
 
@@ -415,11 +865,22 @@ layout(push_constant) uniform P {
     U32R ctl;
     uint head_dim;
     uint nch;
+#ifdef BATCH
+    uint n_head;
+#endif
 } p;
 
 void main() {
+#ifdef BATCH
+    if (!slot_used(p.ctl)) {
+        return;
+    }
+    // Testa fra quelle di tutti i token del blocco.
+    uint h = TB * p.n_head + gl_WorkGroupID.x;
+#else
     uint h = gl_WorkGroupID.x;
-    uint nc = p.ctl.v[0] / 256u + 1u;
+#endif
+    uint nc = pos_of(p.ctl) / 256u + 1u;
     uint ms = h * p.nch * 2u;
     float mx = neg_inf();
     for (uint c = 0u; c < nc; c++) {
@@ -449,6 +910,7 @@ layout(push_constant) uniform P {
 void main() {
     uint i = gl_GlobalInvocationID.x;
     if (i < p.n) {
+        i += TB * p.n;
         float x = p.g.v[i];
         p.g.v[i] = x / (1.0 + exp(-x)) * p.u.v[i];
     }
@@ -465,7 +927,7 @@ layout(push_constant) uniform P {
 void main() {
     uint i = gl_GlobalInvocationID.x;
     if (i < p.n) {
-        p.x.v[i] += p.y.v[i];
+        p.x.v[TB * p.n + i] += p.y.v[i];
     }
 }
 
@@ -506,10 +968,17 @@ layout(push_constant) uniform P {
     U32W q;
     F32W d;
     I32W s;
+#ifdef BATCH
+    uint n;
+#endif
 } p;
 
 void main() {
+#ifdef BATCH
+    uint b = gl_WorkGroupID.x + TB * (p.n >> 8);
+#else
     uint b = gl_WorkGroupID.x;
+#endif
     uint i = b * 256u + gl_LocalInvocationID.x;
     float x = p.g.v[i];
     float r = x / (1.0 + exp(-x)) * p.u.v[i];
@@ -541,20 +1010,23 @@ layout(push_constant) uniform P {
 
 void main() {
     uint lid = gl_LocalInvocationID.x;
+    // Vettore del token (con BATCH, i vettori dei token sono uno dopo l'altro).
+    uint o0 = TB * p.n;
     float s2 = 0.0;
     uint i0 = lid;
     // Quattro valori per giro: le letture partono insieme.
     for (; i0 + 768u < p.n; i0 += 1024u) {
-        vec4 v = vec4(p.xin.v[i0], p.xin.v[i0 + 256u], p.xin.v[i0 + 512u], p.xin.v[i0 + 768u]);
+        uint j = o0 + i0;
+        vec4 v = vec4(p.xin.v[j], p.xin.v[j + 256u], p.xin.v[j + 512u], p.xin.v[j + 768u]);
         if (p.add != 0u) {
-            v += vec4(p.y.v[i0], p.y.v[i0 + 256u], p.y.v[i0 + 512u], p.y.v[i0 + 768u]);
+            v += vec4(p.y.v[j], p.y.v[j + 256u], p.y.v[j + 512u], p.y.v[j + 768u]);
         }
         s2 += dot(v, v);
     }
     for (; i0 < p.n; i0 += 256u) {
-        float v = p.xin.v[i0];
+        float v = p.xin.v[o0 + i0];
         if (p.add != 0u) {
-            v += p.y.v[i0];
+            v += p.y.v[o0 + i0];
         }
         s2 += v * v;
     }
@@ -562,15 +1034,15 @@ void main() {
     float scale = 1.0 / sqrt(s2 / float(p.n) + p.eps);
     uint b = gl_WorkGroupID.x;
     uint i = b * 256u + lid;
-    float v = p.xin.v[i];
+    float v = p.xin.v[o0 + i];
     if (p.add != 0u) {
-        v += p.y.v[i];
-        p.xout.v[i] = v;
+        v += p.y.v[o0 + i];
+        p.xout.v[o0 + i] = v;
     }
     float o = v * scale * p.w.v[i];
-    p.outv.v[i] = o;
+    p.outv.v[o0 + i] = o;
     if (p.quant != 0u) {
-        quant_block(b, o, true, p.q, p.d, p.s);
+        quant_block(b + TB * (p.n >> 8), o, true, p.q, p.d, p.s);
     }
 }
 
@@ -587,14 +1059,27 @@ layout(push_constant) uniform P {
     I32W s;
     uint head_dim;
     uint nch;
+#ifdef BATCH
+    // Dimensione dell'uscita di un token (n_head * head_dim).
+    uint n;
+#endif
 } p;
 
 void main() {
+#ifdef BATCH
+    if (!slot_used(p.ctl)) {
+        return;
+    }
+    uint nq = p.n;
+#else
+    uint nq = 0u;
+#endif
     uint b = gl_WorkGroupID.x;
     uint oi = b * 256u + gl_LocalInvocationID.x;
-    uint h = oi / p.head_dim;
+    // Testa fra quelle di tutti i token del blocco (le uscite di attn_part sono per token).
+    uint h = TB * (nq / p.head_dim) + oi / p.head_dim;
     uint dd = oi % p.head_dim;
-    uint nc = p.ctl.v[0] / 256u + 1u;
+    uint nc = pos_of(p.ctl) / 256u + 1u;
     uint ms = h * p.nch * 2u;
     float mx = neg_inf();
     for (uint c = 0u; c < nc; c++) {
@@ -608,8 +1093,8 @@ void main() {
         o += e * p.part_o.v[(h * p.nch + c) * p.head_dim + dd];
     }
     o = o / tot;
-    p.outv.v[oi] = o;
-    quant_block(b, o, true, p.q, p.d, p.s);
+    p.outv.v[TB * nq + oi] = o;
+    quant_block(b + TB * (nq >> 8), o, true, p.q, p.d, p.s);
 }
 
 #elif defined(PROG_MATVEC_Q4K_Q8)
@@ -654,8 +1139,8 @@ void main() {
             uint xh[8] = uint[8](xb0.x, xb0.y, xb0.z, xb0.w, xb1.x, xb1.y, xb1.z, xb1.w);
             int lo = 0, hi = 0;
             for (uint k = 0u; k < 8u; k++) {
-                lo = dotPacked4x8AccSatEXT(int(qq[k] & 0x0f0f0f0fu), int(xl[k]), lo);
-                hi = dotPacked4x8AccSatEXT(int((qq[k] >> 4) & 0x0f0f0f0fu), int(xh[k]), hi);
+                lo = lo + dotPacked4x8EXT(int(qq[k] & 0x0f0f0f0fu), int(xl[k]));
+                hi = hi + dotPacked4x8EXT(int((qq[k] >> 4) & 0x0f0f0f0fu), int(xh[k]));
             }
             float sc0, m0, sc1, m1;
             scale_min_k4(h, 2u * pp, sc0, m0);
@@ -727,9 +1212,9 @@ void main() {
             for (uint k = 0u; k < 8u; k++) {
                 uint v = ((lw[k] >> ls) & 0x0f0f0f0fu) | (((hw[k] >> hs) & 0x03030303u) << 4);
                 if (k < 4u) {
-                    a0 = dotPacked4x8AccSatEXT(int(v), int(xw[k]), a0);
+                    a0 = a0 + dotPacked4x8EXT(int(v), int(xw[k]));
                 } else {
-                    a1 = dotPacked4x8AccSatEXT(int(v), int(xw[k]), a1);
+                    a1 = a1 + dotPacked4x8EXT(int(v), int(xw[k]));
                 }
             }
             uint g = hf * 8u + 2u * q;
@@ -766,9 +1251,9 @@ layout(push_constant) uniform P {
 void main() {
     uint i = gl_GlobalInvocationID.x;
     if (i < p.cols) {
-        uint row = p.ctl.v[1];
+        uint row = tok_of(p.ctl);
         uint b = row * p.cols + i;
-        p.x.v[i] = p.sc.v[row * (p.cols >> 5) + (i >> 5)] * float(sbyte(byte_at(p.qs, b)));
+        p.x.v[TB * p.cols + i] = p.sc.v[row * (p.cols >> 5) + (i >> 5)] * float(sbyte(byte_at(p.qs, b)));
     }
 }
 
@@ -786,7 +1271,7 @@ void main() {
     if (i >= p.cols) {
         return;
     }
-    uint blk = (p.ctl.v[1] * (p.cols >> 8) + (i >> 8)) * 144u;
+    uint blk = (tok_of(p.ctl) * (p.cols >> 8) + (i >> 8)) * 144u;
     uint r = i & 255u, j = r >> 6, l = r & 63u;
     uint hw = blk >> 2;
     uvec4 h = uvec4(p.w.v[hw], p.w.v[hw + 1u], p.w.v[hw + 2u], p.w.v[hw + 3u]);
@@ -795,7 +1280,7 @@ void main() {
     uint q = byte_at(p.w, blk + 16u + 32u * j + (l & 31u));
     q = l < 32u ? (q & 0xfu) : (q >> 4);
     vec2 dm = unpackHalf2x16(h.x);
-    p.x.v[i] = dm.x * sc * float(q) - dm.y * m;
+    p.x.v[TB * p.cols + i] = dm.x * sc * float(q) - dm.y * m;
 }
 
 #elif defined(PROG_EMBED_Q6K)
@@ -812,14 +1297,14 @@ void main() {
     if (i >= p.cols) {
         return;
     }
-    uint blk = (p.ctl.v[1] * (p.cols >> 8) + (i >> 8)) * 224u;
+    uint blk = (tok_of(p.ctl) * (p.cols >> 8) + (i >> 8)) * 224u;
     uint r = i & 255u, hf = r >> 7, rr = r & 127u, q = rr >> 5, l = rr & 31u;
     uint ql = byte_at(p.w, blk + hf * 64u + l + (q & 1u) * 32u);
     uint lo = (ql >> ((q >> 1) * 4u)) & 0xfu;
     uint hi = (byte_at(p.w, blk + 128u + hf * 32u + l) >> (2u * q)) & 3u;
     float sc = float(sbyte(byte_at(p.w, blk + 192u + hf * 8u + (l >> 4) + 2u * q)));
     float d = unpackHalf2x16(p.w.v[(blk + 208u) >> 2]).x;
-    p.x.v[i] = d * sc * float(int(lo | (hi << 4)) - 32);
+    p.x.v[TB * p.cols + i] = d * sc * float(int(lo | (hi << 4)) - 32);
 }
 
 #elif defined(PROG_MATVEC_Q4K)
@@ -979,8 +1464,9 @@ void main() {
     vec4 acc = vec4(0.0); // vec4, non array: niente memoria locale
     if (row0 < p.rows) {
         uint nr = min(p.rows - row0, uint(ROWS));
+        uint xo = TB * (p.cols >> 2);
         for (uint u = sub; u < nc; u += p.lpr) {
-            vec4 xa = p.x.v[2u * u], xb = p.x.v[2u * u + 1u];
+            vec4 xa = p.x.v[xo + 2u * u], xb = p.x.v[xo + 2u * u + 1u];
             for (uint r = 0u; r < uint(ROWS); r++) {
                 if (r >= nr) {
                     break;
@@ -994,7 +1480,7 @@ void main() {
     for (uint r = 0u; r < uint(ROWS); r++) {
         float v = seg_sum(acc[r], p.lpr);
         if (sub == 0u && row0 + r < p.rows) {
-            p.y.v[row0 + r] = v;
+            p.y.v[TB * p.rows + row0 + r] = v;
         }
     }
 }

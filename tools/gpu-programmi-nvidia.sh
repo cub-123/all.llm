@@ -20,3 +20,20 @@ NAK_DEFINES="-DPROG_MATVEC_F16 -DROWS=4" tools/nak-compila.sh "$dir/inferenza.co
 for u in 1 2 4; do
     NAK_DEFINES="-DUNROLL=$u" tools/nak-compila.sh "$dir/matvec_q8.comp" "$dir/matvec_q8_u$u"
 done
+
+# Domanda a blocchi (-DBATCH: un token per gl_WorkGroupID.y), con il suffisso _b; prodotti
+# nei formati K a piastrelle di 8 token (matmul_*).
+for prog in embed_q8 embed_q4k embed_q6k add_rmsnorm_q8k swiglu_q8k swiglu attn_combine_q8k attn_combine add qk_rope attn_part; do
+    def=$(tr '[:lower:]' '[:upper:]' <<<"$prog")
+    NAK_DEFINES="-DPROG_$def -DBATCH" tools/nak-compila.sh "$dir/inferenza.comp" "$dir/${prog}_b"
+done
+for hd in 128 64; do
+    NAK_DEFINES="-DPROG_ATTN_PART -DBATCH -DHEAD_DIM=$hd" tools/nak-compila.sh "$dir/inferenza.comp" "$dir/attn_part_b_h$hd"
+done
+# Gruppi da 128 thread: con ~170 registri per thread ne entrano 3 per SM (12 warp).
+for prog in matmul_q4k_q8 matmul_q6k_q8; do
+    def=$(tr '[:lower:]' '[:upper:]' <<<"$prog")
+    NAK_DEFINES="-DPROG_$def -DWG=128" tools/nak-compila.sh "$dir/inferenza.comp" "$dir/$prog"
+done
+NAK_DEFINES="-DPROG_MATVEC_F16 -DROWS=4 -DBATCH" tools/nak-compila.sh "$dir/inferenza.comp" "$dir/matvec_f16_b"
+NAK_DEFINES="-DUNROLL=2 -DBATCH" tools/nak-compila.sh "$dir/matvec_q8.comp" "$dir/matvec_q8_b"

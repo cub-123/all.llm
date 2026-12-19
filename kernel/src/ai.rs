@@ -105,6 +105,41 @@ impl Gpu {
             Gpu::Nvidia(g) => g.forward_x(x, pos),
         }
     }
+    /// Perché la domanda a blocchi non c'è.
+    fn batch_note(&self) -> String {
+        match self {
+            Gpu::Amd(_) => String::from("solo sulla GPU NVIDIA"),
+            Gpu::Nvidia(g) => g.batch_note.clone(),
+        }
+    }
+    /// Token per blocco della domanda a blocchi (0: un token alla volta).
+    fn batch(&self) -> usize {
+        match self {
+            Gpu::Amd(_) => 0,
+            Gpu::Nvidia(g) => g.batch_size(),
+        }
+    }
+    fn forward_batch(&self, t: &[u32], pos: usize, logits: bool) -> Result<Option<&[f32]>, String> {
+        match self {
+            Gpu::Amd(_) => Err(String::from("domanda a blocchi non disponibile")),
+            Gpu::Nvidia(g) => g.forward_batch(t, pos, logits),
+        }
+    }
+}
+
+/// Domanda elaborata a blocchi sulla GPU: logit dell'ultimo token in `logits`.
+fn gpu_prompt(g: &Gpu, ids: &[u32], logits: &mut [f32]) -> Result<(), String> {
+    let nb = g.batch();
+    let mut i = 0;
+    while i < ids.len() {
+        let end = (i + nb).min(ids.len());
+        if let Some(lg) = g.forward_batch(&ids[i..end], i, end == ids.len())? {
+            logits.copy_from_slice(lg);
+        }
+        i = end;
+        net::poll();
+    }
+    Ok(())
 }
 
 /// Carica il modello sulla GPU pronta, se c'è (prima la AMD, poi la NVIDIA).
@@ -248,7 +283,11 @@ pub fn gpu_profile() -> Result<String, String> {
         Some(Gpu::Nvidia(g)) => {
             let tok = e.tok.encode("Ciao", false).first().copied().unwrap_or(0);
             let t = g.time_tokens(tok, 100)?;
-            Ok(format!("{}; {}", t, g.profile(tok, 100)?))
+            let mut r = format!("{}; {}", t, g.profile(tok, 100)?);
+            if g.batch_size() > 0 && g.ctx > 512 {
+                r.push_str(&format!("; {}", g.profile_batch(tok, 480)?));
+            }
+            Ok(r)
         }
         _ => Err(String::from("profilo disponibile solo con il modello sulla GPU NVIDIA")),
     }
@@ -325,6 +364,7 @@ fn gpu_test_inner(e: &mut Engine) -> Result<String, String> {
     let argmax = |v: &[f32]| v.iter().enumerate().fold((0, f32::NEG_INFINITY), |b, (i, &x)| if x > b.1 { (i, x) } else { b }).0;
     let (mut max_diff, mut max_logit, mut same) = (0f32, 0f32, 0usize);
     let (mut cpu_us, mut gpu_us) = (0u64, 0u64);
+    let mut gpu_last: Vec<f32> = Vec::new();
     for (i, &tk) in ids.iter().enumerate() {
         let t0 = cpu::rdtsc();
         e.model.forward(&mut e.state, tk, &par, simd)?;
@@ -333,6 +373,9 @@ fn gpu_test_inner(e: &mut Engine) -> Result<String, String> {
         let cpu_logits = e.state.logits.clone();
         let lg = gpu_forward(&e.model, &mut e.state, g, tk, i, &par, simd)?;
         gpu_us += cpu::elapsed_us(t0);
+        if i + 1 == ids.len() {
+            gpu_last = lg.to_vec();
+        }
         e.state.logits.copy_from_slice(&cpu_logits);
         for (a, b) in lg.iter().zip(e.state.logits.iter()) {
             let d = (a - b).abs();
@@ -356,6 +399,28 @@ fn gpu_test_inner(e: &mut Engine) -> Result<String, String> {
         cpu_us as f64 / 1e3 / ids.len() as f64,
         gpu_us as f64 / 1e3 / ids.len() as f64
     ));
+    // Domanda a blocchi: stessi logit dell'ultimo token dei token uno alla volta (riscrive
+    // K e V della domanda nella cache: la generazione che segue parte da lì).
+    if g.batch() > 0 {
+        let mut lb = alloc::vec![0f32; e.state.logits.len()];
+        let t0 = cpu::rdtsc();
+        gpu_prompt(g, &ids, &mut lb)?;
+        let us = cpu::elapsed_us(t0);
+        let diff = |x: &[f32], y: &[f32]| x.iter().zip(y).map(|(a, b)| (a - b).abs()).fold(0f32, |m, d| if d.is_nan() { f32::INFINITY } else { m.max(d) });
+        notes.push(format!(
+            "domanda a blocchi di {} ({} token per blocco): {:.1} ms (uno alla volta {:.1} ms); differenza massima dei logit dell'ultimo token rispetto ai token uno alla volta {:.4}, rispetto alla CPU {:.4} (uno alla volta {:.4}); stesso token più probabile: {}",
+            ids.len(),
+            g.batch(),
+            us as f64 / 1e3,
+            gpu_us as f64 / 1e3,
+            diff(&lb, &gpu_last),
+            diff(&lb, &e.state.logits),
+            diff(&gpu_last, &e.state.logits),
+            if argmax(&lb) == argmax(&gpu_last) { "sì" } else { "no" }
+        ));
+    } else {
+        notes.push(format!("domanda un token alla volta: {}", g.batch_note()));
+    }
     // Generazione greedy: prima la CPU, poi la GPU (dalla stessa cache della domanda).
     let n = 32;
     let start = ids.len();
@@ -388,6 +453,36 @@ fn gpu_test_inner(e: &mut Engine) -> Result<String, String> {
     ));
     if equal < n {
         notes.push(format!("CPU: {:?}", text(&cpu_ids)));
+    }
+    // Domanda lunga (i token della domanda ripetuti): uno alla volta e a blocchi.
+    let long = 512usize.min(g.ctx().saturating_sub(1));
+    if g.batch() > 0 && long > g.batch() && !g.cpu_embed() {
+        let toks: Vec<u32> = (0..long).map(|i| ids[i % ids.len()]).collect();
+        let t0 = cpu::rdtsc();
+        let mut one = Vec::new();
+        for (i, &t) in toks.iter().enumerate() {
+            one = g.forward(t, i)?.to_vec();
+            if i % 32 == 0 {
+                net::poll();
+            }
+        }
+        let one_us = cpu::elapsed_us(t0);
+        let mut lb = alloc::vec![0f32; e.state.logits.len()];
+        let t0 = cpu::rdtsc();
+        gpu_prompt(g, &toks, &mut lb)?;
+        let b_us = cpu::elapsed_us(t0);
+        let max_d = lb.iter().zip(&one).map(|(a, b)| (a - b).abs()).fold(0f32, |m, d| if d.is_nan() { f32::INFINITY } else { m.max(d) });
+        notes.push(format!(
+            "domanda di {} token: uno alla volta {:.0} ms ({:.0} token/s), a blocchi {:.0} ms ({:.0} token/s, {:.1} volte più veloce); differenza massima dei logit finali {:.4}, stesso token più probabile: {}",
+            long,
+            one_us as f64 / 1e3,
+            long as f64 * 1e6 / one_us.max(1) as f64,
+            b_us as f64 / 1e3,
+            long as f64 * 1e6 / b_us.max(1) as f64,
+            one_us as f64 / b_us.max(1) as f64,
+            max_d,
+            if argmax(&lb) == argmax(&one) { "sì" } else { "no" }
+        ));
     }
     Ok(notes.join("; "))
 }
@@ -449,10 +544,23 @@ pub fn chat(
             }
         }
     };
-    for (i, &t) in ids.iter().enumerate() {
-        step(e, t, i)?;
-        if i % 16 == 0 {
-            net::poll();
+    match &e.gpu {
+        // Sulla GPU NVIDIA la domanda va a blocchi di token (pesi letti una volta per blocco).
+        Some(g) if g.batch() > 0 => {
+            e.state.pos = ids.len();
+            if let Err(err) = gpu_prompt(g, &ids, &mut e.state.logits) {
+                crate::warn!("GPU: {}; si continua sulla CPU", err);
+                e.gpu = None;
+                return Err(format!("errore della GPU ({}): riprova, ora risponde la CPU", err));
+            }
+        }
+        _ => {
+            for (i, &t) in ids.iter().enumerate() {
+                step(e, t, i)?;
+                if i % 16 == 0 {
+                    net::poll();
+                }
+            }
         }
     }
     let mut sampler = if temperature <= 0.0 {

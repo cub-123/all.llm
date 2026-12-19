@@ -91,7 +91,14 @@ manteniamo la mappatura identità della memoria.
   `gpu/nvidia/inferenza.comp` (uno per `-DPROG_<NOME>`). L'attenzione
   (`attn_rope`) comprende norma per testa e RoPE di Q e K: i gruppi del blocco
   della posizione corrente calcolano da sé K e V della posizione e uno per
-  testa KV li scrive nella cache, senza un lancio e una barriera a parte. `ai.rs` usa la GPU
+  testa KV li scrive nella cache, senza un lancio e una barriera a parte.
+  La domanda va a blocchi di 32 token (`forward_batch`, seconda lista di
+  lanci preparata al caricamento): prodotti nei formati K a piastrelle
+  (`matmul_q4k_q8`, `matmul_q6k_q8`: ogni thread usa i suoi pesi per 8
+  token e le sue attivazioni per 4 righe), gli altri programmi con il token
+  in `gl_WorkGroupID.y` (`-DBATCH`); norma, RoPE e cache in un lancio
+  (`qk_rope_b`), poi una barriera e l'attenzione di tutti i token del blocco
+  (`attn_part_b`). Solo l'ultimo blocco calcola i logit, dell'ultimo token. `ai.rs` usa la GPU
   pronta, AMD o NVIDIA, con lo stesso confronto con la CPU. Un modello più
   grande della VRAM si divide come sulla GPU AMD: la CPU calcola embedding e
   primi strati (`Model::forward_head`), il copy engine porta lo stato residuo

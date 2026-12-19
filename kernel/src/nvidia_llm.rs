@@ -22,6 +22,10 @@ static LEGGI_CODE: &[u8] = include_bytes!("gpu/nvidia/leggi.bin");
 static LEGGI_QMD: &[u8; 384] = include_bytes!("gpu/nvidia/leggi.qmd");
 /// Righe per gruppo di matvec_q8 (256 thread, un warp per riga).
 const MATVEC_ROWS_PER_GROUP: u32 = 8;
+/// Domanda a blocchi: token per blocco e token per piastrella dei prodotti nei formati K
+/// (NT dei programmi matmul_*).
+pub const NB: usize = 32;
+const NT: usize = 8;
 
 /// Byte di parametri (cbuf 0) e di QMD per lancio.
 const PARAMS_SLOT: usize = 256;
@@ -484,7 +488,25 @@ macro_rules! programma {
 }
 
 /// Programmi del motore (tools/gpu-programmi-nvidia.sh).
-static PROGRAMMI: [(&str, &[u8], &[u8; 384]); 16] = [
+static PROGRAMMI: [(&str, &[u8], &[u8; 384]); 33] = [
+    // Domanda a blocchi (un token per gl_WorkGroupID.y, prodotti K a piastrelle).
+    programma!("matmul_q4k_q8"),
+    programma!("matmul_q6k_q8"),
+    programma!("matvec_q8_b"),
+    programma!("matvec_f16_b"),
+    programma!("embed_q8_b"),
+    programma!("embed_q4k_b"),
+    programma!("embed_q6k_b"),
+    programma!("add_rmsnorm_q8k_b"),
+    programma!("swiglu_q8k_b"),
+    programma!("swiglu_b"),
+    programma!("attn_combine_q8k_b"),
+    programma!("attn_combine_b"),
+    programma!("add_b"),
+    programma!("qk_rope_b"),
+    programma!("attn_part_b_h128"),
+    programma!("attn_part_b_h64"),
+    programma!("attn_part_b"),
     programma!("attn_rope_h128"),
     programma!("attn_rope_h64"),
     programma!("attn_rope"),
@@ -730,6 +752,9 @@ pub struct NvModel {
     pub vram_bytes: u64,
     pub upload_ms: u64,
     pub dispatches: usize,
+    /// Domanda a blocchi (None: un token alla volta, il motivo in `batch_note`).
+    batch: Option<Batch>,
+    pub batch_note: String,
 }
 
 /// VRAM occupata dal modello caricato (per la pagina).
@@ -745,6 +770,12 @@ impl Drop for NvModel {
         let mut sys: Vec<&Buf> = alloc::vec![&self.ctl, &self.logits, &self.arena.params, &self.arena.qmds];
         if let Some(b) = &self.xin {
             sys.push(b);
+        }
+        if let Some(b) = &mut self.batch {
+            b.vram.free();
+        }
+        if let Some(b) = &self.batch {
+            sys.extend([&b.ctl, &b.arena.params, &b.arena.qmds]);
         }
         if let Some(gpu) = GPU.lock().as_mut() {
             for b in &sys {
@@ -870,7 +901,7 @@ pub fn load(m: &Model, ctx: usize) -> Result<NvModel, String> {
     let mut bufs: Vec<Buf> = Vec::new();
     let res = build(m, ctx, first, gpu, rpc, &mut vram, &mut codes, &mut bufs);
     match res {
-        Ok(b) => Ok(NvModel {
+        Ok(mut b) => Ok(NvModel {
             logits_vram: b.logits_vram,
             attn_slots: b.attn_slots,
             n_head: c.n_head,
@@ -882,9 +913,12 @@ pub fn load(m: &Model, ctx: usize) -> Result<NvModel, String> {
             x_vram: b.x_vram,
             codes,
             vram_bytes: {
-                MODEL_VRAM.store(vram.total(), core::sync::atomic::Ordering::Relaxed);
-                vram.total()
+                let total = vram.total() + b.batch.as_ref().map_or(0, |b| b.vram.total());
+                MODEL_VRAM.store(total, core::sync::atomic::Ordering::Relaxed);
+                total
             },
+            batch: b.batch.take(),
+            batch_note: core::mem::take(&mut b.batch_note),
             vram,
             n_vocab: m.output.rows,
             n_embd: c.n_embd,
@@ -910,6 +944,37 @@ pub fn load(m: &Model, ctx: usize) -> Result<NvModel, String> {
 }
 
 /// Risultato della preparazione del modello sulla GPU.
+/// Pesi e buffer di uno strato, per la lista dei lanci della domanda a blocchi.
+struct LayerG {
+    /// wq, wk, wv, wo, w_gate, w_up, w_down.
+    w: [Mat; 7],
+    attn_norm: u64,
+    ffn_norm: u64,
+    /// Pesi della norma per testa di Q e K (indirizzi virtuali; 0 se il modello non li ha).
+    qn: u64,
+    kn: u64,
+    /// Bias di Q, K, V (indirizzo fisico e lunghezza).
+    bias: [Option<(u64, u32)>; 3],
+    /// Cache K e V dello strato (indirizzi virtuali).
+    kc: u64,
+    vc: u64,
+}
+
+/// Lista dei lanci di un blocco di NB token (domanda a blocchi): i token di un blocco non
+/// pieno stanno negli ultimi posti, così l'ultimo token è sempre nel posto NB - 1.
+struct Batch {
+    cmds: Vec<Launch>,
+    /// Da qui: norma finale e logit dell'ultimo posto (solo nell'ultimo blocco).
+    logits_from: usize,
+    arena: Arena,
+    /// Controllo: posizione del primo token, primo posto usato, posizione dell'ultimo, 0,
+    /// poi i token dei posti.
+    ctl: Buf,
+    /// Posti dei QMD di attn_part_b (griglia secondo l'ultima posizione del blocco).
+    attn_slots: Vec<usize>,
+    vram: VramSet,
+}
+
 struct Built {
     attn_slots: Vec<usize>,
     cmds: Vec<Launch>,
@@ -920,6 +985,9 @@ struct Built {
     xin: Option<Buf>,
     x_vram: u64,
     dispatches: usize,
+    batch: Option<Batch>,
+    /// Perché la domanda a blocchi non c'è (per il rapporto).
+    batch_note: String,
 }
 
 /// Un lancio della lista di un token: comandi, barriera dopo, programma, gruppi.
@@ -1110,6 +1178,7 @@ fn build_inner(
             .u(add as u32)
             .u(quant as u32)
     };
+    let mut layers_g: Vec<LayerG> = Vec::new();
     for (l, layer) in m.layers.iter().enumerate().skip(first) {
         let wq = upload_mat(gpu, rpc, st, vram, &layer.wq)?;
         let wk = upload_mat(gpu, rpc, st, vram, &layer.wk)?;
@@ -1134,12 +1203,24 @@ fn build_inner(
             call_w(&mut cmds, &mut arena, n, args, gr, i == 2)?;
         }
         // Bias di Q, K, V (Qwen2/Qwen2.5): indipendenti fra loro, barriera dopo l'ultima.
-        for (dst, bias) in [(q, &layer.q_bias), (k, &layer.k_bias), (v, &layer.v_bias)] {
+        let mut bias_at: [Option<(u64, u32)>; 3] = [None; 3];
+        for (i, (dst, bias)) in [(q, &layer.q_bias), (k, &layer.k_bias), (v, &layer.v_bias)].into_iter().enumerate() {
             if let Some(bv) = bias {
                 let at = floats(gpu, rpc, st, vram, bv)?;
+                bias_at[i] = Some((at, bv.len() as u32));
                 call_w(&mut cmds, &mut arena, "add", Args::new().ptr(a(dst)).ptr(a(at)).u(bv.len() as u32), g256(bv.len()), false)?;
             }
         }
+        layers_g.push(LayerG {
+            w: [wq, wk, wv, wo, wg, wu, wd],
+            attn_norm,
+            ffn_norm,
+            qn,
+            kn,
+            bias: bias_at,
+            kc: kcl,
+            vc: vcl,
+        });
         if let Some(last) = cmds.last_mut() {
             last.1 = true;
         }
@@ -1233,7 +1314,320 @@ fn build_inner(
     let (n, args, gr) = matvec(&output, xb, a(logits_vram));
     call(&mut cmds, &mut arena, n, args, gr)?;
     let dispatches = cmds.len();
-    Ok(Built { cmds, arena, ctl, logits, logits_vram: VA_VRAM + logits_vram, xin, x_vram: VA_VRAM + x, attn_slots, dispatches })
+    // Domanda a blocchi: solo con il modello tutto sulla GPU (embedding compreso).
+    let (batch, batch_note) = match (cpu_embed, tok) {
+        (false, Some(tok)) => {
+            let ctx_b = BatchCtx { m, ctx, codes, layers: &layers_g, tok, output, out_norm, rope, logits_vram };
+            match build_batch(&ctx_b, gpu) {
+                Ok(b) => (Some(b), String::new()),
+                Err(e) => (None, e),
+            }
+        }
+        _ => (None, String::from("modello diviso fra GPU e CPU")),
+    };
+    Ok(Built {
+        cmds,
+        arena,
+        ctl,
+        logits,
+        logits_vram: VA_VRAM + logits_vram,
+        xin,
+        x_vram: VA_VRAM + x,
+        attn_slots,
+        dispatches,
+        batch,
+        batch_note,
+    })
+}
+
+/// Quello che serve a `build_batch` della costruzione del modello.
+struct BatchCtx<'a> {
+    m: &'a Model<'a>,
+    ctx: usize,
+    codes: &'a [Code],
+    layers: &'a [LayerG],
+    tok: Mat,
+    output: Mat,
+    out_norm: u64,
+    rope: u64,
+    logits_vram: u64,
+}
+
+/// Lista dei lanci della domanda a blocchi (buffer per NB token). In caso di errore
+/// restituisce la memoria presa.
+fn build_batch(b: &BatchCtx, gpu: &mut Gpu) -> Result<Batch, String> {
+    let mut vram = VramSet(Vec::new());
+    let mut sys: Vec<Buf> = Vec::new();
+    match build_batch_inner(b, gpu, &mut vram, &mut sys) {
+        Ok(r) => Ok(r),
+        Err(e) => {
+            vram.free();
+            for s in &sys {
+                gpu.vmm.unmap_4k(VA_SYS + s.pa, s.len);
+                crate::phys::free(s.pa, s.len);
+            }
+            Err(e)
+        }
+    }
+}
+
+fn build_batch_inner(b: &BatchCtx, gpu: &mut Gpu, vram: &mut VramSet, sysl: &mut Vec<Buf>) -> Result<Batch, String> {
+    let (m, c) = (b.m, &b.m.cfg);
+    let a = |pa: u64| VA_VRAM + pa;
+    let nb = NB as u64;
+    let nbu = NB as u32;
+    let mut sys = |gpu: &mut Gpu, len: u64| -> Result<(Buf, u64), String> {
+        let (buf, va) = sys_buf(gpu, len)?;
+        sysl.push(Buf { pa: buf.pa, len: buf.len });
+        Ok((buf, va))
+    };
+    let (ctl, ctl_va) = sys(gpu, PAGE)?;
+    let slots = 32 * c.n_layer + 64;
+    let (params, params_va) = sys(gpu, (slots * PARAMS_SLOT) as u64)?;
+    let (qmds, qmds_va) = sys(gpu, (slots * QMD_SLOT) as u64)?;
+    let mut arena = Arena { params, params_va, qmds, qmds_va, slots, used: 0 };
+
+    // Buffer di lavoro per NB token, un token dopo l'altro.
+    let q_dim = c.n_head * c.head_dim;
+    let kv_dim = c.n_head_kv * c.head_dim;
+    let nch = b.ctx / 256;
+    let x = vram.take(nb * c.n_embd as u64 * 4)?;
+    let x2 = vram.take(nb * c.n_embd as u64 * 4)?;
+    let xb = vram.take(nb * c.n_embd.max(q_dim) as u64 * 4)?;
+    let xb2 = vram.take(nb * c.n_embd as u64 * 4)?;
+    let q = vram.take(nb * q_dim as u64 * 4)?;
+    let k = vram.take(nb * kv_dim as u64 * 4)?;
+    let v = vram.take(nb * kv_dim as u64 * 4)?;
+    let att_out = vram.take(nb * q_dim as u64 * 4)?;
+    let part_o = vram.take(nb * (c.n_head * nch * c.head_dim) as u64 * 4)?;
+    let part_ms = vram.take(nb * (c.n_head * nch * 2) as u64 * 4)?;
+    let hb = vram.take(nb * c.n_ff as u64 * 4)?;
+    let hb2 = vram.take(nb * c.n_ff as u64 * 4)?;
+    let n_max = c.n_embd.max(q_dim).max(c.n_ff) as u64;
+    let xq = vram.take(nb * n_max)?;
+    let xd = vram.take(nb * n_max / 256 * 4)?;
+    let xs = vram.take(nb * n_max / 16 * 4)?;
+
+    let mut cmds: Vec<Launch> = Vec::new();
+    let mut attn_slots: Vec<usize> = Vec::new();
+    let call = |cmds: &mut Vec<Launch>, arena: &mut Arena, name: &str, args: Args, grid: [u32; 3], wait: bool| -> Result<(), String> {
+        let i = PROGRAMMI.iter().position(|p| p.0 == name).ok_or_else(|| format!("programma {} mancante", name))?;
+        cmds.push((arena.launch(&b.codes[i], &args.0, [grid[0].max(1), grid[1], grid[2]])?, wait, PROGRAMMI[i].0, grid[0] * grid[1]));
+        Ok(())
+    };
+    let g256 = |n: usize| (n as u32).div_ceil(256);
+    // y = W x per i token del blocco: formati K a piastrelle di NT token (x in Q8_K),
+    // Q8_0 e F16 un token per gl_WorkGroupID.y (x in f32).
+    let mm = |w: &Mat, src: u64, dst: u64| -> (&'static str, Args, [u32; 3]) {
+        match w.kind {
+            Kind::Q8 => (
+                "matvec_q8_b",
+                Args::new().ptr(a(w.qs)).ptr(a(w.sc)).ptr(a(src)).ptr(a(dst)).u(w.rows).u(w.cols),
+                [w.rows.div_ceil(MATVEC_ROWS_PER_GROUP), nbu, 1],
+            ),
+            Kind::Q4K | Kind::Q6K => (
+                if w.kind == Kind::Q4K { "matmul_q4k_q8" } else { "matmul_q6k_q8" },
+                Args::new().ptr(a(w.qs)).ptr(a(xq)).ptr(a(xd)).ptr(a(xs)).ptr(a(dst)).u(w.rows).u(w.cols),
+                // 4 warp per gruppo (WG=128), 4 righe per warp (RW dei programmi matmul_*).
+                [w.rows.div_ceil(16), (NB / NT) as u32, 1],
+            ),
+            Kind::F16 => {
+                let lpr = (w.cols / 8).next_power_of_two().clamp(4, 32);
+                let rows_per_group = 8 * (32 / lpr) * 4;
+                ("matvec_f16_b", Args::new().ptr(a(w.qs)).ptr(a(src)).ptr(a(dst)).u(w.rows).u(w.cols).u(lpr), [w.rows.div_ceil(rows_per_group), nbu, 1])
+            }
+        }
+    };
+    let kq = |ws: &[&Mat]| ws.iter().any(|w| matches!(w.kind, Kind::Q4K | Kind::Q6K));
+    let tok = b.tok;
+    let embd = match tok.kind {
+        Kind::Q8 => ("embed_q8_b", Args::new().ptr(a(tok.qs)).ptr(a(tok.sc)).ptr(a(x)).ptr(ctl_va).u(c.n_embd as u32)),
+        Kind::Q4K => ("embed_q4k_b", Args::new().ptr(a(tok.qs)).ptr(a(x)).ptr(ctl_va).u(c.n_embd as u32)),
+        Kind::Q6K => ("embed_q6k_b", Args::new().ptr(a(tok.qs)).ptr(a(x)).ptr(ctl_va).u(c.n_embd as u32)),
+        Kind::F16 => return Err(String::from("embedding F16 non supportato")),
+    };
+    call(&mut cmds, &mut arena, embd.0, embd.1, [g256(c.n_embd), nbu, 1], true)?;
+    // Residuo a turno fra x e x2, come nella lista di un token.
+    let mut cur = x;
+    let mut add_rms = |w: u64, add: bool, quant: bool| {
+        let xin = cur;
+        let xout = if add { if cur == x { x2 } else { x } } else { cur };
+        cur = xout;
+        Args::new()
+            .ptr(a(xin))
+            .ptr(a(xb2))
+            .ptr(a(xout))
+            .ptr(a(w))
+            .ptr(a(xb))
+            .ptr(a(xq))
+            .ptr(a(xd))
+            .ptr(a(xs))
+            .u(c.n_embd as u32)
+            .f(c.rms_eps)
+            .u(add as u32)
+            .u(quant as u32)
+    };
+    let norm_grid = [(c.n_embd / 256) as u32, nbu, 1];
+    for (l, lg) in b.layers.iter().enumerate() {
+        let [wq, wk, wv, wo, wg, wu, wd] = lg.w;
+        call(&mut cmds, &mut arena, "add_rmsnorm_q8k_b", add_rms(lg.attn_norm, l > 0, kq(&[&wq, &wk, &wv])), norm_grid, true)?;
+        for (w, dst) in [(wq, q), (wk, k), (wv, v)] {
+            let (n, args, gr) = mm(&w, xb, dst);
+            call(&mut cmds, &mut arena, n, args, gr, false)?;
+        }
+        for (dst, bias) in [(q, lg.bias[0]), (k, lg.bias[1]), (v, lg.bias[2])] {
+            if let Some((at, len)) = bias {
+                call(&mut cmds, &mut arena, "add_b", Args::new().ptr(a(dst)).ptr(a(at)).u(len), [len.div_ceil(256), nbu, 1], false)?;
+            }
+        }
+        if let Some(last) = cmds.last_mut() {
+            last.1 = true;
+        }
+        // Norma e RoPE di Q e K, K e V nella cache per tutti i token; poi l'attenzione.
+        call(
+            &mut cmds,
+            &mut arena,
+            "qk_rope_b",
+            Args::new()
+                .ptr(a(q))
+                .ptr(a(k))
+                .ptr(a(v))
+                .ptr(lg.qn)
+                .ptr(lg.kn)
+                .ptr(a(b.rope))
+                .ptr(lg.kc)
+                .ptr(lg.vc)
+                .ptr(ctl_va)
+                .u(c.n_head as u32)
+                .u(c.n_head_kv as u32)
+                .u(c.head_dim as u32)
+                .u((c.rope == Rope::Neox) as u32)
+                .u((lg.qn != 0) as u32)
+                .f(c.rms_eps),
+            [(c.n_head + c.n_head_kv) as u32, nbu, 1],
+            true,
+        )?;
+        let attn = match c.head_dim {
+            128 => "attn_part_b_h128",
+            64 => "attn_part_b_h64",
+            _ => "attn_part_b",
+        };
+        call(
+            &mut cmds,
+            &mut arena,
+            attn,
+            Args::new()
+                .ptr(a(q))
+                .ptr(lg.kc)
+                .ptr(lg.vc)
+                .ptr(a(part_o))
+                .ptr(a(part_ms))
+                .ptr(ctl_va)
+                .u(c.n_head as u32)
+                .u(c.n_head_kv as u32)
+                .u(c.head_dim as u32)
+                .u(nch as u32)
+                .f(1.0 / sqrt(c.head_dim as f32)),
+            [c.n_head as u32, nbu, 1],
+            true,
+        )?;
+        attn_slots.push(arena.used - 1);
+        if kq(&[&wo]) {
+            call(
+                &mut cmds,
+                &mut arena,
+                "attn_combine_q8k_b",
+                Args::new()
+                    .ptr(a(part_o))
+                    .ptr(a(part_ms))
+                    .ptr(a(att_out))
+                    .ptr(ctl_va)
+                    .ptr(a(xq))
+                    .ptr(a(xd))
+                    .ptr(a(xs))
+                    .u(c.head_dim as u32)
+                    .u(nch as u32)
+                    .u(q_dim as u32),
+                [(q_dim / 256) as u32, nbu, 1],
+                true,
+            )?;
+        } else {
+            call(
+                &mut cmds,
+                &mut arena,
+                "attn_combine_b",
+                Args::new().ptr(a(part_o)).ptr(a(part_ms)).ptr(a(att_out)).ptr(ctl_va).u(c.head_dim as u32).u(nch as u32).u(c.n_head as u32),
+                [c.n_head as u32, nbu, 1],
+                true,
+            )?;
+        }
+        let (n, args, gr) = mm(&wo, att_out, xb2);
+        call(&mut cmds, &mut arena, n, args, gr, true)?;
+        call(&mut cmds, &mut arena, "add_rmsnorm_q8k_b", add_rms(lg.ffn_norm, true, kq(&[&wg, &wu])), norm_grid, true)?;
+        let (n, args, gr) = mm(&wg, xb, hb);
+        call(&mut cmds, &mut arena, n, args, gr, false)?;
+        let (n, args, gr) = mm(&wu, xb, hb2);
+        call(&mut cmds, &mut arena, n, args, gr, true)?;
+        if kq(&[&wd]) {
+            call(
+                &mut cmds,
+                &mut arena,
+                "swiglu_q8k_b",
+                Args::new().ptr(a(hb)).ptr(a(hb2)).ptr(a(xq)).ptr(a(xd)).ptr(a(xs)).u(c.n_ff as u32),
+                [(c.n_ff / 256) as u32, nbu, 1],
+                true,
+            )?;
+        } else {
+            call(&mut cmds, &mut arena, "swiglu_b", Args::new().ptr(a(hb)).ptr(a(hb2)).u(c.n_ff as u32), [g256(c.n_ff), nbu, 1], true)?;
+        }
+        let (n, args, gr) = mm(&wd, hb, xb2);
+        call(&mut cmds, &mut arena, n, args, gr, true)?;
+    }
+    // Ultimo posto: somma residua, norma finale e logit, con i programmi di un token.
+    let logits_from = cmds.len();
+    let last = (NB as u64 - 1) * c.n_embd as u64 * 4;
+    let other = if cur == x { x2 } else { x };
+    let out = b.output;
+    call(
+        &mut cmds,
+        &mut arena,
+        "add_rmsnorm_q8k",
+        Args::new()
+            .ptr(a(cur + last))
+            .ptr(a(xb2 + last))
+            .ptr(a(other + last))
+            .ptr(a(b.out_norm))
+            .ptr(a(xb + last))
+            .ptr(a(xq))
+            .ptr(a(xd))
+            .ptr(a(xs))
+            .u(c.n_embd as u32)
+            .f(c.rms_eps)
+            .u(1)
+            .u(kq(&[&out]) as u32),
+        [(c.n_embd / 256) as u32, 1, 1],
+        true,
+    )?;
+    let (n, args, groups) = match out.kind {
+        Kind::Q8 => (
+            "matvec_q8_u2",
+            Args::new().ptr(a(out.qs)).ptr(a(out.sc)).ptr(a(xb + last)).ptr(a(b.logits_vram)).u(out.rows).u(out.cols),
+            out.rows.div_ceil(MATVEC_ROWS_PER_GROUP),
+        ),
+        Kind::Q4K | Kind::Q6K => (
+            if out.kind == Kind::Q4K { "matvec_q4k_q8" } else { "matvec_q6k_q8" },
+            Args::new().ptr(a(out.qs)).ptr(a(xq)).ptr(a(xd)).ptr(a(xs)).ptr(a(b.logits_vram)).u(out.rows).u(out.cols),
+            out.rows.div_ceil(8),
+        ),
+        Kind::F16 => {
+            let lpr = (out.cols / 8).next_power_of_two().clamp(4, 32);
+            let rows_per_group = 8 * (32 / lpr) * 4;
+            ("matvec_f16", Args::new().ptr(a(out.qs)).ptr(a(xb + last)).ptr(a(b.logits_vram)).u(out.rows).u(out.cols).u(lpr), out.rows.div_ceil(rows_per_group))
+        }
+    };
+    call(&mut cmds, &mut arena, n, args, [groups, 1, 1], true)?;
+    let _ = m;
+    Ok(Batch { cmds, logits_from, arena, ctl, attn_slots, vram: core::mem::replace(vram, VramSet(Vec::new())) })
 }
 
 /// Barriera usata fra i lanci dipendenti del modello (indice in `BARRIER_NAMES`),
@@ -1630,11 +2024,43 @@ impl NvModel {
             return Err(String::from("posizione oltre il contesto"));
         }
         self.set_pos(token, pos);
+        let (n, total, us, top) = Self::profile_list(&self.cmds)?;
+        Ok(format!(
+            "un token alla posizione {}: {} lanci, {:.0} us di GPU (timestamp), {} us in tutto; per programma (nome x gruppi): {}",
+            pos,
+            n,
+            total as f64 / 1e3,
+            us,
+            top
+        ))
+    }
+
+    /// Profilo di un blocco pieno della domanda a blocchi (NB token da `pos0`, logit
+    /// compresi).
+    pub fn profile_batch(&self, token: u32, pos0: usize) -> Result<String, String> {
+        let b = self.batch.as_ref().ok_or("domanda a blocchi non disponibile")?;
+        self.set_batch(b, &[token; NB], pos0)?;
+        let (n, total, us, top) = Self::profile_list(&b.cmds)?;
+        Ok(format!(
+            "un blocco di {} token dalla posizione {}: {} lanci, {:.0} us di GPU ({:.0} us per token), {} us in tutto; per programma (nome x gruppi): {}",
+            NB,
+            pos0,
+            n,
+            total as f64 / 1e3,
+            total as f64 / 1e3 / NB as f64,
+            us,
+            top
+        ))
+    }
+
+    /// Esegue una lista di lanci con una barriera e un semaforo con il timestamp della GPU
+    /// dopo ognuno: lanci, ns di GPU, us in tutto e tempi sommati per programma.
+    fn profile_list(list: &[Launch]) -> Result<(usize, u64, u64, String), String> {
         let mut g = RPC.lock();
         let rpc = g.as_mut().ok_or("GSP-RM non avviato")?;
         let mut gl = GPU.lock();
         let gpu = gl.as_mut().ok_or("canale di calcolo non pronto")?;
-        let n = self.cmds.len();
+        let n = list.len();
         let (ts, ts_va) = sys_buf(gpu, (n as u64 + 1) * 16)?;
         let sem = |slot: usize| -> [u32; 7] {
             let va = ts_va + slot as u64 * 16;
@@ -1644,7 +2070,7 @@ impl NvModel {
         let b = barrier_words(BARRIER.load(core::sync::atomic::Ordering::Relaxed));
         let mut cmds: Vec<u32> = Vec::with_capacity(n * 14 + 8);
         cmds.extend_from_slice(&sem(0));
-        for (i, (l, _, _, _)) in self.cmds.iter().enumerate() {
+        for (i, (l, _, _, _)) in list.iter().enumerate() {
             cmds.extend_from_slice(l);
             cmds.extend_from_slice(&b);
             cmds.extend_from_slice(&sem(i + 1));
@@ -1657,7 +2083,7 @@ impl NvModel {
         let us = res?;
         // Somme per programma (e per numero di gruppi, che distingue le matrici).
         let mut by: Vec<(String, u64, usize)> = Vec::new();
-        for (i, (_, _, name, groups)) in self.cmds.iter().enumerate() {
+        for (i, (_, _, name, groups)) in list.iter().enumerate() {
             let d = t[i + 1].wrapping_sub(t[i]);
             let key = format!("{}x{}", name, groups);
             match by.iter_mut().find(|e| e.0 == key) {
@@ -1675,17 +2101,77 @@ impl NvModel {
             .take(14)
             .map(|(k, d, c)| format!("{} {} lanci {:.0} us ({:.1} us l'uno, {:.0}%)", k, c, *d as f64 / 1e3, *d as f64 / 1e3 / *c as f64, *d as f64 * 100.0 / total.max(1) as f64))
             .collect();
-        Ok(format!(
-            "un token alla posizione {}: {} lanci, {:.0} us di GPU (timestamp), {} us in tutto; per programma (nome x gruppi): {}",
-            pos,
-            n,
-            total as f64 / 1e3,
-            us,
-            top.join("; ")
-        ))
+        Ok((n, total, us, top.join("; ")))
     }
 
     /// Un token alla posizione `pos`: restituisce i logit (nella RAM di sistema).
+    /// Token per blocco della domanda a blocchi (0 se non c'è).
+    pub fn batch_size(&self) -> usize {
+        if self.batch.is_some() { NB } else { 0 }
+    }
+
+    /// Domanda a blocchi: elabora `tokens` (da 1 a NB) alle posizioni da `pos0` in un
+    /// lavoro solo e ne scrive K e V nella cache; con `logits` restituisce i logit
+    /// dell'ultimo token (gli altri blocchi della domanda non ne hanno bisogno).
+    pub fn forward_batch(&self, tokens: &[u32], pos0: usize, logits: bool) -> Result<Option<&[f32]>, String> {
+        let b = self.batch.as_ref().ok_or("domanda a blocchi non disponibile")?;
+        self.set_batch(b, tokens, pos0)?;
+        self.run_batch(b, logits)
+    }
+
+    /// Controllo del blocco (posizioni e token) e griglia dell'attenzione.
+    fn set_batch(&self, b: &Batch, tokens: &[u32], pos0: usize) -> Result<(), String> {
+        let n = tokens.len();
+        if n == 0 || n > NB {
+            return Err(format!("blocco di {} token (da 1 a {})", n, NB));
+        }
+        let last = pos0 + n - 1;
+        if last >= self.ctx {
+            return Err(String::from("contesto pieno"));
+        }
+        // I token negli ultimi posti: l'ultimo è sempre nel posto NB - 1.
+        let first = NB - n;
+        for (i, v) in [pos0 as u32, first as u32, last as u32, 0].into_iter().enumerate() {
+            b.ctl.w32(4 * i, v);
+        }
+        for slot in 0..NB {
+            b.ctl.w32(16 + 4 * slot, if slot >= first { tokens[slot - first] } else { 0 });
+        }
+        crate::arch::cpu::clflush_range(b.ctl.pa, (16 + 4 * NB) as u64);
+        let groups = (self.n_head * (last / 256 + 1)) as u32;
+        for &slot in &b.attn_slots {
+            let off = slot * QMD_SLOT + 39 * 4;
+            b.arena.qmds.w32(off, groups);
+            crate::arch::cpu::clflush_range(b.arena.qmds.pa + off as u64, 4);
+        }
+        Ok(())
+    }
+
+    fn run_batch(&self, b: &Batch, logits: bool) -> Result<Option<&[f32]>, String> {
+        {
+            let mut g = RPC.lock();
+            let rpc = g.as_mut().ok_or("GSP-RM non avviato")?;
+            let mut gl = GPU.lock();
+            let gpu = gl.as_mut().ok_or("canale di calcolo non pronto")?;
+            let bw = barrier_words(BARRIER.load(core::sync::atomic::Ordering::Relaxed));
+            let end = if logits { b.cmds.len() } else { b.logits_from };
+            let mut cmds: Vec<u32> = Vec::with_capacity(end * 8);
+            for (l, wait, _, _) in &b.cmds[..end] {
+                cmds.extend_from_slice(l);
+                if *wait {
+                    cmds.extend_from_slice(&bw);
+                }
+            }
+            let seq = gpu.submit(rpc, &cmds)?;
+            gpu.wait(rpc, seq, 10_000_000)?;
+            if !logits {
+                return Ok(None);
+            }
+            gpu.copy(rpc, self.logits_vram, VA_SYS + self.logits.pa, (self.n_vocab as u64 * 4).next_multiple_of(4))?;
+        }
+        Ok(Some(unsafe { core::slice::from_raw_parts(self.logits.pa as *const f32, self.n_vocab) }))
+    }
+
     pub fn forward(&self, token: u32, pos: usize) -> Result<&[f32], String> {
         if self.cpu_embed {
             return Err(String::from("modello diviso: serve lo stato della CPU (forward_x)"));
