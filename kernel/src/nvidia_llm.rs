@@ -1364,6 +1364,23 @@ pub(super) fn pstate_test() -> Result<String, String> {
             }
         };
         let mut out = Vec::new();
+        // Registri dei falcon PMU (0x10a000) e GSP (0x110000): mailbox, OS, HWCFG2, CPUCTL
+        // del falcon e del RISC-V (+0x1388), codice di ritorno del bootrom (+0x1400).
+        let bar0 = gpu.bar0();
+        let falcon = |base: u64| -> String {
+            let r = |o: u64| crate::nvidia::rd_bar0(bar0, base + o);
+            format!(
+                "mailbox {:#x}/{:#x} OS {:#x} HWCFG2 {:#x} CPUCTL {:#x} RISCV_CPUCTL {:#x} RETCODE {:#x}",
+                r(0x40),
+                r(0x44),
+                r(0x80),
+                r(0xf4),
+                r(0x100),
+                r(0x1388),
+                r(0x1400)
+            )
+        };
+        out.push(format!("PMU: {}; GSP: {}", falcon(0x10_a000), falcon(0x11_0000)));
         out.push(format!("all'inizio: {}", measure(gpu, rpc)?));
         // Informazioni sul vPstate (GET_VPSTATE_INFO) e mappatura P-state -> vPstate.
         let info = match rpc.control(hic, his, 0x2080_0ad4, &[0u8; 8]) {
@@ -1386,6 +1403,14 @@ pub(super) fn pstate_test() -> Result<String, String> {
         // vPstate massimo consentito = 0 (il più veloce), come una richiesta del BIOS.
         let r = ctl(rpc, (hic, his), 0x2080_0ad6, &0u32.to_le_bytes());
         out.push(format!("SET_VPSTATE 0 {}: {}", r, measure(gpu, rpc)?));
+        // Limite di potenza del Dynamic Boost (canale::CTRL_PMGR_DYNAMIC_BOOST_LIMIT).
+        // Il canale lo imposta già a 150 W: prima 80 W (come nvidia-powerd a riposo), poi di
+        // nuovo il valore del canale.
+        for mw in [80_000u32, canale::DYNAMIC_BOOST_MW] {
+            let p = canale::dynamic_boost_params(mw);
+            let r = ctl(rpc, (H_CLIENT, H_SUBDEVICE), canale::CTRL_PMGR_DYNAMIC_BOOST_LIMIT, &p);
+            out.push(format!("limite Dynamic Boost {} W {}: {}", mw / 1000, r, measure(gpu, rpc)?));
+        }
         // Boost senza il flag CUDA (che su alcune GPU limita la memoria).
         let mut boost = [0u8; 8];
         boost[0] = 0x02;

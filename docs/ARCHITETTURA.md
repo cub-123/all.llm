@@ -92,7 +92,11 @@ manteniamo la mappatura identità della memoria.
   pronta, AMD o NVIDIA, con lo stesso confronto con la CPU. Un modello più
   grande della VRAM si divide come sulla GPU AMD: la CPU calcola embedding e
   primi strati (`Model::forward_head`), il copy engine porta lo stato residuo
-  nella VRAM e la GPU fa gli strati che restano e l'uscita.
+  nella VRAM e la GPU fa gli strati che restano e l'uscita. Sui portatili la
+  GPU resta nello stato P4 finché nessuno alza il limite di potenza del Dynamic
+  Boost (sotto Linux lo fa il demone `nvidia-powerd`): all'apertura del canale
+  all.llm manda lo stesso controllo (PMGR 0x2080e634, 150 W) e la memoria va a
+  piena frequenza.
 - **GPU AMD**: il firmware (PSP, SMU, RLC, MEC, SDMA) è in linux-firmware, i
   registri sono documentati nel driver libero amdgpu, e i kernel di calcolo si
   compilano in anticipo con LLVM (backend AMDGPU).

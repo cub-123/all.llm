@@ -339,6 +339,11 @@ fn fsp_caps_query(bar0: u64) -> String {
     }
 }
 
+/// Lettura di un registro della GPU (per le diagnosi dei moduli figli).
+pub(crate) fn rd_bar0(bar0: u64, off: u64) -> u32 {
+    rd(bar0, off)
+}
+
 fn rd(bar0: u64, off: u64) -> u32 {
     unsafe { read_volatile((bar0 + off) as *const u32) }
 }

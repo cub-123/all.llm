@@ -173,8 +173,7 @@ poi la RTX 2080 (Turing) del PC di sviluppo, Ampere e Ada.
   pesi Q8_0 (riordinati come per la GPU AMD) in GLSL compilato con NAK,
   uguale alla CPU (errore 2·10⁻⁶); barriera fra lanci dipendenti (senza, i
   lanci si sovrappongono e metà dei valori è sbagliata); 540 GB/s, quanto la
-  sola lettura della VRAM: il limite è la GPU, che resta nello stato P4 (GSP-RM
-  la credeva a batteria) e sotto carico continuo scende a 410 GB/s.
+  sola lettura della VRAM con la GPU nello stato P4 (poi P0, vedi sotto).
 - ✅ **Modelli sulla GPU NVIDIA (19/12/2026)**: `nvidia_llm.rs` con tutti i
   programmi del modello in GLSL (`gpu/nvidia/inferenza.comp`: RMSNorm, RoPE con
   la norma per testa, attenzione in due passi, SwiGLU, embedding e prodotti
@@ -205,10 +204,19 @@ poi la RTX 2080 (Turing) del PC di sviluppo, Ampere e Ada.
   costo lato CPU di un token è ~85 µs; i prodotti grandi sono al limite della
   memoria nello stato attuale della GPU, che parte con frequenze basse e le
   alza sotto carico.
-- Prossimi passi: stato P della GPU del portatile (resta P4, con la memoria a
-  9001 MHz invece di 14001: i prodotti fanno già i 577 GB/s possibili a quella
-  frequenza; sotto Linux il driver NVIDIA la porta in P0; per capire perché
-  servono i log di GSP-RM), norma e RoPE dentro l'attenzione (~3%), RTX 2080 (Turing)
+- ✅ **Stato P0 sulla GPU del portatile (19/12/2026)**: la GPU restava in P4
+  (memoria a 9001 MHz, ~560 GB/s). Con nouveau e NVK (stesso firmware GSP)
+  succede lo stesso, e anche con il driver NVIDIA se si ferma `nvidia-powerd`:
+  è il demone del Dynamic Boost a sbloccare P0. Le sue chiamate al driver,
+  registrate con `tools/rmtrace` (libreria LD_PRELOAD che scrive i controlli
+  RM), mostrano un controllo PMGR non documentato (0x2080e634) con il limite
+  di potenza: 80 W a riposo, 150 W sotto carico. all.llm lo manda a 150 W
+  all'apertura del canale: P0, memoria a 14001 MHz, prodotti a 797 GB/s.
+  Qwen3-8B Q4_K_M da 80 a **103 token/s**, qwen3:14b da 40,8 a **56,5**,
+  Qwen3-0.6B Q8_0 da 241,6 a **304,6**, stesse risposte della CPU. Strumenti: passo `pstato` (banda dopo ogni
+  tentativo), `tools/vk-banda` (stessa misura con Vulkan sotto Linux, per il
+  confronto fra driver), `tools/acpi-tabelle.sh` (tabelle ACPI da `GET /api/acpi`).
+- Prossimi passi: norma e RoPE dentro l'attenzione (~3%), RTX 2080 (Turing)
   del PC di sviluppo. La memoria locale degli shader servirà
   solo per programmi che riversano i registri: `nak-compila.sh` oggi li rifiuta.
 
