@@ -44,10 +44,18 @@ enum Gpu {
 }
 
 impl Gpu {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> String {
         match self {
-            Gpu::Amd(_) => "AMD",
-            Gpu::Nvidia(_) => "NVIDIA",
+            Gpu::Amd(g) if g.cards() > 1 => format!("AMD ({} schede)", g.cards()),
+            Gpu::Amd(_) => String::from("AMD"),
+            Gpu::Nvidia(_) => String::from("NVIDIA"),
+        }
+    }
+    /// Divisione fra più schede (vuoto con una scheda sola).
+    fn split(&self) -> String {
+        match self {
+            Gpu::Amd(g) if g.cards() > 1 => format!(" ({})", g.split_text()),
+            _ => String::new(),
         }
     }
     fn ctx(&self) -> usize {
@@ -223,10 +231,11 @@ pub fn load(file_name: &str) -> Result<String, String> {
         match res {
             Ok(g) => {
                 summary = format!(
-                    "{}; sulla GPU {}: {} MiB nella VRAM in {} ms, contesto {}",
+                    "{}; sulla GPU {}: {} MiB nella VRAM{} in {} ms, contesto {}",
                     summary,
                     g.name(),
                     g.vram_bytes() >> 20,
+                    g.split(),
                     g.upload_ms(),
                     g.ctx()
                 );
@@ -348,9 +357,10 @@ fn gpu_test_inner(e: &mut Engine) -> Result<String, String> {
     if e.gpu.is_none() {
         let g = load_gpu(&e.model, e.state.ctx).unwrap_or_else(|| Err(String::from("nessuna GPU pronta")))?;
         notes.push(format!(
-            "pesi e cache nella VRAM della GPU {}: {} MiB in {} ms, {} lanci per token",
+            "pesi e cache nella VRAM della GPU {}: {} MiB{} in {} ms, {} lanci per token",
             g.name(),
             g.vram_bytes() >> 20,
+            g.split(),
             g.upload_ms(),
             g.dispatches()
         ));

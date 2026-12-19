@@ -62,9 +62,11 @@ fn vram_size(t: &Tensor) -> u64 {
 }
 
 pub struct GpuModel {
-    ib_dwords: u32,
+    /// Strati di ogni scheda, nell'ordine del calcolo.
+    parts: Vec<Part>,
     logits: u64,
-    /// Stato residuo scritto dalla CPU quando calcola i primi strati.
+    /// Stato residuo nella RAM di sistema: scritto dalla CPU quando calcola i primi
+    /// strati, o da una scheda per la successiva.
     sys_x: u64,
     n_embd: usize,
     n_vocab: usize,
@@ -78,12 +80,14 @@ pub struct GpuModel {
     pub dispatches: usize,
 }
 
-/// VRAM occupata dal modello caricato (pesi, cache KV, buffer).
-pub static MODEL_VRAM: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// VRAM occupata dal modello caricato su ogni scheda (pesi, cache KV, buffer).
+pub static MODEL_VRAM: [core::sync::atomic::AtomicU64; MAX_CARDS] = [const { core::sync::atomic::AtomicU64::new(0) }; MAX_CARDS];
 
 impl Drop for GpuModel {
     fn drop(&mut self) {
-        MODEL_VRAM.store(0, core::sync::atomic::Ordering::Relaxed);
+        for v in &MODEL_VRAM {
+            v.store(0, core::sync::atomic::Ordering::Relaxed);
+        }
         crate::phys::free(self.logits, (self.n_vocab as u64 * 4).div_ceil(4096) * 4096);
         crate::phys::free(self.sys_x, (self.n_embd as u64 * 4).div_ceil(4096) * 4096);
     }
@@ -331,72 +335,162 @@ fn layer_size(l: &allm_llm::model::Layer) -> Option<u64> {
     Some(n + ((l.attn_norm.len() + l.ffn_norm.len() + bias) as u64 + 512) * 4 + 1024)
 }
 
-/// Carica i pesi nella VRAM e prepara il passo per token. Se il modello non ci sta
-/// tutto, la GPU prende gli ultimi strati e l'uscita; embedding e primi strati
-/// restano alla CPU (`first_layer`, `cpu_embed`).
-pub fn load(m: &Model, ctx: usize) -> Result<GpuModel, String> {
-    let t0 = crate::arch::cpu::rdtsc();
-    let t = target()?;
-    if t.regs.r(CP_MEC_CNTL) & (1 << 30) != 0 {
-        return Err(String::from("GPU non pronta (motore di calcolo fermo)"));
+/// Limite di schede per l'inferenza nelle prove (0 = tutte quelle pronte), dal passo "schede-N".
+pub static MAX_GPUS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Strati di una scheda: da `first` a `last` escluso.
+struct Part {
+    card: usize,
+    ib_dwords: u32,
+    first: usize,
+    last: usize,
+}
+
+/// Dove va lo stato alla fine della parte di una scheda.
+#[derive(Clone, Copy)]
+enum Out {
+    /// Ultima scheda: norma finale e logit nella RAM di sistema.
+    Logits(u64),
+    /// Stato residuo nella RAM di sistema, per la scheda successiva.
+    State(u64),
+}
+
+/// Divisione del modello: posizioni della cache KV, embedding sulla CPU e strati per scheda.
+struct Plan {
+    ctx: usize,
+    cpu_embed: bool,
+    /// (scheda, primo strato, ultimo strato escluso), nell'ordine del calcolo.
+    parts: Vec<(usize, usize, usize)>,
+}
+
+/// Strati assegnati a ritroso: l'ultima scheda prende l'uscita e gli ultimi strati,
+/// le precedenti gli strati prima. Con `embed` la prima scheda tiene anche
+/// l'embedding e la divisione riesce solo se tutti gli strati entrano.
+#[allow(clippy::too_many_arguments)]
+fn assign(
+    cards: &[(usize, u64)],
+    layers: &[Option<u64>],
+    ctx: u64,
+    kv_dim: u64,
+    head_dim: u64,
+    out_w: u64,
+    embed: Option<u64>,
+    max_layers: usize,
+) -> Option<(usize, Vec<(usize, usize, usize)>)> {
+    let n = layers.len();
+    let mut idx = n;
+    let mut parts = Vec::new();
+    for (ci, &(card, avail)) in cards.iter().enumerate().rev() {
+        let mut budget = avail.saturating_sub(ctx * head_dim * 4 + (1 << 20));
+        if ci + 1 == cards.len() {
+            budget = budget.checked_sub(out_w + 4096)?;
+        }
+        if ci == 0 {
+            if let Some(e) = embed {
+                budget = budget.checked_sub(e)?;
+            }
+        }
+        let hi = idx;
+        while idx > 0 && n - idx < max_layers {
+            let Some(w) = layers[idx - 1] else { break };
+            let need = w + ctx * kv_dim * 4;
+            if need > budget {
+                break;
+            }
+            budget -= need;
+            idx -= 1;
+        }
+        // Una scheda senza strati serve solo se ha l'uscita (o l'embedding all'inizio).
+        if idx < hi || ci + 1 == cards.len() || (ci == 0 && embed.is_some()) {
+            parts.push((card, idx, hi));
+        }
+        if layers.get(idx.wrapping_sub(1)).is_some_and(|l| l.is_none()) {
+            break;
+        }
     }
-    if !AGP_ON.load(core::sync::atomic::Ordering::Relaxed) {
-        enable_system_memory(&t)?;
+    parts.reverse();
+    if embed.is_some() && idx > 0 {
+        return None;
     }
+    Some((idx, parts))
+}
+
+fn plan(m: &Model, ctx: usize, cards: &[(usize, u64)]) -> Result<Plan, String> {
     let c = &m.cfg;
-    if c.head_dim > 128 || c.head_dim % 8 != 0 || c.n_embd % 256 != 0 || c.n_ff % 256 != 0 {
-        return Err(String::from("dimensioni del modello non gestite sulla GPU"));
-    }
-    let vram_end = (t.regs.r(CONFIG_MEMSIZE) as u64) << 20;
-    let mut alloc = Alloc { next: VRAM_BASE, end: vram_end.saturating_sub(16 << 20) };
     let n = c.n_layer;
     let tied = m.output.data.as_ptr() == m.tok_embd.data.as_ptr();
     let out_w = vram_size(&m.output);
     if out_w == 0 {
         return Err(format!("formato {:?} dell'uscita non ancora supportato sulla GPU (Q8_0, Q4_K, Q6_K)", m.output.ty));
     }
-    let embd_w = if tied { Some(0) } else { Some(vram_size(&m.tok_embd)).filter(|&s| s > 0) };
     let layers: Vec<Option<u64>> = m.layers.iter().map(layer_size).collect();
     let kv_dim = (c.n_head_kv * c.head_dim) as u64;
-    // Spazio: buffer di lavoro e margine, poi pesi, tabella RoPE e cache KV.
-    let avail = (alloc.end - VRAM_BASE).saturating_sub(64 << 20);
-    let fixed = |ctx: u64| out_w + 512 + ctx * c.head_dim as u64 * 4 + (c.n_embd as u64 * 4 + 4096);
+    let hd = c.head_dim as u64;
     let max_layers = match MAX_LAYERS.load(core::sync::atomic::Ordering::Relaxed) {
         0 => n,
         k => k.min(n),
     };
-    let want_ctx = ctx.min(8192) as u64;
-    // 1) Tutto sulla GPU, con il contesto più lungo che ci sta (almeno 4096 o quello chiesto).
-    let mut plan: Option<(usize, bool, usize)> = None;
-    if let (Some(ew), true, true) = (embd_w, layers.iter().all(|l| l.is_some()), max_layers == n) {
-        let w: u64 = ew + layers.iter().map(|l| l.unwrap()).sum::<u64>();
-        let per_pos = n as u64 * kv_dim * 4 + c.head_dim as u64 * 4;
-        let free = avail.saturating_sub(w + out_w + 512 + c.n_embd as u64 * 4);
-        let ctx_full = (ctx as u64).min(free / per_pos) / 256 * 256;
-        if ctx_full >= want_ctx.min(4096) {
-            plan = Some((0, false, ctx_full as usize));
+    let want_ctx = (ctx.min(8192) / 256 * 256).max(256);
+    // 1) Tutto sulla GPU, con il minor numero di schede: prima con il contesto chiesto,
+    //    poi con meno posizioni (fino a 4096).
+    if max_layers == n && layers.iter().all(|l| l.is_some()) {
+        let embd = vram_size(&m.tok_embd);
+        let mut tries = Vec::new();
+        let mut cx = want_ctx;
+        while cx >= want_ctx.min(4096) {
+            tries.push(cx);
+            cx -= 256;
         }
-    }
-    // 2) Altrimenti gli ultimi strati che ci stanno (con la cache KV per `want_ctx` posizioni).
-    if plan.is_none() {
-        let ctx_g = want_ctx / 256 * 256;
-        let mut used = fixed(ctx_g);
-        let mut first = n;
-        for l in (0..n).rev() {
-            let Some(w) = layers[l] else { break };
-            let need = w + ctx_g * kv_dim * 4;
-            if n - l > max_layers || used + need > avail {
-                break;
+        for pass in [&tries[..1], &tries[1..]] {
+            for &cx in pass {
+                for k in 1..=cards.len() {
+                    // Con una scheda sola e i pesi condivisi l'embedding è la matrice dell'uscita.
+                    let e = if k == 1 && tied { 0 } else { embd };
+                    if embd == 0 {
+                        continue;
+                    }
+                    if let Some((0, parts)) = assign(&cards[..k], &layers, cx as u64, kv_dim, hd, out_w, Some(e), n) {
+                        return Ok(Plan { ctx: cx, cpu_embed: false, parts });
+                    }
+                }
             }
-            used += need;
-            first = l;
         }
-        if first == n {
-            return Err(String::from("il modello non entra nella VRAM nemmeno in parte"));
-        }
-        plan = Some((first, true, ctx_g as usize));
     }
-    let (first, cpu_embed, ctx) = plan.unwrap();
+    // 2) Altrimenti la CPU fa l'embedding e i primi strati, le schede gli ultimi
+    //    (cache KV per `want_ctx` posizioni).
+    match assign(cards, &layers, want_ctx as u64, kv_dim, hd, out_w, None, max_layers) {
+        Some((first, parts)) if first < n => Ok(Plan { ctx: want_ctx, cpu_embed: true, parts }),
+        _ => Err(String::from("il modello non entra nella VRAM nemmeno in parte")),
+    }
+}
+
+/// Carica i pesi nella VRAM delle GPU pronte e prepara il passo per token. Il modello
+/// è diviso a strati: ogni scheda calcola i suoi e passa lo stato residuo alla
+/// successiva attraverso la RAM di sistema. Se non ci sta tutto, le schede prendono
+/// gli ultimi strati e l'uscita; embedding e primi strati restano alla CPU.
+pub fn load(m: &Model, ctx: usize) -> Result<GpuModel, String> {
+    let t0 = crate::arch::cpu::rdtsc();
+    let c = &m.cfg;
+    if c.head_dim > 128 || c.head_dim % 8 != 0 || c.n_embd % 256 != 0 || c.n_ff % 256 != 0 {
+        return Err(String::from("dimensioni del modello non gestite sulla GPU"));
+    }
+    let mut cards = Vec::new();
+    for i in ready_cards() {
+        let t = target_of(i)?;
+        if t.regs.r(CP_MEC_CNTL) & (1 << 30) != 0 {
+            continue;
+        }
+        if !agp_on(i) {
+            enable_system_memory(&t)?;
+        }
+        let vram_end = ((t.regs.r(CONFIG_MEMSIZE) as u64) << 20).saturating_sub(16 << 20);
+        cards.push((i, vram_end.saturating_sub(VRAM_BASE).saturating_sub(64 << 20)));
+    }
+    if cards.is_empty() {
+        return Err(String::from("GPU non pronta (motore di calcolo fermo)"));
+    }
+    let p = plan(m, ctx, &cards)?;
+    let n = c.n_layer;
     let staging = crate::phys::alloc(STAGING, 2 << 20, Some(AGP_END)).ok_or("RAM per il buffer di appoggio non disponibile")?;
     let n_vocab = m.output.rows;
     let logits_len = (n_vocab as u64 * 4).div_ceil(4096) * 4096;
@@ -410,32 +504,49 @@ pub fn load(m: &Model, ctx: usize) -> Result<GpuModel, String> {
             return Err(String::from("RAM per i logit non disponibile"));
         }
     };
-    let res = build(m, ctx, &t, &mut alloc, staging, logits, first, if cpu_embed { Some(sys_x) } else { None });
-    crate::phys::free(staging, STAGING);
-    match res {
-        Ok((ib_dwords, dispatches)) => {
-            MODEL_VRAM.store(alloc.next - VRAM_BASE, core::sync::atomic::Ordering::Relaxed);
-            Ok(GpuModel {
-            ib_dwords,
-            logits,
-            sys_x,
-            n_embd: c.n_embd,
-            n_vocab,
-            ctx,
-            first_layer: first,
-            n_layer: n,
-            cpu_embed,
-            vram_bytes: alloc.next - VRAM_BASE,
-            upload_ms: crate::arch::cpu::elapsed_us(t0) / 1000,
-            dispatches,
-            })
-        }
-        Err(e) => {
-            crate::phys::free(logits, logits_len);
-            crate::phys::free(sys_x, x_len);
-            Err(e)
+    // Le schede scrivono e leggono lo stato senza avvisare le cache della CPU.
+    crate::arch::cpu::clflush_range(sys_x, x_len);
+    let mut g = GpuModel {
+        parts: Vec::new(),
+        logits,
+        sys_x,
+        n_embd: c.n_embd,
+        n_vocab,
+        ctx: p.ctx,
+        first_layer: p.parts.first().map_or(n, |x| x.1),
+        n_layer: n,
+        cpu_embed: p.cpu_embed,
+        vram_bytes: 0,
+        upload_ms: 0,
+        dispatches: 0,
+    };
+    let last = p.parts.len() - 1;
+    for (pi, &(card, first, end)) in p.parts.iter().enumerate() {
+        let res = target_of(card).and_then(|t| {
+            let vram_end = ((t.regs.r(CONFIG_MEMSIZE) as u64) << 20).saturating_sub(16 << 20);
+            let mut alloc = Alloc { next: VRAM_BASE, end: vram_end };
+            let input = if pi == 0 && !p.cpu_embed { None } else { Some(sys_x) };
+            let out = if pi == last { Out::Logits(logits) } else { Out::State(sys_x) };
+            let r = build(m, p.ctx, &t, &mut alloc, staging, first, end, input, out);
+            MODEL_VRAM[card].store(alloc.next - VRAM_BASE, core::sync::atomic::Ordering::Relaxed);
+            g.vram_bytes += alloc.next - VRAM_BASE;
+            r
+        });
+        match res {
+            Ok((ib_dwords, calls)) => {
+                g.dispatches += calls;
+                g.parts.push(Part { card, ib_dwords, first, last: end });
+            }
+            Err(e) => {
+                crate::phys::free(staging, STAGING);
+                // `g` libera logit, stato e VRAM contata.
+                return Err(if p.parts.len() > 1 { format!("scheda {}: {}", card, e) } else { e });
+            }
         }
     }
+    crate::phys::free(staging, STAGING);
+    g.upload_ms = crate::arch::cpu::elapsed_us(t0) / 1000;
+    Ok(g)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -445,9 +556,10 @@ fn build(
     t: &Target,
     alloc: &mut Alloc,
     staging: u64,
-    logits: u64,
     first: usize,
+    last: usize,
     sys_x: Option<u64>,
+    out: Out,
 ) -> Result<(u32, usize), String> {
     let c = &m.cfg;
     let mut up = Uploader { t, staging, bytes: 0 };
@@ -471,7 +583,7 @@ fn build(
     let hb2 = buf(c.n_ff)?;
     let rope = alloc.take((ctx * c.head_dim * 4) as u64)?;
     let kv_layer = (ctx * kv_dim * 2) as u64;
-    let gpu_layers = (c.n_layer - first) as u64;
+    let gpu_layers = (last - first) as u64;
     let kc = alloc.take(kv_layer * gpu_layers)?;
     let vc = alloc.take(kv_layer * gpu_layers)?;
     // Tabella RoPE: (cos, sin) per posizione e coppia, come la CPU.
@@ -493,11 +605,13 @@ fn build(
     };
     // Embedding sulla GPU solo se lo fa lei; altrimenti lo stato arriva dalla CPU.
     let tok = if sys_x.is_none() { Some(up.matrix(alloc, &m.tok_embd)?) } else { None };
-    let output = match tok {
-        Some(tk) if m.output.data.as_ptr() == m.tok_embd.data.as_ptr() => tk,
-        _ => up.matrix(alloc, &m.output)?,
+    // Uscita solo sull'ultima scheda.
+    let output = match (out, tok) {
+        (Out::State(_), _) => None,
+        (Out::Logits(_), Some(tk)) if m.output.data.as_ptr() == m.tok_embd.data.as_ptr() => Some(tk),
+        (Out::Logits(_), _) => Some(up.matrix(alloc, &m.output)?),
     };
-    let out_norm = vec_f32(alloc, &mut up, &m.out_norm)?;
+    let out_norm = if output.is_some() { vec_f32(alloc, &mut up, &m.out_norm)? } else { 0 };
 
     let mut b = Builder { fb, ib: Vec::new(), args: Vec::new(), calls: 0 };
     let set_sh = |ib: &mut Vec<u32>, reg: u32, vals: &[u32]| {
@@ -551,7 +665,7 @@ fn build(
         (None, Some(sx)) => b.call("copia", Args::new().ptr(sx).ptr(a(x)).u((c.n_embd / 4) as u32), g256(c.n_embd / 4))?,
         (None, None) => return Err(String::from("né embedding né stato dalla CPU")),
     }
-    for (l, layer) in m.layers.iter().enumerate().skip(first) {
+    for (l, layer) in m.layers.iter().enumerate().take(last).skip(first) {
         let wq = up.matrix(alloc, &layer.wq)?;
         let wk = up.matrix(alloc, &layer.wk)?;
         let wv = up.matrix(alloc, &layer.wv)?;
@@ -631,9 +745,16 @@ fn build(
         matvec(&mut b, &wd, hb, a(xb2))?;
         b.call("add", Args::new().ptr(a(x)).ptr(a(xb2)).u(c.n_embd as u32), g256(c.n_embd))?;
     }
-    b.call("rmsnorm", Args::new().ptr(a(x)).ptr(a(out_norm)).ptr(a(xb)).u(c.n_embd as u32).f(c.rms_eps), 1)?;
-    // I logit vanno direttamente nella RAM di sistema (indirizzo fisico = indirizzo GPU).
-    matvec(&mut b, &output, xb, logits)?;
+    match (out, output) {
+        (Out::Logits(logits), Some(output)) => {
+            b.call("rmsnorm", Args::new().ptr(a(x)).ptr(a(out_norm)).ptr(a(xb)).u(c.n_embd as u32).f(c.rms_eps), 1)?;
+            // I logit vanno direttamente nella RAM di sistema (indirizzo fisico = indirizzo GPU).
+            matvec(&mut b, &output, xb, logits)?;
+        }
+        // Stato residuo nella RAM di sistema per la scheda successiva.
+        (Out::State(sx), _) => b.call("copia", Args::new().ptr(a(x)).ptr(sx).u((c.n_embd / 4) as u32), g256(c.n_embd / 4))?,
+        (Out::Logits(_), None) => return Err(String::from("uscita mancante")),
+    }
     if b.ib.len() as u64 * 4 > CTL_IB_MAX || b.args.len() as u64 > CTL_ARGS_MAX {
         return Err(String::from("troppi lanci per la zona di controllo"));
     }
@@ -670,12 +791,32 @@ impl GpuModel {
         self.forward(0, pos)
     }
 
+    /// Schede usate.
+    pub fn cards(&self) -> usize {
+        self.parts.len()
+    }
+
+    /// Divisione fra le schede, per il registro e la pagina.
+    pub fn split_text(&self) -> String {
+        self.parts
+            .iter()
+            .map(|p| {
+                let mb = MODEL_VRAM[p.card].load(core::sync::atomic::Ordering::Relaxed) >> 20;
+                if p.first == p.last {
+                    format!("scheda {}: uscita ({} MiB)", p.card, mb)
+                } else {
+                    format!("scheda {}: strati {}-{} ({} MiB)", p.card, p.first, p.last - 1, mb)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
     /// Un token alla posizione `pos`: restituisce i logit (nella RAM di sistema).
     pub fn forward(&self, token: u32, pos: usize) -> Result<&[f32], String> {
         if pos >= self.ctx {
             return Err(String::from("contesto pieno"));
         }
-        let t = target()?;
         // Durante una generazione lunga il ciclo principale è fermo: ventola e
         // protezione termica da qui, una volta al secondo.
         let now = crate::arch::cpu::rdtsc();
@@ -684,14 +825,18 @@ impl GpuModel {
             LAST_TICK.store(now, core::sync::atomic::Ordering::Relaxed);
             tick();
         }
-        vram_w32(&t, CTL_PARAMS, pos as u32);
-        vram_w32(&t, CTL_PARAMS + 4, token);
-        let ib = t.fb_base + CTL_IB;
-        let body = [pkt3(PKT3_INDIRECT_BUFFER, 2), ib as u32 & !3, (ib >> 32) as u32 & 0xffff, (1 << 23) | self.ib_dwords];
         // Cache NC della GPU per tutto il passo (UC rallenta i prodotti del 30%).
         let saved = *SH_MEM.lock();
         *SH_MEM.lock() = ((1 << 5) | (1 << 8) | (3 << 3), saved.1);
-        let res = run_ring(&t, &body, t.fb_base + CTL_PROG);
+        // Una scheda dopo l'altra: ognuna trova lo stato della precedente nella RAM.
+        let res = self.parts.iter().try_for_each(|p| {
+            let t = target_of(p.card)?;
+            vram_w32(&t, CTL_PARAMS, pos as u32);
+            vram_w32(&t, CTL_PARAMS + 4, token);
+            let ib = t.fb_base + CTL_IB;
+            let body = [pkt3(PKT3_INDIRECT_BUFFER, 2), ib as u32 & !3, (ib >> 32) as u32 & 0xffff, (1 << 23) | p.ib_dwords];
+            run_ring(&t, &body, t.fb_base + CTL_PROG).map(|_| ())
+        });
         *SH_MEM.lock() = saved;
         res?;
         crate::arch::cpu::clflush_range(self.logits, self.n_vocab as u64 * 4);

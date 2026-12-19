@@ -438,6 +438,8 @@ impl Regs {
 }
 
 struct Target {
+    /// Indice della scheda in CAPTURE.
+    card: usize,
     regs: Regs,
     vram_bar: u64,
     fb_base: u64,
@@ -446,11 +448,16 @@ struct Target {
 }
 
 fn target() -> Result<Target, String> {
+    target_of(sel())
+}
+
+/// Scheda `i` (indice in CAPTURE).
+fn target_of(i: usize) -> Result<Target, String> {
     let caps = CAPTURE.lock();
-    let c = caps.get(sel()).ok_or("nessuna GPU AMD Polaris (scheda scelta)")?;
+    let c = caps.get(i).ok_or("nessuna GPU AMD Polaris (scheda scelta)")?;
     let regs = Regs(c.dev.bars[5]);
     let fb = regs.r(MC_VM_FB_LOCATION);
-    Ok(Target { fb_base: ((fb & 0xffff) as u64) << 24, regs, vram_bar: c.dev.bars[0], device: c.dev.device, revision: c.dev.revision })
+    Ok(Target { card: i, fb_base: ((fb & 0xffff) as u64) << 24, regs, vram_bar: c.dev.bars[0], device: c.dev.device, revision: c.dev.revision })
 }
 
 fn vram_write(t: &Target, off: u64, data: &[u8]) {
@@ -1263,6 +1270,17 @@ pub fn step(name: &str) -> bool {
                 })
             }
             Err(_) => Err(String::from("uso: strati-N")),
+        },
+        n if n.starts_with("schede-") => match n[7..].parse::<usize>() {
+            Ok(k) => {
+                llm::MAX_GPUS.store(k, core::sync::atomic::Ordering::Relaxed);
+                Ok(if k == 0 {
+                    String::from("tutte le schede pronte per l'inferenza (dal prossimo caricamento)")
+                } else {
+                    format!("al massimo {} {} per l'inferenza (dal prossimo caricamento)", k, if k == 1 { "scheda" } else { "schede" })
+                })
+            }
+            Err(_) => Err(String::from("uso: schede-N")),
         },
         n if n.starts_with("scheda-") => step_select(&n[7..]),
         "attiva" => step_activate(),
@@ -2291,7 +2309,7 @@ fn step_measure() -> Result<String, String> {
 /// protezione termica attive; temperatura e ventola ogni 10 s.
 fn step_stress(secs: u64) -> Result<String, String> {
     let t = target()?;
-    if !COOLING.lock().on {
+    if !COOLING.lock().get(t.card).is_some_and(|c| c.on) {
         return Err(String::from("prima il passo ventola (o clock)"));
     }
     let out = t.fb_base + VRAM_BENCH_OUT;
@@ -2322,7 +2340,8 @@ fn step_stress(secs: u64) -> Result<String, String> {
             }
         }
     }
-    let c = COOLING.lock();
+    let all = COOLING.lock();
+    let c = &all[t.card];
     Ok(format!(
         "{} lanci in {} s, {:.0} GFLOPS medi; partenza {} °C, massima {} °C{}; {}",
         n,
@@ -2344,7 +2363,7 @@ fn step_clock(memory: bool) -> Result<String, String> {
         return Err(format!("temperatura troppo alta per aumentare i clock: {} °C", temp));
     }
     // Mai clock alti senza la ventola governata dalla temperatura.
-    if !COOLING.lock().on {
+    if !COOLING.lock().get(t.card).is_some_and(|c| c.on) {
         step_fan()?;
     }
     let fan = thermal(&t.regs).1;
@@ -2353,8 +2372,8 @@ fn step_clock(memory: bool) -> Result<String, String> {
     let mut a = crate::atom::Atom::new(c.rom.clone())?;
     let mut card = MmioCard(c.dev.bars[5]);
     drop(caps);
-    let pp = POWERPLAY.lock();
-    let pp = pp.as_ref().ok_or("prima il passo tabelle")?;
+    let pps = POWERPLAY.lock();
+    let pp = pps[t.card].as_ref().ok_or("prima il passo tabelle")?;
     let mut notes = Vec::new();
     let set_voltage = |a: &mut crate::atom::Atom, card: &mut MmioCard, kind: u32, mv: u16| -> Result<String, String> {
         // SET_VOLTAGE_PARAMETERS: tipo, modo 0 (imposta), livello in mV.
@@ -2368,7 +2387,7 @@ fn step_clock(memory: bool) -> Result<String, String> {
         let mut ps = [top.clock & 0xff_ffff, 0, 0, 0, 0, 0, 0, 0];
         a.execute(&mut card, 10, &mut ps)?;
         notes.push(format!("SCLK {} MHz ({} scritture{})", top.clock / 100, a.writes.len(), warn_list(&a)));
-        CLOCKS.lock().0 = top.clock;
+        CLOCKS.lock()[t.card].0 = top.clock;
     } else {
         let top = pp.mclk.iter().max_by_key(|l| l.clock).ok_or("nessun livello MCLK")?.clone();
         if top.vddci != 0 {
@@ -2377,7 +2396,7 @@ fn step_clock(memory: bool) -> Result<String, String> {
         let mut ps = [top.clock & 0xff_ffff, 0, 0, 0, 0, 0, 0, 0];
         a.execute(&mut card, 11, &mut ps)?;
         notes.push(format!("MCLK {} MHz ({} scritture{})", top.clock / 100, a.writes.len(), warn_list(&a)));
-        CLOCKS.lock().1 = top.clock;
+        CLOCKS.lock()[t.card].1 = top.clock;
     }
     let (t1, _) = thermal(&t.regs);
     Ok(format!("{}; temperatura {} -> {} °C, ventola {}%", notes.join(", "), temp, t1, fan))
@@ -2581,11 +2600,12 @@ fn step_tables() -> Result<String, String> {
         writes,
         if evv_note.is_empty() { String::new() } else { format!("; note: {}", evv_note.join(" | ")) }
     );
-    *POWERPLAY.lock() = Some(pp);
+    *POWERPLAY.lock().get_mut(sel()).ok_or("scheda oltre il massimo gestito")? = Some(pp);
     Ok(msg)
 }
 
-static POWERPLAY: Mutex<Option<PowerPlay>> = Mutex::new(None);
+/// Tabelle PowerPlay del VBIOS di ogni scheda (passo tabelle).
+static POWERPLAY: Mutex<[Option<PowerPlay>; MAX_CARDS]> = Mutex::new([const { None }; MAX_CARDS]);
 
 // ---------------------------------------------------------------------------
 // Ventola e protezione termica
@@ -2610,8 +2630,6 @@ const THROTTLE_END: u32 = 75;
 
 struct Cooling {
     on: bool,
-    /// Scheda di cui si governa la ventola (indice in CAPTURE).
-    card: usize,
     curve: FanTable,
     /// Ventola impostata (%).
     duty: u32,
@@ -2621,19 +2639,16 @@ struct Cooling {
     vbios_ctrl: (u32, u32, u32),
 }
 
-static COOLING: Mutex<Cooling> = Mutex::new(Cooling {
-    on: false,
-    card: 0,
-    curve: FAN_DEFAULT,
-    duty: 0,
-    throttled: false,
-    peak: 0,
-    vbios_ctrl: (0, 0, 0),
-});
-/// Clock impostati dal driver (unità da 10 kHz; 0 = quelli del VBIOS).
-static CLOCKS: Mutex<(u32, u32)> = Mutex::new((0, 0));
-/// Riassunto per la pagina web (aggiornato dal ciclo principale).
-static SUMMARY: Mutex<String> = Mutex::new(String::new());
+/// Schede governate al massimo (stato per scheda del driver).
+pub const MAX_CARDS: usize = 4;
+
+const COOLING_OFF: Cooling = Cooling { on: false, curve: FAN_DEFAULT, duty: 0, throttled: false, peak: 0, vbios_ctrl: (0, 0, 0) };
+/// Ventola e protezione termica, per scheda (indice in CAPTURE).
+static COOLING: Mutex<[Cooling; MAX_CARDS]> = Mutex::new([COOLING_OFF; MAX_CARDS]);
+/// Clock impostati dal driver per scheda (unità da 10 kHz; 0 = quelli del VBIOS).
+static CLOCKS: Mutex<[(u32, u32); MAX_CARDS]> = Mutex::new([(0, 0); MAX_CARDS]);
+/// Riassunto per la pagina web, per scheda (aggiornato dal ciclo principale).
+static SUMMARY: Mutex<[String; MAX_CARDS]> = Mutex::new([const { String::new() }; MAX_CARDS]);
 
 /// Ventola (%) per una temperatura: curva del produttore con un margine
 /// (+10 punti a metà, 100% al punto alto), mai sotto il minimo utile.
@@ -2681,21 +2696,25 @@ fn fan_rpm(r: &Regs) -> u32 {
 fn step_fan() -> Result<String, String> {
     let t = target()?;
     let r = &t.regs;
-    let curve = POWERPLAY.lock().as_ref().and_then(|p| p.fan).unwrap_or(FAN_DEFAULT);
+    let card = sel();
+    if card >= MAX_CARDS {
+        return Err(String::from("scheda oltre il massimo gestito"));
+    }
+    let curve = POWERPLAY.lock()[card].as_ref().and_then(|p| p.fan).unwrap_or(FAN_DEFAULT);
     let (temp, before) = thermal(r);
     let duty = fan_curve(&curve, temp);
-    let mut c = COOLING.lock();
+    let mut all = COOLING.lock();
+    let c = &mut all[card];
     if !c.on {
         c.vbios_ctrl = (r.smc(IX_CG_FDO_CTRL0), r.smc(IX_CG_FDO_CTRL1), r.smc(IX_CG_FDO_CTRL2));
     }
     fan_set(r, duty)?;
     c.on = true;
-    c.card = sel();
     c.curve = curve;
     c.duty = duty;
     c.peak = c.peak.max(temp);
     let vb = c.vbios_ctrl;
-    drop(c);
+    drop(all);
     let rpm0 = fan_rpm(r);
     crate::drivers::mmio::wait_until(1_000_000, || false);
     Ok(format!(
@@ -2720,9 +2739,9 @@ fn step_fan() -> Result<String, String> {
 
 /// Clock del motore a un livello della tabella: per salire prima la tensione,
 /// per scendere prima la frequenza.
-fn set_engine_level(level: &Level, up: bool) -> Result<(), String> {
+fn set_engine_level(card_i: usize, level: &Level, up: bool) -> Result<(), String> {
     let caps = CAPTURE.lock();
-    let c = caps.get(sel()).ok_or("nessuna GPU AMD Polaris (scheda scelta)")?;
+    let c = caps.get(card_i).ok_or("nessuna GPU AMD Polaris")?;
     let mut a = crate::atom::Atom::new(c.rom.clone())?;
     let mut card = MmioCard(c.dev.bars[5]);
     drop(caps);
@@ -2741,29 +2760,32 @@ fn set_engine_level(level: &Level, up: bool) -> Result<(), String> {
     if !up {
         volt(&mut a, &mut card)?;
     }
-    CLOCKS.lock().0 = level.clock;
+    CLOCKS.lock()[card_i].0 = level.clock;
     Ok(())
 }
 
-/// Ogni secondo dal ciclo principale: ventola e protezione termica.
-/// Registri della scheda di cui si governa la ventola (None se non è governata): solo lì
-/// lo SMC è avviato e i registri termici si possono leggere.
-fn cooling_regs() -> Option<(Regs, usize)> {
-    let (on, card) = {
-        let c = COOLING.try_lock()?;
-        (c.on, c.card)
-    };
-    if !on {
+/// Registri della scheda `card` se il driver ne governa la ventola (None altrimenti):
+/// solo lì lo SMC è avviato e i registri termici si possono leggere.
+fn cooling_regs(card: usize) -> Option<Regs> {
+    if !COOLING.try_lock()?.get(card)?.on {
         return None;
     }
-    CAPTURE.try_lock()?.get(card).map(|c| (Regs(c.dev.bars[5]), card))
+    CAPTURE.try_lock()?.get(card).map(|c| Regs(c.dev.bars[5]))
 }
 
+/// Ogni secondo dal ciclo principale: ventola e protezione termica di ogni scheda governata.
 pub fn tick() {
-    let Some((regs, card)) = cooling_regs() else { return };
+    for card in 0..MAX_CARDS {
+        tick_card(card);
+    }
+}
+
+fn tick_card(card: usize) {
+    let Some(regs) = cooling_regs(card) else { return };
     let r = &regs;
     let (temp, _) = thermal(r);
-    let mut c = COOLING.lock();
+    let mut all = COOLING.lock();
+    let c = &mut all[card];
     c.peak = c.peak.max(temp.min(199));
     let want = fan_curve(&c.curve, temp);
     // Sale subito, scende con 3 punti di isteresi.
@@ -2772,98 +2794,127 @@ pub fn tick() {
             c.duty = want;
         }
     }
-    // Il cambio di clock lavora sulla scheda scelta: solo se è quella della ventola.
-    let throttle = !c.throttled && temp >= THROTTLE_AT && temp < 200 && card == sel();
+    let throttle = !c.throttled && temp >= THROTTLE_AT && temp < 200;
     let restore = c.throttled && temp <= THROTTLE_END;
     let duty = c.duty;
-    drop(c);
+    drop(all);
     if throttle || restore {
-        let levels = POWERPLAY.lock().as_ref().map(|p| p.sclk.clone()).unwrap_or_default();
+        let levels = POWERPLAY.lock()[card].as_ref().map(|p| p.sclk.clone()).unwrap_or_default();
         let pick = if throttle { levels.iter().min_by_key(|l| l.clock) } else { levels.iter().filter(|l| l.vddc != 0).max_by_key(|l| l.clock) };
         if let Some(l) = pick.cloned() {
-            match set_engine_level(&l, restore) {
+            match set_engine_level(card, &l, restore) {
                 Ok(()) => {
-                    COOLING.lock().throttled = throttle;
+                    COOLING.lock()[card].throttled = throttle;
                     if throttle {
-                        crate::warn!("GPU AMD a {} °C: clock del motore ridotto a {} MHz finché non scende sotto {} °C", temp, l.clock / 100, THROTTLE_END);
+                        crate::warn!("GPU AMD {} a {} °C: clock del motore ridotto a {} MHz finché non scende sotto {} °C", card, temp, l.clock / 100, THROTTLE_END);
                     } else {
-                        crate::ok!("GPU AMD a {} °C: clock del motore di nuovo a {} MHz", temp, l.clock / 100);
+                        crate::ok!("GPU AMD {} a {} °C: clock del motore di nuovo a {} MHz", card, temp, l.clock / 100);
                     }
                 }
-                Err(e) => crate::warn!("GPU AMD: cambio di clock per la temperatura non riuscito: {}", e),
+                Err(e) => crate::warn!("GPU AMD {}: cambio di clock per la temperatura non riuscito: {}", card, e),
             }
         }
     }
-    let (sclk, mclk) = *CLOCKS.lock();
+    let (sclk, mclk) = CLOCKS.lock()[card];
     let clk = |v: u32| if v == 0 { String::from("avvio") } else { format!("{} MHz", v / 100) };
-    *SUMMARY.lock() = format!(
+    let throttled = COOLING.lock()[card].throttled;
+    SUMMARY.lock()[card] = format!(
         "{} °C, ventola {}%{}, motore {}, memoria {}",
         temp,
         duty,
-        if COOLING.lock().throttled { " (clock ridotto per la temperatura)" } else { "" },
+        if throttled { " (clock ridotto per la temperatura)" } else { "" },
         clk(sclk),
         clk(mclk)
     );
 }
 
-/// GPU pronta per l'inferenza: motore di calcolo attivo e ventola governata dal driver.
-pub fn ready() -> bool {
-    COOLING.lock().on && target().is_ok_and(|t| t.regs.r(CP_MEC_CNTL) & (1 << 30) == 0)
+/// Scheda `card` pronta per l'inferenza: motore di calcolo attivo e ventola governata dal driver.
+fn card_ready(card: usize) -> bool {
+    card < MAX_CARDS && COOLING.lock()[card].on && target_of(card).is_ok_and(|t| t.regs.r(CP_MEC_CNTL) & (1 << 30) == 0)
 }
 
-/// VRAM usata (byte totali, byte del modello): la zona riservata dal driver
-/// (framebuffer dello schermo, code, firmware, prove: i primi 768 MiB) più il
-/// modello. `None` se il driver non governa la scheda.
-pub fn vram_used() -> Option<(u64, u64)> {
-    if !COOLING.lock().on {
+/// Schede pronte per l'inferenza (indici in CAPTURE), al massimo `llm::MAX_GPUS` se impostato.
+pub fn ready_cards() -> Vec<usize> {
+    let n = CAPTURE.lock().len().min(MAX_CARDS);
+    let mut v: Vec<usize> = (0..n).filter(|&i| card_ready(i)).collect();
+    match llm::MAX_GPUS.load(core::sync::atomic::Ordering::Relaxed) {
+        0 => {}
+        k => v.truncate(k),
+    }
+    v
+}
+
+/// Almeno una GPU AMD pronta per l'inferenza.
+pub fn ready() -> bool {
+    !ready_cards().is_empty()
+}
+
+/// Indice della scheda con indirizzo PCI `pci` ("bb:dd.f", come in gpu.rs).
+fn card_of_pci(pci: &str) -> Option<usize> {
+    CAPTURE.try_lock()?.iter().position(|c| format!("{:02x}:{:02x}.{}", c.dev.bus, c.dev.dev, c.dev.func) == pci)
+}
+
+/// La scheda `pci` è governata dal driver di all.llm (ventola, clock).
+pub fn is_driver_pci(pci: &str) -> bool {
+    card_of_pci(pci).is_some_and(|i| i < MAX_CARDS && COOLING.try_lock().is_some_and(|c| c[i].on))
+}
+
+/// VRAM usata dalla scheda `pci` (byte totali, byte del modello): la zona riservata
+/// dal driver (framebuffer dello schermo, code, firmware, prove: i primi 768 MiB) più
+/// la parte del modello. `None` se il driver non governa la scheda.
+pub fn vram_used(pci: &str) -> Option<(u64, u64)> {
+    let i = card_of_pci(pci)?;
+    if !is_driver_pci(pci) {
         return None;
     }
-    let model = llm::MODEL_VRAM.load(core::sync::atomic::Ordering::Relaxed);
+    let model = llm::MODEL_VRAM[i].load(core::sync::atomic::Ordering::Relaxed);
     Some((llm::VRAM_BASE + model, model))
 }
 
-/// VRAM a disposizione dei modelli (pesi e cache KV), se la GPU è pronta.
-pub fn model_vram() -> Option<u64> {
-    if !ready() {
-        return None;
-    }
-    let t = target().ok()?;
-    let total = (t.regs.r(CONFIG_MEMSIZE) as u64) << 20;
-    Some(total.saturating_sub((768 + 16 + 64) << 20))
+/// VRAM della scheda `pci` governata dal driver (CONFIG_MEMSIZE, in byte).
+pub fn vram_total(pci: &str) -> Option<u64> {
+    let i = card_of_pci(pci)?;
+    let regs = cooling_regs(i)?;
+    Some((regs.r(CONFIG_MEMSIZE) as u64) << 20)
 }
 
-/// Stato per la pagina web (vuoto se il driver non governa la scheda).
+/// VRAM a disposizione dei modelli (pesi e cache KV) su tutte le GPU pronte, se ce n'è una.
+pub fn model_vram() -> Option<u64> {
+    let cards = ready_cards();
+    if cards.is_empty() {
+        return None;
+    }
+    let mut total = 0;
+    for i in cards {
+        let t = target_of(i).ok()?;
+        total += ((t.regs.r(CONFIG_MEMSIZE) as u64) << 20).saturating_sub((768 + 16 + 64) << 20);
+    }
+    Some(total)
+}
+
 /// Temperatura e ventola per la pagina (JSON), solo con lo SMC avviato e la ventola
 /// governata dal driver (prima i registri dello SMC non vanno letti).
 pub fn sensors_json(pci: &str) -> Option<String> {
-    let (regs, card) = cooling_regs()?;
-    if driver_pci_of(card).as_deref() != Some(pci) {
-        return None;
-    }
+    let regs = cooling_regs(card_of_pci(pci)?)?;
     let (temp, fan) = thermal(&regs);
     Some(format!("{{\"temperatura_c\":{},\"ventola_pct\":{}}}", temp, fan))
 }
 
-/// Indirizzo PCI ("bb:dd.f", come in gpu.rs) della scheda `i`.
-fn driver_pci_of(i: usize) -> Option<String> {
-    CAPTURE.try_lock()?.get(i).map(|c| format!("{:02x}:{:02x}.{}", c.dev.bus, c.dev.dev, c.dev.func))
-}
-
-/// Indirizzo PCI della scheda su cui lavora il driver (per la pagina).
-pub fn driver_pci() -> Option<String> {
-    driver_pci_of(sel())
-}
-
-pub fn summary() -> Option<String> {
+/// Stato per la pagina web della scheda `pci` (None se il driver non la governa).
+pub fn summary(pci: &str) -> Option<String> {
+    let i = card_of_pci(pci)?;
     let s = SUMMARY.lock();
+    let s = s.get(i)?;
     if s.is_empty() { None } else { Some(format!("driver all.llm: {}", s)) }
 }
 
 fn cooling_report() -> String {
-    let Some((regs, _)) = cooling_regs() else { return String::from("ventola non governata dal driver") };
+    let card = sel();
+    let Some(regs) = cooling_regs(card) else { return String::from("ventola non governata dal driver") };
     let r = &regs;
     let (temp, fan) = thermal(r);
-    let c = COOLING.lock();
+    let all = COOLING.lock();
+    let c = &all[card];
     format!(
         "{} °C (massima {} °C), ventola {}% ({} giri/min), {}{}; FDO_CTRL0 {:#x} FDO_CTRL1 {:#x} FDO_CTRL2 {:#x}",
         temp,
@@ -2909,17 +2960,39 @@ pub fn auto_start() {
     for (n, d) in files {
         set_firmware(&n, d);
     }
-    let t0 = crate::arch::cpu::rdtsc();
-    // "mc" e "vm" (microcodice della memoria e cache L2 come Linux) restano passi a mano:
-    // provati solo a freddo, dove non bastano.
-    for s in ["hdp", "tabelle", "smc", "golden", "carica", "calcolo", "ventola", "clock", "clock-memoria", "misura"] {
-        if !step(s) {
-            crate::warn!("GPU AMD non pronta: passo {} non riuscito, l'inferenza usa la CPU", s);
-            return;
+    // Ogni scheda con la stessa sequenza; quelle che il firmware del PC non ha
+    // attivato (comando PCI 0, niente POST) prima "attiva" e "post".
+    let n = CAPTURE.lock().len().min(MAX_CARDS);
+    for card in 0..n {
+        let t0 = crate::arch::cpu::rdtsc();
+        SEL.store(card, core::sync::atomic::Ordering::Relaxed);
+        let mut steps: Vec<&str> = Vec::new();
+        if card > 0 {
+            let dev = CAPTURE.lock()[card].dev;
+            let cmd = PCI.lock().as_ref().map_or(0, |p| p.read32(dev.segment, dev.bus, dev.dev, dev.func, 0x04) & 0xffff);
+            if cmd & 2 == 0 {
+                steps.push("attiva");
+            }
+            // Registri letti solo con la decodifica della memoria attiva (o dopo "attiva").
+            if cmd & 2 == 0 || Regs(dev.bars[5]).r(BIOS_SCRATCH_7) & ATOM_S7_ASIC_INIT_COMPLETE == 0 {
+                steps.push("post");
+            }
+        }
+        // "mc" e "vm" (microcodice della memoria e cache L2 come Linux) restano passi a mano:
+        // provati solo a freddo, dove non bastano.
+        steps.extend(["hdp", "tabelle", "smc", "golden", "carica", "calcolo", "ventola", "clock", "clock-memoria", "misura"]);
+        match steps.iter().find(|s| !step(s)) {
+            Some(s) => crate::warn!("GPU AMD {} non pronta: passo {} non riuscito{}", card, s, if card == 0 { ", l'inferenza usa la CPU" } else { "" }),
+            None => {
+                tick_card(card);
+                crate::ok!("GPU AMD {} pronta in {:.1} s", card, crate::arch::cpu::elapsed_us(t0) as f64 / 1e6);
+            }
+        }
+        if card == 0 && !card_ready(0) {
+            break;
         }
     }
-    tick();
-    crate::ok!("GPU AMD pronta in {:.1} s", crate::arch::cpu::elapsed_us(t0) as f64 / 1e6);
+    SEL.store(0, core::sync::atomic::Ordering::Relaxed);
 }
 
 // ---------------------------------------------------------------------------
@@ -2937,7 +3010,12 @@ const MC_VM_MX_L1_TLB_CNTL: u32 = 0x819;
 const AGP_END: u64 = 256 << 30;
 
 static PCI: Mutex<Option<crate::pci::Pci>> = Mutex::new(None);
-static AGP_ON: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// Schede con l'apertura AGP attiva (un bit per scheda).
+static AGP_ON: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+fn agp_on(card: usize) -> bool {
+    AGP_ON.load(core::sync::atomic::Ordering::Relaxed) & (1 << card) != 0
+}
 
 pub fn set_pci(pci: crate::pci::Pci) {
     *PCI.lock() = Some(pci);
@@ -2970,7 +3048,7 @@ pub fn pci_config_dump() -> String {
 /// Bus mastering della GPU (il firmware può toglierlo) e apertura AGP.
 fn enable_system_memory(t: &Target) -> Result<String, String> {
     let caps = CAPTURE.lock();
-    let c = caps.get(sel()).ok_or("nessuna GPU AMD Polaris (scheda scelta)")?;
+    let c = caps.get(t.card).ok_or("nessuna GPU AMD Polaris (scheda scelta)")?;
     let dev = c.dev;
     drop(caps);
     let pci = PCI.lock();
@@ -2997,7 +3075,7 @@ fn enable_system_memory(t: &Target) -> Result<String, String> {
     r.w(MC_VM_SYSTEM_APERTURE_LOW_ADDR, 0);
     r.w(MC_VM_SYSTEM_APERTURE_HIGH_ADDR, (fb_end >> 12) as u32);
     r.w(MC_VM_SYSTEM_APERTURE_DEFAULT_ADDR, ((t.fb_base + VRAM_QUEUE + 0xf000) >> 12) as u32);
-    AGP_ON.store(true, core::sync::atomic::Ordering::Relaxed);
+    AGP_ON.fetch_or(1 << t.card, core::sync::atomic::Ordering::Relaxed);
     Ok(format!("{}; dopo: AGP 0-{} GiB, comando PCI {:#06x}", old, AGP_END >> 30, cmd))
 }
 
