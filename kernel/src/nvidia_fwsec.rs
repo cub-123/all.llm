@@ -116,7 +116,6 @@ impl Falcon {
     }
 
     /// Reset con il core RISC-V scelto (GSP prima del booter).
-    #[allow(dead_code)] // per il booter (prossimo passo)
     pub fn reset_riscv(&self) -> Result<(), String> {
         self.reset_engine()?;
         self.rw(0x668, 0x111);
@@ -510,4 +509,89 @@ pub(super) fn run_frts(bar0: u64, f: &Fwsec, frts_offset: u64) -> Result<String,
         return Err(msg);
     }
     Ok(msg)
+}
+
+/// Booter (formato nouveau: nvfw_bin_hdr, nvfw_hs_header_v2, firme, nvfw_hs_load_header_v2,
+/// immagine) pronto per il falcon SEC2, con la firma scelta dal fusibile (§5.1-5.3).
+pub(super) fn booter_from_file(bar0: u64, file: &[u8]) -> Result<(HsUcode, String), String> {
+    let w = |o: usize| -> Result<usize, String> {
+        file.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize).ok_or(String::from("booter troncato"))
+    };
+    if w(0)? != 0x10de {
+        return Err(String::from("booter: intestazione nvfw_bin_hdr assente"));
+    }
+    let (hdr, data_off, data_size) = (w(12)?, w(16)?, w(20)?);
+    let (sig_off, sig_size, patch_loc_at, meta_at, num_sig_at, load_at) = (w(hdr)?, w(hdr + 4)?, w(hdr + 8)?, w(hdr + 16)?, w(hdr + 24)?, w(hdr + 28)?);
+    let (patch_loc, num_sigs) = (w(patch_loc_at)?, w(num_sig_at)?);
+    let (engine_id, ucode_id) = (w(meta_at + 4)?, w(meta_at + 8)?);
+    let (os_data_off, os_data_size) = (w(load_at + 8)?, w(load_at + 12)?);
+    let (app_code_off, app_code_size) = (w(load_at + 20)?, w(load_at + 24)?);
+    let image = file.get(data_off..data_off + data_size).ok_or("booter: immagine troncata")?;
+    if num_sigs == 0 || patch_loc < os_data_off || patch_loc + sig_size / num_sigs > data_size || app_code_off % 256 != 0 || os_data_off % 256 != 0 {
+        return Err(String::from("booter: intestazioni incoerenti"));
+    }
+    // Ordine inverso rispetto a FWSEC: indice = firme − 1 − fls(fusibile).
+    let fuse_reg = NV_FUSE_FPF_SEC2_UCODE1_VERSION + 4 * (ucode_id as u64).saturating_sub(1);
+    let fuse_raw = rd(bar0, fuse_reg);
+    let fuse = (32 - fuse_raw.leading_zeros()) as usize;
+    if fuse > num_sigs - 1 {
+        return Err(format!("booter: fusibile {:#x} oltre le {} firme", fuse_raw, num_sigs));
+    }
+    let idx = num_sigs - 1 - fuse;
+    let one = sig_size / num_sigs;
+    let sig = file.get(sig_off + idx * one..sig_off + (idx + 1) * one).ok_or("booter: firme troncate")?;
+    let buf = Buf::new(data_size as u64)?;
+    buf.put(0, image);
+    buf.put(patch_loc, sig);
+    let note = format!(
+        "booter: immagine {:#x} byte, codice {:#x}+{:#x}, dati {:#x}+{:#x}, firma {} di {} (fusibile {:#x}) a {:#x}, microcodice {}, engine {:#x}",
+        data_size, app_code_off, app_code_size, os_data_off, os_data_size, idx, num_sigs, fuse_raw, patch_loc, ucode_id, engine_id
+    );
+    Ok((
+        HsUcode {
+            buf,
+            imem_off: app_code_off as u64,
+            imem_size: app_code_size as u64,
+            imem_va: app_code_off as u64,
+            dmem_off: os_data_off as u64,
+            dmem_size: os_data_size as u64,
+            sig_dmem: (patch_loc - os_data_off) as u32,
+            ucode_id: ucode_id as u32,
+            engine_mask: engine_id as u32,
+        },
+        note,
+    ))
+}
+
+/// Avvio di GSP-RM da Turing ad Ada (kgspBootstrap_TU102): FWSEC-FRTS se WPR2 non c'è
+/// ancora, GSP in RISC-V con gli argomenti di LibOS nelle mailbox, booter_load sul SEC2
+/// con l'indirizzo di GspFwWprMeta. Tutti i buffer devono essere già pronti.
+pub(super) fn boot_falcons(bar0: u64, frts_offset: u64, run_frts_now: bool, booter: &HsUcode, meta_pa: u64, libos_pa: u64) -> Result<String, String> {
+    let mut notes = Vec::new();
+    if run_frts_now {
+        let f = fwsec_from_prom(bar0)?;
+        notes.push(run_frts(bar0, &f, frts_offset)?);
+    }
+    let gsp = Falcon::gsp(bar0);
+    gsp.reset_riscv()?;
+    gsp.w(0x40, libos_pa as u32);
+    gsp.w(0x44, (libos_pa >> 32) as u32);
+    let sec2 = Falcon::sec2(bar0);
+    sec2.reset_falcon()?;
+    let (m0, m1, us) = sec2.run_hs(booter, Some((meta_pa as u32, (meta_pa >> 32) as u32)), 4_000_000)?;
+    let msg = format!(
+        "booter in {} µs: mailbox {:#x}/{:#x}, WPR2 {:#x}-{:#x}; {}; {}",
+        us,
+        m0,
+        m1,
+        rd(bar0, NV_PFB_PRI_MMU_WPR2_ADDR_LO),
+        rd(bar0, NV_PFB_PRI_MMU_WPR2_ADDR_HI),
+        gsp.state(),
+        sec2.state()
+    );
+    if m0 != 0 {
+        return Err(format!("il booter segnala un errore: {}", msg));
+    }
+    notes.push(msg);
+    Ok(notes.join("; "))
 }

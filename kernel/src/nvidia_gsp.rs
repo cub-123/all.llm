@@ -260,6 +260,9 @@ const EV_GSP_LOCKDOWN_NOTICE: u32 = 0x101c;
 const EV_GSP_POST_NOCAT_RECORD: u32 = 0x1020;
 
 static STARTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// Per l'operazione di ripresa del sequencer: indirizzo degli argomenti di LibOS e
+/// appVersion del bootloader.
+static SEQ_BOOT: Mutex<(u64, u32)> = Mutex::new((0, 0));
 
 /// Identificatore a 8 caratteri di LibOS ("LOGINIT" → 0x004C4F47494E4954).
 fn id8(s: &str) -> u64 {
@@ -653,7 +656,7 @@ fn pci_info(pci: &Pci, d: &PciDevice) -> PciInfo {
 }
 
 /// GspSystemInfo (gsp_static_config.h), 0x3a0 byte.
-fn system_info(d: &PciDevice, p: &PciInfo, notify_pa: u64, boost: bool) -> Vec<u8> {
+fn system_info(d: &PciDevice, p: &PciInfo, notify_pa: u64, boost: bool, pci_mirror: u32) -> Vec<u8> {
     let mut s = alloc::vec![0u8; 0x3a0];
     let w32 = |s: &mut Vec<u8>, o: usize, v: u32| s[o..o + 4].copy_from_slice(&v.to_le_bytes());
     let w64 = |s: &mut Vec<u8>, o: usize, v: u64| s[o..o + 8].copy_from_slice(&v.to_le_bytes());
@@ -663,7 +666,7 @@ fn system_info(d: &PciDevice, p: &PciInfo, notify_pa: u64, boost: bool) -> Vec<u
     w64(&mut s, 0x020, ((d.segment as u64) << 32) | ((d.bus as u64) << 8) | d.dev as u64);
     w64(&mut s, 0x030, notify_pa);
     w64(&mut s, 0x048, 0x0000_7fff_ffff_f000);
-    w32(&mut s, 0x050, 0x92000);
+    w32(&mut s, 0x050, pci_mirror);
     w32(&mut s, 0x054, 0x1000);
     w32(&mut s, 0x058, p.id);
     w32(&mut s, 0x05c, p.subsys);
@@ -706,7 +709,9 @@ fn run_sequencer(bar0: u64, params: &[u8]) -> Result<usize, String> {
             }
             2 => {
                 let (a, mask, val, t) = (cmd(i) as u64, cmd(i + 1), cmd(i + 2), cmd(i + 3));
-                if !crate::drivers::mmio::wait_until((t as u64).max(1000), || rd(bar0, a) & mask == val) {
+                // Tempo 0 = 4 s (come nouveau).
+                let t = if t == 0 { 4_000_000 } else { t as u64 };
+                if !crate::drivers::mmio::wait_until(t, || rd(bar0, a) & mask == val) {
                     return Err(format!("sequencer: attesa su {:#x} scaduta (errore {:#x})", a, cmd(i + 4)));
                 }
                 i += 5;
@@ -721,6 +726,50 @@ fn run_sequencer(bar0: u64, params: &[u8]) -> Result<usize, String> {
                     save[idx] = rd(bar0, cmd(i) as u64);
                 }
                 i += 2;
+            }
+            // Operazioni sul core del GSP (reset a metà dell'inizializzazione su Turing-Ada),
+            // come r535_gsp_msg_run_cpu_sequencer di nouveau.
+            5 => {
+                let g = fwsec::Falcon::gsp(bar0);
+                g.reset_falcon()?;
+                wr(bar0, 0x110624, rd(bar0, 0x110624) | 0x80);
+                wr(bar0, 0x11010c, 0);
+            }
+            6 => {
+                if rd(bar0, 0x110100) & (1 << 6) != 0 {
+                    wr(bar0, 0x110130, 2);
+                } else {
+                    wr(bar0, 0x110100, 2);
+                }
+            }
+            7 => {
+                if !crate::drivers::mmio::wait_until(2_000_000, || rd(bar0, 0x110100) & (1 << 4) != 0) {
+                    return Err(String::from("sequencer: il core del GSP non si ferma"));
+                }
+            }
+            8 => {
+                let (libos, app_version) = *SEQ_BOOT.lock();
+                let g = fwsec::Falcon::gsp(bar0);
+                g.reset_riscv()?;
+                wr(bar0, GSP_MAILBOX0, libos as u32);
+                wr(bar0, GSP_MAILBOX1, (libos >> 32) as u32);
+                // Il SEC2 ha ancora il booter: si riavvia e si aspetta il passaggio di consegne.
+                if rd(bar0, 0x840100) & (1 << 6) != 0 {
+                    wr(bar0, 0x840130, 2);
+                } else {
+                    wr(bar0, 0x840100, 2);
+                }
+                if !crate::drivers::mmio::wait_until(2_000_000, || rd(bar0, 0x1180f8) & (1 << 26) != 0) {
+                    return Err(String::from("sequencer: ripresa del GSP senza passaggio dal SEC2"));
+                }
+                let m0 = rd(bar0, 0x840040);
+                if m0 != 0 {
+                    return Err(format!("sequencer: ripresa, errore del SEC2 {:#x}", m0));
+                }
+                wr(bar0, GSP_FALCON_OS, app_version);
+                if rd(bar0, GSP_RISCV_CPUCTL) & (1 << 7) == 0 {
+                    return Err(String::from("sequencer: dopo la ripresa il RISC-V del GSP non è attivo"));
+                }
             }
             _ => return Err(format!("sequencer: operazione {} non supportata", op)),
         }
@@ -743,16 +792,21 @@ pub(super) fn boot() -> Result<String, String> {
     let d = c.dev;
     let bar0 = d.bars[0];
     let arch = (rd(bar0, NV_PMC_BOOT_42) >> 24) & 0x3f;
-    if arch != 0x1b {
-        return Err(format!("architettura {:#x}: per ora solo Blackwell GB20x", arch));
+    // Blackwell GB20x: il GSP lo avvia l'FSP (messaggio COT). Ada AD10x: FWSEC-FRTS dal
+    // VBIOS sul falcon GSP, poi il booter sul falcon SEC2 (nvidia_fwsec.rs).
+    let fsp = arch == 0x1b;
+    if !fsp && arch != 0x19 {
+        return Err(format!("architettura {:#x}: per ora Blackwell GB20x e Ada AD10x", arch));
     }
-    if rd(bar0, NV_THERM_I2CS_SCRATCH) != 0xff {
+    if fsp && rd(bar0, NV_THERM_I2CS_SCRATCH) != 0xff {
         return Err(String::from("l'FSP non ha completato l'avvio"));
     }
     if rd(bar0, NV_FUSE_OPT_SECURE_GSP_DEBUG_DIS) & 1 == 0 {
         return Err(String::from("GPU con fusibile di debug: servono firmware di debug"));
     }
-    if rd(bar0, NV_PFB_PRI_MMU_WPR2_ADDR_HI) & 0xffff_fff0 != 0 {
+    // WPR2 deve essere giù; su Ada può averla già creata il passo "frts" (controllata dopo).
+    let wpr2_up = rd(bar0, NV_PFB_PRI_MMU_WPR2_ADDR_HI) & 0xffff_fff0 != 0;
+    if wpr2_up && (fsp || !FRTS_DONE.load(core::sync::atomic::Ordering::SeqCst)) {
         return Err(String::from("zona WPR2 già attiva: serve un riavvio (reset della GPU)"));
     }
     let pinfo = {
@@ -762,22 +816,28 @@ pub(super) fn boot() -> Result<String, String> {
         pci_info(pci, &d)
     };
 
-    // Firmware.
-    let fmc = mem_file(FW_FMC)?;
-    let fsecs = elf_sections(fmc)?;
-    let (f_hash, f_sig, f_pkey, f_image) = (
-        elf_section(&fsecs, "hash")?,
-        elf_section(&fsecs, "signature")?,
-        elf_section(&fsecs, "publickey")?,
-        elf_section(&fsecs, "image")?,
-    );
-    if f_hash.len() != 48 || f_sig.len() != 96 || f_pkey.len() != 97 {
-        return Err(String::from("FMC: hash, firma o chiave di dimensione inattesa"));
-    }
+    // Firmware: FMC (Blackwell) o booter (Ada).
+    let fmc_parts = if fsp {
+        let fmc = mem_file(FW_FMC)?;
+        let fsecs = elf_sections(fmc)?;
+        let parts = (
+            elf_section(&fsecs, "hash")?,
+            elf_section(&fsecs, "signature")?,
+            elf_section(&fsecs, "publickey")?,
+            elf_section(&fsecs, "image")?,
+        );
+        if parts.0.len() != 48 || parts.1.len() != 96 || parts.2.len() != 97 {
+            return Err(String::from("FMC: hash, firma o chiave di dimensione inattesa"));
+        }
+        Some(parts)
+    } else {
+        None
+    };
+    let booter = if fsp { None } else { Some(fwsec::booter_from_file(bar0, mem_file(FW_BOOTER_LOAD)?)?) };
     let gsp = mem_file(FW_GSP)?;
     let gsecs = elf_sections(gsp)?;
     let fwimage = elf_section(&gsecs, ".fwimage")?;
-    let gsig = elf_section(&gsecs, ".fwsignature_gb20x")?;
+    let gsig = elf_section(&gsecs, if fsp { ".fwsignature_gb20x" } else { ".fwsignature_ad10x" })?;
     let bl = mem_file(FW_BOOTLOADER)?;
     let (desc, data_off, data_size) = (le32(bl, 12) as usize, le32(bl, 16) as usize, le32(bl, 20) as usize);
     let bl_image = bl.get(data_off..data_off + data_size).ok_or("bootloader troncato")?;
@@ -786,8 +846,14 @@ pub(super) fn boot() -> Result<String, String> {
 
     // Buffer di flush della memoria di sistema per l'hub della GPU.
     let flush = Buf::new(PAGE)?;
-    wr(bar0, NV_PFB_FBHUB0_PCIE_FLUSH_SYSMEM_ADDR_HI, ((flush.pa >> 32) as u32) & 0xfffff);
-    wr(bar0, NV_PFB_FBHUB0_PCIE_FLUSH_SYSMEM_ADDR_LO, flush.pa as u32);
+    if fsp {
+        wr(bar0, NV_PFB_FBHUB0_PCIE_FLUSH_SYSMEM_ADDR_HI, ((flush.pa >> 32) as u32) & 0xfffff);
+        wr(bar0, NV_PFB_FBHUB0_PCIE_FLUSH_SYSMEM_ADDR_LO, flush.pa as u32);
+    } else {
+        // NV_PFB_NISO_FLUSH_SYSMEM_ADDR_HI (bit 40 in su), poi NV_PFB_NISO_FLUSH_SYSMEM_ADDR (>> 8).
+        wr(bar0, 0x100c40, ((flush.pa >> 40) & 0x7f) as u32);
+        wr(bar0, 0x100c10, (flush.pa >> 8) as u32);
+    }
 
     // Bootloader (solo l'immagine, senza intestazioni).
     let boot_bin = Buf::new(data_size as u64)?;
@@ -820,8 +886,20 @@ pub(super) fn boot() -> Result<String, String> {
     // Dimensioni della VRAM e dell'heap di GSP-RM (_kgspCalculateFwHeapSize).
     let fb_mb = rd(bar0, NV_USABLE_FB_SIZE_IN_MB) as u64;
     let fb_gb = (fb_mb << 20).div_ceil(1 << 30);
-    let heap = ((22u64 << 20) + (14 << 20) + align_up((96 << 10) * fb_gb, 1 << 20) + align_up((48 << 10) * 2048, 1 << 20))
-        .clamp(88 << 20, 280 << 20);
+    let layout = fwsec::fb_layout(bar0, fwimage.len() as u64, data_size as u64);
+    let heap = if fsp {
+        ((22u64 << 20) + (14 << 20) + align_up((96 << 10) * fb_gb, 1 << 20) + align_up((48 << 10) * 2048, 1 << 20)).clamp(88 << 20, 280 << 20)
+    } else {
+        layout.heap_size
+    };
+    if !fsp {
+        if layout.fb_size - layout.non_wpr_heap_offset > 256 << 20 {
+            return Err(String::from("lo scrubber servirebbe (zona GSP oltre 256 MiB): non ancora fatto"));
+        }
+        if wpr2_up && (rd(bar0, NV_PFB_PRI_MMU_WPR2_ADDR_LO) >> 4) as u64 != layout.frts_offset >> 12 {
+            return Err(String::from("WPR2 attiva ma non dove la vuole il layout: serve un riavvio"));
+        }
+    }
 
     // GspFwWprMeta: la CPU dà le dimensioni, gli offset li decide l'ACR.
     let meta = Buf::new(PAGE)?;
@@ -836,13 +914,37 @@ pub(super) fn boot() -> Result<String, String> {
     meta.w64(0x40, manifest_off);
     meta.w64(0x48, sig.pa);
     meta.w64(0x50, PAGE);
-    meta.w64(0x68, 0x22_0000);
-    meta.w64(0x80, heap);
-    meta.w64(0xa0, 0x10_0000);
-    meta.w64(0xc0, 0x2_0000);
-    meta.w64(0xe0, crash.pa);
-    meta.w32(0xe8, PAGE as u32);
-    meta.w32(0xf4, 0x182_0000);
+    if fsp {
+        meta.w64(0x68, 0x22_0000);
+        meta.w64(0x80, heap);
+        meta.w64(0xa0, 0x10_0000);
+        meta.w64(0xc0, 0x2_0000);
+        meta.w64(0xe0, crash.pa);
+        meta.w32(0xe8, PAGE as u32);
+        meta.w32(0xf4, 0x182_0000);
+    } else {
+        // Ada: gli offset li calcola la CPU (kgspCalculateFbLayout_TU102).
+        let l = &layout;
+        for (o, v) in [
+            (0x58, l.non_wpr_heap_offset),
+            (0x60, l.non_wpr_heap_offset),
+            (0x68, 0x10_0000),
+            (0x70, l.wpr_start),
+            (0x78, l.heap_offset),
+            (0x80, l.heap_size),
+            (0x88, l.gsp_fw_offset),
+            (0x90, l.boot_bin_offset),
+            (0x98, l.frts_offset),
+            (0xa0, 0x10_0000),
+            (0xa8, l.wpr_end),
+            (0xb0, l.fb_size),
+            (0xb8, l.vga_ws_offset),
+            (0xc0, l.fb_size - l.vga_ws_offset),
+        ] {
+            meta.w64(o, v);
+        }
+        meta.w8(0xf1, 1); // GSP_FW_FLAGS_CLOCK_BOOST
+    }
 
     // Registri di LibOS (log e argomenti di RM).
     let logs_names = ["LOGINIT", "LOGINTR", "LOGRM", "LOGMNOC", "LOGKRNL"];
@@ -884,42 +986,12 @@ pub(super) fn boot() -> Result<String, String> {
     let mut rpc = Rpc::new(bar0, queues);
 
     // FSP: capacità (clock boost) come il driver; poi parametri di GSP-FMC.
-    let boost = fsp_command(bar0, NVDM_TYPE_CAPS_QUERY, &[NVDM_TYPE_CLOCK_BOOST], 2_000_000).is_ok();
-    let sysinfo = system_info(&d, &pinfo, notify.pa, boost);
+    let boost = fsp && fsp_command(bar0, NVDM_TYPE_CAPS_QUERY, &[NVDM_TYPE_CLOCK_BOOST], 2_000_000).is_ok();
+    // Specchio dello spazio PCI nel BAR0: 0x92000 su Blackwell, 0x88000 (NV_PCFG) su Ada.
+    let sysinfo = system_info(&d, &pinfo, notify.pa, boost, if fsp { 0x92000 } else { 0x88000 });
     rpc.send(FN_GSP_SET_SYSTEM_INFO, &sysinfo, sysinfo.len(), false)?;
     let reg = registry_table(&[("RMSecBusResetEnable", 1), ("RMForcePcieConfigSave", 1)]);
     rpc.send(FN_SET_REGISTRY, &reg, reg.len(), false)?;
-
-    let fmc_args = Buf::new(PAGE)?;
-    fmc_args.w32(0x08, 1); // WprMeta in memoria coerente
-    fmc_args.w32(0x0c, 0x100);
-    fmc_args.w64(0x10, meta.pa);
-    fmc_args.w8(0x24, 1); // bIsGspRmBoot
-    fmc_args.w32(0x28, 2); // argomenti di LibOS: memoria non coerente
-    fmc_args.w64(0x30, libos.pa);
-    let fmc_img = Buf::new(f_image.len() as u64)?;
-    fmc_img.put(0, f_image);
-
-    // Payload COT (NVDM_PAYLOAD_COT, 860 byte, versione 2).
-    let mut cot = alloc::vec![0u8; 860];
-    cot[0..2].copy_from_slice(&2u16.to_le_bytes());
-    cot[2..4].copy_from_slice(&860u16.to_le_bytes());
-    cot[0x04..0x0c].copy_from_slice(&fmc_img.pa.to_le_bytes());
-    cot[0x18..0x20].copy_from_slice(&0x1c0_0000u64.to_le_bytes());
-    cot[0x20..0x24].copy_from_slice(&0x10_0000u32.to_le_bytes());
-    cot[0x24..0x54].copy_from_slice(f_hash);
-    cot[0x54..0x54 + 97].copy_from_slice(f_pkey);
-    cot[0x1d4..0x1d4 + 96].copy_from_slice(f_sig);
-    cot[0x354..0x35c].copy_from_slice(&fmc_args.pa.to_le_bytes());
-
-    if boost {
-        fsp_command(bar0, NVDM_TYPE_CLOCK_BOOST, &[1], 2_000_000).map_err(|e| format!("clock boost: {}", e))?;
-    }
-    // Tutto in RAM prima che l'FSP e la GSP leggano (anche senza snoop).
-    crate::arch::cpu::wbinvd();
-    let t0 = crate::arch::cpu::rdtsc();
-    fsp_command(bar0, NVDM_TYPE_COT, &cot, 10_000_000).map_err(|e| format!("COT: {}", e))?;
-    let t_cot = crate::arch::cpu::elapsed_us(t0) / 1000;
 
     let diag = |rpc: &Rpc, what: &str| -> String {
         let puts: Vec<String> = logs.iter().map(|b| format!("{:#x}", b.r64(0))).collect();
@@ -943,20 +1015,62 @@ pub(super) fn boot() -> Result<String, String> {
         )
     };
 
-    // La GSP diventa raggiungibile (target mask), poi esce dal lockdown o segnala un errore.
-    let unlocked = || {
-        let v = rd(bar0, GSP_HWCFG2);
-        v != 0 && (v & 0xffff_ff00) != 0xbadf_4100
-    };
-    if !crate::drivers::mmio::wait_until(15_000_000, unlocked) {
-        return Err(diag(&rpc, "COT accettato ma la GSP resta bloccata (target mask)"));
-    }
-    let released = || rd(bar0, GSP_HWCFG2) & (1 << 13) == 0 || rd(bar0, GSP_MAILBOX0) != 0;
-    if !crate::drivers::mmio::wait_until(15_000_000, released) {
-        return Err(diag(&rpc, "GSP-FMC non esce dal lockdown"));
-    }
-    if rd(bar0, GSP_MAILBOX0) != 0 {
-        return Err(diag(&rpc, "GSP-FMC segnala un errore"));
+    *SEQ_BOOT.lock() = (libos.pa, app_version);
+    let t0 = crate::arch::cpu::rdtsc();
+    let t_cot;
+    let mut boot_note = String::new();
+    if let Some((f_hash, f_sig, f_pkey, f_image)) = fmc_parts {
+        let fmc_args = Buf::new(PAGE)?;
+        fmc_args.w32(0x08, 1); // WprMeta in memoria coerente
+        fmc_args.w32(0x0c, 0x100);
+        fmc_args.w64(0x10, meta.pa);
+        fmc_args.w8(0x24, 1); // bIsGspRmBoot
+        fmc_args.w32(0x28, 2); // argomenti di LibOS: memoria non coerente
+        fmc_args.w64(0x30, libos.pa);
+        let fmc_img = Buf::new(f_image.len() as u64)?;
+        fmc_img.put(0, f_image);
+
+        // Payload COT (NVDM_PAYLOAD_COT, 860 byte, versione 2).
+        let mut cot = alloc::vec![0u8; 860];
+        cot[0..2].copy_from_slice(&2u16.to_le_bytes());
+        cot[2..4].copy_from_slice(&860u16.to_le_bytes());
+        cot[0x04..0x0c].copy_from_slice(&fmc_img.pa.to_le_bytes());
+        cot[0x18..0x20].copy_from_slice(&0x1c0_0000u64.to_le_bytes());
+        cot[0x20..0x24].copy_from_slice(&0x10_0000u32.to_le_bytes());
+        cot[0x24..0x54].copy_from_slice(f_hash);
+        cot[0x54..0x54 + 97].copy_from_slice(f_pkey);
+        cot[0x1d4..0x1d4 + 96].copy_from_slice(f_sig);
+        cot[0x354..0x35c].copy_from_slice(&fmc_args.pa.to_le_bytes());
+
+        if boost {
+            fsp_command(bar0, NVDM_TYPE_CLOCK_BOOST, &[1], 2_000_000).map_err(|e| format!("clock boost: {}", e))?;
+        }
+        // Tutto in RAM prima che l'FSP e la GSP leggano (anche senza snoop).
+        crate::arch::cpu::wbinvd();
+        fsp_command(bar0, NVDM_TYPE_COT, &cot, 10_000_000).map_err(|e| format!("COT: {}", e))?;
+        t_cot = crate::arch::cpu::elapsed_us(t0) / 1000;
+
+        // La GSP diventa raggiungibile (target mask), poi esce dal lockdown o segnala un errore.
+        let unlocked = || {
+            let v = rd(bar0, GSP_HWCFG2);
+            v != 0 && (v & 0xffff_ff00) != 0xbadf_4100
+        };
+        if !crate::drivers::mmio::wait_until(15_000_000, unlocked) {
+            return Err(diag(&rpc, "COT accettato ma la GSP resta bloccata (target mask)"));
+        }
+        let released = || rd(bar0, GSP_HWCFG2) & (1 << 13) == 0 || rd(bar0, GSP_MAILBOX0) != 0;
+        if !crate::drivers::mmio::wait_until(15_000_000, released) {
+            return Err(diag(&rpc, "GSP-FMC non esce dal lockdown"));
+        }
+        if rd(bar0, GSP_MAILBOX0) != 0 {
+            return Err(diag(&rpc, "GSP-FMC segnala un errore"));
+        }
+    } else {
+        let (booter, bnote) = booter.as_ref().ok_or("booter non preparato")?;
+        let res = fwsec::boot_falcons(bar0, layout.frts_offset, !wpr2_up, booter, meta.pa, libos.pa);
+        FRTS_DONE.store(true, core::sync::atomic::Ordering::SeqCst);
+        boot_note = format!("{}; {}", bnote, res.map_err(|e| diag(&rpc, &e))?);
+        t_cot = crate::arch::cpu::elapsed_us(t0) / 1000;
     }
     wr(bar0, GSP_FALCON_OS, app_version);
     if rd(bar0, GSP_RISCV_CPUCTL) & (1 << 7) == 0 {
@@ -1011,14 +1125,16 @@ pub(super) fn boot() -> Result<String, String> {
         let lo = rd(bar0, NV_PFB_PRI_MMU_WPR2_ADDR_LO) as u64;
         let hi = rd(bar0, NV_PFB_PRI_MMU_WPR2_ADDR_HI) as u64;
         let msg = format!(
-            "GSP-RM avviato (INIT_DONE) in {} ms dal COT ({} ms per il COT); WPR2 {:#x}-{:#x}; heap {} MiB; messaggi prima: {}{}",
+            "GSP-RM avviato (INIT_DONE) in {} ms ({} ms per {}); WPR2 {:#x}-{:#x}; heap {} MiB; messaggi prima: {}{}{}",
             crate::arch::cpu::elapsed_us(t0) / 1000,
             t_cot,
+            if fsp { "il COT" } else { "FWSEC e booter" },
             (lo >> 4) << 12,
             ((hi >> 4) << 12) + 0xfff,
             heap >> 20,
             if seen.is_empty() { String::from("nessuno") } else { seen.join(" ") },
-            if rpc.notes.is_empty() { String::new() } else { format!("; {}", rpc.notes.join("; ")) }
+            if rpc.notes.is_empty() { String::new() } else { format!("; {}", rpc.notes.join("; ")) },
+            if boot_note.is_empty() { String::new() } else { format!("; {}", boot_note) }
         );
         rpc.notes.clear();
         *RPC.lock() = Some(rpc);
