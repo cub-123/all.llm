@@ -9,6 +9,7 @@
 //! - [`kquant`]: quantizzazioni "K" (Q4_K, Q5_K, Q6_K) di llama.cpp;
 //! - [`tokenizer`]: BPE a livello di byte (GPT-2/Qwen/Llama 3);
 //! - [`model`]: transformer stile Llama/Qwen3 e cache KV;
+//! - [`qwen4`]: Qwen4-35B-A3B (`qwen4exp`: DeltaNet, attenzione QSA, MoE, PLE);
 //! - [`sampler`]: scelta del token successivo.
 
 #![cfg_attr(not(any(feature = "std", test)), no_std)]
@@ -19,6 +20,7 @@ pub mod gguf;
 pub mod kquant;
 pub mod model;
 pub mod quant;
+pub mod qwen4;
 pub mod sampler;
 pub mod tokenizer;
 

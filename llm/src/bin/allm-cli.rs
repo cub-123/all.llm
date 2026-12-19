@@ -27,13 +27,17 @@ fn main() {
     let threads: usize = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(8);
     let file = std::fs::read(&args[1]).expect("lettura del modello");
     let g = Gguf::parse(&file).expect("GGUF non valido");
-    let model = Model::load(&g).expect("modello non supportato");
     let tk = Tokenizer::load(&g).expect("tokenizer non supportato");
     let simd = if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") && is_x86_feature_detected!("f16c") {
         Simd::Avx2
     } else {
         Simd::Scalar
     };
+    if g.get_str("general.architecture") == Some("qwen4exp") {
+        qwen4(&g, &tk, &args[2], max_new, threads, simd);
+        return;
+    }
+    let model = Model::load(&g).expect("modello non supportato");
     let c = &model.cfg;
     eprintln!(
         "{} ({}): {} strati, {} dim, {} teste ({} KV), vocabolario {}, pesi {} MiB, {:?}",
@@ -111,4 +115,78 @@ fn perplexity(args: &[String]) {
         println!("[{}] {:.4}", c + 1, (nll / count as f64).exp());
     }
     println!("perplessita {:.4} su {} token ({} blocchi da {})", (nll / count.max(1) as f64).exp(), count, chunks, ctx);
+}
+
+/// Qwen4-35B-A3B (`qwen4exp`): prove del tokenizer e dell'hash del PLE, poi la domanda.
+fn qwen4(g: &Gguf, tk: &Tokenizer, question: &str, max_new: usize, threads: usize, simd: Simd) {
+    use allm_llm::qwen4::{Model4, State4};
+    let t0 = Instant::now();
+    let model = Model4::load(g).expect("Qwen4 non caricato");
+    let c = &model.cfg;
+    eprintln!(
+        "{}: {} strati, d {}, vocabolario {}, contesto {}, pesi usati per token circa {} MiB, caricato in {:.1} s, {:?}",
+        c.name,
+        c.n_layer,
+        c.d,
+        c.n_vocab,
+        c.ctx_train,
+        model.weight_bytes() >> 20,
+        t0.elapsed().as_secs_f64(),
+        simd
+    );
+    // Tokenizer: il caso "effort_off" dei dati di prova di Strata (terminal/tests/data/qwen4/golden.json).
+    let golden = "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nWhat is the weather in Paris?<|im_end|>\n<|im_start|>assistant\n<think></think>";
+    let want: [u32; 30] = [
+        248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 974, 13, 248046, 198, 248045, 846, 198, 3710, 369, 279, 8831, 303,
+        11751, 30, 248046, 198, 248045, 74455, 198, 248068, 248069,
+    ];
+    let got = tk.encode(golden, false);
+    eprintln!("tokenizer: {}", if got == want { String::from("id uguali ai dati di prova") } else { format!("DIVERSI: {:?}", got) });
+    // Hash del PLE: vettori di prova della specifica.
+    let r1 = model.ple_rows(100, [-1, -1]);
+    let r2 = model.ple_rows(33, [22, 11]);
+    let w1: [u64; 16] = [
+        5545709, 16755459, 21749681, 38186478, 46929569, 58784278, 66626256, 72945455, 84194063, 90471018, 108727164, 114620943,
+        120107982, 131727335, 144452681, 158008348,
+    ];
+    let w2: [u64; 16] = [
+        9354835, 10859972, 29481105, 30953936, 42432972, 54820064, 68245020, 72128912, 85966914, 95622128, 104591002, 114248688,
+        123793145, 133225191, 141418598, 159407326,
+    ];
+    eprintln!("hash PLE: {}", if r1 == w1 && r2 == w2 { String::from("uguale ai vettori di prova") } else { format!("DIVERSO: {:?} {:?}", r1, r2) });
+    let prompt = chat_prompt(g.get_str("general.architecture").unwrap_or(""), None, question);
+    let ids = tk.encode(&prompt, false);
+    println!("prompt_tokens {:?}", ids);
+    let par = StdThreads(threads);
+    let mut st = State4::new(&model, 2048, threads);
+    let t0 = Instant::now();
+    for &t in &ids {
+        model.forward(&mut st, t, &par, simd).unwrap();
+    }
+    let t_prompt = t0.elapsed();
+    let mut sampler = Sampler::greedy();
+    let mut out = Vec::new();
+    let t1 = Instant::now();
+    for _ in 0..max_new {
+        let next = sampler.sample(&st.logits);
+        if tk.is_end(next) {
+            break;
+        }
+        out.push(next);
+        print!("{}", String::from_utf8_lossy(&tk.token_bytes(next)));
+        std::io::stdout().flush().ok();
+        model.forward(&mut st, next, &par, simd).unwrap();
+    }
+    let t_gen = t1.elapsed();
+    println!("\ngenerated_tokens {:?}", out);
+    eprintln!(
+        "prompt: {} token in {:.2} s ({:.1} token/s) - generazione: {} token in {:.2} s ({:.1} token/s); stato {} MiB",
+        ids.len(),
+        t_prompt.as_secs_f64(),
+        ids.len() as f64 / t_prompt.as_secs_f64(),
+        out.len(),
+        t_gen.as_secs_f64(),
+        out.len() as f64 / t_gen.as_secs_f64().max(1e-9),
+        st.state_bytes() >> 20
+    );
 }

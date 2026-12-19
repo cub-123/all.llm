@@ -3,7 +3,9 @@
 //! La pre-tokenizzazione riproduce a mano l'espressione regolare usata da
 //! Qwen2/Llama 3:
 //! `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,k}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
-//! con k = 1 per Qwen e k = 3 per Llama 3.
+//! con k = 1 per Qwen e k = 3 per Llama 3. Per Qwen4 (`pre = "qwen4"`, regola QWEN35 di
+//! llama.cpp) i segni combinanti `\p{M}` contano come lettere e ogni pezzo si cerca prima
+//! intero nel vocabolario (`ignore_merges`, come tiktoken).
 
 use crate::gguf::Gguf;
 use alloc::collections::BTreeMap;
@@ -25,6 +27,11 @@ pub struct Tokenizer {
     pub eot: Option<u32>,
     pub add_bos: bool,
     pub pre: String,
+    /// Qwen4: segni combinanti come lettere e pezzi interi prima delle merge.
+    qwen4: bool,
+    /// Token di fine per Qwen4 (`<|im_end|>` e `<|endoftext|>`): gli altri token di
+    /// controllo (`<think>`, `</think>`, ...) fanno parte del testo generato.
+    stops: Vec<u32>,
 }
 
 const KIND_CONTROL: i32 = 3;
@@ -51,12 +58,43 @@ fn is_letter(c: char) -> bool {
 fn is_number(c: char) -> bool {
     c.is_numeric()
 }
-fn is_other(c: char) -> bool {
-    !c.is_whitespace() && !is_letter(c) && !is_number(c)
+
+/// Segni combinanti (categoria Unicode M) più comuni; molti segni delle scritture indiane
+/// sono già "alfabetici" per `char::is_alphabetic`.
+fn is_mark(c: char) -> bool {
+    matches!(c as u32,
+        0x0300..=0x036f | 0x0483..=0x0489 | 0x0591..=0x05bd | 0x05bf | 0x05c1..=0x05c2 | 0x05c4..=0x05c5 | 0x05c7
+        | 0x0610..=0x061a | 0x064b..=0x065f | 0x0670 | 0x06d6..=0x06dc | 0x06df..=0x06e4 | 0x06e7..=0x06e8
+        | 0x06ea..=0x06ed | 0x0900..=0x0903 | 0x093a..=0x094f | 0x0951..=0x0957 | 0x0962..=0x0963
+        | 0x0e31 | 0x0e34..=0x0e3a | 0x0e47..=0x0e4e | 0x1ab0..=0x1aff | 0x1dc0..=0x1dff | 0x20d0..=0x20ff
+        | 0x302a..=0x302f | 0x3099..=0x309a | 0xfe00..=0xfe0f | 0xfe20..=0xfe2f | 0xe0100..=0xe01ef)
+}
+
+/// Classi dei caratteri per la pre-tokenizzazione (con o senza i segni fra le lettere).
+#[derive(Clone, Copy)]
+struct Classes {
+    marks: bool,
+}
+
+impl Classes {
+    fn letter(self, c: char) -> bool {
+        is_letter(c) || (self.marks && is_mark(c))
+    }
+    fn other(self, c: char) -> bool {
+        !c.is_whitespace() && !self.letter(c) && !is_number(c)
+    }
 }
 
 /// Spezza il testo in parti, secondo l'espressione regolare descritta sopra.
 pub fn pretokenize(text: &str, max_digits: usize) -> Vec<&str> {
+    pretokenize_with(text, max_digits, false)
+}
+
+/// Come `pretokenize`; con `marks` i segni combinanti contano come lettere (Qwen4).
+pub fn pretokenize_with(text: &str, max_digits: usize, marks: bool) -> Vec<&str> {
+    let cl = Classes { marks };
+    let is_letter = |c: char| cl.letter(c);
+    let is_other = |c: char| cl.other(c);
     let chars: Vec<(usize, char)> = text.char_indices().collect();
     let n = chars.len();
     let at = |i: usize| chars.get(i).map(|c| c.1);
@@ -178,7 +216,15 @@ impl Tokenizer {
         let pre = String::from(g.get_str("tokenizer.ggml.pre").unwrap_or("default"));
         let max_digits = if pre.starts_with("qwen") { 1 } else { 3 };
         let id = |k: &str| g.get_u64(k).map(|v| v as u32);
+        let qwen4 = pre == "qwen4" || pre == "qwen35";
+        let stops = if qwen4 {
+            [id("tokenizer.ggml.eos_token_id"), id("tokenizer.ggml.padding_token_id")].into_iter().flatten().collect()
+        } else {
+            Vec::new()
+        };
         Ok(Tokenizer {
+            qwen4,
+            stops,
             bos: id("tokenizer.ggml.bos_token_id"),
             eos: id("tokenizer.ggml.eos_token_id"),
             eot: id("tokenizer.ggml.eot_token_id"),
@@ -203,14 +249,26 @@ impl Tokenizer {
         self.vocab.get(token).copied()
     }
 
-    /// Token di fine: EOS, EOT o qualsiasi token di controllo.
+    /// Token di fine: EOS, EOT o qualsiasi token di controllo (Qwen4: solo `<|im_end|>` e
+    /// `<|endoftext|>`, perché `<think>`/`</think>` sono testo della risposta).
     pub fn is_end(&self, t: u32) -> bool {
+        if self.qwen4 {
+            return self.stops.contains(&t);
+        }
         Some(t) == self.eos || Some(t) == self.eot || self.kinds.get(t as usize) == Some(&KIND_CONTROL)
     }
 
     fn bpe(&self, piece: &str, out: &mut Vec<u32>) {
-        let mut syms: Vec<u32> = Vec::with_capacity(piece.len());
         let mut buf = [0u8; 4];
+        // ignore_merges (Qwen4, come tiktoken): il pezzo intero, se è nel vocabolario.
+        if self.qwen4 {
+            let whole: String = piece.bytes().map(|b| self.byte_enc[b as usize]).collect();
+            if let Some(&id) = self.vocab.get(&whole) {
+                out.push(id);
+                return;
+            }
+        }
+        let mut syms: Vec<u32> = Vec::with_capacity(piece.len());
         for b in piece.bytes() {
             let s = self.byte_enc[b as usize].encode_utf8(&mut buf);
             match self.vocab.get(&*s) {
@@ -265,7 +323,7 @@ impl Tokenizer {
                 Some((p, s, id)) => (&rest[..p], Some((s.len(), id, p))),
                 None => (rest, None),
             };
-            for piece in pretokenize(plain, self.max_digits) {
+            for piece in pretokenize_with(plain, self.max_digits, self.qwen4) {
                 self.bpe(piece, &mut out);
             }
             match special {
@@ -308,6 +366,10 @@ pub fn chat_prompt_messages(arch: &str, messages: &[(&str, &str)]) -> String {
         }
         p.push_str("<|start_header_id|>assistant<|end_header_id|>\n\n");
     } else {
+        if arch == "qwen4exp" {
+            // Qwen4: il primo blocco system dice il livello di ragionamento (qui spento).
+            p.push_str("<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n");
+        }
         for (role, content) in messages {
             p.push_str("<|im_start|>");
             p.push_str(role);
@@ -319,6 +381,8 @@ pub fn chat_prompt_messages(arch: &str, messages: &[(&str, &str)]) -> String {
         if arch == "qwen3" {
             // Risposta diretta, senza la fase di "ragionamento".
             p.push_str("<think>\n\n</think>\n\n");
+        } else if arch == "qwen4exp" {
+            p.push_str("<think></think>");
         }
     }
     p
@@ -338,6 +402,9 @@ pub fn chat_prompt(arch: &str, system: Option<&str>, user: &str) -> String {
         p.push_str(user);
         p.push_str("<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n");
     } else {
+        if arch == "qwen4exp" {
+            p.push_str("<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n");
+        }
         if let Some(s) = system {
             p.push_str("<|im_start|>system\n");
             p.push_str(s);
@@ -349,6 +416,8 @@ pub fn chat_prompt(arch: &str, system: Option<&str>, user: &str) -> String {
         if arch == "qwen3" {
             // Risposta diretta, senza la fase di "ragionamento".
             p.push_str("<think>\n\n</think>\n\n");
+        } else if arch == "qwen4exp" {
+            p.push_str("<think></think>");
         }
     }
     p

@@ -62,7 +62,7 @@ pub struct Model<'a> {
     pub output: Tensor<'a>,
 }
 
-fn tensor<'a>(g: &Gguf<'a>, name: &str) -> Result<Tensor<'a>, String> {
+pub(crate) fn tensor<'a>(g: &Gguf<'a>, name: &str) -> Result<Tensor<'a>, String> {
     let t = g.tensor(name).ok_or_else(|| format!("tensore mancante: {}", name))?;
     if !quant::supported(t.ty) {
         return Err(format!("formato {:?} del tensore {} non ancora supportato", t.ty, name));
@@ -72,7 +72,7 @@ fn tensor<'a>(g: &Gguf<'a>, name: &str) -> Result<Tensor<'a>, String> {
     Ok(Tensor { ty: t.ty, rows, cols, data: g.tensor_data(t) })
 }
 
-fn vector(g: &Gguf, name: &str) -> Result<Vec<f32>, String> {
+pub(crate) fn vector(g: &Gguf, name: &str) -> Result<Vec<f32>, String> {
     let t = tensor(g, name)?;
     let mut v = vec![0.0; t.cols * t.rows];
     quant::dequant(t.ty, t.data, &mut v);
@@ -242,7 +242,7 @@ fn rmsnorm_inplace(x: &mut [f32], w: &[f32], eps: f32) {
 }
 
 // Funzioni matematiche senza libm (no_std).
-fn libm_sqrt(x: f32) -> f32 {
+pub(crate) fn libm_sqrt(x: f32) -> f32 {
     #[cfg(target_arch = "x86_64")]
     unsafe {
         use core::arch::x86_64::*;
@@ -282,7 +282,7 @@ fn powf(base: f32, e: f32) -> f32 {
     exp_f64(x) as f32
 }
 
-fn ln_f64(x: f64) -> f64 {
+pub(crate) fn ln_f64(x: f64) -> f64 {
     // ln x = k ln2 + ln m, con m in [1, 2): serie di atanh.
     let bits = x.to_bits();
     let k = ((bits >> 52) & 0x7ff) as i64 - 1023;
