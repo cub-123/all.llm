@@ -67,6 +67,13 @@ pub struct Capture {
 }
 
 static CAPTURE: Mutex<Vec<Capture>> = Mutex::new(Vec::new());
+/// Scheda su cui lavorano i passi (indice in CAPTURE, 0 = la prima). L'avvio automatico e
+/// il motore di inferenza usano la scheda scelta; si cambia con il passo "scheda-N".
+static SEL: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+fn sel() -> usize {
+    SEL.load(core::sync::atomic::Ordering::Relaxed)
+}
 static REPORT: Mutex<Option<String>> = Mutex::new(None);
 
 /// Prima di ExitBootServices: VBIOS e BAR delle GPU AMD supportate.
@@ -82,7 +89,7 @@ pub fn capture(devices: &[PciDevice]) {
 
 /// VBIOS della prima GPU AMD (vuoto se assente).
 pub fn vbios() -> Vec<u8> {
-    CAPTURE.lock().first().map(|c| c.rom.clone()).unwrap_or_default()
+    CAPTURE.lock().get(sel()).map(|c| c.rom.clone()).unwrap_or_default()
 }
 
 pub fn has_gpu() -> bool {
@@ -438,7 +445,7 @@ struct Target {
 
 fn target() -> Result<Target, String> {
     let caps = CAPTURE.lock();
-    let c = caps.first().ok_or("nessuna GPU AMD Polaris")?;
+    let c = caps.get(sel()).ok_or("nessuna GPU AMD Polaris (scheda scelta)")?;
     let regs = Regs(c.dev.bars[5]);
     let fb = regs.r(MC_VM_FB_LOCATION);
     Ok(Target { fb_base: ((fb & 0xffff) as u64) << 24, regs, vram_bar: c.dev.bars[0], device: c.dev.device, revision: c.dev.revision })
@@ -450,6 +457,111 @@ fn vram_write(t: &Target, off: u64, data: &[u8]) {
         let mut w = [0u8; 4];
         w[..ch.len()].copy_from_slice(ch);
         unsafe { write_volatile(dst.add(i), u32::from_le_bytes(w)) };
+    }
+}
+
+/// BIOS_SCRATCH_7: il bit 9 (ATOM_S7_ASIC_INIT_COMPLETE) dice che il POST è stato fatto.
+const BIOS_SCRATCH_7: u32 = 0x5d0;
+const ATOM_S7_ASIC_INIT_COMPLETE: u32 = 1 << 9;
+
+/// Passo "scheda-N": i passi successivi lavorano sulla scheda N (0 = la prima).
+fn step_select(n: &str) -> Result<String, String> {
+    let i: usize = n.parse().map_err(|_| String::from("uso: scheda-N (0 = la prima)"))?;
+    let caps = CAPTURE.lock();
+    let c = caps.get(i).ok_or_else(|| format!("ci sono {} GPU AMD (da 0 a {})", caps.len(), caps.len().saturating_sub(1)))?;
+    SEL.store(i, core::sync::atomic::Ordering::Relaxed);
+    Ok(format!("scheda {}: {:02x}:{:02x}.{} ({:04x} rev {:#04x})", i, c.dev.bus, c.dev.dev, c.dev.func, c.dev.device, c.dev.revision))
+}
+
+/// Stato della scheda con soli registri diretti (niente registri indiretti dello SMC:
+/// su una scheda mai inizializzata non sono sicuri).
+fn post_state(r: &Regs) -> String {
+    let s7 = r.r(BIOS_SCRATCH_7);
+    format!(
+        "CONFIG_MEMSIZE {:#x}, BIOS_SCRATCH_7 {:#x} ({}), MC_VM_FB_LOCATION {:#x}, MC_SEQ_MISC0 {:#x}, MC_SHARED_CHMAP {:#x}, GRBM_STATUS {:#x}",
+        r.r(CONFIG_MEMSIZE),
+        s7,
+        if s7 & ATOM_S7_ASIC_INIT_COMPLETE != 0 { "POST fatto" } else { "POST da fare" },
+        r.r(MC_VM_FB_LOCATION),
+        r.r(MC_SEQ_MISC0),
+        r.r(MC_SHARED_CHMAP),
+        r.r(GRBM_STATUS)
+    )
+}
+
+/// Passo "attiva": decodifica della memoria e bus mastering nel comando PCI della scheda
+/// scelta (il firmware del PC attiva solo la scheda principale), poi il suo stato.
+fn step_activate() -> Result<String, String> {
+    let dev = CAPTURE.lock().get(sel()).map(|c| c.dev).ok_or("nessuna GPU AMD Polaris (scheda scelta)")?;
+    let (before, after) = {
+        let pci = PCI.lock();
+        let pci = pci.as_ref().ok_or("accesso PCI non disponibile")?;
+        let before = pci.read32(dev.segment, dev.bus, dev.dev, dev.func, 0x04) as u16;
+        (before, pci.enable_dma(&dev))
+    };
+    if dev.bars[5] == 0 || dev.bars[0] == 0 {
+        return Err(String::from("BAR della scheda non assegnati dal firmware"));
+    }
+    let r = Regs(dev.bars[5]);
+    if r.r(CONFIG_MEMSIZE) == 0xffff_ffff {
+        return Err(format!("comando PCI {:#06x} -> {:#06x}, ma i registri rispondono 0xffffffff", before, after));
+    }
+    Ok(format!("comando PCI {:#06x} -> {:#06x}; {}", before, after, post_state(&r)))
+}
+
+/// Passo "post": inizializzazione della scheda con la tabella ATOM ASIC_Init del suo VBIOS,
+/// come amdgpu_atom_asic_init di Linux (frequenze predefinite della tabella FirmwareInfo):
+/// controller e addestramento della memoria, tensioni, frequenze. Serve alle schede che il
+/// firmware del PC non ha inizializzato.
+fn step_post() -> Result<String, String> {
+    let (rom, mmio) = CAPTURE.lock().get(sel()).map(|c| (c.rom.clone(), c.dev.bars[5])).ok_or("nessuna GPU AMD Polaris (scheda scelta)")?;
+    let r = Regs(mmio);
+    if r.r(CONFIG_MEMSIZE) == 0xffff_ffff {
+        return Err(String::from("registri a 0xffffffff: prima il passo attiva"));
+    }
+    let mut a = crate::atom::Atom::new(rom)?;
+    // FirmwareInfo (tabella dati 4): clock predefiniti del motore e della memoria (10 kHz).
+    let (fwi, _, _) = a.data_table(4).ok_or("tabella FirmwareInfo assente nel VBIOS")?;
+    let b = a.bios();
+    let rd32 = |o: usize| if o + 4 <= b.len() { u32::from_le_bytes(b[o..o + 4].try_into().unwrap()) } else { 0 };
+    let (sclk, mclk) = (rd32(fwi + 8), rd32(fwi + 12));
+    if sclk == 0 || mclk == 0 || !a.has_command(crate::atom::cmd::ASIC_INIT) {
+        return Err(format!("VBIOS senza ASIC_Init o senza clock predefiniti ({} / {})", sclk, mclk));
+    }
+    let before = post_state(&r);
+    let mut ps = [0u32; 16];
+    ps[0] = sclk;
+    ps[1] = mclk;
+    let mut card = MmioCard(mmio);
+    let t0 = crate::arch::cpu::rdtsc();
+    let res = a.execute(&mut card, crate::atom::cmd::ASIC_INIT, &mut ps);
+    let ms = crate::arch::cpu::elapsed_us(t0) / 1000;
+    // Avvisi dell'interprete, ognuno una volta con il numero di ripetizioni.
+    let mut counted: Vec<(String, usize)> = Vec::new();
+    for w in &a.warnings {
+        match counted.iter_mut().find(|(m, _)| m == w) {
+            Some(e) => e.1 += 1,
+            None => counted.push((w.clone(), 1)),
+        }
+    }
+    let warns = if counted.is_empty() {
+        String::from("nessun avviso")
+    } else {
+        format!("avvisi: {}", counted.iter().map(|(m, n)| format!("{} ({}x)", m, n)).collect::<Vec<_>>().join(" | "))
+    };
+    let msg = format!(
+        "ASIC_Init (motore {} MHz, memoria {} MHz) in {} ms, {} scritture nei registri, {}; prima: {}; dopo: {}",
+        sclk / 100,
+        mclk / 100,
+        ms,
+        a.writes.len(),
+        warns,
+        before,
+        post_state(&r)
+    );
+    match res {
+        Ok(()) => Ok(msg),
+        Err(e) => Err(format!("{}: {}", e, msg)),
     }
 }
 
@@ -897,6 +1009,9 @@ pub fn step(name: &str) -> bool {
             }
             Err(_) => Err(String::from("uso: strati-N")),
         },
+        n if n.starts_with("scheda-") => step_select(&n[7..]),
+        "attiva" => step_activate(),
+        "post" => step_post(),
         "smc" => step_smc(),
         "carica" => step_load(),
         "calcolo" => step_compute(),
@@ -1941,7 +2056,7 @@ fn step_clock(memory: bool) -> Result<String, String> {
     }
     let fan = thermal(&t.regs).1;
     let caps = CAPTURE.lock();
-    let c = caps.first().ok_or("nessuna GPU AMD Polaris")?;
+    let c = caps.get(sel()).ok_or("nessuna GPU AMD Polaris (scheda scelta)")?;
     let mut a = crate::atom::Atom::new(c.rom.clone())?;
     let mut card = MmioCard(c.dev.bars[5]);
     drop(caps);
@@ -2124,7 +2239,7 @@ fn evv_voltage(a: &mut crate::atom::Atom, card: &mut MmioCard, sclk: u32, vv_id:
 /// Passo "tabelle": livelli DPM del VBIOS con le tensioni reali (sola lettura).
 fn step_tables() -> Result<String, String> {
     let caps = CAPTURE.lock();
-    let c = caps.first().ok_or("nessuna GPU AMD Polaris")?;
+    let c = caps.get(sel()).ok_or("nessuna GPU AMD Polaris (scheda scelta)")?;
     let mut a = crate::atom::Atom::new(c.rom.clone())?;
     let mut card = MmioCard(c.dev.bars[5]);
     drop(caps);
@@ -2202,6 +2317,8 @@ const THROTTLE_END: u32 = 75;
 
 struct Cooling {
     on: bool,
+    /// Scheda di cui si governa la ventola (indice in CAPTURE).
+    card: usize,
     curve: FanTable,
     /// Ventola impostata (%).
     duty: u32,
@@ -2213,6 +2330,7 @@ struct Cooling {
 
 static COOLING: Mutex<Cooling> = Mutex::new(Cooling {
     on: false,
+    card: 0,
     curve: FAN_DEFAULT,
     duty: 0,
     throttled: false,
@@ -2279,6 +2397,7 @@ fn step_fan() -> Result<String, String> {
     }
     fan_set(r, duty)?;
     c.on = true;
+    c.card = sel();
     c.curve = curve;
     c.duty = duty;
     c.peak = c.peak.max(temp);
@@ -2310,7 +2429,7 @@ fn step_fan() -> Result<String, String> {
 /// per scendere prima la frequenza.
 fn set_engine_level(level: &Level, up: bool) -> Result<(), String> {
     let caps = CAPTURE.lock();
-    let c = caps.first().ok_or("nessuna GPU AMD Polaris")?;
+    let c = caps.get(sel()).ok_or("nessuna GPU AMD Polaris (scheda scelta)")?;
     let mut a = crate::atom::Atom::new(c.rom.clone())?;
     let mut card = MmioCard(c.dev.bars[5]);
     drop(caps);
@@ -2334,14 +2453,24 @@ fn set_engine_level(level: &Level, up: bool) -> Result<(), String> {
 }
 
 /// Ogni secondo dal ciclo principale: ventola e protezione termica.
+/// Registri della scheda di cui si governa la ventola (None se non è governata): solo lì
+/// lo SMC è avviato e i registri termici si possono leggere.
+fn cooling_regs() -> Option<(Regs, usize)> {
+    let (on, card) = {
+        let c = COOLING.try_lock()?;
+        (c.on, c.card)
+    };
+    if !on {
+        return None;
+    }
+    CAPTURE.try_lock()?.get(card).map(|c| (Regs(c.dev.bars[5]), card))
+}
+
 pub fn tick() {
-    let Ok(t) = target() else { return };
-    let r = &t.regs;
+    let Some((regs, card)) = cooling_regs() else { return };
+    let r = &regs;
     let (temp, _) = thermal(r);
     let mut c = COOLING.lock();
-    if !c.on {
-        return;
-    }
     c.peak = c.peak.max(temp.min(199));
     let want = fan_curve(&c.curve, temp);
     // Sale subito, scende con 3 punti di isteresi.
@@ -2350,7 +2479,8 @@ pub fn tick() {
             c.duty = want;
         }
     }
-    let throttle = !c.throttled && temp >= THROTTLE_AT && temp < 200;
+    // Il cambio di clock lavora sulla scheda scelta: solo se è quella della ventola.
+    let throttle = !c.throttled && temp >= THROTTLE_AT && temp < 200 && card == sel();
     let restore = c.throttled && temp <= THROTTLE_END;
     let duty = c.duty;
     drop(c);
@@ -2412,13 +2542,23 @@ pub fn model_vram() -> Option<u64> {
 /// Stato per la pagina web (vuoto se il driver non governa la scheda).
 /// Temperatura e ventola per la pagina (JSON), solo con lo SMC avviato e la ventola
 /// governata dal driver (prima i registri dello SMC non vanno letti).
-pub fn sensors_json() -> Option<String> {
-    if !COOLING.try_lock()?.on {
+pub fn sensors_json(pci: &str) -> Option<String> {
+    let (regs, card) = cooling_regs()?;
+    if driver_pci_of(card).as_deref() != Some(pci) {
         return None;
     }
-    let t = target().ok()?;
-    let (temp, fan) = thermal(&t.regs);
+    let (temp, fan) = thermal(&regs);
     Some(format!("{{\"temperatura_c\":{},\"ventola_pct\":{}}}", temp, fan))
+}
+
+/// Indirizzo PCI ("bb:dd.f", come in gpu.rs) della scheda `i`.
+fn driver_pci_of(i: usize) -> Option<String> {
+    CAPTURE.try_lock()?.get(i).map(|c| format!("{:02x}:{:02x}.{}", c.dev.bus, c.dev.dev, c.dev.func))
+}
+
+/// Indirizzo PCI della scheda su cui lavora il driver (per la pagina).
+pub fn driver_pci() -> Option<String> {
+    driver_pci_of(sel())
 }
 
 pub fn summary() -> Option<String> {
@@ -2427,8 +2567,8 @@ pub fn summary() -> Option<String> {
 }
 
 fn cooling_report() -> String {
-    let Ok(t) = target() else { return String::from("nessuna GPU") };
-    let r = &t.regs;
+    let Some((regs, _)) = cooling_regs() else { return String::from("ventola non governata dal driver") };
+    let r = &regs;
     let (temp, fan) = thermal(r);
     let c = COOLING.lock();
     format!(
@@ -2508,10 +2648,34 @@ pub fn set_pci(pci: crate::pci::Pci) {
     *PCI.lock() = Some(pci);
 }
 
+/// Spazio di configurazione PCI (4 KiB, con la parte estesa) di tutti i dispositivi, in
+/// esadecimale: per confrontare lo stato delle porte PCIe e delle GPU fra un avvio e
+/// l'altro (GET /api/pci/config, tools/pci-confronta.py). Solo letture.
+pub fn pci_config_dump() -> String {
+    let pci = PCI.lock();
+    let Some(pci) = pci.as_ref() else { return String::from("accesso PCI non disponibile\n") };
+    let len: u16 = if pci.uses_ecam() { 4096 } else { 256 };
+    let mut out = String::new();
+    for d in pci.enumerate() {
+        out.push_str(&format!(
+            "# {:02x}:{:02x}.{} {:04x}:{:04x} classe {:02x}{:02x}\n",
+            d.bus, d.dev, d.func, d.vendor, d.device, d.class, d.subclass
+        ));
+        for row in (0..len).step_by(16) {
+            out.push_str(&format!("{:03x}:", row));
+            for k in 0..4 {
+                out.push_str(&format!(" {:08x}", pci.read32(d.segment, d.bus, d.dev, d.func, row + 4 * k)));
+            }
+            out.push('\n');
+        }
+    }
+    out
+}
+
 /// Bus mastering della GPU (il firmware può toglierlo) e apertura AGP.
 fn enable_system_memory(t: &Target) -> Result<String, String> {
     let caps = CAPTURE.lock();
-    let c = caps.first().ok_or("nessuna GPU AMD Polaris")?;
+    let c = caps.get(sel()).ok_or("nessuna GPU AMD Polaris (scheda scelta)")?;
     let dev = c.dev;
     drop(caps);
     let pci = PCI.lock();

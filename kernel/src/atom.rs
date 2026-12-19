@@ -206,7 +206,8 @@ impl Atom {
                 return;
             }
             self.iio[index] = start as u16;
-            base += 1;
+            // Oltre l'istruzione END (3 byte, come atom_index_iio di Linux).
+            base += LEN[IIO_END as usize];
         }
     }
 

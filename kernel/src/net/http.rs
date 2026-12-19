@@ -474,6 +474,7 @@ fn handle(
         ("GET", "/api/gpu/registri") => response("200 OK", "text/plain; charset=utf-8", crate::amdgpu::registers_text().as_bytes()),
         ("GET", "/api/gpu/vbios") => response("200 OK", "application/octet-stream", &crate::amdgpu::vbios()),
         // Rapporto del driver GPU AMD (tappe di avvio della GPU).
+        ("GET", "/api/pci/config") => response("200 OK", "text/plain; charset=utf-8", crate::amdgpu::pci_config_dump().as_bytes()),
         ("GET", "/api/gpu") => response("200 OK", "text/plain; charset=utf-8", crate::amdgpu::report().as_bytes()),
         // --- Sistema installato: stato e aggiornamenti firmati ---
         ("GET", "/api/sistema") => json_response("200 OK", &crate::disco::status_json()),

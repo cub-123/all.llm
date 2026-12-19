@@ -152,13 +152,15 @@ pub fn json(gpus: &[GpuInfo]) -> String {
         .map(|g| {
             // VRAM usata e sensori: noti solo per le GPU governate dal driver di all.llm.
             let nv = if g.vendor == 0x10de { crate::nvidia::page_info() } else { None };
+            let amd_driver = g.vendor == 0x1002 && crate::amdgpu::driver_pci().as_deref() == Some(g.pci.as_str());
             // Con il driver avviato la scheda è attiva e la VRAM la dice GSP-RM.
             let (vram, active) = match &nv {
                 Some(n) if n.vram_total > 0 => (n.vram_total, true),
                 _ => (g.vram, g.active),
             };
             let used = match (g.vendor, &nv) {
-                (0x1002, _) => crate::amdgpu::vram_used().unwrap_or((0, 0)),
+                // Con più schede AMD i dati del driver valgono per quella su cui lavora.
+                (0x1002, _) if amd_driver => crate::amdgpu::vram_used().unwrap_or((0, 0)),
                 (0x10de, Some(n)) => match n.vram_free {
                     Some(free) if vram > free => (vram - free, n.vram_model),
                     _ => (0, 0),
@@ -166,12 +168,12 @@ pub fn json(gpus: &[GpuInfo]) -> String {
                 _ => (0, 0),
             };
             let sensors = match (g.vendor, &nv) {
-                (0x1002, _) => crate::amdgpu::sensors_json(),
+                (0x1002, _) => crate::amdgpu::sensors_json(&g.pci),
                 (0x10de, Some(n)) => n.sensors.clone(),
                 _ => None,
             };
             let state = match (g.vendor, &nv) {
-                (0x1002, _) => crate::amdgpu::summary(),
+                (0x1002, _) if amd_driver => crate::amdgpu::summary(),
                 (0x10de, Some(n)) => Some(n.state.clone()),
                 _ => None,
             };

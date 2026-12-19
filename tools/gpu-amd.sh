@@ -15,6 +15,9 @@
 #      tools/gpu-amd.sh http://IP attenzione attenzione in due passi su dati casuali, confronto con la CPU
 #      tools/gpu-amd.sh http://IP modello    modello caricato anche sulla GPU: logit e generazione confrontati con la CPU
 #      tools/gpu-amd.sh http://IP strati-N   al massimo N strati sulla GPU dal prossimo caricamento (0 = in base alla VRAM)
+#      tools/gpu-amd.sh http://IP scheda-N   i passi successivi lavorano sulla scheda N (0 = la prima)
+#      tools/gpu-amd.sh http://IP attiva     attiva nel comando PCI la scheda scelta (decodifica e bus mastering) e ne legge lo stato
+#      tools/gpu-amd.sh http://IP post      inizializza la scheda scelta con la tabella ATOM ASIC_Init del suo VBIOS
 #      tools/gpu-amd.sh http://IP flat|riduci   prove di diagnosi (istruzioni flat, riduzioni LDS/ds_bpermute)
 #      tools/gpu-amd.sh http://IP salva      firmware sull'SSD: all'avvio la GPU si prepara da sola
 #                                            (succede da solo dopo "firmware" su un PC installato)
@@ -75,12 +78,13 @@ firmware)
     done
     echo "Firmware in all.llm: $got"
     ;;
-smc|carica|calcolo|tabelle|misura|clock|clock-memoria|ventola|carico|sistema|flat|matvec|matvec-k|attenzione|riduci|modello|modello-bias|salva|dimentica|vram|registri|grafica|kiq|strati-*)
+smc|carica|calcolo|tabelle|misura|clock|clock-memoria|ventola|carico|sistema|flat|matvec|matvec-k|attenzione|riduci|modello|modello-bias|salva|dimentica|vram|registri|grafica|kiq|strati-*|scheda-*|attiva|post)
     before=$(rapporto | grep -c "^passo " || true)
     f=$(firma "gpu-passo|$cmd|$(nonce)")
-    r=$(curl -s --max-time 10 -X POST -d "{\"passo\":\"$cmd\",\"firma\":\"$f\"}" "$api/api/gpu/passo")
+    # La risposta arriva quando il ciclo principale riparte, cioè anche a passo finito.
+    r=$(curl -s --max-time 120 -X POST -d "{\"passo\":\"$cmd\",\"firma\":\"$f\"}" "$api/api/gpu/passo")
     grep -q '"ok":true' <<<"$r" || { echo "Rifiutato: $r" >&2; exit 1; }
-    attese=40; case "$cmd" in carico|modello|modello-bias|vram) attese=360 ;; esac
+    attese=40; case "$cmd" in carico|modello|modello-bias|vram|post) attese=360 ;; esac
     for _ in $(seq 1 "$attese"); do
         out=$(rapporto) || { sleep 0.5; continue; }
         [ "$(grep -c "^passo " <<<"$out" || true)" -gt "$before" ] && break
