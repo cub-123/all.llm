@@ -1176,8 +1176,13 @@ fn step_load() -> Result<String, String> {
         let aligned = (u.data.len() as u64).div_ceil(4096) * 4096;
         if id == 6 {
             // MEC: il microcodice fino alla tabella di salto, poi la tabella (JT1, JT2) copiata a parte.
-            let jt_offset = u32::from_le_bytes(u.raw[40..44].try_into().unwrap()) as usize * 4;
-            let jt_size = u32::from_le_bytes(u.raw[44..48].try_into().unwrap()) as usize * 4;
+            // gfx_firmware_header_v1_0: intestazione comune (32 byte), ucode_feature_version,
+            // jt_offset (byte 36), jt_size (byte 40), in parole. Fino al 19/12/2026 erano letti
+            // a 40 e 44: lo SMC caricava solo le prime 101 parole del microcodice e il resto era
+            // quello rimasto nella memoria del MEC (che non ha reset): funzionava dopo un avvio
+            // di Linux, non dopo un'accensione.
+            let jt_offset = u32::from_le_bytes(u.raw[36..40].try_into().unwrap()) as usize * 4;
+            let jt_size = u32::from_le_bytes(u.raw[40..44].try_into().unwrap()) as usize * 4;
             if jt_offset + jt_size > u.data.len() {
                 return Err(format!("{}: tabella di salto fuori dal file", name));
             }
@@ -1311,6 +1316,10 @@ pub fn step(name: &str) -> bool {
         "modello-bias" => crate::ai::gpu_test_bias(),
         "salva" => step_save(),
         "vram" => step_vram_test(),
+        "sporca" => step_dirty(),
+        "vram-campioni" => step_vram_samples(),
+        "orologi" => step_clock_meter(),
+        "scratch-cp" => step_cp_scratch_read(),
         "registri" => step_registers(),
         "grafica" => step_gfx(),
         "kiq" => step_kiq(),
@@ -1414,6 +1423,142 @@ const Q_OUTPUT: u64 = 0x100000;
 /// 16 MiB sono dello schermo): scrittura e rilettura di due motivi che contengono
 /// l'indirizzo (trovano anche gli indirizzi che si sovrappongono). Gli errori sono
 /// contati per MiB; le zone del driver sono a 192–246 MiB.
+/// Passo "sporca": la GPU riempie la VRAM della scheda scelta con valori diversi da zero
+/// (0xC0DE0000 + indice), tranne la zona della coda in uso (programma e argomenti) e gli
+/// ultimi 16 MiB (riservati al firmware). Indagine sull'avvio a freddo: un riavvio a caldo
+/// conserva la VRAM, che all'accensione invece è casuale; se lo stato buono dipende da
+/// dati lasciati da Linux nella VRAM, dopo questo passo e un riavvio la scheda non parte più.
+fn step_dirty() -> Result<String, String> {
+    let t = target()?;
+    let total = (t.regs.r(CONFIG_MEMSIZE) as u64) << 20;
+    if total == 0 {
+        return Err(String::from("CONFIG_MEMSIZE 0: scheda senza POST"));
+    }
+    let end = total - (16 << 20);
+    // Fuori i microcodici (forse letti ancora dai motori) e la coda.
+    let ranges = [(0, VRAM_UCODES), (VRAM_QUEUE + (2 << 20), end)];
+    let (mut bytes, mut calls) = (0u64, 0u32);
+    let t0 = crate::arch::cpu::rdtsc();
+    for (a, b) in ranges {
+        let mut off = a;
+        while off < b {
+            let len = (b - off).min(256 << 20);
+            let dst = t.fb_base + off;
+            let n = (len / 4) as u32;
+            let mut args = Vec::new();
+            args.extend_from_slice(&dst.to_le_bytes());
+            args.extend_from_slice(&n.to_le_bytes());
+            cl_dispatch(&t, "segna", &args, n.div_ceil(256)).map_err(|e| format!("a {} MiB: {}", off >> 20, e))?;
+            bytes += len;
+            calls += 1;
+            off += len;
+        }
+    }
+    // Controllo a campione con la CPU nella finestra BAR0.
+    let probe = 16u64 << 20;
+    let seen = vram_r32(&t, probe);
+    Ok(format!(
+        "VRAM riempita: {} MiB su {} in {} lanci ({} ms), esclusi {}-{} MiB (microcodici e coda) e gli ultimi 16 MiB; parola a {} MiB: {:#x}",
+        bytes >> 20,
+        total >> 20,
+        calls,
+        crate::arch::cpu::elapsed_us(t0) / 1000,
+        VRAM_UCODES >> 20,
+        (VRAM_QUEUE >> 20) + 2,
+        probe >> 20,
+        seen
+    ))
+}
+
+/// Passo "vram-campioni": alcune parole della VRAM (finestra BAR0) con il valore che vi
+/// avrebbe scritto il passo "sporca", per vedere se la VRAM sopravvive ai riavvii.
+fn step_vram_samples() -> Result<String, String> {
+    let t = target()?;
+    let mut out = Vec::new();
+    let mut same = 0;
+    let offs: [u64; 8] = [1 << 20, 16 << 20, 64 << 20, 128 << 20, 190 << 20, 196 << 20, 220 << 20, 255 << 20];
+    for off in offs {
+        let start = if off < VRAM_UCODES { 0 } else { VRAM_QUEUE + (2 << 20) };
+        let want = 0xC0DE_0000u32.wrapping_add(((off - start) / 4) as u32);
+        let got = vram_r32(&t, off);
+        if got == want {
+            same += 1;
+        }
+        out.push(format!("{} MiB {:#x}{}", off >> 20, got, if got == want { " (come sporca)" } else { "" }));
+    }
+    Ok(format!("{} parole su {} come dopo sporca: {}", same, offs.len(), out.join(", ")))
+}
+
+const CP_CPC_SCRATCH_INDEX: u32 = 0x2090;
+const CP_CPC_SCRATCH_DATA: u32 = 0x2091;
+const CP_SCRATCH_INDEX: u32 = 0xc08f;
+const CP_SCRATCH_DATA: u32 = 0xc090;
+/// Memorie di lavoro del CP con indice e dati: (nome, indice, dati, parole).
+const CP_SCRATCHES: [(&str, u32, u32, u32); 2] =
+    [("CPC", CP_CPC_SCRATCH_INDEX, CP_CPC_SCRATCH_DATA, 512), ("CP", CP_SCRATCH_INDEX, CP_SCRATCH_DATA, 256)];
+
+/// Passo "scratch-cp": contenuto delle memorie di lavoro del CP (calcolo e grafica).
+/// Indagine sull'avvio a freddo: come la scratch dell'RLC potrebbero non avere reset.
+fn step_cp_scratch_read() -> Result<String, String> {
+    let t = target()?;
+    let r = &t.regs;
+    let mut out = Vec::new();
+    for (name, idx, data, n) in CP_SCRATCHES {
+        let saved = r.r(idx);
+        let mut words = Vec::new();
+        for i in 0..n {
+            r.w(idx, i);
+            words.push(r.r(data));
+        }
+        r.w(idx, saved);
+        let nz: Vec<String> = words.iter().enumerate().filter(|(_, w)| **w != 0).map(|(i, w)| format!("{}:{:x}", i, w)).collect();
+        out.push(format!("{} ({} parole, {} diverse da zero): {}", name, n, nz.len(), nz.iter().take(80).cloned().collect::<Vec<_>>().join(" ")));
+    }
+    Ok(out.join("; "))
+}
+
+const IX_GCK_PLL_TEST_CNTL: u32 = 0xc050_01c0;
+const IX_GCK_PLL_TEST_CNTL_2: u32 = 0xc050_01c4;
+
+/// Passo "orologi": misuratore di frequenza dei clock (GCK_PLL_TEST_CNTL: sorgente,
+/// riferimento, finestra; GCK_PLL_TEST_CNTL_2: conteggio). Indagine sull'avvio a freddo:
+/// il conteggio lasciato dall'accensione vale 3 nello stato cattivo e 6 in quello buono.
+/// Solo con lo SMC avviato (registri indiretti dello SMC).
+fn step_clock_meter() -> Result<String, String> {
+    let t = target()?;
+    let r = &t.regs;
+    if !r.smc_running() {
+        return Err(String::from("SMC non in esecuzione: prima il passo smc"));
+    }
+    let cntl0 = r.smc(IX_GCK_PLL_TEST_CNTL);
+    let samples: Vec<String> = (0..4)
+        .map(|_| {
+            crate::arch::cpu::delay_us(100);
+            format!("{:#x}", r.smc(IX_GCK_PLL_TEST_CNTL_2))
+        })
+        .collect();
+    let mut out = Vec::new();
+    for src in 0..32u32 {
+        let mut vals = Vec::new();
+        for window in [0x10u32, 0x7f] {
+            let base = src | (window << 10);
+            r.smc_w(IX_GCK_PLL_TEST_CNTL, base | (1 << 17));
+            crate::arch::cpu::delay_us(20);
+            r.smc_w(IX_GCK_PLL_TEST_CNTL, base);
+            crate::arch::cpu::delay_us(500);
+            vals.push(r.smc(IX_GCK_PLL_TEST_CNTL_2) >> 17);
+        }
+        out.push(format!("{}:{}/{}", src, vals[0], vals[1]));
+    }
+    r.smc_w(IX_GCK_PLL_TEST_CNTL, cntl0);
+    Ok(format!(
+        "prima: CNTL {:#x}, CNTL_2 {}; sorgente:conteggio con finestra 16/127 (riferimento 0): {}",
+        cntl0,
+        samples.join(" "),
+        out.join(" ")
+    ))
+}
+
 fn step_vram_test() -> Result<String, String> {
     let t = target()?;
     let (start, end): (u64, u64) = (16 << 20, 256 << 20);
