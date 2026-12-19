@@ -11,6 +11,8 @@
 
 #[path = "amdgpu_llm.rs"]
 pub mod llm;
+#[path = "amdgpu_ix.rs"]
+mod ix;
 #[path = "amdgpu_clearstate.rs"]
 mod clearstate;
 
@@ -563,6 +565,75 @@ fn step_post() -> Result<String, String> {
         Ok(()) => Ok(msg),
         Err(e) => Err(format!("{}: {}", e, msg)),
     }
+}
+
+/// Registri indiretti dello SMC (gestione dell'energia e clock) che Linux scrive
+/// abilitando il DPM, con il valore che lascia (traccia mmiotrace della scheda 0).
+const CG_LINUX: [(u32, &str, u32); 23] = [
+    (0xc020_0000, "GENERAL_PWRMGT", 0x0080_4603),
+    (0xc020_0044, "CG_STATIC_SCREEN_PARAMETER", 0x0000_00c8),
+    (0xc020_0060, "CG_DISPLAY_GAP_CNTL", 0x0100_0000),
+    (0xc020_0008, "SCLK_PWRMGT_CNTL", 0x002f_0000),
+    (0xc020_01a8, "CG_FREQ_TRAN_VOTING_0", 0x3fff_c102),
+    (0xc020_01ac, "CG_FREQ_TRAN_VOTING_1", 0x0000_0400),
+    (0xc020_01b0, "CG_FREQ_TRAN_VOTING_2", 0x00c0_0080),
+    (0xc020_01b4, "CG_FREQ_TRAN_VOTING_3", 0x00c0_0200),
+    (0xc020_01b8, "CG_FREQ_TRAN_VOTING_4", 0x00c0_1680),
+    (0xc020_01bc, "CG_FREQ_TRAN_VOTING_5", 0x00c0_0033),
+    (0xc020_01c0, "CG_FREQ_TRAN_VOTING_6", 0x00c0_0033),
+    (0xc020_01c4, "CG_FREQ_TRAN_VOTING_7", 0x3fff_c000),
+    (0xc020_015c, "CG_ULV_PARAMETER", 0x0004_0035),
+    (0xc020_0350, "PWR_CKS_CNTL", 0x7f9d_5218),
+    (0xc020_0280, "0xc0200280", 0x0000_000e),
+    (0xc040_0130, "LCAC_MC0_CNTL", 0x0040_0005),
+    (0xc040_013c, "LCAC_MC1_CNTL", 0x0040_0005),
+    (0xc040_0160, "LCAC_CPL_CNTL", 0x0050_0005),
+    (0xc050_00a4, "CG_VCLK_CNTL", 0x0000_0064),
+    (0xc050_009c, "CG_DCLK_CNTL", 0x0000_0064),
+    (0xc050_00ac, "CG_ECLK_CNTL", 0x0000_0064),
+    (0xc020_0230, "CG_DISPLAY_GAP_CNTL2", 0x0006_06f8),
+    (0xc050_00dc, "CG_ACLK_CNTL", 0x0000_0018),
+];
+
+/// Passo "cg-leggi": legge i registri di CG_LINUX (solo con lo SMC avviato: prima questi
+/// registri indiretti non si possono leggere) e li confronta con i valori di Linux.
+fn step_cg_read() -> Result<String, String> {
+    let t = target()?;
+    let r = &t.regs;
+    if !r.smc_running() {
+        return Err(String::from("prima il passo smc (registri indiretti dello SMC)"));
+    }
+    let mut same = Vec::new();
+    let mut diff = Vec::new();
+    for (ix, name, linux) in CG_LINUX {
+        let v = r.smc(ix);
+        if v == linux {
+            same.push(String::from(name));
+        } else {
+            diff.push(format!("{} {:#x} (Linux {:#x})", name, v, linux));
+        }
+    }
+    Ok(format!("diversi da Linux: {}; uguali: {}", if diff.is_empty() { String::from("nessuno") } else { diff.join(", ") }, same.join(", ")))
+}
+
+/// Passi "cg-voto" e "cg": scrivono i valori di Linux nelle votazioni dei cambi di
+/// frequenza (CG_FREQ_TRAN_VOTING_0-7) o in tutti i registri di CG_LINUX. Dopo il passo smc.
+fn step_cg_write(only_voting: bool) -> Result<String, String> {
+    let t = target()?;
+    let r = &t.regs;
+    if !r.smc_running() {
+        return Err(String::from("prima il passo smc (registri indiretti dello SMC)"));
+    }
+    let mut done = Vec::new();
+    for (ix, name, linux) in CG_LINUX {
+        if only_voting && !name.starts_with("CG_FREQ_TRAN_VOTING") {
+            continue;
+        }
+        let old = r.smc(ix);
+        r.smc_w(ix, linux);
+        done.push(format!("{} {:#x} -> {:#x}", name, old, r.smc(ix)));
+    }
+    Ok(done.join(", "))
 }
 
 const VM_L2_CNTL: u32 = 0x500;
@@ -1200,6 +1271,9 @@ pub fn step(name: &str) -> bool {
         "hdp" => step_hdp(),
         "mc" => step_mc(),
         "vm" => step_vm(),
+        "cg-leggi" => step_cg_read(),
+        "cg-voto" => step_cg_write(true),
+        "cg" => step_cg_write(false),
         "smc" => step_smc(),
         "carica" => step_load(),
         "calcolo" => step_compute(),
@@ -1446,7 +1520,13 @@ pub fn registers_text() -> String {
 }
 
 /// Fotografia dei registri: globali, code HQD 1.0.0 e 1.1.0, SH_MEM per VMID, SMC.
-fn dump_registers(r: &Regs, tag: &str) -> (String, usize) {
+/// Indice e dati dello spazio indiretto PCIE (BIF).
+const PCIE_INDEX: u32 = 0xe;
+const PCIE_DATA: u32 = 0xf;
+
+/// Fotografia dei registri; con `full` anche i registri indiretti documentati dei PCIE e,
+/// se lo SMC è avviato, dello SMC (solo nel passo "registri", mai all'avvio).
+fn dump_registers(r: &Regs, tag: &str, full: bool) -> (String, usize) {
     let mut out = format!("# globali{}\n", tag);
     let mut n = 0;
     for &(a, b) in REG_DUMP.iter().chain(REG_DUMP_EXTRA) {
@@ -1499,6 +1579,31 @@ fn dump_registers(r: &Regs, tag: &str) -> (String, usize) {
     for ix in [IX_SMC_SYSCON_RESET_CNTL, IX_SMC_SYSCON_CLOCK_CNTL_0, IX_SMC_PC_C, IX_FIRMWARE_FLAGS] {
         out.push_str(&format!("{:#x} {:#x}\n", ix, r.smc(ix)));
     }
+    let mut n = n;
+    // Prima di ogni lettura indiretta una riga sulla console di rete, spedita subito: se la
+    // lettura blocca il PC (19/12/2026), l'ultima riga ricevuta dice quale registro.
+    let progress = |space: &str, a: u32, name: &str| {
+        crate::kprintln!("fotografia {} {:#x} {}", space, a, name);
+        crate::console::with_net(|c| c.drain(20_000));
+    };
+    if full {
+        out.push_str(&format!("# pcie ix{}\n", tag));
+        for (a, name) in ix::PCIE_IX {
+            progress("pcie", a, name);
+            r.w(PCIE_INDEX, a);
+            let _ = r.r(PCIE_INDEX);
+            out.push_str(&format!("{:#x} {:#x} {}\n", a, r.r(PCIE_DATA), name));
+            n += 1;
+        }
+        if r.smc_running() {
+            out.push_str(&format!("# smc ix{}\n", tag));
+            for (a, name) in ix::SMC_IX {
+                progress("smc", a, name);
+                out.push_str(&format!("{:#x} {:#x} {}\n", a, r.smc(a), name));
+                n += 1;
+            }
+        }
+    }
     (out, n)
 }
 
@@ -1508,14 +1613,14 @@ fn capture_initial_registers() {
         return;
     }
     if let Ok(t) = target() {
-        *REG_DUMP_INITIAL.lock() = dump_registers(&t.regs, " iniziali").0;
+        *REG_DUMP_INITIAL.lock() = dump_registers(&t.regs, " iniziali", false).0;
     }
 }
 
 /// Passo "registri": fotografia dei registri per il confronto con Linux.
 fn step_registers() -> Result<String, String> {
     let t = target()?;
-    let (out, n) = dump_registers(&t.regs, "");
+    let (out, n) = dump_registers(&t.regs, "", true);
     *REG_DUMP_TEXT.lock() = out;
     Ok(format!("{} registri globali, code 1.0.0 e 1.1.0, SH_MEM di 16 VMID, SMC (più la lettura iniziale): GET /api/gpu/registri", n))
 }
