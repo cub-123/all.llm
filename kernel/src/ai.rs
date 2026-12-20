@@ -643,6 +643,11 @@ pub fn gpu_profile() -> Result<String, String> {
             if g.batch_size() > 0 && g.ctx > 512 {
                 r.push_str(&format!("; {}", g.profile_batch(tok, 480)?));
             }
+            // Anche a metà del contesto, dove pesa l'attenzione (solo tempi: la cache oltre le
+            // posizioni scritte ha valori qualsiasi).
+            if g.batch_size() > 0 && g.ctx > 8192 {
+                r.push_str(&format!("; {}", g.profile_batch(tok, (g.ctx / 2) & !255)?));
+            }
             Ok(r)
         }
         _ => Err(String::from("profilo disponibile solo con il modello sulla GPU NVIDIA")),

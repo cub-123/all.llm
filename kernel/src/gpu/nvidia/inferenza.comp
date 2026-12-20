@@ -525,6 +525,266 @@ void main() {
     }
 }
 
+#elif defined(PROG_ATTN_FLASH)
+#define NB_TOK 32 // token del blocco (NB nel motore)
+// Attenzione della domanda a blocchi (-DBATCH) che legge K e V una volta per tutte le
+// domande che li usano: un gruppo per (testa KV, blocco di 256 posizioni) e per 32 domande
+// (gl_WorkGroupID.y; domanda = token del blocco × testa di Q della testa KV). Le 32
+// domande stanno nella memoria condivisa per tutto il gruppo; K (f32) e V (f16) a tessere
+// di 32 posizioni. Come un prodotto di matrici a piastrelle: per i punteggi ogni thread
+// fa 2 domande × 2 posizioni, per l'uscita 2 domande × HD/16 dimensioni (le stesse 2
+// domande: lo stato del softmax "online" sta nei 16 thread di mezzo warp, e P passa per
+// la memoria condivisa senza barriere di gruppo). Stessi parziali di attn_part (massimo,
+// somma degli esponenziali, somma pesata dei V) per attn_combine. HEAD_DIM 64 o 128.
+layout(push_constant) uniform P {
+    F32R q;
+    U4R kc;
+    U32R vc;
+    F32W part_o;
+    F32W part_ms;
+    U32R ctl;
+    uint n_head;
+    uint n_head_kv;
+    uint head_dim;
+    uint nch;
+    float scale;
+    uint win;
+    uint ring;
+#ifdef KV8
+    F32R ksc;
+    F32R vsc;
+#endif
+} p;
+
+#define HD uint(HEAD_DIM)
+#define QN 32u
+#define KT 32u
+#define KSTR (HD + 4u) // righe di K con 4 float in più: letture a vec4 senza conflitti
+
+shared float qs[QN * HD];
+shared float kt[KT * KSTR];
+shared uint vt[KT * (HD / 2u)]; // coppie di f16
+shared float ps[QN][KT + 1u];
+
+uint slot_of(uint t) {
+    return p.ring > 0u ? t % p.ring : t;
+}
+
+vec4 kvec(uint r, uint d) {
+    return vec4(kt[r * KSTR + d], kt[r * KSTR + d + 1u], kt[r * KSTR + d + 2u], kt[r * KSTR + d + 3u]);
+}
+
+vec4 qvec(uint i, uint d) {
+    return vec4(qs[i * HD + d], qs[i * HD + d + 1u], qs[i * HD + d + 2u], qs[i * HD + d + 3u]);
+}
+
+// Domanda i del gruppo: posizione, prima posizione vista, testa fra quelle del blocco.
+void query_of(uint i, uint kvh, uint grp, uint t0, out uint posq, out uint loq, out uint ht, out bool live) {
+    uint qi = gl_WorkGroupID.y * QN + i;
+    uint tb = qi / grp, h = kvh * grp + qi % grp;
+    uint used = p.ctl.v[1];
+    posq = p.ctl.v[0] + tb - used;
+    loq = p.win > 0u && posq + 1u > p.win ? posq + 1u - p.win : 0u;
+    ht = tb * p.n_head + h;
+    live = qi < uint(NB_TOK) * grp && tb >= used && t0 <= posq && t0 + 255u >= loq;
+}
+
+float max16(float x) {
+    x = max(x, subgroupShuffleXor(x, 8u));
+    x = max(x, subgroupShuffleXor(x, 4u));
+    x = max(x, subgroupShuffleXor(x, 2u));
+    return max(x, subgroupShuffleXor(x, 1u));
+}
+
+float sum16(float x) {
+    x += subgroupShuffleXor(x, 8u);
+    x += subgroupShuffleXor(x, 4u);
+    x += subgroupShuffleXor(x, 2u);
+    return x + subgroupShuffleXor(x, 1u);
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint grp = p.n_head / p.n_head_kv;
+    uint kvh = gl_WorkGroupID.x % p.n_head_kv;
+    uint first = p.ctl.v[0];
+    uint lo_first = p.win > 0u && first + 1u > p.win ? first + 1u - p.win : 0u;
+    uint c = lo_first / 256u + gl_WorkGroupID.x / p.n_head_kv;
+    uint t0 = c * 256u;
+    uint last = p.ctl.v[2];
+    uint kv_dim = p.n_head_kv * HD;
+    // Le 32 domande nella memoria condivisa (zeri per quelle che non servono).
+    for (uint e = lid; e < QN * HD; e += 256u) {
+        uint i = e / HD, d = e % HD;
+        uint posq, loq, ht;
+        bool live;
+        query_of(i, kvh, grp, t0, posq, loq, ht, live);
+        qs[e] = live ? p.q.v[ht * HD + d] : 0.0;
+    }
+    // Le due domande di questo thread (le stesse in mezzo warp) e il loro stato.
+    uint qa = 2u * (lid >> 4u), qb = qa + 1u;
+    uint col = lid & 15u; // posizioni col e col + 16 della tessera; dimensioni col * HD/16
+    uint pqa, lqa, hta, pqb, lqb, htb;
+    bool lva, lvb;
+    query_of(qa, kvh, grp, t0, pqa, lqa, hta, lva);
+    query_of(qb, kvh, grp, t0, pqb, lqb, htb, lvb);
+    float ma = neg_inf(), la = 0.0, mb = neg_inf(), lb = 0.0;
+    vec4 oa0 = vec4(0.0), oa1 = vec4(0.0), ob0 = vec4(0.0), ob1 = vec4(0.0);
+    for (uint st = 0u; st < 256u / KT; st++) {
+        uint tb0 = t0 + st * KT;
+        if (tb0 > last) {
+            break; // uniforme nel gruppo
+        }
+        barrier();
+        // Tessera: K in f32, V in coppie di f16. Fuori dalle posizioni del blocco zeri (la
+        // memoria mai scritta può contenere NaN: 0 × NaN = NaN).
+#ifdef KV8
+        // K: 16 valori int8 per uvec4, scala ogni 32 valori.
+        for (uint e = lid; e < KT * (HD / 16u); e += 256u) {
+            uint r = e / (HD / 16u), cc = e % (HD / 16u);
+            uint t = tb0 + r;
+            bool ok = t <= last && t >= lo_first;
+            uint o = slot_of(t) * kv_dim + kvh * HD + 16u * cc;
+            uvec4 w = ok ? p.kc.v[o >> 4] : uvec4(0u);
+            float sc = ok ? p.ksc.v[o >> 5] : 0.0;
+            for (uint k = 0u; k < 4u; k++) {
+                int x = int(w[k]);
+                uint b = r * KSTR + 16u * cc + 4u * k;
+                kt[b] = sc * float(bitfieldExtract(x, 0, 8));
+                kt[b + 1u] = sc * float(bitfieldExtract(x, 8, 8));
+                kt[b + 2u] = sc * float(bitfieldExtract(x, 16, 8));
+                kt[b + 3u] = sc * float(x >> 24);
+            }
+        }
+        // V: 4 valori int8 per parola.
+        for (uint e = lid; e < KT * (HD / 4u); e += 256u) {
+            uint r = e / (HD / 4u), cc = e % (HD / 4u);
+            uint t = tb0 + r;
+            bool ok = t <= last && t >= lo_first;
+            uint o = slot_of(t) * kv_dim + kvh * HD + 4u * cc;
+            int x = ok ? int(p.vc.v[o >> 2]) : 0;
+            float sc = ok ? p.vsc.v[o >> 5] : 0.0;
+            vt[r * (HD / 2u) + 2u * cc] = packHalf2x16(sc * vec2(float(bitfieldExtract(x, 0, 8)), float(bitfieldExtract(x, 8, 8))));
+            vt[r * (HD / 2u) + 2u * cc + 1u] = packHalf2x16(sc * vec2(float(bitfieldExtract(x, 16, 8)), float(x >> 24)));
+        }
+#else
+        // K e V: 8 valori f16 per uvec4.
+        U4R vc4 = U4R(uint64_t(p.vc));
+        for (uint e = lid; e < KT * (HD / 8u); e += 256u) {
+            uint r = e / (HD / 8u), cc = e % (HD / 8u);
+            uint t = tb0 + r;
+            bool ok = t <= last && t >= lo_first;
+            uint o = (slot_of(t) * kv_dim + kvh * HD) / 8u + cc;
+            uvec4 kw = ok ? p.kc.v[o] : uvec4(0u);
+            uvec4 vw = ok ? vc4.v[o] : uvec4(0u);
+            uint b = r * KSTR + 8u * cc;
+            for (uint k = 0u; k < 4u; k++) {
+                vec2 h = unpackHalf2x16(kw[k]);
+                kt[b + 2u * k] = h.x;
+                kt[b + 2u * k + 1u] = h.y;
+                vt[r * (HD / 2u) + 4u * cc + k] = vw[k];
+            }
+        }
+#endif
+        barrier();
+        // Punteggi: domande qa, qb × posizioni col, col + 16.
+        float s00 = 0.0, s01 = 0.0, s10 = 0.0, s11 = 0.0;
+        [[unroll]] for (uint d = 0u; d < HD; d += 4u) {
+            vec4 xa = qvec(qa, d), xb = qvec(qb, d);
+            vec4 k0 = kvec(col, d), k1 = kvec(col + 16u, d);
+            s00 += dot(xa, k0);
+            s01 += dot(xa, k1);
+            s10 += dot(xb, k0);
+            s11 += dot(xb, k1);
+        }
+        uint t0c = tb0 + col, t1c = t0c + 16u;
+        s00 = lva && t0c <= pqa && t0c >= lqa ? s00 * p.scale : neg_inf();
+        s01 = lva && t1c <= pqa && t1c >= lqa ? s01 * p.scale : neg_inf();
+        s10 = lvb && t0c <= pqb && t0c >= lqb ? s10 * p.scale : neg_inf();
+        s11 = lvb && t1c <= pqb && t1c >= lqb ? s11 * p.scale : neg_inf();
+        // Softmax "online" per le due domande (massimo e somma su mezzo warp).
+        float na = max(ma, max16(max(s00, s01)));
+        float nb = max(mb, max16(max(s10, s11)));
+        float e00 = s00 > neg_inf() ? exp(s00 - na) : 0.0;
+        float e01 = s01 > neg_inf() ? exp(s01 - na) : 0.0;
+        float e10 = s10 > neg_inf() ? exp(s10 - nb) : 0.0;
+        float e11 = s11 > neg_inf() ? exp(s11 - nb) : 0.0;
+        float ca = ma > neg_inf() ? exp(ma - na) : 0.0;
+        float cb = mb > neg_inf() ? exp(mb - nb) : 0.0;
+        la = la * ca + sum16(e00 + e01);
+        lb = lb * cb + sum16(e10 + e11);
+        ma = na;
+        mb = nb;
+        oa0 *= ca;
+        oa1 *= ca;
+        ob0 *= cb;
+        ob1 *= cb;
+        ps[qa][col] = e00;
+        ps[qa][col + 16u] = e01;
+        ps[qb][col] = e10;
+        ps[qb][col + 16u] = e11;
+        // P la leggono solo i thread dello stesso mezzo warp.
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+        // Uscita: dimensioni col * HD/16 ... (8 con HD 128, 4 con HD 64).
+        [[unroll]] for (uint j = 0u; j < KT; j++) {
+            float pa = ps[qa][j], pb = ps[qb][j];
+#if HEAD_DIM == 128
+            uint vb = j * (HD / 2u) + 4u * col;
+            vec4 v0 = vec4(unpackHalf2x16(vt[vb]), unpackHalf2x16(vt[vb + 1u]));
+            vec4 v1 = vec4(unpackHalf2x16(vt[vb + 2u]), unpackHalf2x16(vt[vb + 3u]));
+            oa0 += pa * v0;
+            oa1 += pa * v1;
+            ob0 += pb * v0;
+            ob1 += pb * v1;
+#else
+            uint vb = j * (HD / 2u) + 2u * col;
+            vec4 v0 = vec4(unpackHalf2x16(vt[vb]), unpackHalf2x16(vt[vb + 1u]));
+            oa0 += pa * v0;
+            ob0 += pb * v0;
+#endif
+        }
+    }
+    // Parziali delle due domande.
+    uint dpt = HD / 16u;
+    if (lva) {
+        uint slot = hta * p.nch + c;
+        uint b = slot * HD + dpt * col;
+        p.part_o.v[b] = oa0.x;
+        p.part_o.v[b + 1u] = oa0.y;
+        p.part_o.v[b + 2u] = oa0.z;
+        p.part_o.v[b + 3u] = oa0.w;
+#if HEAD_DIM == 128
+        p.part_o.v[b + 4u] = oa1.x;
+        p.part_o.v[b + 5u] = oa1.y;
+        p.part_o.v[b + 6u] = oa1.z;
+        p.part_o.v[b + 7u] = oa1.w;
+#endif
+        if (col == 0u) {
+            p.part_ms.v[2u * slot] = ma;
+            p.part_ms.v[2u * slot + 1u] = la;
+        }
+    }
+    if (lvb) {
+        uint slot = htb * p.nch + c;
+        uint b = slot * HD + dpt * col;
+        p.part_o.v[b] = ob0.x;
+        p.part_o.v[b + 1u] = ob0.y;
+        p.part_o.v[b + 2u] = ob0.z;
+        p.part_o.v[b + 3u] = ob0.w;
+#if HEAD_DIM == 128
+        p.part_o.v[b + 4u] = ob1.x;
+        p.part_o.v[b + 5u] = ob1.y;
+        p.part_o.v[b + 6u] = ob1.z;
+        p.part_o.v[b + 7u] = ob1.w;
+#endif
+        if (col == 0u) {
+            p.part_ms.v[2u * slot] = mb;
+            p.part_ms.v[2u * slot + 1u] = lb;
+        }
+    }
+}
+
 #elif defined(PROG_MATMUL_Q4K_Q8) || defined(PROG_MATMUL_Q6K_Q8)
 // y = W x per i token della domanda a blocchi, W nei formati K e x in Q8_K (attivazioni e
 // uscite dei token una dopo l'altra). Ogni warp fa RW righe consecutive per NT token

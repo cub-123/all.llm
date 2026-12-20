@@ -47,6 +47,10 @@ for hd in 128 64; do
 done
 # Cache KV a 8 bit nella domanda a blocchi.
 NAK_DEFINES="-DPROG_ATTN_PART -DBATCH -DKV8" nak "$dir/inferenza.comp" "$out/attn_part_b_kv8"
+# Attenzione a piastrelle della domanda a blocchi: K e V letti una volta per 32 domande.
+# (Il programma va anche con HEAD_DIM=64, ma nessun modello provato lo usa.)
+NAK_DEFINES="-DPROG_ATTN_FLASH -DBATCH -DHEAD_DIM=128" nak "$dir/inferenza.comp" "$out/attn_flash_b_h128"
+NAK_DEFINES="-DPROG_ATTN_FLASH -DBATCH -DHEAD_DIM=128 -DKV8" nak "$dir/inferenza.comp" "$out/attn_flash_b_h128_kv8"
 NAK_DEFINES="-DPROG_QK_ROPE -DBATCH -DKV8" nak "$dir/inferenza.comp" "$out/qk_rope_b_kv8"
 # Gruppi da 128 thread: con ~170 registri per thread ne entrano 3 per SM (12 warp).
 for prog in matmul_q4k_q8 matmul_q6k_q8; do

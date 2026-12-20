@@ -102,11 +102,13 @@ pub fn set_pci(pci: Pci) {
 }
 
 /// Passi del driver che si possono chiedere dalla rete (POST /api/nvidia/passo).
-pub const STEP_NAMES: &[&str] = &["firmware", "avvio-stato", "fwsec", "frts", "gsp", "info", "copia", "copia-vram", "calcolo", "memoria", "matvec", "formati", "visione", "barriere", "pstato", "potenza", "modello", "modello-profilo", "modello-energia", "modello-lungo", "misto-0", "misto-1", "salva", "dimentica", "barriera-0", "barriera-1", "barriera-2", "barriera-3", "barriera-4"];
+pub const STEP_NAMES: &[&str] = &["firmware", "avvio-stato", "fwsec", "frts", "gsp", "info", "copia", "copia-vram", "calcolo", "memoria", "matvec", "formati", "visione", "barriere", "pstato", "potenza", "modello", "modello-profilo", "modello-energia", "modello-lungo", "misto-0", "misto-1", "flash-0", "flash-1", "salva", "dimentica", "barriera-0", "barriera-1", "barriera-2", "barriera-3", "barriera-4"];
 
-/// Passo che si può chiedere dalla rete: quelli di `STEP_NAMES` e "strati-N".
+/// Passo che si può chiedere dalla rete: quelli di `STEP_NAMES`, "strati-N" e "flash-N".
 pub fn is_step(name: &str) -> bool {
-    STEP_NAMES.contains(&name) || name.strip_prefix("strati-").is_some_and(|n| n.parse::<usize>().is_ok())
+    STEP_NAMES.contains(&name)
+        || name.strip_prefix("strati-").is_some_and(|n| n.parse::<usize>().is_ok())
+        || name.strip_prefix("flash-").is_some_and(|n| n.parse::<usize>().is_ok())
 }
 
 /// Esegue un passo del driver e ne registra l'esito (true se riuscito).
@@ -138,6 +140,20 @@ pub fn step(name: &str) -> bool {
             } else {
                 "al prossimo caricamento le schede AMD prendono gli strati che la NVIDIA non tiene"
             }))
+        }
+        // flash-0: solo attn_part_b (al prossimo caricamento); flash-1: attn_flash_b sempre;
+        // flash-N: attn_flash_b dai blocchi che arrivano alla posizione N (subito).
+        n if n.starts_with("flash-") => {
+            use core::sync::atomic::Ordering::Relaxed;
+            let v: usize = n[6..].parse().unwrap_or(1);
+            gsp::llm::FLASH.store(v != 0, Relaxed);
+            gsp::llm::FLASH_ALL.store(v == 1, Relaxed);
+            gsp::llm::FLASH_MIN.store(if v == 1 { 0 } else { v }, Relaxed);
+            Ok(match v {
+                0 => String::from("al prossimo caricamento attenzione un token per gruppo nella domanda a blocchi (attn_part_b)"),
+                1 => String::from("attenzione a piastrelle (attn_flash_b) in tutti i blocchi della domanda, anche con gli strati a finestra e sulle GPU Ada (al prossimo caricamento)"),
+                _ => format!("attenzione a piastrelle (attn_flash_b) nei blocchi da {} posizioni in su", v),
+            })
         }
         b if b.starts_with("barriera-") => gsp::set_barrier(b[9..].parse().unwrap_or(99)),
         // Modello caricato: gli stessi token sulla CPU e sulla GPU (come per la GPU AMD).

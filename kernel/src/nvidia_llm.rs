@@ -638,6 +638,30 @@ pub(super) fn matvec_test() -> Result<String, String> {
 use allm_llm::model::{Model, Rope};
 use allm_llm::quant::Tensor;
 
+/// Domanda a blocchi con attn_flash_b (passi flash-0/flash-1, al prossimo caricamento).
+pub static FLASH: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+/// attn_flash_b solo nei blocchi che arrivano almeno a questa posizione (passo flash-N,
+/// per i confronti: misurato sul portatile, attn_flash_b è più veloce già a 480 posizioni,
+/// 82 µs per strato con qwen3-14b contro ~240 di attn_part_b).
+pub static FLASH_MIN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(FLASH_MIN_DEFAULT);
+pub const FLASH_MIN_DEFAULT: usize = 0;
+/// attn_flash_b anche dove non è ancora provato: strati a finestra e GPU Ada (passo flash-1).
+pub static FLASH_ALL: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+impl Batch {
+    /// Lista dei lanci per il blocco preparato: attn_part_b al posto di attn_flash_b se il
+    /// blocco finisce prima di FLASH_MIN.
+    fn launches(&self) -> Vec<Launch> {
+        let mut v = self.cmds.clone();
+        if self.last.load(core::sync::atomic::Ordering::Relaxed) < FLASH_MIN.load(core::sync::atomic::Ordering::Relaxed) {
+            for &(i, l) in &self.alt {
+                v[i] = l;
+            }
+        }
+        v
+    }
+}
+
 macro_rules! programma {
     ($nome:literal) => {
         ($nome, bins!($nome))
@@ -645,7 +669,10 @@ macro_rules! programma {
 }
 
 /// Programmi del motore (tools/gpu-programmi-nvidia.sh).
-static PROGRAMMI: [(&str, Bins); 47] = [
+static PROGRAMMI: [(&str, Bins); 49] = [
+    // Attenzione a piastrelle della domanda a blocchi (K e V letti una volta per 32 domande).
+    programma!("attn_flash_b_h128"),
+    programma!("attn_flash_b_h128_kv8"),
     // Domanda a blocchi con norme sul posto, cache a 8 bit (Muse-Glimmer e contesti lunghi).
     programma!("rms_scale_b"),
     programma!("qk_rope_b_kv8"),
@@ -737,6 +764,7 @@ impl Arena {
 /// Parametri di un programma con l'allineamento dei push constant std430
 /// (indirizzi a 8 byte, poi valori da 4 byte); il secondo campo ricorda dove stanno gli
 /// indirizzi (per rilocarli nelle copie per token della domanda a blocchi di Qwen4).
+#[derive(Clone)]
 struct Args(Vec<u8>, Vec<usize>);
 
 impl Args {
@@ -1289,9 +1317,16 @@ struct Batch {
     /// Controllo: posizione del primo token, primo posto usato, posizione dell'ultimo, 0,
     /// poi i token dei posti.
     ctl: Buf,
-    /// Posti dei QMD di attn_part_b (griglia secondo l'ultima posizione del blocco) con la
-    /// finestra dello strato (0 = tutte le posizioni).
-    attn_slots: Vec<(usize, usize)>,
+    /// Posti dei QMD di attn_part_b/attn_flash_b (griglia secondo l'ultima posizione del
+    /// blocco) con la finestra dello strato (0 = tutte le posizioni)
+    /// e le teste nella griglia (n_head per attn_part_b, n_head_kv per attn_flash_b).
+    attn_slots: Vec<(usize, usize, usize)>,
+    /// Lanci di attn_flash_b (posto nella lista) e il lancio di attn_part_b da usare al
+    /// loro posto nei blocchi che finiscono prima di `FLASH_MIN` posizioni (pochi blocchi
+    /// da 256: attn_flash_b avrebbe troppo pochi gruppi).
+    alt: Vec<(usize, Launch)>,
+    /// Ultima posizione del blocco preparato (`set_batch`).
+    last: core::sync::atomic::AtomicUsize,
     vram: VramSet,
     /// Ingresso da vettori (immagini): NB vettori nella RAM di sistema, copiati nella VRAM
     /// al posto del lancio dell'embedding (il primo della lista).
@@ -1793,6 +1828,14 @@ fn build_batch(b: &BatchCtx, gpu: &mut Gpu) -> Result<Batch, String> {
 
 fn build_batch_inner(b: &BatchCtx, gpu: &mut Gpu, vram: &mut VramSet, sysl: &mut Vec<Buf>) -> Result<Batch, String> {
     let (m, c) = (b.m, &b.m.cfg);
+    // Attenzione a piastrelle (attn_flash_b) con head_dim 128 e teste di Q multiple di
+    // quelle KV (il programma c'è anche per 64, ma nessun modello approvato che va sulla GPU
+    // lo usa: non provato). Sulla 4090 (Ada) e con gli strati a finestra (Muse-Glimmer)
+    // solo dopo il passo flash-1: provato finora solo sul portatile (Blackwell) con Qwen3.
+    let flash = FLASH.load(core::sync::atomic::Ordering::Relaxed)
+        && c.head_dim == 128
+        && c.n_head % c.n_head_kv == 0
+        && ((c.swa == 0 && !ada()) || FLASH_ALL.load(core::sync::atomic::Ordering::Relaxed));
     let a = |pa: u64| VA_VRAM + pa;
     let nb = NB as u64;
     let nbu = NB as u32;
@@ -1831,7 +1874,8 @@ fn build_batch_inner(b: &BatchCtx, gpu: &mut Gpu, vram: &mut VramSet, sysl: &mut
     let xs = vram.take(nb * n_max / 16 * 4)?;
 
     let mut cmds: Vec<Launch> = Vec::new();
-    let mut attn_slots: Vec<(usize, usize)> = Vec::new();
+    let mut attn_slots: Vec<(usize, usize, usize)> = Vec::new();
+    let mut alt: Vec<(usize, Launch)> = Vec::new();
     let call = |cmds: &mut Vec<Launch>, arena: &mut Arena, name: &str, args: Args, grid: [u32; 3], wait: bool| -> Result<(), String> {
         let i = PROGRAMMI.iter().position(|p| p.0 == name).ok_or_else(|| format!("programma {} mancante", name))?;
         cmds.push((arena.launch(&b.codes[i], &args.0, [grid[0].max(1), grid[1], grid[2]])?, wait, PROGRAMMI[i].0, grid[0] * grid[1]));
@@ -1941,13 +1985,15 @@ fn build_batch_inner(b: &BatchCtx, gpu: &mut Gpu, vram: &mut VramSet, sysl: &mut
         }
         let rope_prog = if b.kv8 { "qk_rope_b_kv8" } else { "qk_rope_b" };
         call(&mut cmds, &mut arena, rope_prog, rargs, [(c.n_head + c.n_head_kv) as u32, nbu, 1], true)?;
-        let attn = match (c.head_dim, b.kv8) {
-            (128, false) => "attn_part_b_h128",
-            (64, false) => "attn_part_b_h64",
-            (_, false) => "attn_part_b",
-            (128, true) => "attn_part_b_h128_kv8",
-            (64, true) => "attn_part_b_h64_kv8",
-            (_, true) => "attn_part_b_kv8",
+        let attn = match (flash, c.head_dim, b.kv8) {
+            (false, 128, false) => "attn_part_b_h128",
+            (false, 64, false) => "attn_part_b_h64",
+            (false, _, false) => "attn_part_b",
+            (false, 128, true) => "attn_part_b_h128_kv8",
+            (false, 64, true) => "attn_part_b_h64_kv8",
+            (false, _, true) => "attn_part_b_kv8",
+            (true, _, false) => "attn_flash_b_h128",
+            (true, _, true) => "attn_flash_b_h128_kv8",
         };
         let mut pargs = Args::new()
             .ptr(a(q))
@@ -1966,8 +2012,23 @@ fn build_batch_inner(b: &BatchCtx, gpu: &mut Gpu, vram: &mut VramSet, sysl: &mut
         if b.kv8 {
             pargs = pargs.ptr(lg.ksc).ptr(lg.vsc);
         }
-        call(&mut cmds, &mut arena, attn, pargs, [c.n_head as u32, nbu, 1], true)?;
-        attn_slots.push((arena.used - 1, lg.win as usize));
+        // attn_flash_b: un gruppo per testa KV e blocco da 256, 32 domande (token × teste di
+        // Q della testa KV) per gruppo in y.
+        let grid = if flash { [c.n_head_kv as u32, (NB * (c.n_head / c.n_head_kv)).div_ceil(32) as u32, 1] } else { [c.n_head as u32, nbu, 1] };
+        if flash {
+            // Anche attn_part_b, per i blocchi con poche posizioni.
+            let part = attn.replace("flash", "part");
+            let part: &'static str = PROGRAMMI.iter().find(|p| p.0 == part).map(|p| p.0).ok_or("programma attn_part_b mancante")?;
+            call(&mut cmds, &mut arena, part, pargs.clone(), [c.n_head as u32, nbu, 1], true)?;
+            attn_slots.push((arena.used - 1, lg.win as usize, c.n_head));
+            let l = cmds.pop().ok_or("lista vuota")?;
+            call(&mut cmds, &mut arena, attn, pargs, grid, true)?;
+            attn_slots.push((arena.used - 1, lg.win as usize, c.n_head_kv));
+            alt.push((cmds.len() - 1, l));
+        } else {
+            call(&mut cmds, &mut arena, attn, pargs, grid, true)?;
+            attn_slots.push((arena.used - 1, lg.win as usize, c.n_head));
+        }
         let (gate_va, gated) = if lg.gate.is_some() { (a(gt), 1u32) } else { (0, 0) };
         if kq(&[&wo]) {
             call(
@@ -2092,6 +2153,8 @@ fn build_batch_inner(b: &BatchCtx, gpu: &mut Gpu, vram: &mut VramSet, sysl: &mut
     }
     Ok(Batch {
         xin: bxin,
+        alt,
+        last: core::sync::atomic::AtomicUsize::new(0),
         x_vram: a(x), cmds, logits_from, arena, ctl, attn_slots, vram: core::mem::replace(vram, VramSet(Vec::new())) })
 }
 
@@ -2504,7 +2567,7 @@ impl NvModel {
     pub fn profile_batch(&self, token: u32, pos0: usize) -> Result<String, String> {
         let b = self.batch.as_ref().ok_or("domanda a blocchi non disponibile")?;
         self.set_batch(b, &[token; NB], pos0)?;
-        let (n, total, us, top) = Self::profile_list(&b.cmds)?;
+        let (n, total, us, top) = Self::profile_list(&b.launches())?;
         Ok(format!(
             "un blocco di {} token dalla posizione {}: {} lanci, {:.0} us di GPU ({:.0} us per token), {} us in tutto; per programma (nome x gruppi): {}",
             NB,
@@ -2619,10 +2682,11 @@ impl NvModel {
             b.ctl.w32(16 + 4 * slot, if slot >= first { tokens[slot - first] } else { 0 });
         }
         crate::arch::cpu::clflush_range(b.ctl.pa, (16 + 4 * NB) as u64);
-        for &(slot, win) in &b.attn_slots {
+        b.last.store(last, core::sync::atomic::Ordering::Relaxed);
+        for &(slot, win, heads) in &b.attn_slots {
             // Con la finestra i pezzi partono dal blocco da 256 del primo token visto.
             let lo = if win > 0 && pos0 + 1 > win { pos0 + 1 - win } else { 0 };
-            let groups = (self.n_head * (last / 256 - lo / 256 + 1)) as u32;
+            let groups = (heads * (last / 256 - lo / 256 + 1)) as u32;
             let off = slot * QMD_SLOT + canale::QMD_GRID_X[ada() as usize] * 4;
             b.arena.qmds.w32(off, groups);
             crate::arch::cpu::clflush_range(b.arena.qmds.pa + off as u64, 4);
@@ -2646,7 +2710,8 @@ impl NvModel {
             let end = if logits { b.cmds.len() } else { b.logits_from };
             let skip = if x_off.is_some() { 1 } else { 0 };
             let mut cmds: Vec<u32> = Vec::with_capacity(end * 8);
-            for (l, wait, _, _) in &b.cmds[skip..end] {
+            let list = b.launches();
+            for (l, wait, _, _) in &list[skip..end] {
                 cmds.extend_from_slice(l);
                 if *wait {
                     cmds.extend_from_slice(&bw);
