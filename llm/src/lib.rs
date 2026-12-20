@@ -17,12 +17,14 @@
 extern crate alloc;
 
 pub mod gguf;
+pub mod json;
 pub mod immagine;
 pub mod kquant;
 pub mod model;
 pub mod quant;
 pub mod qwen4;
 pub mod sampler;
+pub mod strumenti;
 pub mod tokenizer;
 pub mod visione;
 

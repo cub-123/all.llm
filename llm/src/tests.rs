@@ -415,3 +415,77 @@ fn visione_dimensioni() {
     assert_eq!(smart_resize_hf(640, 488, 32, 8192, 2116 * 1024), (640, 480));
     assert_eq!(smart_resize_hf(1024, 768, 32, 8192, 1024 * 1024), (1024, 768));
 }
+
+#[test]
+fn strumenti_conversazioni() {
+    use crate::json::{parse, Json};
+    use crate::strumenti::{chat_prompt, Msg, ToolCall};
+    // Stessa conversazione resa con i modelli di conversazione originali (jinja2).
+    let tools = match parse(
+        r#"[{"type": "function", "function": {"name": "get_weather", "description": "Meteo di una città", "parameters": {"type": "object", "properties": {"city": {"type": "string", "description": "Città"}, "days": {"type": "integer"}}, "required": ["city"]}}},
+            {"type": "function", "function": {"name": "list_files", "description": "Elenca i file", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}}]"#,
+    )
+    .unwrap()
+    {
+        Json::Arr(a) => a,
+        _ => unreachable!(),
+    };
+    let call = ToolCall { id: "call_1".into(), name: "get_weather".into(), args: parse(r#"{"city": "Roma", "days": 2}"#).unwrap() };
+    let msgs = alloc::vec![
+        Msg::new("system", "Sei un assistente."),
+        Msg::new("user", "Che tempo fa a Roma?"),
+        Msg { role: "assistant".into(), calls: alloc::vec![call], ..Default::default() },
+        Msg { role: "tool".into(), content: "Sole, 25 gradi".into(), tool_call_id: Some("call_1".into()), ..Default::default() },
+        Msg::new("assistant", "A Roma c'è il sole."),
+        Msg::new("user", "Grazie"),
+    ];
+    assert_eq!(chat_prompt("qwen3", &msgs, &tools), include_str!("prove/strumenti-qwen3.txt"));
+    assert_eq!(chat_prompt("qwen4exp", &msgs, &tools), include_str!("prove/strumenti-qwen4.txt"));
+    assert_eq!(chat_prompt("muse-glimmer", &msgs, &tools), include_str!("prove/strumenti-muse.txt"));
+}
+
+#[test]
+fn strumenti_uscita() {
+    use crate::json::{parse, Json};
+    use crate::strumenti::OutParser;
+    let tools = match parse(r#"[{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}, "days": {"type": "integer"}, "units": {"type": "array"}}}}}]"#).unwrap() {
+        Json::Arr(a) => a,
+        _ => unreachable!(),
+    };
+    // Il testo arriva a pezzi qualunque: si spezza a ogni carattere.
+    let run = |arch: &str, out: &str| {
+        let mut p = OutParser::new(arch, &tools, 7);
+        let mut shown = alloc::string::String::new();
+        for c in out.chars() {
+            shown.push_str(&p.push(&alloc::string::String::from(c)));
+        }
+        shown.push_str(&p.finish());
+        (shown, p.calls)
+    };
+    let (s, calls) = run("qwen3", "Controllo.\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Roma\", \"days\": 2}}\n</tool_call>");
+    assert_eq!(s, "Controllo.\n");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].name, "get_weather");
+    assert_eq!(calls[0].args.compact(), r#"{"city":"Roma","days":2}"#);
+    let (s, calls) = run(
+        "qwen4exp",
+        "<tool_call>\n<function=get_weather>\n<parameter=city>\nNew York\n</parameter>\n<parameter=days>\n3\n</parameter>\n<parameter=units>\n[\"C\", \"F\"]\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=get_weather>\n<parameter=city>\nRoma\n</parameter>\n</function>\n</tool_call>",
+    );
+    assert_eq!(s, "");
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].args.compact(), r#"{"city":"New York","days":3,"units":["C","F"]}"#);
+    assert_eq!(calls[1].args.compact(), r#"{"city":"Roma"}"#);
+    assert_ne!(calls[0].id, calls[1].id);
+    // Muse: ragionamento nascosto, commento visibile, due chiamate in messaggi separati.
+    let (s, calls) = run(
+        "muse-glimmer",
+        " to=self<|message|>Serve il meteo.<|eom|><|start|>assistant to=commentary<|message|>Guardo il meteo.<|eom|><|start|>assistant to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Roma</atem:parameter>\n<atem:parameter name=\"days\">2</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eom|><|start|>assistant to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Milano</atem:parameter>\n</atem:invoke>\n</atem:function_calls>",
+    );
+    assert_eq!(s, "Guardo il meteo.");
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].args.compact(), r#"{"city":"Roma","days":2}"#);
+    assert_eq!(calls[1].args.compact(), r#"{"city":"Milano"}"#);
+    // Muse: risposta all'utente, nessuna chiamata.
+    let (s, calls) = run("muse-glimmer", " to=user<|message|>Ciao!<|eot|>");
+    assert_eq!((s.as_str(), calls.len()), ("Ciao!", 0));
+}

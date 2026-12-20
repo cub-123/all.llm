@@ -180,9 +180,11 @@ pub(super) fn load(files: &[http::MemFile], g: Gguf<'static>, mem: Option<super:
 }
 
 /// Risposta a una conversazione con Qwen4 (stessi parametri di `ai::chat`).
+#[allow(clippy::too_many_arguments)]
 pub(super) fn chat(
-    messages: &[(String, String)],
+    messages: &[Msg],
     images: &[Vec<u8>],
+    tools: &[Json],
     max_tokens: usize,
     temperature: f32,
     top_p: f32,
@@ -190,8 +192,7 @@ pub(super) fn chat(
 ) -> Result<ChatResult, String> {
     let mut guard = ENGINE4.lock();
     let e = guard.as_mut().ok_or("nessun modello caricato")?;
-    let msgs: Vec<(&str, &str)> = messages.iter().map(|(r, c)| (r.as_str(), c.as_str())).collect();
-    let prompt = tokenizer::chat_prompt_messages("qwen4exp", &msgs);
+    let prompt = strumenti::chat_prompt("qwen4exp", messages, tools);
     // Con immagini: vettori del modulo visivo al posto dei token <|image_pad|> e posizioni
     // M-RoPE (si impostano dopo `reset`).
     let (ids, img_pos, img_vec, pos3) = if images.is_empty() {
@@ -227,41 +228,36 @@ pub(super) fn chat(
     let prompt_ns = cpu::elapsed_us(t_prompt) * 1000;
     // Campionamento consigliato senza ragionamento: top_k 20.
     let mut sampler = if temperature <= 0.0 { Sampler::greedy() } else { Sampler::new(temperature, 20, top_p, cpu::rdtsc()) };
-    let mut out_bytes: Vec<u8> = Vec::new();
-    let mut emitted = 0usize;
+    let mut out = super::Out::new("qwen4exp", tools);
     let mut n = 0usize;
     let mut finish = "length";
     let t0 = cpu::rdtsc();
     while n < max_tokens {
         let next = sampler.sample(&e.state.logits);
-        if e.tok.is_end(next) {
+        if out.is_end(&e.tok, next) {
             finish = "stop";
             break;
         }
         n += 1;
-        out_bytes.extend_from_slice(&e.tok.token_bytes(next));
-        let valid = match core::str::from_utf8(&out_bytes[emitted..]) {
-            Ok(s) => s.len(),
-            Err(err) => err.valid_up_to(),
-        };
-        if valid > 0 {
-            let go_on = on_text(core::str::from_utf8(&out_bytes[emitted..emitted + valid]).unwrap_or(""));
-            emitted += valid;
-            if !go_on {
-                finish = "cancelled";
-                break;
-            }
+        if !out.push(&e.tok, next, on_text) {
+            finish = "cancelled";
+            break;
         }
         if n < max_tokens {
             step(e, next, ids.len() + n - 1, &mut prev, &mut emb)?;
         }
         net::poll();
     }
+    let calls = out.finish(on_text);
+    if !calls.is_empty() {
+        finish = "tool_calls";
+    }
     let gen_us = cpu::elapsed_us(t0);
     let tps = n as f64 / (gen_us as f64 / 1e6).max(1e-6);
     publish_info(e, tps);
     Ok(ChatResult {
-        text: String::from_utf8_lossy(&out_bytes).into_owned(),
+        text: out.text,
+        calls,
         prompt_tokens: ids.len(),
         completion_tokens: n,
         tokens_per_s: tps,

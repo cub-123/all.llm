@@ -483,129 +483,21 @@ impl Tokenizer {
     }
 }
 
-/// Conversazione (ruolo, testo) nel formato del modello (per ora ChatML e Llama 3).
+/// Conversazione (ruolo, testo) nel formato del modello (ChatML, Qwen4, Llama 3,
+/// Muse-Glimmer), pronta per la risposta: `strumenti::chat_prompt` senza strumenti.
 pub fn chat_prompt_messages(arch: &str, messages: &[(&str, &str)]) -> String {
-    let mut p = String::new();
-    if arch == "muse-glimmer" {
-        return muse_glimmer_prompt(messages);
-    }
-    if arch.starts_with("llama") {
-        p.push_str("<|begin_of_text|>");
-        for (role, content) in messages {
-            p.push_str("<|start_header_id|>");
-            p.push_str(role);
-            p.push_str("<|end_header_id|>\n\n");
-            p.push_str(content);
-            p.push_str("<|eot_id|>");
-        }
-        p.push_str("<|start_header_id|>assistant<|end_header_id|>\n\n");
-    } else {
-        if arch == "qwen4exp" {
-            // Qwen4: il primo blocco system dice il livello di ragionamento (qui spento).
-            p.push_str("<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n");
-        }
-        for (role, content) in messages {
-            p.push_str("<|im_start|>");
-            p.push_str(role);
-            p.push('\n');
-            p.push_str(content);
-            p.push_str("<|im_end|>\n");
-        }
-        p.push_str("<|im_start|>assistant\n");
-        if arch == "qwen3" {
-            // Risposta diretta, senza la fase di "ragionamento".
-            p.push_str("<think>\n\n</think>\n\n");
-        } else if arch == "qwen4exp" {
-            p.push_str("<think></think>");
-        }
-    }
-    p
+    let msgs: Vec<crate::strumenti::Msg> = messages.iter().map(|(r, c)| crate::strumenti::Msg::new(r, c)).collect();
+    crate::strumenti::chat_prompt(arch, &msgs, &[])
 }
 
-/// Muse-Glimmer (modello di conversazione del GGUF, senza strumenti): messaggio di sistema
-/// con le istruzioni del primo messaggio system, livello di ragionamento 8 ("low") e i
-/// destinatari; turni `<|start|>ruolo<|message|>…<|eot|>`; risposta aperta già verso
-/// l'utente (`to=user`), senza la fase di ragionamento privato (`to=self`).
-fn muse_glimmer_prompt(messages: &[(&str, &str)]) -> String {
-    let mut parts: Vec<String> = alloc::vec![
-        String::from("You are an open source large language model trained by Meta Superintelligence Labs"),
-        String::from("Knowledge cutoff: 2026-02-28."),
-    ];
-    let (instructions, rest) = match messages.first() {
-        Some((r, c)) if *r == "system" || *r == "developer" => (Some(c.replace("Reasoning effort", "Reasoning strength").replace("reasoning effort", "reasoning strength")), &messages[1..]),
-        _ => (None, messages),
-    };
-    let has_strength = instructions.as_ref().is_some_and(|i| i.to_lowercase().contains("reasoning strength:"));
-    if let Some(i) = instructions {
-        parts.push(i);
-    }
-    if !has_strength {
-        parts.push(String::from("Reasoning strength: 8."));
-    }
-    parts.push(String::from(
-        "Use the appropriate recipient for each message:\n\n- \"self\": private reasoning and tool planning.\n- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n# Valid recipients: \"self\", \"commentary\", \"user\".",
-    ));
-    let mut p = String::from("<|start|>system<|message|>");
-    p.push_str(&parts.join("\n\n"));
-    p.push_str("<|eot|>");
-    for (role, content) in rest {
-        match *role {
-            "assistant" => p.push_str("<|start|>assistant to=user<|message|>"),
-            "system" | "developer" => {
-                p.push_str("<|start|>");
-                p.push_str(role);
-                p.push_str("<|message|>");
-            }
-            _ => p.push_str("<|start|>user<|message|>"),
-        }
-        p.push_str(content);
-        p.push_str("<|eot|>");
-    }
-    p.push_str("<|start|>assistant to=user<|message|>");
-    p
-}
-
-/// Prompt di chat nel formato del modello (per ora ChatML e Llama 3).
+/// Domanda singola (con un messaggio di sistema facoltativo) nel formato del modello.
 pub fn chat_prompt(arch: &str, system: Option<&str>, user: &str) -> String {
-    if arch == "muse-glimmer" {
-        let mut m: Vec<(&str, &str)> = Vec::new();
-        if let Some(s) = system {
-            m.push(("system", s));
-        }
-        m.push(("user", user));
-        return muse_glimmer_prompt(&m);
+    let mut m: Vec<(&str, &str)> = Vec::new();
+    if let Some(s) = system {
+        m.push(("system", s));
     }
-    let mut p = String::new();
-    if arch.starts_with("llama") {
-        p.push_str("<|begin_of_text|>");
-        if let Some(s) = system {
-            p.push_str("<|start_header_id|>system<|end_header_id|>\n\n");
-            p.push_str(s);
-            p.push_str("<|eot_id|>");
-        }
-        p.push_str("<|start_header_id|>user<|end_header_id|>\n\n");
-        p.push_str(user);
-        p.push_str("<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n");
-    } else {
-        if arch == "qwen4exp" {
-            p.push_str("<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n");
-        }
-        if let Some(s) = system {
-            p.push_str("<|im_start|>system\n");
-            p.push_str(s);
-            p.push_str("<|im_end|>\n");
-        }
-        p.push_str("<|im_start|>user\n");
-        p.push_str(user);
-        p.push_str("<|im_end|>\n<|im_start|>assistant\n");
-        if arch == "qwen3" {
-            // Risposta diretta, senza la fase di "ragionamento".
-            p.push_str("<think>\n\n</think>\n\n");
-        } else if arch == "qwen4exp" {
-            p.push_str("<think></think>");
-        }
-    }
-    p
+    m.push(("user", user));
+    chat_prompt_messages(arch, &m)
 }
 
 #[cfg(test)]
