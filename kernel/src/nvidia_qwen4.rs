@@ -18,7 +18,16 @@ use super::*;
 use allm_llm::qwen4::{Mixer, Model4};
 
 /// Programmi del motore di Qwen4 (tools/gpu-programmi-nvidia.sh).
-static PROG4: [(&str, Bins); 19] = [
+static PROG4: [(&str, Bins); 27] = [
+    // Esperti in Q2_K, Q3_K, IQ4_XS, Q5_K (kformati.glsl).
+    programma!("matvec_q5k_sel"),
+    programma!("moe_down_q5k"),
+    programma!("matvec_q2k_sel"),
+    programma!("matvec_q3k_sel"),
+    programma!("matvec_iq4xs_sel"),
+    programma!("moe_down_q2k"),
+    programma!("moe_down_q3k"),
+    programma!("moe_down_iq4xs"),
     programma!("q4_embed"),
     programma!("hc_down"),
     programma!("hc_down_f32"),
@@ -229,6 +238,21 @@ fn floats(gpu: &mut Gpu, rpc: &mut Rpc, st: &mut Stager, vram: &mut VramSet, v: 
     let at = vram.take(b.len() as u64)?;
     st.put(gpu, rpc, at, &b)?;
     Ok(at)
+}
+
+/// Matrice degli esperti (Q4_K, Q2_K, Q3_K o IQ4_XS) nella VRAM, con i programmi per le righe
+/// scelte e per l'uscita del MoE.
+fn expert_mat(gpu: &mut Gpu, rpc: &mut Rpc, st: &mut Stager, vram: &mut VramSet, t: &Tensor) -> Result<(Mat, &'static str, &'static str), String> {
+    let m = upload_mat(gpu, rpc, st, vram, t)?;
+    let progs = match m.kind {
+        Kind::Q4K => ("matvec_q4k_sel", "moe_down"),
+        Kind::Q2K => ("matvec_q2k_sel", "moe_down_q2k"),
+        Kind::Q3K => ("matvec_q3k_sel", "moe_down_q3k"),
+        Kind::IQ4XS => ("matvec_iq4xs_sel", "moe_down_iq4xs"),
+        Kind::Q5K => ("matvec_q5k_sel", "moe_down_q5k"),
+        _ => return Err(format!("esperti in formato {:?} non ancora supportati sulla GPU NVIDIA", t.ty)),
+    };
+    Ok((m, progs.0, progs.1))
 }
 
 /// Matrice Q8_0 (riordinata) o Q4_K nella VRAM; errore per gli altri formati.
@@ -576,10 +600,10 @@ fn build(
         call_w(&mut cmds, &mut arena, "matvec_q8_u2", ar, g, true)?;
         let args = Args::new().ptr(a(logit)).ptr(a(ids)).ptr(a(ew)).ptr(a(shg)).u(c.n_used as u32);
         call_w(&mut cmds, &mut arena, "moe_route", args, 1, true)?;
-        let wg = quant_mat(gpu, rpc, st, vram, &e.gate, Kind::Q4K)?;
-        let wu = quant_mat(gpu, rpc, st, vram, &e.up, Kind::Q4K)?;
-        let wd = quant_mat(gpu, rpc, st, vram, &e.down, Kind::Q4K)?;
-        for (w, dst, wait) in [(&wg, gbuf, false), (&wu, ubuf, true)] {
+        let (wg, pg, _) = expert_mat(gpu, rpc, st, vram, &e.gate)?;
+        let (wu, pu, _) = expert_mat(gpu, rpc, st, vram, &e.up)?;
+        let (wd, _, pd) = expert_mat(gpu, rpc, st, vram, &e.down)?;
+        for (w, dst, wait, prog_sel) in [(&wg, gbuf, false, pg), (&wu, ubuf, true, pu)] {
             let args = Args::new()
                 .ptr(a(w.qs))
                 .ptr(a(xq))
@@ -590,7 +614,7 @@ fn build(
                 .u(ff_all as u32)
                 .u(d as u32)
                 .u(c.exp_ff as u32);
-            call_w(&mut cmds, &mut arena, "matvec_q4k_sel", args, (ff_all / 8) as u32, wait)?;
+            call_w(&mut cmds, &mut arena, prog_sel, args, (ff_all / 8) as u32, wait)?;
         }
         let args = Args::new().ptr(a(gbuf)).ptr(a(ubuf)).ptr(a(xq)).ptr(a(xd)).ptr(a(xs));
         call_w(&mut cmds, &mut arena, "swiglu_q8k", args, (ff_all / 256) as u32, true)?;
@@ -610,7 +634,7 @@ fn build(
             .u(c.n_used as u32)
             .u(c.exp_ff as u32)
             .u(sh_ff as u32);
-        call_w(&mut cmds, &mut arena, "moe_down", args, (d / 8) as u32, true)?;
+        call_w(&mut cmds, &mut arena, pd, args, (d / 8) as u32, true)?;
         pending = true;
     }
     let _ = qi;

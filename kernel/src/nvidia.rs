@@ -91,7 +91,7 @@ pub fn set_pci(pci: Pci) {
 }
 
 /// Passi del driver che si possono chiedere dalla rete (POST /api/nvidia/passo).
-pub const STEP_NAMES: &[&str] = &["firmware", "avvio-stato", "fwsec", "frts", "gsp", "info", "copia", "copia-vram", "calcolo", "memoria", "matvec", "barriere", "pstato", "potenza", "modello", "modello-profilo", "modello-energia", "modello-lungo", "misto-0", "misto-1", "salva", "dimentica", "barriera-0", "barriera-1", "barriera-2", "barriera-3", "barriera-4"];
+pub const STEP_NAMES: &[&str] = &["firmware", "avvio-stato", "fwsec", "frts", "gsp", "info", "copia", "copia-vram", "calcolo", "memoria", "matvec", "formati", "barriere", "pstato", "potenza", "modello", "modello-profilo", "modello-energia", "modello-lungo", "misto-0", "misto-1", "salva", "dimentica", "barriera-0", "barriera-1", "barriera-2", "barriera-3", "barriera-4"];
 
 /// Passo che si può chiedere dalla rete: quelli di `STEP_NAMES` e "strati-N".
 pub fn is_step(name: &str) -> bool {
@@ -112,6 +112,7 @@ pub fn step(name: &str) -> bool {
         "calcolo" => gsp::compute_test(),
         "memoria" => gsp::memory_test(),
         "matvec" => gsp::matvec_test(),
+        "formati" => gsp::formats_test(),
         "barriere" => gsp::barrier_test(),
         "pstato" => gsp::pstate_test(),
         "potenza" => gsp::power_test(),

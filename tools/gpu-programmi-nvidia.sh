@@ -58,6 +58,13 @@ for prog in hc_down hc_up; do
     NAK_DEFINES="-DPROG_$def -DWF32" nak "$dir/qwen4.comp" "$out/${prog}_f32"
 done
 NAK_DEFINES="-DPROG_QSA_SELECT -DWG=1024" nak "$dir/qwen4.comp" "$out/qsa_select"
+# Formati Q2_K, Q3_K, IQ4_XS, Q5_K (kformati.glsl): prodotto dei modelli densi, esperti di Qwen4.
+for f in q2k q3k iq4xs q5k; do
+    F=$(tr '[:lower:]' '[:upper:]' <<<"$f")
+    NAK_DEFINES="-DPROG_MATVEC_KX_Q8 -DFMT_$F" nak "$dir/inferenza.comp" "$out/matvec_${f}_q8"
+    NAK_DEFINES="-DPROG_MATVEC_KX_SEL -DFMT_$F" nak "$dir/qwen4.comp" "$out/matvec_${f}_sel"
+    NAK_DEFINES="-DPROG_MOE_DOWN_KX -DFMT_$F" nak "$dir/qwen4.comp" "$out/moe_down_${f}"
+done
 for p in leggi prova; do
     nak "$dir/$p.comp" "$out/$p"
 done

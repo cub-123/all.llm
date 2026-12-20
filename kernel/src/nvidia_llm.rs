@@ -319,6 +319,94 @@ fn f32_bytes(v: &[f32]) -> Vec<u8> {
     v.iter().flat_map(|f| f.to_le_bytes()).collect()
 }
 
+/// Passo "formati": prodotti Q2_K, Q3_K e IQ4_XS sulla GPU (blocchi allungati, x in Q8_K)
+/// contro gli stessi prodotti della CPU, su matrici casuali.
+pub(super) fn formats_test() -> Result<String, String> {
+    use allm_llm::kquant::{self, Q8K};
+    let mut g = RPC.lock();
+    let rpc = g.as_mut().ok_or("GSP-RM non avviato (prima i passi gsp e info)")?;
+    let mut gl = GPU.lock();
+    let gpu = gl.as_mut().ok_or("canale di calcolo non pronto (prima il passo calcolo)")?;
+    let (rows, cols) = (64usize, 2048usize);
+    let nb = cols / 256;
+    let mut r = Rnd(0x5eed_1234);
+    let x = r.vec(cols);
+    let mut q8 = Q8K::new(cols);
+    q8.quantize(&x);
+    let xq: Vec<u8> = q8.q.iter().map(|&v| v as u8).collect();
+    let xs: Vec<u8> = q8.bsums.iter().flat_map(|&v| (v as i32).to_le_bytes()).collect();
+    let mut bufs: Vec<(u64, u64)> = Vec::new();
+    let res = (|| {
+        let mut up = |gpu: &mut Gpu, rpc: &mut Rpc, b: &[u8]| -> Result<u64, String> {
+            let pa = upload(gpu, rpc, b)?;
+            bufs.push((pa, (b.len() as u64).max(1).next_multiple_of(256)));
+            Ok(pa)
+        };
+        let (xq_pa, xd_pa, xs_pa) = (up(gpu, rpc, &xq)?, up(gpu, rpc, &f32_bytes(&q8.d))?, up(gpu, rpc, &xs)?);
+        let y_pa = up(gpu, rpc, &alloc::vec![0u8; rows * 4])?;
+        let (stage_buf, stage_va) = sys_buf(gpu, STAGE)?;
+        let mut st = Stager { buf: stage_buf, va: stage_va, bytes: 0 };
+        let mut vram = VramSet(Vec::new());
+        let mut parts = Vec::new();
+        let mut worst = 0f32;
+        for (ty, sb, d_off, dmin) in
+            [(GgmlType::Q2K, 84usize, 80usize, true), (GgmlType::Q3K, 110, 108, false), (GgmlType::IQ4XS, 136, 0, false), (GgmlType::Q5K, 176, 0, true)]
+        {
+            let mut w: Vec<u8> = (0..rows * nb * sb).map(|_| r.next() as u8).collect();
+            for b in 0..rows * nb {
+                w[b * sb + d_off..b * sb + d_off + 2].copy_from_slice(&allm_llm::quant::f32_to_f16(0.01).to_le_bytes());
+                if dmin {
+                    w[b * sb + d_off + 2..b * sb + d_off + 4].copy_from_slice(&allm_llm::quant::f32_to_f16(0.003).to_le_bytes());
+                }
+            }
+            let want: Vec<f32> = (0..rows)
+                .map(|rw| {
+                    let row = &w[rw * nb * sb..(rw + 1) * nb * sb];
+                    match ty {
+                        GgmlType::Q2K => kquant::dot_q2k(allm_llm::Simd::Scalar, row, &q8, nb),
+                        GgmlType::Q3K => kquant::dot_q3k(allm_llm::Simd::Scalar, row, &q8, nb),
+                        GgmlType::Q5K => kquant::dot_q5k(allm_llm::Simd::Scalar, row, &q8, nb),
+                        _ => kquant::dot_iq4xs(allm_llm::Simd::Scalar, row, &q8, nb),
+                    }
+                })
+                .collect();
+            let t = Tensor { ty, rows, cols, data: &w };
+            let m = upload_mat(gpu, rpc, &mut st, &mut vram, &t)?;
+            let name = m.kind.kprog();
+            let bins = &PROGRAMMI.iter().find(|p| p.0 == name).ok_or("programma mancante")?.1;
+            let (code, tmpl) = bins.get();
+            let mut prog = Program::new(gpu, rpc, code, tmpl, 4)?;
+            let args = Args::new()
+                .ptr(gpu.va_vram(m.qs))
+                .ptr(gpu.va_vram(xq_pa))
+                .ptr(gpu.va_vram(xd_pa))
+                .ptr(gpu.va_vram(xs_pa))
+                .ptr(gpu.va_vram(y_pa))
+                .u(rows as u32)
+                .u(cols as u32);
+            let cmds = prog.launch(&args.0, [(rows / 8) as u32, 1, 1]);
+            let run = gpu.run(rpc, &cmds);
+            prog.free(gpu);
+            run?;
+            let got = download_f32(gpu, rpc, y_pa, rows)?;
+            let (err, bad) = compare(&got, &want);
+            worst = worst.max(err);
+            parts.push(format!("{:?}: errore massimo {:.1e} (fuori tolleranza {})", ty, err, bad));
+        }
+        vram.free();
+        gpu.vmm.unmap_4k(st.va, st.buf.len);
+        crate::phys::free(st.buf.pa, st.buf.len);
+        if worst > 1e-3 {
+            return Err(parts.join("; "));
+        }
+        Ok(parts.join("; "))
+    })();
+    for (pa, len) in bufs {
+        mem::vram_free(pa, len);
+    }
+    res
+}
+
 /// Passo "matvec": prodotto matrice-vettore Q8_0 sulla GPU contro la CPU, catena di due
 /// prodotti senza e con barriera, banda della VRAM con una matrice più grande della L2.
 pub(super) fn matvec_test() -> Result<String, String> {
@@ -557,7 +645,12 @@ macro_rules! programma {
 }
 
 /// Programmi del motore (tools/gpu-programmi-nvidia.sh).
-static PROGRAMMI: [(&str, Bins); 35] = [
+static PROGRAMMI: [(&str, Bins); 39] = [
+    // Formati Q2_K, Q3_K, IQ4_XS, Q5_K (kformati.glsl).
+    programma!("matvec_q5k_q8"),
+    programma!("matvec_q2k_q8"),
+    programma!("matvec_q3k_q8"),
+    programma!("matvec_iq4xs_q8"),
     // Muse-Glimmer: norme sul posto (dopo attenzione e FFN, embedding) e softcap dei logit.
     programma!("rms_scale"),
     programma!("logit_cap"),
@@ -665,6 +758,66 @@ enum Kind {
     Q6K,
     /// F16 nel formato GGUF (righe di half).
     F16,
+    /// Q2_K, Q3_K, IQ4_XS con i blocchi allungati a 96, 112 e 144 byte (letti a uvec4), Q5_K
+    /// come nel file (176 byte).
+    Q2K,
+    Q3K,
+    IQ4XS,
+    Q5K,
+}
+
+impl Kind {
+    /// Formati con x quantizzato in Q8_K.
+    fn kq(self) -> bool {
+        matches!(self, Kind::Q4K | Kind::Q6K | Kind::Q2K | Kind::Q3K | Kind::IQ4XS | Kind::Q5K)
+    }
+    /// Formati nuovi senza programmi a blocchi (domanda un token alla volta) né embedding.
+    fn single_only(self) -> bool {
+        matches!(self, Kind::Q2K | Kind::Q3K | Kind::IQ4XS | Kind::Q5K)
+    }
+    /// Prodotto per un token e x in Q8_K: nome del programma (formati K).
+    fn kprog(self) -> &'static str {
+        match self {
+            Kind::Q4K => "matvec_q4k_q8",
+            Kind::Q6K => "matvec_q6k_q8",
+            Kind::Q2K => "matvec_q2k_q8",
+            Kind::Q3K => "matvec_q3k_q8",
+            Kind::Q5K => "matvec_q5k_q8",
+            _ => "matvec_iq4xs_q8",
+        }
+    }
+}
+
+/// Copia in Q8_0 di una matrice (embedding nei formati senza programma di embedding).
+fn q8_copy(t: &Tensor) -> Vec<u8> {
+    let mut out = Vec::with_capacity(t.rows * t.cols / 32 * 34);
+    let mut row = alloc::vec![0.0f32; t.cols];
+    for r in 0..t.rows {
+        t.dequant_row(r, &mut row);
+        for blk in row.chunks(32) {
+            let amax = blk.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            let d = amax / 127.0;
+            let id = if d != 0.0 { 1.0 / d } else { 0.0 };
+            out.extend_from_slice(&allm_llm::quant::f32_to_f16(d).to_le_bytes());
+            for v in blk {
+                let q = v * id;
+                out.push((if q >= 0.0 { q + 0.5 } else { q - 0.5 }) as i32 as i8 as u8);
+            }
+        }
+    }
+    out
+}
+
+/// Byte allungati dei blocchi da 256 valori: (byte nel file, byte nella VRAM).
+fn padded_block(ty: GgmlType) -> Option<(usize, usize)> {
+    match ty {
+        GgmlType::Q6K => Some((210, 224)),
+        GgmlType::Q2K => Some((84, 96)),
+        GgmlType::Q3K => Some((110, 112)),
+        GgmlType::IQ4XS => Some((136, 144)),
+        GgmlType::Q5K => Some((176, 176)),
+        _ => None,
+    }
 }
 
 /// Matrice nella VRAM (indirizzi fisici).
@@ -744,6 +897,10 @@ fn mat_bytes(t: &Tensor) -> u64 {
         GgmlType::Q8_0 => n + n / 8,
         GgmlType::Q4K => n / 256 * 144,
         GgmlType::Q6K => n / 256 * 224,
+        GgmlType::Q2K => n / 256 * 96,
+        GgmlType::Q3K => n / 256 * 112,
+        GgmlType::IQ4XS => n / 256 * 144,
+        GgmlType::Q5K => n / 256 * 176,
         GgmlType::F16 if t.cols % 8 == 0 => n * 2,
         _ => 0,
     }
@@ -780,17 +937,25 @@ fn upload_mat(gpu: &mut Gpu, rpc: &mut Rpc, st: &mut Stager, vram: &mut VramSet,
             st.put(gpu, rpc, at, t.data)?;
             Ok(m(if t.ty == GgmlType::Q4K { Kind::Q4K } else { Kind::F16 }, at, 0))
         }
-        GgmlType::Q6K => {
-            let blocks = t.data.len() / 210;
-            let at = vram.take(blocks as u64 * 224)?;
-            st.put_with(gpu, rpc, at, blocks * 224, 224, |off, out| {
-                let b0 = off / 224;
-                for (i, o) in out.chunks_mut(224).enumerate() {
-                    o[..210].copy_from_slice(&t.data[(b0 + i) * 210..(b0 + i) * 210 + 210]);
-                    o[210..].fill(0);
+        GgmlType::Q6K | GgmlType::Q2K | GgmlType::Q3K | GgmlType::IQ4XS | GgmlType::Q5K if cols % 256 == 0 => {
+            let (sb, db) = padded_block(t.ty).unwrap();
+            let blocks = t.data.len() / sb;
+            let at = vram.take(blocks as u64 * db as u64)?;
+            st.put_with(gpu, rpc, at, blocks * db, db, |off, out| {
+                let b0 = off / db;
+                for (i, o) in out.chunks_mut(db).enumerate() {
+                    o[..sb].copy_from_slice(&t.data[(b0 + i) * sb..(b0 + i) * sb + sb]);
+                    o[sb..].fill(0);
                 }
             })?;
-            Ok(m(Kind::Q6K, at, 0))
+            let kind = match t.ty {
+                GgmlType::Q6K => Kind::Q6K,
+                GgmlType::Q2K => Kind::Q2K,
+                GgmlType::Q3K => Kind::Q3K,
+                GgmlType::Q5K => Kind::Q5K,
+                _ => Kind::IQ4XS,
+            };
+            Ok(m(kind, at, 0))
         }
         other => Err(format!("formato {:?} non ancora supportato sulla GPU NVIDIA (Q8_0, Q4_K, Q6_K, F16)", other)),
     }
@@ -1181,7 +1346,16 @@ fn build_inner(
 
     // Embedding e uscita (la stessa matrice se sono legate).
     let tied = m.output.data.as_ptr() == m.tok_embd.data.as_ptr();
-    let tok = if !cpu_embed || tied { Some(upload_mat(gpu, rpc, st, vram, &m.tok_embd)?) } else { None };
+    // Embedding nei formati senza programma di embedding (Q2_K, Q3_K, IQ4_XS): copia in Q8_0.
+    let q8_tok;
+    let tok_t = match m.tok_embd.ty {
+        GgmlType::Q2K | GgmlType::Q3K | GgmlType::IQ4XS | GgmlType::Q5K => {
+            q8_tok = q8_copy(&m.tok_embd);
+            Tensor { ty: GgmlType::Q8_0, rows: m.tok_embd.rows, cols: m.tok_embd.cols, data: &q8_tok }
+        }
+        _ => Tensor { ty: m.tok_embd.ty, rows: m.tok_embd.rows, cols: m.tok_embd.cols, data: m.tok_embd.data },
+    };
+    let tok = if !cpu_embed || tied { Some(upload_mat(gpu, rpc, st, vram, &tok_t)?) } else { None };
     let output = match tok {
         Some(t) if tied => t,
         _ => upload_mat(gpu, rpc, st, vram, &m.output)?,
@@ -1215,8 +1389,8 @@ fn build_inner(
                 Args::new().ptr(a(w.qs)).ptr(a(w.sc)).ptr(a(src)).ptr(dst).u(w.rows).u(w.cols),
                 w.rows.div_ceil(MATVEC_ROWS_PER_GROUP),
             ),
-            Kind::Q4K | Kind::Q6K => (
-                if w.kind == Kind::Q4K { "matvec_q4k_q8" } else { "matvec_q6k_q8" },
+            Kind::Q4K | Kind::Q6K | Kind::Q2K | Kind::Q3K | Kind::IQ4XS | Kind::Q5K => (
+                w.kind.kprog(),
                 Args::new().ptr(a(w.qs)).ptr(a(xq)).ptr(a(xd)).ptr(a(xs)).ptr(dst).u(w.rows).u(w.cols),
                 w.rows.div_ceil(8),
             ),
@@ -1233,7 +1407,7 @@ fn build_inner(
             Kind::Q8 => ("embed_q8", Args::new().ptr(a(tok.qs)).ptr(a(tok.sc)).ptr(a(x)).ptr(ctl_va).u(c.n_embd as u32)),
             Kind::Q4K => ("embed_q4k", Args::new().ptr(a(tok.qs)).ptr(a(x)).ptr(ctl_va).u(c.n_embd as u32)),
             Kind::Q6K => ("embed_q6k", Args::new().ptr(a(tok.qs)).ptr(a(x)).ptr(ctl_va).u(c.n_embd as u32)),
-            Kind::F16 => return Err(String::from("embedding F16 sulla GPU NVIDIA non ancora supportato")),
+            _ => return Err(format!("embedding {:?} sulla GPU NVIDIA non ancora supportato", tok.kind)),
         };
         call(&mut cmds, &mut arena, embd.0, embd.1, g256(c.n_embd))?;
         if let Some(o) = ones {
@@ -1242,7 +1416,7 @@ fn build_inner(
     }
     // Somma residua (x += xb2, se `add`), RMSNorm in xb e, se uno dei prodotti che seguono
     // è in un formato K, quantizzazione di xb in Q8_K: un solo lancio.
-    let kq = |ws: &[&Mat]| ws.iter().any(|w| matches!(w.kind, Kind::Q4K | Kind::Q6K));
+    let kq = |ws: &[&Mat]| ws.iter().any(|w| w.kind.kq());
     // Il residuo passa a turno fra x e x2 (`cur` = dove sta ora).
     let mut cur = x;
     let mut add_rms = |w: u64, add: bool, quant: bool| {
@@ -1451,8 +1625,11 @@ fn build_inner(
     // ancora per i modelli con finestra, gate, norme dopo i blocchi o softcap (Muse-Glimmer).
     let special = c.embd_norm || c.swa > 0 || c.rope_swa_only || c.logit_scale != 1.0 || c.softcap > 0.0
         || m.layers.iter().any(|l| l.attn_gate.is_some() || l.attn_post_norm.is_some() || l.ffn_post_norm.is_some());
+    // Q2_K, Q3_K, IQ4_XS: niente programmi a piastrelle.
+    let single = output.kind.single_only() || layers_g.iter().any(|l| l.w.iter().any(|w| w.kind.single_only()));
     let (batch, batch_note) = match (cpu_embed, tok) {
         _ if special => (None, String::from("non ancora per questa architettura (finestra, gate e norme dopo i blocchi)")),
+        _ if single => (None, String::from("non ancora per i formati Q2_K, Q3_K, Q5_K e IQ4_XS")),
         (false, Some(tok)) => {
             let ctx_b = BatchCtx { m, ctx, codes, layers: &layers_g, tok, output, out_norm, rope, logits_vram };
             match build_batch(&ctx_b, gpu) {
@@ -1573,15 +1750,18 @@ fn build_batch_inner(b: &BatchCtx, gpu: &mut Gpu, vram: &mut VramSet, sysl: &mut
                 let rows_per_group = 8 * (32 / lpr) * 4;
                 ("matvec_f16_b", Args::new().ptr(a(w.qs)).ptr(a(src)).ptr(a(dst)).u(w.rows).u(w.cols).u(lpr), [w.rows.div_ceil(rows_per_group), nbu, 1])
             }
+            // Esclusi prima di costruire la lista a blocchi (`single_only`).
+            _ => unreachable!("formato senza programmi a blocchi"),
         }
     };
-    let kq = |ws: &[&Mat]| ws.iter().any(|w| matches!(w.kind, Kind::Q4K | Kind::Q6K));
+    let kq = |ws: &[&Mat]| ws.iter().any(|w| w.kind.kq());
     let tok = b.tok;
     let embd = match tok.kind {
         Kind::Q8 => ("embed_q8_b", Args::new().ptr(a(tok.qs)).ptr(a(tok.sc)).ptr(a(x)).ptr(ctl_va).u(c.n_embd as u32)),
         Kind::Q4K => ("embed_q4k_b", Args::new().ptr(a(tok.qs)).ptr(a(x)).ptr(ctl_va).u(c.n_embd as u32)),
         Kind::Q6K => ("embed_q6k_b", Args::new().ptr(a(tok.qs)).ptr(a(x)).ptr(ctl_va).u(c.n_embd as u32)),
         Kind::F16 => return Err(String::from("embedding F16 non supportato")),
+        _ => unreachable!("formato senza programmi a blocchi"),
     };
     call(&mut cmds, &mut arena, embd.0, embd.1, [g256(c.n_embd), nbu, 1], true)?;
     // Residuo a turno fra x e x2, come nella lista di un token.
@@ -1761,6 +1941,7 @@ fn build_batch_inner(b: &BatchCtx, gpu: &mut Gpu, vram: &mut VramSet, sysl: &mut
             let rows_per_group = 8 * (32 / lpr) * 4;
             ("matvec_f16", Args::new().ptr(a(out.qs)).ptr(a(xb + last)).ptr(a(b.logits_vram)).u(out.rows).u(out.cols).u(lpr), out.rows.div_ceil(rows_per_group))
         }
+        _ => unreachable!("formato senza programmi a blocchi"),
     };
     call(&mut cmds, &mut arena, n, args, [groups, 1, 1], true)?;
     let _ = m;

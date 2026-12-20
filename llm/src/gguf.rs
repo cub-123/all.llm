@@ -68,6 +68,8 @@ pub enum GgmlType {
     Q5K,
     Q6K,
     BF16,
+    IQ4NL,
+    IQ4XS,
     Other(u32),
 }
 
@@ -86,6 +88,8 @@ impl GgmlType {
             12 => Self::Q4K,
             13 => Self::Q5K,
             14 => Self::Q6K,
+            20 => Self::IQ4NL,
+            23 => Self::IQ4XS,
             30 => Self::BF16,
             o => Self::Other(o),
         }
@@ -106,6 +110,8 @@ impl GgmlType {
             Self::Q4K => (256, 144),
             Self::Q5K => (256, 176),
             Self::Q6K => (256, 210),
+            Self::IQ4NL => (32, 18),
+            Self::IQ4XS => (256, 136),
             Self::Other(_) => return None,
         })
     }

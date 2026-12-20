@@ -30,6 +30,7 @@ pub fn quant_supported(q: &str) -> bool {
         q,
         "Q4_K_S" | "Q4_K_M" | "Q4_K_L" | "Q4_K" | "Q5_K_S" | "Q5_K_M" | "Q5_K_L" | "Q5_K_XL" | "Q5_K" | "Q6_K" | "Q6_K_S"
             | "Q6_K_L" | "Q6_K_XL" | "Q8_0" | "Q8_K_XL" | "Q4_0" | "Q4_1" | "Q5_0" | "Q5_1" | "BF16" | "F16" | "F32"
+            | "Q2_K" | "Q2_K_S" | "Q3_K" | "Q3_K_S" | "Q3_K_M" | "Q3_K_L" | "IQ4_XS" | "IQ4_NL" | "Q4_K_XL"
     )
 }
 
@@ -118,22 +119,27 @@ pub fn compat_parts(arch: Option<&str>, quant: Option<&str>, parts: &[u64]) -> C
     };
     // GPU NVIDIA pronta: VRAM per i modelli (libera + quella del modello caricato, che si
     // toglie) e banda misurata; nei programmi ~85 % della banda. Qwen4 legge per token circa
-    // il 15 % dei pesi senza la tabella; i modelli densi tutti.
+    // il 15 % dei pesi senza la tabella; i modelli densi tutti. Stime rispetto ai valori
+    // misurati sulla 4090: qwen3:8b 136 (145), qwen3:32b 39 (39,5), Qwen4 Q4_K_S 108 (107).
     let nv = match (crate::nvidia::llm_ready(), crate::nvidia::page_info(), crate::nvidia::vram_gbs()) {
         (true, Some(pi), bw) if bw > 0.0 => {
             let room = pi.vram_free.unwrap_or(0) + pi.vram_model;
             let weights = size - table.min(size);
             let fits = weights + weights / 14 + (512u64 << 20) <= room;
             let per = if arch == Some("qwen4exp") { weights as f64 * 0.15 } else { weights as f64 };
-            fits.then(|| bw * 0.85e9 / per.max(1.0))
+            // Più un tempo fisso per token (lanci e barriere): ~1 ms nei modelli densi, ~5 ms
+            // per i 757 lanci di Qwen4.
+            let fixed = if arch == Some("qwen4exp") { 5e-3 } else { 1e-3 };
+            fits.then(|| 1.0 / (per.max(1.0) / (bw * 0.85e9) + fixed))
         }
         _ => None,
     };
     // Formati dei programmi NVIDIA: Q8_0, Q4_K (con Q6_K nelle build Q4_K_M), Q6_K, F16; per
     // Qwen4 solo Q4_K e Q8_0.
+    let k_ok = |q: &str| q.starts_with("Q4_K") || q.starts_with("Q5_K") || q.starts_with("Q2_K") || q.starts_with("Q3_K") || q == "IQ4_XS";
     let nv_ok = match quant {
-        Some(q) if arch == Some("qwen4exp") => q.starts_with("Q4_K") || q == "Q8_0",
-        Some(q) => q.starts_with("Q4_K") || q.starts_with("Q6_K") || q == "Q8_0" || q == "F16",
+        Some(q) if arch == Some("qwen4exp") => k_ok(q) || q == "Q8_0",
+        Some(q) => k_ok(q) || q.starts_with("Q6_K") || q == "Q8_0" || q == "F16",
         None => false,
     };
     let reason = if ok {
@@ -244,7 +250,8 @@ pub fn hf_files_json(body: &[u8], arch: &str) -> Result<String, String> {
         let q = quant_from_name(&name);
         let mut c = compat_parts(arch, q, &sizes);
         let lower = name.to_ascii_lowercase();
-        let ud_low = (lower.contains("ud-q") || lower.contains("ud-iq")) && q.is_some_and(|q| q.starts_with("Q2") || q.starts_with("Q3") || q.starts_with("Q4_K"));
+        // Unsloth Dynamic Q2/Q3: anche tensori IQ2/IQ3 (formati non ancora scritti).
+        let ud_low = (lower.contains("ud-q") || lower.contains("ud-iq")) && q.is_some_and(|q| q.starts_with("Q2") || q.starts_with("Q3"));
         if missing {
             c.ok = false;
             c.reason = String::from("modello diviso con pezzi mancanti nel repository");
@@ -262,7 +269,7 @@ pub fn hf_files_json(body: &[u8], arch: &str) -> Result<String, String> {
             c.reason = String::from("modello di bozza per la decodifica speculativa (DFlash), non da usare da solo");
         } else if ud_low && c.ok {
             c.ok = false;
-            c.reason = String::from("build Unsloth Dynamic con alcuni tensori in formati IQ (IQ4_NL, IQ4_XS), non ancora supportati");
+            c.reason = String::from("build Unsloth Dynamic con alcuni tensori IQ2/IQ3, formati non ancora supportati");
         }
         let parti = if parts.len() > 1 {
             let list: Vec<String> = parts

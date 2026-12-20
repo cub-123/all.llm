@@ -334,10 +334,12 @@ impl<'a> Model4<'a> {
         let pb = |s: &str| format!("blk.{}.{}", c.ple_layer, s);
         // La tabella può mancare dalla memoria: si leggerà per righe dal disco.
         let ti = g.tensor("per_layer_token_embd.weight").ok_or("tensore mancante: per_layer_token_embd.weight")?;
-        if !quant::supported(ti.ty) || ti.dims.len() != 2 || ti.dims[0] as usize != c.ple_dim {
+        // Righe: tutte le dimensioni dopo la prima (alcuni file aggiungono dimensioni da 1).
+        if !quant::supported(ti.ty) || ti.dims.len() < 2 || ti.dims[0] as usize != c.ple_dim {
             return Err(format!("tabella a n-grammi in formato {:?} non supportata", ti.ty));
         }
-        let table = Tensor { ty: ti.ty, rows: ti.dims[1] as usize, cols: ti.dims[0] as usize, data: g.tensor_data(ti) };
+        let table_rows = ti.dims[1..].iter().product::<u64>() as usize;
+        let table = Tensor { ty: ti.ty, rows: table_rows, cols: ti.dims[0] as usize, data: g.tensor_data(ti) };
         if table.rows as u64 <= *c.ple_off.last().unwrap_or(&0) + c.ple_voc.last().copied().unwrap_or(0) - 1 {
             return Err(String::from("tabella a n-grammi più corta degli indici dell'hash"));
         }

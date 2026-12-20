@@ -32,6 +32,29 @@ fn main() {
     let file = std::fs::read(&args[1]).expect("lettura del modello");
     let g = Gguf::parse(&file).expect("GGUF non valido");
     let tk = Tokenizer::load(&g).expect("tokenizer non supportato");
+    // "--confronta altro.gguf": errore relativo (RMS) fra i tensori con lo stesso nome dei due
+    // file, decodificati in f32 (prova dei formati: un file ricavato dall'altro).
+    if args[2] == "--confronta" {
+        let other = std::fs::read(&args[3]).expect("lettura del secondo file");
+        let g2 = Gguf::parse(&other).expect("GGUF non valido");
+        for t in &g.tensors {
+            let Some(t2) = g2.tensor(&t.name) else { continue };
+            if t.ty == t2.ty || t.dims.len() < 2 {
+                continue;
+            }
+            let n = t.elements() as usize;
+            let (mut a, mut b) = (vec![0.0f32; n], vec![0.0f32; n]);
+            allm_llm::quant::dequant(t.ty, g.tensor_data(t), &mut a);
+            allm_llm::quant::dequant(t2.ty, g2.tensor_data(t2), &mut b);
+            let (mut e, mut r) = (0.0f64, 0.0f64);
+            for (x, y) in a.iter().zip(&b) {
+                e += ((x - y) as f64).powi(2);
+                r += (*y as f64).powi(2);
+            }
+            println!("{:<28} {:?} -> {:?}: errore relativo {:.3}", t.name, t2.ty, t.ty, (e / r.max(1e-30)).sqrt());
+        }
+        return;
+    }
     // "--token": solo i token del testo (per confrontarli con llama-tokenize).
     if args[2] == "--token" {
         let text = std::fs::read_to_string(&args[3]).expect("lettura del testo");

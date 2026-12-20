@@ -191,6 +191,11 @@ pub(super) fn matvec_test() -> Result<String, String> {
     llm::matvec_test()
 }
 
+/// Passo "formati" (prodotti Q2_K, Q3_K, IQ4_XS contro la CPU).
+pub(super) fn formats_test() -> Result<String, String> {
+    llm::formats_test()
+}
+
 const PAGE: u64 = 4096;
 
 /// Buffer contiguo nella RAM di sistema (indirizzo fisico = indirizzo virtuale).

@@ -17,6 +17,7 @@
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_EXT_integer_dot_product : require
 #extension GL_EXT_control_flow_attributes : require
+#extension GL_GOOGLE_include_directive : require
 
 #ifndef WG
 #define WG 256
@@ -864,6 +865,106 @@ void main() {
     acc = subgroupAdd(acc);
     if (subgroupElect()) {
         p.y.v[r] = acc;
+    }
+}
+
+#elif defined(PROG_MATVEC_KX_SEL)
+// Come matvec_q4k_sel con gli esperti in Q2_K, Q3_K o IQ4_XS (-DFMT_..., kformati.glsl).
+#include "kformati.glsl"
+layout(push_constant) uniform P {
+    U4R w;
+    U4R xq;
+    F32R xd;
+    I32R xs;
+    F32W y;
+    U32R ids;
+    uint rows;
+    uint cols;
+    uint ff;
+} p;
+
+void main() {
+    uint r = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
+    if (r >= p.rows) {
+        return;
+    }
+    uint row = p.ids.v[r / p.ff] * p.ff + r % p.ff;
+    uint nb = p.cols >> 8;
+    float acc = 0.0;
+    for (uint u = gl_SubgroupInvocationID; u < nb * 4u; u += 32u) {
+        uint b = u >> 2;
+        acc += p.xd.v[b] * KUNIT(p.w, (row * nb + b) * KBLK, u & 3u, p.xq, p.xs, b * 16u, b * 16u);
+    }
+    acc = subgroupAdd(acc);
+    if (subgroupElect()) {
+        p.y.v[r] = acc;
+    }
+}
+
+#elif defined(PROG_MOE_DOWN_KX)
+// Come moe_down con il down degli esperti in Q2_K, Q3_K o IQ4_XS (-DFMT_..., kformati.glsl).
+#include "kformati.glsl"
+layout(push_constant) uniform P {
+    U4R w;
+    U4R hq;
+    F32R hd;
+    I32R hs;
+    U32R ids;
+    F32R ew;
+    U4R sqs;
+    F32R ssc;
+    F32R sg;
+    F32R su;
+    F32R shg;
+    F32W y;
+    uint n_used;
+    uint ff;
+    uint sff;
+} p;
+
+void main() {
+    uint i = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
+    if (i >= D) {
+        return;
+    }
+    uint lane = gl_SubgroupInvocationID;
+    uint nb = p.ff >> 8;
+    uint per = nb * 4u;
+    float acc = 0.0;
+    for (uint u = lane; u < p.n_used * per; u += 32u) {
+        uint e = u / per, ub = u % per;
+        uint b = ub >> 2;
+        uint xb = e * nb + b;
+        uint row = p.ids.v[e] * D + i;
+        acc += p.ew.v[e] * p.hd.v[xb] * KUNIT(p.w, (row * nb + b) * KBLK, ub & 3u, p.hq, p.hs, xb * 16u, xb * 16u);
+    }
+    float sh = 0.0;
+    for (uint c = lane; c < p.sff / 16u; c += 32u) {
+        uvec4 q = p.sqs.v[i * (p.sff / 16u) + c];
+        uint o = 16u * c;
+        vec4 x0, x1, x2, x3;
+        for (uint k = 0u; k < 4u; k++) {
+            float a0 = silu(p.sg.v[o + 4u * k]) * p.su.v[o + 4u * k];
+            float a1 = silu(p.sg.v[o + 4u * k + 1u]) * p.su.v[o + 4u * k + 1u];
+            float a2 = silu(p.sg.v[o + 4u * k + 2u]) * p.su.v[o + 4u * k + 2u];
+            float a3 = silu(p.sg.v[o + 4u * k + 3u]) * p.su.v[o + 4u * k + 3u];
+            vec4 xv = vec4(a0, a1, a2, a3);
+            if (k == 0u) {
+                x0 = xv;
+            } else if (k == 1u) {
+                x1 = xv;
+            } else if (k == 2u) {
+                x2 = xv;
+            } else {
+                x3 = xv;
+            }
+        }
+        sh += p.ssc.v[i * (p.sff / 32u) + (c >> 1)] * (dot4(q.x, x0) + dot4(q.y, x1) + dot4(q.z, x2) + dot4(q.w, x3));
+    }
+    acc = subgroupAdd(acc);
+    sh = subgroupAdd(sh);
+    if (subgroupElect()) {
+        p.y.v[i] = acc + p.shg.v[0] * sh;
     }
 }
 

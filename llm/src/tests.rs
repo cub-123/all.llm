@@ -293,13 +293,25 @@ fn kquant_dots_match() {
     let mut y = Q8K::new(nb * QK_K);
     y.quantize(&x);
     let y_deq: Vec<f64> = (0..nb * QK_K).map(|i| y.d[i / QK_K] as f64 * y.q[i] as f64).collect();
-    for (ty, bytes) in [(GgmlType::Q4K, 144usize), (GgmlType::Q5K, 176), (GgmlType::Q6K, 210)] {
+    for (ty, bytes) in [
+        (GgmlType::Q4K, 144usize),
+        (GgmlType::Q5K, 176),
+        (GgmlType::Q6K, 210),
+        (GgmlType::Q2K, 84),
+        (GgmlType::Q3K, 110),
+        (GgmlType::IQ4XS, 136),
+    ] {
         let mut w: Vec<u8> = (0..nb * bytes).map(|_| byte()).collect();
         for b in 0..nb {
-            // d (e dmin) in f16 ragionevoli.
-            let d_off = if ty == GgmlType::Q6K { b * bytes + 208 } else { b * bytes };
+            // d (e dmin) in f16 ragionevoli, dove stanno in ogni formato.
+            let d_off = match ty {
+                GgmlType::Q6K => b * bytes + 208,
+                GgmlType::Q2K => b * bytes + 80,
+                GgmlType::Q3K => b * bytes + 108,
+                _ => b * bytes,
+            };
             w[d_off..d_off + 2].copy_from_slice(&f32_to_f16(0.01).to_le_bytes());
-            if ty != GgmlType::Q6K {
+            if matches!(ty, GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q2K) {
                 w[d_off + 2..d_off + 4].copy_from_slice(&f32_to_f16(0.003).to_le_bytes());
             }
         }
@@ -309,6 +321,9 @@ fn kquant_dots_match() {
         let dot = |s| match ty {
             GgmlType::Q4K => kquant::dot_q4k(s, &w, &y, nb),
             GgmlType::Q5K => kquant::dot_q5k(s, &w, &y, nb),
+            GgmlType::Q2K => kquant::dot_q2k(s, &w, &y, nb),
+            GgmlType::Q3K => kquant::dot_q3k(s, &w, &y, nb),
+            GgmlType::IQ4XS => kquant::dot_iq4xs(s, &w, &y, nb),
             _ => kquant::dot_q6k(s, &w, &y, nb),
         };
         let sc = dot(Simd::Scalar);
@@ -317,6 +332,20 @@ fn kquant_dots_match() {
         assert!((sc as f64 - exact).abs() < tol, "{:?}: scalare {} vs decodifica {}", ty, sc, exact);
         assert!((sv - sc).abs() as f64 <= tol, "{:?}: simd {} vs scalare {}", ty, sv, sc);
     }
+    // IQ4_NL: blocchi da 32 con le attivazioni in Q8_0.
+    let mut w: Vec<u8> = (0..nb * 8 * 18).map(|_| byte()).collect();
+    for b in 0..nb * 8 {
+        w[b * 18..b * 18 + 2].copy_from_slice(&f32_to_f16(0.01).to_le_bytes());
+    }
+    let mut wd = vec![0.0f32; nb * QK_K];
+    quant::dequant(GgmlType::IQ4NL, &w, &mut wd);
+    let mut q8 = quant::Q8Vec::new(nb * QK_K);
+    q8.quantize(&x);
+    let x8: Vec<f64> = (0..nb * QK_K).map(|i| q8.d[i / 32] as f64 * q8.q[i] as f64).collect();
+    let exact: f64 = wd.iter().zip(&x8).map(|(a, b)| *a as f64 * b).sum();
+    let got = kquant::dot_iq4nl(&w, &q8.d, &q8.q);
+    let tol = 1e-4 * wd.iter().zip(&x8).map(|(a, b)| (*a as f64 * b).abs()).sum::<f64>() + 1e-4;
+    assert!((got as f64 - exact).abs() < tol, "IQ4_NL: {} vs decodifica {}", got, exact);
 }
 
 /// File in parte in memoria e modelli divisi: stessi byte dei tensori del file intero.

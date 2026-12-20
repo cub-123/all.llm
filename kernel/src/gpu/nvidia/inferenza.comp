@@ -12,6 +12,7 @@
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_EXT_integer_dot_product : require
 #extension GL_EXT_control_flow_attributes : require
+#extension GL_GOOGLE_include_directive : require
 
 // Thread per gruppo (-DWG=n, multiplo di 32) e righe per thread nei prodotti (-DROWS=1..4).
 #ifndef WG
@@ -1246,6 +1247,37 @@ void main() {
             float yd = p.xd.v[b];
             acc += dm.x * yd * float(sumi) - dm.y * yd * float(summ);
         }
+    }
+    acc = subgroupAdd(acc);
+    if (subgroupElect()) {
+        p.y.v[row] = acc;
+    }
+}
+
+#elif defined(PROG_MATVEC_KX_Q8)
+// y = W x con W in Q2_K, Q3_K o IQ4_XS (-DFMT_..., blocchi allungati: kformati.glsl) e x in
+// Q8_K. Un warp per riga (8 righe per gruppo), un'unità da 64 valori per thread a giro.
+#include "kformati.glsl"
+layout(push_constant) uniform P {
+    U4R w;
+    U4R xq;
+    F32R xd;
+    I32R xs;
+    F32W y;
+    uint rows;
+    uint cols;
+} p;
+
+void main() {
+    uint row = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
+    if (row >= p.rows) {
+        return;
+    }
+    uint nb = p.cols >> 8;
+    float acc = 0.0;
+    for (uint u = gl_SubgroupInvocationID; u < nb * 4u; u += 32u) {
+        uint b = u >> 2;
+        acc += p.xd.v[b] * KUNIT(p.w, (row * nb + b) * KBLK, u & 3u, p.xq, p.xs, b * 16u, b * 16u);
     }
     acc = subgroupAdd(acc);
     if (subgroupElect()) {

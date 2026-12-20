@@ -133,11 +133,15 @@ pub fn supported(ty: GgmlType) -> bool {
             | GgmlType::Q4K
             | GgmlType::Q5K
             | GgmlType::Q6K
+            | GgmlType::Q2K
+            | GgmlType::Q3K
+            | GgmlType::IQ4XS
+            | GgmlType::IQ4NL
     )
 }
 
 fn is_kquant(ty: GgmlType) -> bool {
-    matches!(ty, GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K)
+    matches!(ty, GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Q2K | GgmlType::Q3K | GgmlType::IQ4XS)
 }
 
 pub fn dequant(ty: GgmlType, src: &[u8], out: &mut [f32]) {
@@ -207,6 +211,10 @@ pub fn dequant(ty: GgmlType, src: &[u8], out: &mut [f32]) {
         GgmlType::Q4K => kquant::dequant_q4k(src, out),
         GgmlType::Q5K => kquant::dequant_q5k(src, out),
         GgmlType::Q6K => kquant::dequant_q6k(src, out),
+        GgmlType::Q2K => kquant::dequant_q2k(src, out),
+        GgmlType::Q3K => kquant::dequant_q3k(src, out),
+        GgmlType::IQ4XS => kquant::dequant_iq4xs(src, out),
+        GgmlType::IQ4NL => kquant::dequant_iq4nl(src, out),
         _ => out.fill(0.0),
     }
 }
@@ -345,15 +353,18 @@ pub fn matvec(par: &dyn Parallel, simd: Simd, w: &Tensor, x: &[f32], y: &mut [f3
     let n = par.threads().max(1);
     let per = rows.div_ceil(n);
     let yp = SyncPtr(y.as_mut_ptr());
-    if w.ty == GgmlType::Q8_0 {
+    if w.ty == GgmlType::Q8_0 || w.ty == GgmlType::IQ4NL {
+        // Attivazioni in Q8_0 (IQ4_NL come in ggml).
         let nb = w.cols / 32;
         scratch.q8.quantize(&x[..w.cols]);
         let (xd, xq) = (&scratch.q8.d[..nb], &scratch.q8.q[..nb * 32]);
+        let iq = w.ty == GgmlType::IQ4NL;
         par.run(&|t| {
             let yp = yp;
             let (a, b) = (t * per, ((t + 1) * per).min(rows));
             for r in a..b {
-                unsafe { *yp.0.add(r) = dot_q8_0(simd, w.row(r), xd, xq) };
+                let v = if iq { kquant::dot_iq4nl(w.row(r), xd, xq) } else { dot_q8_0(simd, w.row(r), xd, xq) };
+                unsafe { *yp.0.add(r) = v };
             }
         });
     } else if is_kquant(w.ty) && w.cols % QK_K == 0 {
@@ -369,6 +380,9 @@ pub fn matvec(par: &dyn Parallel, simd: Simd, w: &Tensor, x: &[f32], y: &mut [f3
                 let v = match ty {
                     GgmlType::Q4K => kquant::dot_q4k(simd, w.row(r), y8, nb),
                     GgmlType::Q5K => kquant::dot_q5k(simd, w.row(r), y8, nb),
+                    GgmlType::Q2K => kquant::dot_q2k(simd, w.row(r), y8, nb),
+                    GgmlType::Q3K => kquant::dot_q3k(simd, w.row(r), y8, nb),
+                    GgmlType::IQ4XS => kquant::dot_iq4xs(simd, w.row(r), y8, nb),
                     _ => kquant::dot_q6k(simd, w.row(r), y8, nb),
                 };
                 unsafe { *yp.0.add(r) = v };
