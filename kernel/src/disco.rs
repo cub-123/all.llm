@@ -1107,6 +1107,11 @@ struct DataPart {
     rows: u64,
 }
 
+/// File di sistema dell'archivio (firmware NVIDIA, impostazioni): non compaiono fra i file.
+pub fn arc_hidden(name: &str) -> bool {
+    name.starts_with("nvidia/") || name.starts_with("impostazioni/")
+}
+
 fn arc_parse(b: &[u8]) -> Option<(u64, Vec<ArcFile>)> {
     if b.len() < ARC_TABLE || &b[0..8] != ARC_MAGIC || crc32(&b[12..ARC_TABLE]) != le32(&b[8..12]) {
         return None;
@@ -1172,13 +1177,15 @@ impl DataPart {
         let rows = crate::phys::alloc_zeroed((ROW_PAGES * 4096) as u64, 4096, None)?;
         let (seq, files) = best.unwrap_or((0, Vec::new()));
         let dp = DataPart { first, bytes, seq, files, reserved: None, rows };
+        let hidden = dp.files.iter().filter(|f| arc_hidden(&f.name)).count();
         crate::ok!(
-            "Archivio dei modelli sull'SSD: {} file, {} usati su {}",
-            dp.files.len(),
+            "Archivio dei modelli sull'SSD: {} file, {} usati su {}{}",
+            dp.files.len() - hidden,
             human(dp.used()),
-            human(dp.bytes - ARC_START)
+            human(dp.bytes - ARC_START),
+            if hidden > 0 { format!(" (più {} file di sistema: firmware, impostazioni)", hidden) } else { String::new() }
         );
-        for f in &dp.files {
+        for f in dp.files.iter().filter(|f| !arc_hidden(&f.name)) {
             crate::info!("  {} ({})", f.name, human(f.len));
         }
         Some(dp)
@@ -1188,10 +1195,10 @@ impl DataPart {
         self.files.iter().map(|f| f.len.div_ceil(ARC_ALIGN) * ARC_ALIGN).sum()
     }
 
-    /// Elenco dei file in `http::FILES` (sull'SSD, non in memoria).
+    /// Elenco dei file in `http::FILES` (sull'SSD, non in memoria; non quelli di sistema).
     fn publish(&self) {
         let mut fl = crate::net::http::FILES.lock();
-        for f in &self.files {
+        for f in self.files.iter().filter(|f| !arc_hidden(&f.name)) {
             fl.retain(|x| x.name != f.name);
             fl.push(crate::net::http::MemFile {
                 name: f.name.clone(),
@@ -1348,6 +1355,82 @@ pub fn archive_read_rows(off: u64, at: &[u64], rb: usize, out: &mut [u8]) -> Res
         }
         Ok(())
     })
+}
+
+/// File dell'archivio il cui nome comincia con `prefix`.
+pub fn archive_files(prefix: &str) -> Vec<ArcFile> {
+    SYSTEM.lock().as_ref().and_then(|sd| sd.data.as_ref()).map_or(Vec::new(), |dp| {
+        dp.files.iter().filter(|f| f.name.starts_with(prefix)).cloned().collect()
+    })
+}
+
+/// Salva `data` nell'archivio con il nome `name` (al posto di un file con lo stesso nome),
+/// passando da un buffer DMA; SHA-256 nella tabella.
+pub fn archive_store(name: &str, data: &[u8]) -> Result<(), String> {
+    let bs = archive_block() as usize;
+    let off = archive_reserve(data.len() as u64)?;
+    const BUF: usize = 4 << 20;
+    let Some(buf) = crate::phys::alloc(BUF as u64, 4096, None) else {
+        archive_cancel();
+        return Err(String::from("memoria insufficiente per il buffer dell'SSD"));
+    };
+    let res = (|| {
+        let mut pos = 0;
+        while pos < data.len() {
+            let n = (data.len() - pos).min(BUF);
+            let padded = n.div_ceil(bs) * bs;
+            unsafe {
+                core::ptr::copy_nonoverlapping(data[pos..].as_ptr(), buf as *mut u8, n);
+                core::ptr::write_bytes((buf + n as u64) as *mut u8, 0, padded - n);
+            }
+            archive_write(off + pos as u64, buf, padded)?;
+            pos += n;
+        }
+        let mut h = Sha256::new();
+        h.update(data);
+        archive_commit(name, off, data.len() as u64, h.finish())
+    })();
+    crate::phys::free(buf, BUF as u64);
+    if res.is_err() {
+        archive_cancel();
+    }
+    res
+}
+
+/// Legge un file dell'archivio in un blocco di memoria fisica nuovo (indirizzo, lunghezza),
+/// con lo SHA-256 verificato.
+pub fn archive_load(f: &ArcFile) -> Result<(u64, u64), String> {
+    let bs = archive_block();
+    let len = f.len.div_ceil(bs) * bs;
+    let p = crate::phys::alloc(len.max(4096), 4096, None).ok_or_else(|| format!("memoria insufficiente per {}", f.name))?;
+    let mut pos = 0;
+    while pos < len {
+        let n = (64u64 << 20).min(len - pos);
+        if let Err(e) = archive_read(f.off, pos, p + pos, n) {
+            crate::phys::free(p, len.max(4096));
+            return Err(e);
+        }
+        pos += n;
+    }
+    let mut h = Sha256::new();
+    h.update(unsafe { core::slice::from_raw_parts(p as *const u8, f.len as usize) });
+    if h.finish() != f.sha256 {
+        crate::phys::free(p, len.max(4096));
+        return Err(format!("{}: SHA-256 diverso", f.name));
+    }
+    Ok((p, len.max(4096)))
+}
+
+/// Contenuto di un file piccolo dell'archivio (impostazioni), se c'è.
+pub fn archive_get(name: &str) -> Option<Vec<u8>> {
+    let f = archive_files(name).into_iter().find(|f| f.name == name)?;
+    if f.len > 1 << 20 {
+        return None;
+    }
+    let (p, l) = archive_load(&f).ok()?;
+    let v = unsafe { core::slice::from_raw_parts(p as *const u8, f.len as usize) }.to_vec();
+    crate::phys::free(p, l);
+    Some(v)
 }
 
 /// Byte liberi nell'archivio dell'SSD (None se non c'è).

@@ -116,9 +116,36 @@ pub fn compat_parts(arch: Option<&str>, quant: Option<&str>, parts: &[u64]) -> C
         }
         _ => None,
     };
+    // GPU NVIDIA pronta: VRAM per i modelli (libera + quella del modello caricato, che si
+    // toglie) e banda misurata; nei programmi ~85 % della banda. Qwen4 legge per token circa
+    // il 15 % dei pesi senza la tabella; i modelli densi tutti.
+    let nv = match (crate::nvidia::llm_ready(), crate::nvidia::page_info(), crate::nvidia::vram_gbs()) {
+        (true, Some(pi), bw) if bw > 0.0 => {
+            let room = pi.vram_free.unwrap_or(0) + pi.vram_model;
+            let weights = size - table.min(size);
+            let fits = weights + weights / 14 + (512u64 << 20) <= room;
+            let per = if arch == Some("qwen4exp") { weights as f64 * 0.15 } else { weights as f64 };
+            fits.then(|| bw * 0.85e9 / per.max(1.0))
+        }
+        _ => None,
+    };
+    // Formati dei programmi NVIDIA: Q8_0, Q4_K (con Q6_K nelle build Q4_K_M), Q6_K, F16; per
+    // Qwen4 solo Q4_K e Q8_0.
+    let nv_ok = match quant {
+        Some(q) if arch == Some("qwen4exp") => q.starts_with("Q4_K") || q == "Q8_0",
+        Some(q) => q.starts_with("Q4_K") || q.starts_with("Q6_K") || q == "Q8_0" || q == "F16",
+        None => false,
+    };
     let reason = if ok {
         if arch.is_none() {
             String::from("probabilmente compatibile (architettura da verificare)")
+        } else if let (Some(g), true) = (nv, nv_ok) {
+            format!(
+                "compatibile, circa {:.0} token/s sulla GPU NVIDIA ({:.0} su CPU){}",
+                g,
+                tps,
+                if table > 0 { format!("; la tabella a n-grammi ({}) resta sull'SSD", gib(table)) } else { String::new() }
+            )
         } else if let Some((true, g)) = gpu {
             format!("compatibile, circa {:.0} token/s sulla GPU AMD ({:.0} su CPU)", g, tps)
         } else if let Some((false, g)) = gpu {

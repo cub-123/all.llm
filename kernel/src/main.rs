@@ -676,6 +676,8 @@ extern "sysv64" fn after_exit_boot_services() -> ! {
     ai::set_simd(lvl != simd::Level::Sse2 && boot.cpu.features.f16c);
     if net::start_stack() {
         ok!("Ricezione attiva, stack TCP/IP avviato: richiesta DHCP in corso, server web sulla porta 80");
+        // Ultimo modello usato (archivio dell'SSD): si ricarica nel ciclo principale.
+        ai::autoload();
     } else {
         info!("Nessuna scheda di rete: stack TCP/IP non avviato");
     }

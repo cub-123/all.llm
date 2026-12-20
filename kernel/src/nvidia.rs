@@ -54,6 +54,11 @@ pub fn page_info() -> Option<PageInfo> {
 }
 
 /// Ogni secondo dal ciclo principale: gestione del limite di potenza della GPU.
+/// Banda della VRAM della GPU NVIDIA pronta (GB/s, 0 se non misurata).
+pub fn vram_gbs() -> f64 {
+    gsp::vram_gbs()
+}
+
 pub fn tick() {
     gsp::power_tick()
 }
@@ -86,7 +91,7 @@ pub fn set_pci(pci: Pci) {
 }
 
 /// Passi del driver che si possono chiedere dalla rete (POST /api/nvidia/passo).
-pub const STEP_NAMES: &[&str] = &["firmware", "avvio-stato", "fwsec", "frts", "gsp", "info", "copia", "copia-vram", "calcolo", "memoria", "matvec", "barriere", "pstato", "potenza", "modello", "modello-profilo", "modello-energia", "modello-lungo", "misto-0", "misto-1", "barriera-0", "barriera-1", "barriera-2", "barriera-3", "barriera-4"];
+pub const STEP_NAMES: &[&str] = &["firmware", "avvio-stato", "fwsec", "frts", "gsp", "info", "copia", "copia-vram", "calcolo", "memoria", "matvec", "barriere", "pstato", "potenza", "modello", "modello-profilo", "modello-energia", "modello-lungo", "misto-0", "misto-1", "salva", "dimentica", "barriera-0", "barriera-1", "barriera-2", "barriera-3", "barriera-4"];
 
 /// Passo che si può chiedere dalla rete: quelli di `STEP_NAMES` e "strati-N".
 pub fn is_step(name: &str) -> bool {
@@ -111,6 +116,8 @@ pub fn step(name: &str) -> bool {
         "pstato" => gsp::pstate_test(),
         "potenza" => gsp::power_test(),
         n if n.starts_with("strati-") => gsp::set_max_layers(n[7..].parse().unwrap_or(0)),
+        "salva" => save_firmware(),
+        "dimentica" => forget_firmware(),
         "misto-0" | "misto-1" => {
             crate::ai::NO_MIX.store(name == "misto-0", core::sync::atomic::Ordering::Relaxed);
             Ok(String::from(if name == "misto-0" {
@@ -315,6 +322,69 @@ fn step_firmware_booter() -> Result<String, String> {
     Ok(format!("chip {}: {}", CHIP.lock(), out.join("; ")))
 }
 
+/// Firmware che servono al chip trovato (l'ultimo dei chip Ada, lo scrubber, è facoltativo).
+fn needed_firmware() -> &'static [&'static str] {
+    if fsp_boot() { &[FW_FMC, FW_BOOTLOADER, FW_GSP] } else { &[FW_BOOTER_LOAD, FW_BOOTER_UNLOAD, FW_BOOTLOADER, FW_GSP, FW_SCRUBBER] }
+}
+
+/// Passo "salva": i firmware scaricati (già usati con successo dal passo gsp) nell'archivio
+/// dell'SSD, come `nvidia/<chip>/<nome>`: dal prossimo avvio la GPU si prepara da sola.
+fn save_firmware() -> Result<String, String> {
+    if !crate::disco::archive_ready() {
+        return Err(String::from("nessun archivio sull'SSD (all.llm installato con la chiavetta)"));
+    }
+    if !gsp::booted() {
+        return Err(String::from("prima il passo gsp: si salvano solo firmware che hanno funzionato"));
+    }
+    let chip = CHIP.lock().clone();
+    let mut saved = Vec::new();
+    for name in needed_firmware() {
+        let Ok(data) = mem_file(name) else { continue };
+        crate::disco::archive_store(&format!("nvidia/{}/{}", chip, name), data)?;
+        saved.push(format!("{} ({} KiB)", name, data.len() >> 10));
+    }
+    if saved.is_empty() {
+        return Err(String::from("nessun firmware in memoria"));
+    }
+    Ok(format!("firmware di {} salvati sull'SSD: {}", chip, saved.join(", ")))
+}
+
+/// Passo "dimentica": toglie dall'archivio i firmware del chip (niente più avvio automatico).
+fn forget_firmware() -> Result<String, String> {
+    let chip = CHIP.lock().clone();
+    let files = crate::disco::archive_files(&format!("nvidia/{}/", chip));
+    for f in &files {
+        crate::disco::archive_delete(&f.name)?;
+    }
+    Ok(format!("{} firmware di {} tolti dall'SSD", files.len(), chip))
+}
+
+/// Firmware salvati nell'archivio dell'SSD per il chip trovato: letti nella RAM (SHA-256
+/// verificato) e registrati fra i file in memoria. Restituisce i MiB letti.
+fn load_archive_firmware(chip: &str) -> Result<usize, String> {
+    let files = crate::disco::archive_files(&format!("nvidia/{}/", chip));
+    if files.is_empty() {
+        return Ok(0);
+    }
+    let mut total = 0;
+    for f in &files {
+        let name = f.name.rsplit('/').next().unwrap_or(&f.name);
+        if crate::net::http::FILES.lock().iter().any(|x| x.name == name) {
+            continue;
+        }
+        let (addr, _) = crate::disco::archive_load(f)?;
+        crate::net::http::FILES.lock().push(crate::net::http::MemFile {
+            name: String::from(name),
+            addr,
+            len: f.len,
+            sha256: crate::sha256::hex(&f.sha256),
+            disk: None,
+        });
+        total += f.len as usize;
+    }
+    Ok(total >> 20)
+}
+
 /// Firmware letti dal volume di avvio (nome, indirizzo, lunghezza) e chip dichiarato.
 static BOOT_FW: Mutex<(Vec<(&'static str, u64, usize)>, String)> = Mutex::new((Vec::new(), String::new()));
 /// Chip trovato dall'esplorazione (per esempio "GB203").
@@ -348,11 +418,30 @@ pub fn auto_start() {
         let g = BOOT_FW.lock();
         (g.0.clone(), g.1.clone())
     };
+    let found = CHIP.lock().clone();
     if files.is_empty() {
-        crate::info!("Firmware GSP non presenti sul volume di avvio ({}): GPU NVIDIA non preparata", BOOT_FW_DIR);
+        // Firmware salvati nell'archivio dell'SSD (passo "salva").
+        match load_archive_firmware(&found) {
+            Ok(0) => {
+                crate::info!("Firmware GSP non presenti sul volume di avvio ({}) né sull'SSD: GPU NVIDIA non preparata", BOOT_FW_DIR);
+                return;
+            }
+            Ok(mib) => crate::info!("Firmware GSP di {} dall'SSD: {} MiB", found, mib),
+            Err(e) => {
+                crate::warn!("Firmware GSP sull'SSD non letti: {}", e);
+                return;
+            }
+        }
+        let t0 = crate::arch::cpu::rdtsc();
+        for s in ["firmware", "gsp", "info", "calcolo"] {
+            if !step(s) {
+                crate::warn!("GPU NVIDIA non pronta: passo {} non riuscito, l'inferenza usa la CPU", s);
+                return;
+            }
+        }
+        crate::ok!("GPU NVIDIA pronta in {:.1} s", crate::arch::cpu::elapsed_us(t0) as f64 / 1e6);
         return;
     }
-    let found = CHIP.lock().clone();
     if !chip.is_empty() && chip != found {
         crate::warn!("Firmware GSP sul volume di avvio per {}, ma la GPU è {}: GPU NVIDIA non preparata", chip, found);
         return;

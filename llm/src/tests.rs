@@ -262,6 +262,7 @@ fn tokenizer_round_trip() {
             ("tokenizer.ggml.tokens", Meta::StrArr(tokens.clone())),
             ("tokenizer.ggml.token_type", Meta::I32Arr(kinds)),
             ("tokenizer.ggml.merges", Meta::StrArr(merges)),
+            ("tokenizer.ggml.bos_token_id", Meta::U32(260)),
         ],
         &[],
     );
@@ -272,6 +273,9 @@ fn tokenizer_round_trip() {
     assert_eq!(ids[0], 260, "token speciale riconosciuto");
     assert!(ids.contains(&258), "fusione ' cia' applicata");
     assert_eq!(tk.decode(&ids), text);
+    // Il testo comincia già con il BOS (come i prompt di Llama 3): niente BOS doppio.
+    assert_eq!(tk.encode(text, true), ids, "BOS doppio");
+    assert_eq!(tk.encode("o, ciao", true)[0], 260, "BOS aggiunto");
 }
 
 /// Blocchi K casuali con scale ragionevoli; verifica decodifica + prodotto:

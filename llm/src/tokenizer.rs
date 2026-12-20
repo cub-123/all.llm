@@ -426,7 +426,10 @@ impl Tokenizer {
     pub fn encode(&self, text: &str, add_bos: bool) -> Vec<u32> {
         let mut out = Vec::new();
         if add_bos {
-            if let Some(b) = self.bos {
+            // Niente BOS doppio se il testo comincia già con il BOS (prompt di Llama 3 con
+            // `<|begin_of_text|>`, come avverte llama.cpp).
+            let starts = self.bos.and_then(|b| self.tokens.get(b as usize)).is_some_and(|t| !t.is_empty() && text.starts_with(t.as_str()));
+            if let (Some(b), false) = (self.bos, starts) {
                 out.push(b);
             }
         }

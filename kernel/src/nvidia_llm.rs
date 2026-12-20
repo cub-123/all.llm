@@ -42,6 +42,56 @@ impl Bins {
 static MATVEC_Q8: [(u32, Bins); 3] = [(1, bins!("matvec_q8_u1")), (2, bins!("matvec_q8_u2")), (4, bins!("matvec_q8_u4"))];
 /// Misura della banda della VRAM con sole letture.
 static LEGGI: Bins = bins!("leggi");
+
+/// Banda della VRAM con sole letture in GB/s (bit di un f64; 0 = non misurata), misurata alla
+/// fine del passo "calcolo": per le stime di velocità del catalogo.
+pub(super) static VRAM_GBS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Misura breve della banda della VRAM (256 MiB letti 60 volte dopo 20 giri di riscaldamento,
+/// così la GPU alza le frequenze). Restituisce i GB/s.
+pub(super) fn measure_bandwidth(gpu: &mut Gpu, rpc: &mut Rpc) -> Result<f64, String> {
+    const BYTES: u64 = 256 << 20;
+    const GROUPS: u32 = 600;
+    let threads = GROUPS * 256;
+    let src = mem::vram_alloc(BYTES, 0)?;
+    let ob = match mem::vram_alloc(threads as u64 * 4, 0) {
+        Ok(b) => b,
+        Err(e) => {
+            mem::vram_free(src, BYTES);
+            return Err(e);
+        }
+    };
+    let res = (|| {
+        let mut rp = Program::new(gpu, rpc, LEGGI.get().0, LEGGI.get().1, 16)?;
+        let mut lp = [0u8; 24];
+        lp[0..8].copy_from_slice(&gpu.va_vram(src).to_le_bytes());
+        lp[8..16].copy_from_slice(&gpu.va_vram(ob).to_le_bytes());
+        lp[16..20].copy_from_slice(&((BYTES / 16) as u32).to_le_bytes());
+        lp[20..24].copy_from_slice(&threads.to_le_bytes());
+        let mut run = |gpu: &mut Gpu, rpc: &mut Rpc, n: usize| -> Result<u64, String> {
+            let mut cmds: Vec<u32> = Vec::new();
+            for _ in 0..n {
+                cmds.extend_from_slice(&rp.launch(&lp, [GROUPS, 1, 1]));
+                cmds.extend_from_slice(&canale::barrier());
+            }
+            gpu.run(rpc, &cmds)
+        };
+        run(gpu, rpc, 20)?;
+        let mut best = 0.0f64;
+        for _ in 0..4 {
+            let us = run(gpu, rpc, 15)?.max(1);
+            best = best.max(BYTES as f64 * 15.0 / us as f64 / 1000.0);
+        }
+        rp.free(gpu);
+        Ok(best)
+    })();
+    mem::vram_free(src, BYTES);
+    mem::vram_free(ob, threads as u64 * 4);
+    if let Ok(g) = res {
+        VRAM_GBS.store(g.to_bits(), core::sync::atomic::Ordering::Relaxed);
+    }
+    res
+}
 /// Righe per gruppo di matvec_q8 (256 thread, un warp per riga).
 const MATVEC_ROWS_PER_GROUP: u32 = 8;
 /// Domanda a blocchi: token per blocco e token per piastrella dei prodotti nei formati K

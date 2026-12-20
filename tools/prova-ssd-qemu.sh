@@ -207,6 +207,12 @@ wait "$qpid" 2>/dev/null || true
 boot archivio2
 wait_log "Rete configurata via DHCP" 60
 grep -q "Archivio dei modelli sull'SSD: $(( ${#modelli[@]} - 1 )) file" "$log" || fail "eliminazione non salvata sull'SSD"
+if [ -f "$piccolo" ]; then
+    wait_log "Prova di generazione|Modello non caricato" "$attesa"
+    grep -q "Ultimo modello usato: $piccolo_nome" "$log" || fail "ultimo modello non ricaricato all'avvio"
+    grep -q "Prova di generazione:" "$log" || fail "ultimo modello non caricato all'avvio"
+    echo "OK all'avvio ricaricato da solo l'ultimo modello usato ($piccolo_nome)"
+fi
 echo "quit" | socat - "UNIX-CONNECT:$mon" >/dev/null 2>&1 || true
 wait "$qpid" 2>/dev/null || true
 echo "OK archivio dopo i riavvii: file ritrovati, eliminazione salvata"

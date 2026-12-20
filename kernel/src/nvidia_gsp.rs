@@ -129,7 +129,26 @@ pub(super) fn copy_test(vram: bool) -> Result<String, String> {
 
 /// Passo "calcolo" (canale sul motore GR con l'oggetto di calcolo).
 pub(super) fn compute_test() -> Result<String, String> {
-    canale::compute_test()
+    let r = canale::compute_test()?;
+    // Banda della VRAM (una volta): serve alle stime di velocità del catalogo.
+    if llm::VRAM_GBS.load(core::sync::atomic::Ordering::Relaxed) != 0 {
+        return Ok(r);
+    }
+    let mut g = RPC.lock();
+    let mut gl = canale::GPU.lock();
+    let bw = match (g.as_mut(), gl.as_mut()) {
+        (Some(rpc), Some(gpu)) => llm::measure_bandwidth(gpu, rpc),
+        _ => Err(String::from("canale non pronto")),
+    };
+    Ok(match bw {
+        Ok(b) => format!("{}; banda della VRAM {:.0} GB/s", r, b),
+        Err(e) => format!("{}; banda della VRAM non misurata: {}", r, e),
+    })
+}
+
+/// Banda della VRAM misurata (GB/s, 0 se non ancora misurata).
+pub(super) fn vram_gbs() -> f64 {
+    f64::from_bits(llm::VRAM_GBS.load(core::sync::atomic::Ordering::Relaxed))
 }
 
 /// Passo "memoria" (allocatore della VRAM, rimappature e invalidazione del TLB).
@@ -784,6 +803,11 @@ fn run_sequencer(bar0: u64, params: &[u8]) -> Result<usize, String> {
     Ok(n)
 }
 
+/// GSP-RM avviato (passo "gsp" riuscito).
+pub(super) fn booted() -> bool {
+    RPC.lock().is_some()
+}
+
 /// Passo "gsp": avvio di GSP-RM fino a INIT_DONE.
 pub(super) fn boot() -> Result<String, String> {
     // Già fatto (per esempio dall'avvio automatico): i passi si possono richiedere di nuovo.
@@ -1283,7 +1307,9 @@ pub(super) fn info() -> Result<String, String> {
         (Ok(gr), Ok(fs)) => {
             let gi = |i: usize| le32(gr, 8 * i + 4) as u32;
             let gpc_mask = le32(fs, 0) as u32;
-            let tpcs: u32 = (0..12).filter(|g| gpc_mask & (1 << g) != 0).map(|g| le32(fs, 0x34 + 4 * g) as u32).sum();
+            // tpcCount (dopo gpcMask e tpcMask[12]) è indicizzato per GPC logico: i primi
+            // `GPC attivi` valori (con la maschera fisica si perdeva un GPC: 116 SM sulla 4090).
+            let tpcs: u32 = (0..gpc_mask.count_ones() as usize).map(|g| le32(fs, 0x34 + 4 * g) as u32).sum();
             let sm_per_tpc = gi(0x20).max(1);
             out.push(format!(
                 "GR: SM versione {:#x}, {} GPC attivi (di {}), {} TPC, {} SM, {} core, {} tensor core, {} warp per SM",

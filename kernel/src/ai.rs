@@ -239,6 +239,41 @@ pub fn largest_after_unload() -> u64 {
     crate::phys::largest_if_freed(&blocks)
 }
 
+/// Impostazione nell'archivio dell'SSD: ultimo modello caricato e contesto chiesto.
+const LAST_MODEL: &str = "impostazioni/ultimo-modello";
+static LAST_SAVED: Mutex<String> = Mutex::new(String::new());
+
+/// Ricorda il modello caricato, per ricaricarlo all'avvio (solo con l'archivio sull'SSD).
+fn remember_model(name: &str, ctx: usize) {
+    if !crate::disco::archive_ready() || !http::FILES.lock().iter().any(|f| f.name == name && f.disk.is_some()) {
+        return;
+    }
+    let text = format!("{}\n{}\n", name, ctx);
+    if *LAST_SAVED.lock() == text {
+        return;
+    }
+    match crate::disco::archive_store(LAST_MODEL, text.as_bytes()) {
+        Ok(()) => *LAST_SAVED.lock() = text,
+        Err(e) => crate::warn!("Ultimo modello non ricordato sull'SSD: {}", e),
+    }
+}
+
+/// All'avvio: ricarica l'ultimo modello usato, se è ancora nell'archivio dell'SSD (dopo la
+/// preparazione delle GPU, come lavoro del ciclo principale).
+pub fn autoload() {
+    let Some(text) = crate::disco::archive_get(LAST_MODEL) else { return };
+    let text = String::from_utf8_lossy(&text).into_owned();
+    let mut it = text.lines();
+    let name = String::from(it.next().unwrap_or("").trim());
+    let ctx = it.next().and_then(|c| c.trim().parse().ok()).unwrap_or(0);
+    *LAST_SAVED.lock() = text.clone();
+    if name.is_empty() || !http::FILES.lock().iter().any(|f| f.name == name) {
+        return;
+    }
+    crate::info!("Ultimo modello usato: {} (si ricarica)", name);
+    net::push_job(http::Action::Load(name, ctx));
+}
+
 /// Dove gira il modello caricato (per i messaggi).
 fn loaded_device() -> String {
     if let Some(e) = ENGINE.lock().as_ref() {
@@ -881,6 +916,7 @@ pub fn run_job(job: http::Action) {
             match load(&name, ctx) {
                 Ok(s) => {
                     crate::ok!("Modello pronto: {}", s);
+                    remember_model(&name, ctx);
                     // Prova: una domanda breve, con la risposta mostrata a schermo.
                     let q = "Qual è la capitale d'Italia? Rispondi in una frase.";
                     crate::kprint!("         Domanda di prova: {}\n         Risposta: ", q);

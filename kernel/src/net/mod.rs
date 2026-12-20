@@ -144,6 +144,18 @@ pub fn poll() {
     }
 }
 
+/// Mette in coda un lavoro del ciclo principale (per esempio il caricamento all'avvio).
+pub fn push_job(a: http::Action) -> bool {
+    let mut g = NET.lock();
+    match g.as_mut().and_then(|n| n.stack.as_mut()) {
+        Some(st) => {
+            st.jobs.push(a);
+            true
+        }
+        None => false,
+    }
+}
+
 /// Prossimo lavoro pesante chiesto via rete (caricamento modello, chat).
 pub fn take_job() -> Option<http::Action> {
     let mut g = NET.lock();
