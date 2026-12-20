@@ -47,8 +47,42 @@ struct Engine {
     gpu: Option<Gpu>,
     /// Contesto chiesto al caricamento (0 = il più grande che entra, fino a quello nativo).
     ctx_req: usize,
+    /// Posizioni la cui cache KV è valida (chiavi di `prompt_keys`, dalla posizione 0): la
+    /// conversazione successiva riparte dal primo punto diverso. Vuoto dopo ogni uso della
+    /// cache fuori dalla chat (prove).
+    cached: Mutex<Vec<u64>>,
     /// Memoria del file letto dall'SSD (ultimo campo: si libera dopo il modello).
     _mem: Option<file::Resident>,
+}
+
+/// Chiavi delle posizioni di una domanda per il riuso della cache KV: il token, o per i
+/// posti di un'immagine (hash dell'immagine, riga) con il bit alto.
+pub(super) fn prompt_keys(ids: &[u32], img_pos: &[Option<(usize, usize)>], hashes: &[u64]) -> Vec<u64> {
+    ids.iter()
+        .enumerate()
+        .map(|(i, &t)| match img_pos.get(i).copied().flatten() {
+            Some((k, row)) => (1u64 << 63) | (hashes[k].wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(row as u64) >> 1),
+            None => t as u64,
+        })
+        .collect()
+}
+
+/// Lunghezza del prefisso comune.
+pub(super) fn common_prefix(a: &[u64], b: &[u64]) -> usize {
+    a.iter().zip(b).take_while(|(x, y)| x == y).count()
+}
+
+/// Hash (64 bit) dei byte di ogni immagine, per le chiavi del riuso.
+pub(super) fn image_hashes(images: &[Vec<u8>]) -> Vec<u64> {
+    images
+        .iter()
+        .map(|b| {
+            let mut h = crate::sha256::Sha256::new();
+            h.update(b);
+            let d = h.finish();
+            u64::from_le_bytes([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]])
+        })
+        .collect()
 }
 
 /// Copia del modello su una GPU (AMD o NVIDIA), o divisa fra GPU di marche diverse.
@@ -173,12 +207,13 @@ impl Gpu {
 }
 
 /// Domanda elaborata a blocchi sulla GPU: logit dell'ultimo token in `logits`.
-fn gpu_prompt(g: &Gpu, ids: &[u32], logits: &mut [f32]) -> Result<(), String> {
+/// `ids` sono i token dalla posizione `pos0` (quelli prima sono già nella cache KV).
+fn gpu_prompt(g: &Gpu, ids: &[u32], pos0: usize, logits: &mut [f32]) -> Result<(), String> {
     let nb = g.batch();
     let mut i = 0;
     while i < ids.len() {
         let end = (i + nb).min(ids.len());
-        if let Some(lg) = g.forward_batch(&ids[i..end], i, end == ids.len())? {
+        if let Some(lg) = g.forward_batch(&ids[i..end], pos0 + i, end == ids.len())? {
             logits.copy_from_slice(lg);
         }
         i = end;
@@ -413,7 +448,7 @@ pub fn load(file_name: &str, ctx_req: usize) -> Result<String, String> {
         state.kv_bytes() >> 20,
         gpu_note
     );
-    let mut e = Engine { name, file: String::from(file_name), model, tok, state, gpu: None, ctx_req, _mem: mem };
+    let mut e = Engine { name, file: String::from(file_name), model, tok, state, gpu: None, ctx_req, cached: Mutex::new(Vec::new()), _mem: mem };
     if let Some(g) = gpu {
         let kv8 = match &g {
             Gpu::Nvidia(n) | Gpu::Mixed { nv: n, .. } => n.kv8,
@@ -491,6 +526,7 @@ pub fn gpu_long_test() -> Result<String, String> {
     let (ctx, filler_ids) = {
         let guard = ENGINE.lock();
         let e = guard.as_ref().ok_or("nessun modello caricato (POST /api/carica)")?;
+        e.cached.lock().clear(); // le prove riscrivono la cache KV
         let g = e.gpu.as_ref().ok_or("modello non sulla GPU")?;
         if g.batch() == 0 || g.cpu_embed() {
             return Err(String::from("serve il modello tutto sulla GPU con la domanda a blocchi"));
@@ -510,7 +546,7 @@ pub fn gpu_long_test() -> Result<String, String> {
         let one_us = cpu::elapsed_us(t0);
         let mut lb = alloc::vec![0f32; one.len()];
         let t0 = cpu::rdtsc();
-        gpu_prompt(g, &toks, &mut lb)?;
+        gpu_prompt(g, &toks, 0, &mut lb)?;
         let b_us = cpu::elapsed_us(t0);
         let d = lb.iter().zip(&one).map(|(a, b)| (a - b).abs()).fold(0f32, |m, d| if d.is_nan() { f32::INFINITY } else { m.max(d) });
         let am = |v: &[f32]| v.iter().enumerate().fold((0, f32::NEG_INFINITY), |b, (i, &x)| if x > b.1 { (i, x) } else { b }).0;
@@ -556,6 +592,7 @@ pub fn gpu_long_test() -> Result<String, String> {
 pub fn gpu_profile() -> Result<String, String> {
     let guard = ENGINE.lock();
     let e = guard.as_ref().ok_or("nessun modello caricato (POST /api/carica)")?;
+    e.cached.lock().clear(); // le prove riscrivono la cache KV
     match &e.gpu {
         Some(Gpu::Nvidia(g)) => {
             let tok = e.tok.encode("Ciao", false).first().copied().unwrap_or(0);
@@ -575,6 +612,7 @@ pub fn gpu_profile() -> Result<String, String> {
 pub fn gpu_energy() -> Result<String, String> {
     let guard = ENGINE.lock();
     let e = guard.as_ref().ok_or("nessun modello caricato (POST /api/carica)")?;
+    e.cached.lock().clear(); // le prove riscrivono la cache KV
     match &e.gpu {
         Some(Gpu::Nvidia(g)) => g.energy(e.tok.encode("Ciao", false).first().copied().unwrap_or(0)),
         _ => Err(String::from("misura disponibile solo con il modello sulla GPU NVIDIA")),
@@ -589,6 +627,7 @@ pub fn gpu_test() -> Result<String, String> {
     }
     let mut guard = ENGINE.lock();
     let e = guard.as_mut().ok_or("nessun modello caricato (POST /api/carica)")?;
+    e.cached.lock().clear(); // le prove riscrivono la cache KV
     gpu_test_inner(e)
 }
 
@@ -597,6 +636,7 @@ pub fn gpu_test() -> Result<String, String> {
 pub fn gpu_test_bias() -> Result<String, String> {
     let mut guard = ENGINE.lock();
     let e = guard.as_mut().ok_or("nessun modello caricato (POST /api/carica)")?;
+    e.cached.lock().clear(); // le prove riscrivono la cache KV
     let c = &e.model.cfg;
     let (q_dim, kv_dim) = (c.n_head * c.head_dim, c.n_head_kv * c.head_dim);
     // Valori pseudo-casuali in [-0.05, 0.05]: il modello resta utilizzabile.
@@ -687,7 +727,7 @@ fn gpu_test_inner(e: &mut Engine) -> Result<String, String> {
     if g.batch() > 0 {
         let mut lb = alloc::vec![0f32; e.state.logits.len()];
         let t0 = cpu::rdtsc();
-        gpu_prompt(g, &ids, &mut lb)?;
+        gpu_prompt(g, &ids, 0, &mut lb)?;
         let us = cpu::elapsed_us(t0);
         let diff = |x: &[f32], y: &[f32]| x.iter().zip(y).map(|(a, b)| (a - b).abs()).fold(0f32, |m, d| if d.is_nan() { f32::INFINITY } else { m.max(d) });
         notes.push(format!(
@@ -752,7 +792,7 @@ fn gpu_test_inner(e: &mut Engine) -> Result<String, String> {
         let one_us = cpu::elapsed_us(t0);
         let mut lb = alloc::vec![0f32; e.state.logits.len()];
         let t0 = cpu::rdtsc();
-        gpu_prompt(g, &toks, &mut lb)?;
+        gpu_prompt(g, &toks, 0, &mut lb)?;
         let b_us = cpu::elapsed_us(t0);
         let max_d = lb.iter().zip(&one).map(|(a, b)| (a - b).abs()).fold(0f32, |m, d| if d.is_nan() { f32::INFINITY } else { m.max(d) });
         // Percorsi diversi: confronto con la CPU ogni 64 posizioni (uno alla volta) e alla
@@ -778,7 +818,7 @@ fn gpu_test_inner(e: &mut Engine) -> Result<String, String> {
             // A blocchi su prefissi: ultimo token contro la CPU.
             let mut pre = Vec::new();
             for (len, cl) in &cpu_at {
-                gpu_prompt(g, &toks[..*len], &mut lb)?;
+                gpu_prompt(g, &toks[..*len], 0, &mut lb)?;
                 pre.push(format!("{}: {:.2}", len, dmax(&lb, cl)));
             }
             notes.push(format!(
@@ -807,6 +847,8 @@ pub struct ChatResult {
     pub text: String,
     /// Chiamate agli strumenti (finish = "tool_calls").
     pub calls: Vec<ToolCall>,
+    /// Token della domanda già nella cache KV (riusati dalla conversazione precedente).
+    pub reused: usize,
     pub prompt_tokens: usize,
     pub completion_tokens: usize,
     pub tokens_per_s: f64,
@@ -896,6 +938,18 @@ pub fn chat(
     };
     let n_embd = e.model.cfg.n_embd;
     let img_of = |i: usize| -> Option<&[f32]> { img_pos.get(i).copied().flatten().map(|(k, row)| &img_vec[k][row * n_embd..(row + 1) * n_embd]) };
+    // Riuso della cache KV: si riparte dal primo punto diverso dalla conversazione
+    // precedente (almeno l'ultimo token si rielabora, servono i suoi logit). Con l'anello
+    // degli strati a finestra (Muse-Glimmer) le posizioni più vecchie della finestra sono
+    // state sovrascritte: si riusa solo se la sequenza precedente stava nella finestra o se
+    // la nuova la continua.
+    let keys = prompt_keys(&ids, &img_pos, &image_hashes(images));
+    let prev = core::mem::take(&mut *e.cached.lock());
+    let mut start = common_prefix(&prev, &keys).min(keys.len().saturating_sub(1));
+    let swa = e.model.cfg.swa;
+    if swa > 0 && prev.len() > swa && start + 1 < prev.len() {
+        start = 0;
+    }
     // Sulla GPU il contesto può essere più corto (cache KV nella VRAM).
     let ctx = e.gpu.as_ref().map_or(e.state.ctx, |g| g.ctx().min(e.state.ctx));
     if ids.len() + 1 >= ctx {
@@ -904,7 +958,7 @@ pub fn chat(
     let max_tokens = max_tokens.min(ctx - ids.len() - 1);
     let par = SmpPar;
     let simd = simd();
-    e.state.pos = 0;
+    e.state.pos = start;
     let t_prompt = cpu::rdtsc();
     // Un passo del modello: sulla GPU se c'è (i logit restano nella RAM di sistema),
     // altrimenti sulla CPU. Un errore della GPU la toglie: si riprova sulla CPU.
@@ -934,14 +988,14 @@ pub fn chat(
         // con le immagini un token alla volta.
         Some(g) if g.batch() > 0 && img_vec.is_empty() => {
             e.state.pos = ids.len();
-            if let Err(err) = gpu_prompt(g, &ids, &mut e.state.logits) {
+            if let Err(err) = gpu_prompt(g, &ids[start..], start, &mut e.state.logits) {
                 crate::warn!("GPU: {}; si continua sulla CPU", err);
                 e.gpu = None;
                 return Err(format!("errore della GPU ({}): riprova, ora risponde la CPU", err));
             }
         }
         _ => {
-            for (i, &t) in ids.iter().enumerate() {
+            for (i, &t) in ids.iter().enumerate().skip(start) {
                 step(e, t, img_of(i), i)?;
                 if i % 16 == 0 {
                     net::poll();
@@ -956,6 +1010,8 @@ pub fn chat(
     };
     let prompt_ns = cpu::elapsed_us(t_prompt) * 1000;
     let mut out = Out::new(&e.model.cfg.arch, tools);
+    // Posizioni nella cache KV: la domanda, poi i token generati passati al modello.
+    let mut done_keys = keys;
     let mut n = 0usize;
     let mut finish = "length";
     let t0 = cpu::rdtsc();
@@ -976,8 +1032,10 @@ pub fn chat(
         }
         let pos = e.state.pos;
         step(e, next, None, pos)?;
+        done_keys.push(next as u64);
         net::poll();
     }
+    *e.cached.lock() = done_keys;
     let calls = out.finish(&mut on_text);
     if !calls.is_empty() {
         finish = "tool_calls";
@@ -988,6 +1046,7 @@ pub fn chat(
     Ok(ChatResult {
         text: out.text,
         calls,
+        reused: start,
         prompt_tokens: ids.len(),
         completion_tokens: n,
         tokens_per_s: tps,
@@ -1341,7 +1400,15 @@ fn serve_chat(conn: usize, epoch: u64, body: &[u8], api: http::Api) {
         net::stream_push(conn, epoch, end.as_bytes());
         net::stream_end(conn, epoch);
         if let Ok(r) = result {
-            crate::kprintln!("\n\x1b[90m[chat {}: {} token, {:.1} token/s, {}]\x1b[0m", id, r.completion_tokens, r.tokens_per_s, r.finish);
+            crate::kprintln!(
+                "\n\x1b[90m[chat {}: {} token, {:.1} token/s, {}, domanda {} token di cui {} riusati]\x1b[0m",
+                id,
+                r.completion_tokens,
+                r.tokens_per_s,
+                r.finish,
+                r.prompt_tokens,
+                r.reused
+            );
         }
         return;
     }
@@ -1354,7 +1421,7 @@ fn serve_chat(conn: usize, epoch: u64, body: &[u8], api: http::Api) {
         Ok(r) => r,
         Err(e) => return net::respond(conn, epoch, api_error(api, "500 Internal Server Error", &e)),
     };
-    crate::kprintln!("\n\x1b[90m[chat {}: {} token, {:.1} token/s]\x1b[0m", id, r.completion_tokens, r.tokens_per_s);
+    crate::kprintln!("\n\x1b[90m[chat {}: {} token, {:.1} token/s, domanda {} token di cui {} riusati]\x1b[0m", id, r.completion_tokens, r.tokens_per_s, r.prompt_tokens, r.reused);
     let text = http::json_escape(&r.text);
     let finish = if r.finish == "length" { "length" } else { "stop" };
     // Con le chiamate: content null se non c'è testo, tool_calls e finish_reason "tool_calls".
@@ -1371,7 +1438,7 @@ fn serve_chat(conn: usize, epoch: u64, body: &[u8], api: http::Api) {
         http::Api::OpenAiChat => format!(
             "{{\"id\":\"chatcmpl-allm-{}\",\"object\":\"chat.completion\",\"created\":{},\"model\":\"{}\",\
              \"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":{}{}}},\"finish_reason\":\"{}\"}}],\
-             \"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}},\"token_al_secondo\":{:.1}}}",
+             \"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{}}}}},\"token_al_secondo\":{:.1}}}",
             id,
             created,
             model_j,
@@ -1381,6 +1448,7 @@ fn serve_chat(conn: usize, epoch: u64, body: &[u8], api: http::Api) {
             r.prompt_tokens,
             r.completion_tokens,
             r.prompt_tokens + r.completion_tokens,
+            r.reused,
             r.tokens_per_s
         ),
         _ => {

@@ -20,6 +20,12 @@ pub(super) struct Engine4 {
     pub ctx_req: usize,
     /// Copia sulla GPU NVIDIA (None: tutto sulla CPU).
     gpu: Option<crate::nvidia::NvQwen4>,
+    /// Riuso fra le richieste: posizioni elaborate (chiavi di `prompt_keys`, generazione
+    /// compresa) e chiavi della domanda precedente, alla cui fine c'è la copia degli stati
+    /// (nella VRAM, o `snap_cpu` sulla CPU).
+    cached: Mutex<Vec<u64>>,
+    snap_keys: Vec<u64>,
+    snap_cpu: Option<allm_llm::qwen4::Snap4>,
     /// Memoria del file letto dall'SSD (ultimo campo: si libera dopo il modello).
     _mem: Option<super::file::Resident>,
 }
@@ -171,7 +177,19 @@ pub(super) fn load(files: &[http::MemFile], g: Gguf<'static>, mem: Option<super:
         gpu_note,
         if gpu.is_some() { String::from("GPU NVIDIA") } else { String::from("CPU") }
     );
-    let e = Engine4 { name, file: String::from(file_name), model, tok, state, ctx_req, gpu, _mem: mem };
+    let e = Engine4 {
+        name,
+        file: String::from(file_name),
+        model,
+        tok,
+        state,
+        ctx_req,
+        gpu,
+        cached: Mutex::new(Vec::new()),
+        snap_keys: Vec::new(),
+        snap_cpu: None,
+        _mem: mem,
+    };
     publish_info(&e, 0.0);
     *ENGINE4.lock() = Some(e);
     let mut summary = summary;
@@ -209,22 +227,50 @@ pub(super) fn chat(
         return Err(format!("conversazione troppo lunga: {} token, contesto {}", ids.len(), ctx));
     }
     let max_tokens = max_tokens.min(ctx - ids.len() - 1);
-    e.state.reset();
-    if let Some((t, next)) = pos3 {
-        e.state.set_positions(t, next);
+    // Riuso: gli stati ricorrenti non si possono riportare indietro. Si continua dallo stato
+    // attuale se la domanda prosegue la sequenza già elaborata (generazione compresa),
+    // altrimenti dalla copia fatta alla fine della domanda precedente se la contiene tutta,
+    // altrimenti da capo.
+    let keys = super::prompt_keys(&ids, &img_pos, &super::image_hashes(images));
+    let prev_keys = core::mem::take(&mut *e.cached.lock());
+    let snap_keys = core::mem::take(&mut e.snap_keys);
+    let start = if !prev_keys.is_empty() && super::common_prefix(&prev_keys, &keys) == prev_keys.len() && prev_keys.len() < keys.len() {
+        prev_keys.len()
+    } else if !snap_keys.is_empty() && super::common_prefix(&snap_keys, &keys) == snap_keys.len() && snap_keys.len() < keys.len() {
+        match (&e.gpu, &e.snap_cpu) {
+            (Some(g), _) => g.state_copy(false)?,
+            (None, Some(s)) => e.state.restore(s),
+            (None, None) => return Err(String::from("copia degli stati mancante")),
+        }
+        snap_keys.len()
+    } else {
+        e.state.reset();
+        if let Some(g) = &e.gpu {
+            g.reset()?;
+        }
+        0
+    };
+    match pos3 {
+        Some((t, next)) => e.state.set_positions(t, next),
+        None => e.state.set_positions(Vec::new(), 0),
     }
-    if let Some(g) = &e.gpu {
-        g.reset()?;
-    }
-    let mut prev = [-1i64, -1];
+    let tok_at = |i: usize| if i < start && i < ids.len() { ids[i] as i64 } else { -1 };
+    let mut prev = [if start >= 1 { tok_at(start - 1) } else { -1 }, if start >= 2 { tok_at(start - 2) } else { -1 }];
     let mut emb = alloc::vec![0.0f32; e.model.cfg.d];
     let t_prompt = cpu::rdtsc();
-    for (i, &t) in ids.iter().enumerate() {
+    for (i, &t) in ids.iter().enumerate().skip(start) {
         step_in(e, t, img_of(i), i, &mut prev, &mut emb)?;
         if i % 8 == 0 {
             net::poll();
         }
     }
+    // Copia degli stati alla fine della domanda (per la prossima richiesta).
+    match &e.gpu {
+        Some(g) => g.state_copy(true)?,
+        None => e.snap_cpu = Some(e.state.snapshot()),
+    }
+    e.snap_keys = keys.clone();
+    let mut done_keys = keys;
     let prompt_ns = cpu::elapsed_us(t_prompt) * 1000;
     // Campionamento consigliato senza ragionamento: top_k 20.
     let mut sampler = if temperature <= 0.0 { Sampler::greedy() } else { Sampler::new(temperature, 20, top_p, cpu::rdtsc()) };
@@ -245,9 +291,11 @@ pub(super) fn chat(
         }
         if n < max_tokens {
             step(e, next, ids.len() + n - 1, &mut prev, &mut emb)?;
+            done_keys.push(next as u64);
         }
         net::poll();
     }
+    *e.cached.lock() = done_keys;
     let calls = out.finish(on_text);
     if !calls.is_empty() {
         finish = "tool_calls";
@@ -258,6 +306,7 @@ pub(super) fn chat(
     Ok(ChatResult {
         text: out.text,
         calls,
+        reused: start,
         prompt_tokens: ids.len(),
         completion_tokens: n,
         tokens_per_s: tps,
@@ -273,6 +322,9 @@ pub(super) fn chat(
 pub(super) fn gpu_test() -> Result<String, String> {
     let mut guard = ENGINE4.lock();
     let e = guard.as_mut().ok_or("nessun modello caricato")?;
+    // La prova riscrive cache e stati: niente riuso dopo.
+    e.cached.lock().clear();
+    e.snap_keys.clear();
     let g = e.gpu.take().ok_or("Qwen4 non è sulla GPU (passi gsp, info, calcolo prima del caricamento)")?;
     let r = gpu_test_inner(e, &g);
     e.gpu = Some(g);

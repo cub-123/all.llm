@@ -396,6 +396,16 @@ impl<'a> Model4<'a> {
     }
 }
 
+/// Copia degli stati di `State4` legati alla sequenza (`State4::snapshot`).
+pub struct Snap4 {
+    pos: usize,
+    gdn_state: Vec<Vec<f32>>,
+    gdn_hist: Vec<Vec<f32>>,
+    idx_tail: Vec<Vec<f32>>,
+    ple_hist: Vec<f32>,
+    prev: [i64; 2],
+}
+
 /// Stato di una conversazione.
 pub struct State4 {
     pub ctx: usize,
@@ -466,6 +476,29 @@ impl State4 {
             logits: vec![0.0; c.n_vocab],
             scratch: Scratch::new((c.hc * c.d).max(conv_ch), threads.max(1)),
         }
+    }
+
+    /// Copia degli stati che dipendono da tutta la sequenza (DeltaNet, conv, PLE, coda
+    /// dell'indicizzatore, ultimi token), per riprendere da questo punto più tardi.
+    pub fn snapshot(&self) -> Snap4 {
+        Snap4 {
+            pos: self.pos,
+            gdn_state: self.gdn_state.clone(),
+            gdn_hist: self.gdn_hist.clone(),
+            idx_tail: self.idx_tail.clone(),
+            ple_hist: self.ple_hist.clone(),
+            prev: self.prev,
+        }
+    }
+
+    /// Torna al punto di `snapshot` (la cache KV delle posizioni prima vale ancora).
+    pub fn restore(&mut self, s: &Snap4) {
+        self.pos = s.pos;
+        self.gdn_state.clone_from(&s.gdn_state);
+        self.gdn_hist.clone_from(&s.gdn_hist);
+        self.idx_tail.clone_from(&s.idx_tail);
+        self.ple_hist.clone_from(&s.ple_hist);
+        self.prev = s.prev;
     }
 
     /// Ricomincia da capo (stato ricorrente e storie a zero).

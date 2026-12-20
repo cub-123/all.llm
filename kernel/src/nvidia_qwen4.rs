@@ -66,8 +66,10 @@ pub struct NvQwen4 {
     arena: Arena,
     codes: Vec<Code>,
     vram: VramSet,
-    /// Stati ricorrenti da azzerare a ogni conversazione (indirizzo virtuale, byte).
+    /// Stati ricorrenti da azzerare a ogni conversazione (indirizzo virtuale, byte) e loro
+    /// copia (riuso della domanda precedente).
     recur: (u64, u64),
+    snap: u64,
     n_vocab: usize,
     d: usize,
     dense_limit: usize,
@@ -153,7 +155,8 @@ pub fn load(m: &Model4, ctx: usize, exact: bool) -> Result<NvQwen4, String> {
         };
     }
     let n_gdn = (0..c.n_layer).filter(|&l| !c.is_qsa(l)).count() as u64;
-    let recur = n_gdn * ((4 * 8192 + 32 * 128 * 128) * 4) as u64 + 9 * 8192 * 4;
+    // Stati ricorrenti e loro copia per il riuso fra le richieste.
+    let recur = 2 * (n_gdn * ((4 * 8192 + 32 * 128 * 128) * 4) as u64 + 9 * 8192 * 4);
     let fixed = weights + recur + (m.output.rows as u64 * 4) + (64 << 20);
     let free = mem::VRAM.lock().as_ref().map_or(0, |v| v.free_total()).saturating_sub(VRAM_RESERVE.load(core::sync::atomic::Ordering::Relaxed));
     let room = free.saturating_sub(fixed + (256 << 20));
@@ -353,9 +356,16 @@ fn build(
     let n_gdn = (0..c.n_layer).filter(|&l| !c.is_qsa(l)).count();
     let gdn_hist = f(4 * conv_ch);
     let gdn_state = f(c.gdn_hv * c.gdn_s * c.gdn_s);
-    let recur_len = n_gdn as u64 * (gdn_hist + gdn_state) + f(9 * nr);
+    // Dopo gli anelli, le code del blocco in corso dell'indicizzatore (una per strato QSA):
+    // anche loro cambiano con la generazione e fanno parte della copia per il riuso.
+    let n_qsa = c.n_layer - n_gdn;
+    let tail_len = f(c.idx_block * c.idx_dim);
+    let recur_len = n_gdn as u64 * (gdn_hist + gdn_state) + f(9 * nr) + n_qsa as u64 * tail_len;
     let recur = vram.take(recur_len)?;
     gpu.fill(rpc, a(recur), recur_len.next_multiple_of(4), 0)?;
+    // Copia degli stati alla fine della domanda (riuso fra le richieste).
+    let snap = vram.take(recur_len)?;
+    let mut tail_next = recur + n_gdn as u64 * (gdn_hist + gdn_state) + f(9 * nr);
 
     let mut cmds: Vec<Launch> = Vec::new();
     let mut attn_slots: Vec<usize> = Vec::new();
@@ -531,7 +541,8 @@ fn build(
                 let kv_bytes = (ctx * c.n_head_kv * c.head_dim * 2) as u64;
                 let kc = vram.take(kv_bytes)?;
                 let vc = vram.take(kv_bytes)?;
-                let tail = vram.take(f(c.idx_block * c.idx_dim))?;
+                let tail = tail_next;
+                tail_next += tail_len;
                 let pooled = vram.take(f(ctx / c.idx_block * c.idx_dim))?;
                 let args = Args::new()
                     .ptr(a(qg))
@@ -655,6 +666,7 @@ fn build(
         codes: Vec::new(),
         vram: VramSet(Vec::new()),
         recur: (a(recur), recur_len.next_multiple_of(4)),
+        snap: a(snap),
         n_vocab: m.output.rows,
         d,
         dense_limit: c.dense_limit(),
@@ -674,6 +686,17 @@ impl NvQwen4 {
         let mut gl = GPU.lock();
         let gpu = gl.as_mut().ok_or("canale di calcolo non pronto")?;
         gpu.fill(rpc, self.recur.0, self.recur.1, 0)?;
+        Ok(())
+    }
+
+    /// Copia degli stati ricorrenti (`save` = true) o loro ripristino dalla copia.
+    pub fn state_copy(&self, save: bool) -> Result<(), String> {
+        let mut g = RPC.lock();
+        let rpc = g.as_mut().ok_or("GSP-RM non avviato")?;
+        let mut gl = GPU.lock();
+        let gpu = gl.as_mut().ok_or("canale di calcolo non pronto")?;
+        let (src, dst) = if save { (self.recur.0, self.snap) } else { (self.snap, self.recur.0) };
+        gpu.copy(rpc, src, dst, self.recur.1)?;
         Ok(())
     }
 
