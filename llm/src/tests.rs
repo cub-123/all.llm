@@ -314,3 +314,32 @@ fn kquant_dots_match() {
         assert!((sv - sc).abs() as f64 <= tol, "{:?}: simd {} vs scalare {}", ty, sv, sc);
     }
 }
+
+/// File in parte in memoria e modelli divisi: stessi byte dei tensori del file intero.
+#[test]
+fn gguf_parts_and_shards() {
+    let file = tiny_model();
+    let g = Gguf::parse(&file).unwrap();
+    // Si toglie dalla memoria un tensore in mezzo al file.
+    let t = g.tensors.iter().find(|t| t.name == "blk.0.ffn_up.weight").unwrap().clone();
+    let (a, b) = (g.file_offset(&t) as usize, (g.file_offset(&t) + t.bytes().unwrap()) as usize);
+    let gp = Gguf::parse_parts(file.len() as u64, vec![(0, &file[..a]), (b as u64, &file[b..])]).unwrap();
+    for x in &g.tensors {
+        let ti = gp.tensor(&x.name).unwrap();
+        if x.name == t.name {
+            assert!(!gp.in_memory(ti) && gp.tensor_data(ti).is_empty());
+        } else {
+            assert_eq!(gp.tensor_data(ti), g.tensor_data(x), "{}", x.name);
+        }
+    }
+    // Senza quel tensore il modello denso non si carica (errore, niente panico).
+    assert!(Model::load(&gp).is_err());
+    // Due pezzi: il secondo ha i suoi tensori nel pezzo 1.
+    let mut g2 = Gguf::parse(&file).unwrap();
+    let other = Gguf::parse(&file).unwrap();
+    let n = g2.tensors.len();
+    g2.add_shard(other);
+    assert_eq!(g2.tensors.len(), 2 * n);
+    assert!(g2.tensors[n..].iter().all(|t| t.shard == 1));
+    assert_eq!(g2.tensor_data(&g2.tensors[n]), g.tensor_data(&g.tensors[0]));
+}

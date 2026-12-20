@@ -16,6 +16,9 @@
 //! oltre sulle celle dei blocchi da 4 con il punteggio più alto (regola del motore
 //! principale di Strata e di llama.cpp). Niente MTP. I pesi delle norme nel GGUF hanno già
 //! il +1.
+//!
+//! La tabella a n-grammi (14 GB nel file Q4_K_S) si legge solo per righe (16 per token):
+//! può restare sul disco. In quel caso il sistema passa un `RowReader` (`set_reader`).
 
 use crate::gguf::Gguf;
 use crate::model::{exp, libm_sqrt, ln_f64, rope_cos_sin, tensor, vector};
@@ -133,6 +136,11 @@ struct Layer4<'a> {
     moe: Moe<'a>,
 }
 
+/// Lettore delle righe della tabella a n-grammi quando non è in memoria: riceve il pezzo
+/// del modello (file), la posizione nel file di ogni riga e la lunghezza di una riga, e
+/// riempie `out` con le righe una dopo l'altra.
+pub type RowReader = alloc::boxed::Box<dyn Fn(usize, &[u64], usize, &mut [u8]) -> Result<(), String> + Send + Sync>;
+
 struct Ple<'a> {
     key: Tensor<'a>,
     value: Tensor<'a>,
@@ -140,7 +148,9 @@ struct Ple<'a> {
     norm_query: Vec<f32>,
     norm_conv: Vec<f32>,
     conv: Vec<f32>,
+    /// Tabella: in memoria (`data` pieno) oppure sul disco, nel pezzo e alla posizione indicati.
     table: Tensor<'a>,
+    table_at: (usize, u64),
 }
 
 pub struct Model4<'a> {
@@ -150,6 +160,7 @@ pub struct Model4<'a> {
     out_hc: Hc<'a>,
     layers: Vec<Layer4<'a>>,
     ple: Ple<'a>,
+    reader: Option<RowReader>,
 }
 
 /// Righe `r0..r0+n` di un tensore (le righe quantizzate sono indipendenti).
@@ -311,6 +322,15 @@ impl<'a> Model4<'a> {
             layers.push(Layer4 { hc_attn: hc(&b("hc_attn"), true)?, mixer, hc_ffn: hc(&b("hc_ffn"), true)?, moe });
         }
         let pb = |s: &str| format!("blk.{}.{}", c.ple_layer, s);
+        // La tabella può mancare dalla memoria: si leggerà per righe dal disco.
+        let ti = g.tensor("per_layer_token_embd.weight").ok_or("tensore mancante: per_layer_token_embd.weight")?;
+        if !quant::supported(ti.ty) || ti.dims.len() != 2 || ti.dims[0] as usize != c.ple_dim {
+            return Err(format!("tabella a n-grammi in formato {:?} non supportata", ti.ty));
+        }
+        let table = Tensor { ty: ti.ty, rows: ti.dims[1] as usize, cols: ti.dims[0] as usize, data: g.tensor_data(ti) };
+        if table.rows as u64 <= *c.ple_off.last().unwrap_or(&0) + c.ple_voc.last().copied().unwrap_or(0) - 1 {
+            return Err(String::from("tabella a n-grammi più corta degli indici dell'hash"));
+        }
         let ple = Ple {
             key: tensor(g, &pb("ple_key.weight"))?,
             value: tensor(g, &pb("ple_value.weight"))?,
@@ -318,11 +338,27 @@ impl<'a> Model4<'a> {
             norm_query: vector(g, &pb("ple_norm_query.weight"))?,
             norm_conv: vector(g, &pb("ple_norm_conv.weight"))?,
             conv: vector(g, &pb("ple_conv1d.weight"))?,
-            table: tensor(g, "per_layer_token_embd.weight")?,
+            table,
+            table_at: (ti.shard, g.file_offset(ti)),
         };
         let out_hc = hc("output_hc", false)?;
         let output = tensor(g, "output.weight")?;
-        Ok(Model4 { cfg, tok_embd, output, out_hc, layers, ple })
+        Ok(Model4 { cfg, tok_embd, output, out_hc, layers, ple, reader: None })
+    }
+
+    /// La tabella a n-grammi è in memoria (altrimenti serve `set_reader`).
+    pub fn table_in_memory(&self) -> bool {
+        !self.ple.table.data.is_empty()
+    }
+
+    /// Byte della tabella a n-grammi.
+    pub fn table_bytes(&self) -> u64 {
+        (self.ple.table.rows * self.ple.table.row_bytes()) as u64
+    }
+
+    /// Lettore delle righe della tabella quando non è in memoria.
+    pub fn set_reader(&mut self, r: RowReader) {
+        self.reader = Some(r);
     }
 
     /// Byte dei pesi usati per un token (senza la tabella PLE e gli esperti non scelti).
@@ -473,13 +509,25 @@ impl Model4<'_> {
     }
 
     /// Blocco PLE sullo stack (prima della lettura HC dello strato `ple_layer`).
-    fn ple(&self, st: &mut State4, token: u32, par: &dyn Parallel, simd: Simd) {
+    fn ple(&self, st: &mut State4, token: u32, par: &dyn Parallel, simd: Simd) -> Result<(), String> {
         let c = &self.cfg;
         let p = &self.ple;
         let n = c.hc * c.d;
         let mut emb = vec![0.0; c.d];
-        for (h, &row) in self.ple_rows(token, st.prev).iter().enumerate() {
-            p.table.dequant_row(row as usize, &mut emb[h * c.ple_dim..(h + 1) * c.ple_dim]);
+        let rows = self.ple_rows(token, st.prev);
+        if self.table_in_memory() {
+            for (h, &row) in rows.iter().enumerate() {
+                p.table.dequant_row(row as usize, &mut emb[h * c.ple_dim..(h + 1) * c.ple_dim]);
+            }
+        } else {
+            let read = self.reader.as_ref().ok_or("tabella a n-grammi non in memoria e senza lettore")?;
+            let rb = p.table.row_bytes();
+            let at: Vec<u64> = rows.iter().map(|&r| p.table_at.1 + r * rb as u64).collect();
+            let mut raw = vec![0u8; rows.len() * rb];
+            read(p.table_at.0, &at, rb, &mut raw).map_err(|e| format!("lettura della tabella a n-grammi: {}", e))?;
+            for h in 0..rows.len() {
+                quant::dequant(p.table.ty, &raw[h * rb..(h + 1) * rb], &mut emb[h * c.ple_dim..(h + 1) * c.ple_dim]);
+            }
         }
         let mut key = vec![0.0; n];
         quant::matvec(par, simd, &p.key, &emb, &mut key, &mut st.scratch);
@@ -511,6 +559,7 @@ impl Model4<'_> {
         st.ple_hist.copy_within(n.., 0);
         let last = 8 * n;
         st.ple_hist[last..].copy_from_slice(&normd);
+        Ok(())
     }
 
     /// Gated DeltaNet (§3.6): `gi` è l'indice dello strato fra quelli GDN.
@@ -809,7 +858,7 @@ impl Model4<'_> {
         let (mut gi, mut qi) = (0, 0);
         for (l, layer) in self.layers.iter().enumerate() {
             if l == c.ple_layer {
-                self.ple(st, token, par, simd);
+                self.ple(st, token, par, simd)?;
             }
             let r = core::mem::take(&mut st.r);
             let (x, inj) = self.hc_read(&layer.hc_attn, &r, par, simd, &mut st.scratch);

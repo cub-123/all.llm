@@ -4,6 +4,9 @@
 //!
 //! Stampa i token del prompt e quelli generati (scelta greedy), così si
 //! possono confrontare con llama.cpp sullo stesso file.
+//!
+//! Con `ALLM_TABELLA_DISCO=1` la tabella a n-grammi di Qwen4 resta fuori dalla memoria
+//! del modello e si legge per righe dal file (come fa all.llm dall'SSD).
 
 use allm_llm::gguf::Gguf;
 use allm_llm::model::{Model, State};
@@ -34,7 +37,16 @@ fn main() {
         Simd::Scalar
     };
     if g.get_str("general.architecture") == Some("qwen4exp") {
-        qwen4(&g, &tk, &args[2], max_new, threads, simd);
+        if std::env::var("ALLM_TABELLA_DISCO").is_ok_and(|v| v == "1") {
+            // Stesso file, ma senza la tabella fra le parti in memoria.
+            let t = g.tensor("per_layer_token_embd.weight").expect("tabella a n-grammi assente");
+            let (a, b) = (g.file_offset(t) as usize, (g.file_offset(t) + t.bytes().unwrap()) as usize);
+            let g2 = Gguf::parse_parts(file.len() as u64, vec![(0, &file[..a]), (b as u64, &file[b..])]).expect("GGUF non valido");
+            eprintln!("tabella a n-grammi letta dal file: byte {}-{} fuori dalla memoria", a, b);
+            qwen4(&g2, &tk, &args[2], max_new, threads, simd, Some(&args[1]));
+        } else {
+            qwen4(&g, &tk, &args[2], max_new, threads, simd, None);
+        }
         return;
     }
     let model = Model::load(&g).expect("modello non supportato");
@@ -118,10 +130,20 @@ fn perplexity(args: &[String]) {
 }
 
 /// Qwen4-35B-A3B (`qwen4exp`): prove del tokenizer e dell'hash del PLE, poi la domanda.
-fn qwen4(g: &Gguf, tk: &Tokenizer, question: &str, max_new: usize, threads: usize, simd: Simd) {
+fn qwen4(g: &Gguf, tk: &Tokenizer, question: &str, max_new: usize, threads: usize, simd: Simd, table_file: Option<&str>) {
     use allm_llm::qwen4::{Model4, State4};
     let t0 = Instant::now();
-    let model = Model4::load(g).expect("Qwen4 non caricato");
+    let mut model = Model4::load(g).expect("Qwen4 non caricato");
+    if let Some(path) = table_file {
+        use std::os::unix::fs::FileExt;
+        let f = std::fs::File::open(path).expect("apertura del modello");
+        model.set_reader(Box::new(move |_shard, at, rb, out| {
+            for (i, &o) in at.iter().enumerate() {
+                f.read_exact_at(&mut out[i * rb..(i + 1) * rb], o).map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        }));
+    }
     let c = &model.cfg;
     eprintln!(
         "{}: {} strati, d {}, vocabolario {}, contesto {}, pesi usati per token circa {} MiB, caricato in {:.1} s, {:?}",

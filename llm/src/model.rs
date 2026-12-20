@@ -67,6 +67,9 @@ pub(crate) fn tensor<'a>(g: &Gguf<'a>, name: &str) -> Result<Tensor<'a>, String>
     if !quant::supported(t.ty) {
         return Err(format!("formato {:?} del tensore {} non ancora supportato", t.ty, name));
     }
+    if !g.in_memory(t) {
+        return Err(format!("tensore {} non in memoria", name));
+    }
     let cols = t.dims[0] as usize;
     let rows = t.dims.iter().skip(1).product::<u64>() as usize;
     Ok(Tensor { ty: t.ty, rows, cols, data: g.tensor_data(t) })

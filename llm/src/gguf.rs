@@ -118,6 +118,8 @@ pub struct TensorInfo {
     pub dims: Vec<u64>,
     pub ty: GgmlType,
     pub offset: u64,
+    /// File (pezzo) del modello che contiene il tensore: 0 salvo nei modelli divisi.
+    pub shard: usize,
 }
 
 impl TensorInfo {
@@ -130,12 +132,20 @@ impl TensorInfo {
     }
 }
 
+/// Un file del modello: dove cominciano i dati dei tensori e quali parti sono in memoria.
+pub struct Shard<'a> {
+    pub data_start: u64,
+    pub file_len: u64,
+    /// Parti del file in memoria: (posizione nel file, byte). I tensori fuori da queste
+    /// parti restano sul disco (per esempio la tabella a n-grammi di Qwen4).
+    pub parts: Vec<(u64, &'a [u8])>,
+}
+
 pub struct Gguf<'a> {
     pub version: u32,
     pub metadata: Vec<(String, Value)>,
     pub tensors: Vec<TensorInfo>,
-    /// Sezione dei dati dei tensori.
-    pub data: &'a [u8],
+    pub shards: Vec<Shard<'a>>,
 }
 
 #[derive(Debug)]
@@ -216,8 +226,19 @@ impl<'a> Reader<'a> {
 }
 
 impl<'a> Gguf<'a> {
+    /// File intero in memoria.
     pub fn parse(file: &'a [u8]) -> Result<Gguf<'a>, Error> {
-        let mut r = Reader { buf: file, pos: 0 };
+        Self::parse_parts(file.len() as u64, alloc::vec![(0, file)])
+    }
+
+    /// File di `file_len` byte di cui sono in memoria solo `parts` (posizione, byte); la
+    /// prima parte comincia dall'inizio del file e contiene tutta l'intestazione.
+    pub fn parse_parts(file_len: u64, parts: Vec<(u64, &'a [u8])>) -> Result<Gguf<'a>, Error> {
+        let head = match parts.first() {
+            Some((0, h)) => *h,
+            _ => return err("manca l'inizio del file GGUF"),
+        };
+        let mut r = Reader { buf: head, pos: 0 };
         if r.take(4)? != b"GGUF" {
             return err("non è un file GGUF");
         }
@@ -250,26 +271,41 @@ impl<'a> Gguf<'a> {
             }
             let ty = GgmlType::from_u32(r.u32()?);
             let offset = r.u64()?;
-            tensors.push(TensorInfo { name, dims, ty, offset });
+            tensors.push(TensorInfo { name, dims, ty, offset, shard: 0 });
         }
         let align = metadata
             .iter()
             .find(|(k, _)| k == "general.alignment")
             .and_then(|(_, v)| v.as_u64())
             .unwrap_or(32) as usize;
-        let start = r.pos.div_ceil(align.max(1)) * align.max(1);
-        if start > file.len() {
+        let start = (r.pos.div_ceil(align.max(1)) * align.max(1)) as u64;
+        if start > file_len {
             return err("file GGUF troncato prima dei dati");
         }
-        let g = Gguf { version, metadata, tensors, data: &file[start..] };
-        for t in &g.tensors {
+        for t in &tensors {
             if let Some(b) = t.bytes() {
-                if t.offset + b > g.data.len() as u64 {
+                if start + t.offset + b > file_len {
                     return Err(Error(alloc::format!("il tensore {} esce dal file", t.name)));
                 }
             }
         }
-        Ok(g)
+        Ok(Gguf { version, metadata, tensors, shards: alloc::vec![Shard { data_start: start, file_len, parts }] })
+    }
+
+    /// Aggiunge il pezzo successivo di un modello diviso in più file (`split.count`):
+    /// i suoi tensori si aggiungono a quelli del primo, i metadati restano quelli del primo.
+    pub fn add_shard(&mut self, other: Gguf<'a>) {
+        let k = self.shards.len();
+        self.tensors.extend(other.tensors.into_iter().map(|mut t| {
+            t.shard = k;
+            t
+        }));
+        self.shards.extend(other.shards);
+    }
+
+    /// Posizione del tensore nel suo file (per leggerlo dal disco).
+    pub fn file_offset(&self, t: &TensorInfo) -> u64 {
+        self.shards[t.shard].data_start + t.offset
     }
 
     pub fn get(&self, key: &str) -> Option<&Value> {
@@ -292,10 +328,22 @@ impl<'a> Gguf<'a> {
         self.tensors.iter().find(|t| t.name == name)
     }
 
-    /// Byte del tensore.
+    /// Byte del tensore; vuoto se il tensore non è in memoria.
     pub fn tensor_data(&self, t: &TensorInfo) -> &'a [u8] {
-        let b = t.bytes().unwrap_or(0) as usize;
-        &self.data[t.offset as usize..t.offset as usize + b]
+        let b = t.bytes().unwrap_or(0);
+        let at = self.file_offset(t);
+        for (start, bytes) in &self.shards[t.shard].parts {
+            if at >= *start && at + b <= start + bytes.len() as u64 {
+                let o = (at - start) as usize;
+                return &bytes[o..o + b as usize];
+            }
+        }
+        &[]
+    }
+
+    /// Il tensore è in memoria (tutto in una delle parti caricate).
+    pub fn in_memory(&self, t: &TensorInfo) -> bool {
+        t.bytes().is_some_and(|b| b == 0 || !self.tensor_data(t).is_empty())
     }
 }
 
