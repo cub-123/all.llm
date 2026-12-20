@@ -645,8 +645,6 @@ pub static FLASH: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBoo
 /// 82 µs per strato con qwen3-14b contro ~240 di attn_part_b).
 pub static FLASH_MIN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(FLASH_MIN_DEFAULT);
 pub const FLASH_MIN_DEFAULT: usize = 0;
-/// attn_flash_b anche dove non è ancora provato: strati a finestra e GPU Ada (passo flash-1).
-pub static FLASH_ALL: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 impl Batch {
     /// Lista dei lanci per il blocco preparato: attn_part_b al posto di attn_flash_b se il
@@ -1830,12 +1828,9 @@ fn build_batch_inner(b: &BatchCtx, gpu: &mut Gpu, vram: &mut VramSet, sysl: &mut
     let (m, c) = (b.m, &b.m.cfg);
     // Attenzione a piastrelle (attn_flash_b) con head_dim 128 e teste di Q multiple di
     // quelle KV (il programma c'è anche per 64, ma nessun modello approvato che va sulla GPU
-    // lo usa: non provato). Sulla 4090 (Ada) e con gli strati a finestra (Muse-Glimmer)
-    // solo dopo il passo flash-1: provato finora solo sul portatile (Blackwell) con Qwen3.
-    let flash = FLASH.load(core::sync::atomic::Ordering::Relaxed)
-        && c.head_dim == 128
-        && c.n_head % c.n_head_kv == 0
-        && ((c.swa == 0 && !ada()) || FLASH_ALL.load(core::sync::atomic::Ordering::Relaxed));
+    // lo usa: non provato). Provato su Blackwell e Ada, con gli strati a finestra e con la
+    // cache a 8 bit.
+    let flash = FLASH.load(core::sync::atomic::Ordering::Relaxed) && c.head_dim == 128 && c.n_head % c.n_head_kv == 0;
     let a = |pa: u64| VA_VRAM + pa;
     let nb = NB as u64;
     let nbu = NB as u32;

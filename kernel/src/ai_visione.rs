@@ -59,14 +59,31 @@ pub(super) fn reserve_for(arch: &str) -> u64 {
     find_for(arch).map_or(0, |f| f.len * 108 / 100 + (512 << 20))
 }
 
+/// Dati dall'intestazione di un file GGUF (per /api/show).
+#[derive(Default)]
+pub(super) struct Header {
+    pub arch: String,
+    pub ctx: u64,
+    pub embd: u64,
+    pub ftype: Option<u32>,
+    pub size_label: Option<String>,
+}
+
 /// Dati dall'intestazione di un file GGUF dell'archivio: architettura, contesto di
-/// addestramento, larghezza (0 se mancano). Solo il primo MiB (il vocabolario può non
-/// entrarci: le chiavi del modello vengono prima).
-pub(super) fn header_of(f: &http::MemFile) -> Option<(String, u64, u64)> {
+/// addestramento, larghezza (0 se mancano), tipo dei pesi ed etichetta della dimensione.
+/// Solo il primo MiB (il vocabolario può non entrarci: le chiavi del modello vengono
+/// prima; general.file_type a volte viene dopo e allora manca).
+pub(super) fn header_of(f: &http::MemFile) -> Option<Header> {
     let get = |head: &[u8]| {
         let arch = allm_llm::gguf::first_string(head, "general.architecture")?;
         let num = |k: &str| allm_llm::gguf::first_value(head, &format!("{}.{}", arch, k)).and_then(|v| v.as_u64()).unwrap_or(0);
-        Some((arch.clone(), num("context_length"), num("embedding_length")))
+        Some(Header {
+            ctx: num("context_length"),
+            embd: num("embedding_length"),
+            ftype: allm_llm::gguf::first_value(head, "general.file_type").and_then(|v| v.as_u64()).map(|v| v as u32),
+            size_label: allm_llm::gguf::first_string(head, "general.size_label"),
+            arch,
+        })
     };
     if f.addr != 0 {
         let bytes: &'static [u8] = unsafe { core::slice::from_raw_parts(f.addr as *const u8, f.len.min(1 << 20) as usize) };

@@ -169,6 +169,8 @@ pub static MODEL_INFO: Mutex<Option<String>> = Mutex::new(None);
 pub static MODEL_NAME: Mutex<Option<String>> = Mutex::new(None);
 /// File del modello caricato (per /api/ps; il gestore HTTP non può prendere i lock del motore).
 pub static MODEL_FILE: Mutex<Option<String>> = Mutex::new(None);
+/// Percentuale degli strati del modello caricato sulla GPU (per /api/ps).
+pub static MODEL_GPU_PCT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 /// Contesto del modello caricato (per /api/show e /api/ps di Ollama).
 pub static MODEL_CTX: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
@@ -633,18 +635,21 @@ fn handle(
         ("GET", "/api/ps") => {
             // Nome con cui il client può richiamare il modello (file senza .gguf) e hash.
             let file = MODEL_FILE.try_lock().and_then(|g| g.clone());
-            let digest = match file.as_ref() {
-                Some(f) => FILES.lock().iter().find(|x| &x.name == f).map(|x| x.sha256.clone()).unwrap_or_default(),
-                None => String::new(),
+            let (digest, size) = match file.as_ref() {
+                Some(f) => FILES.lock().iter().find(|x| &x.name == f).map(|x| (x.sha256.clone(), x.len)).unwrap_or_default(),
+                None => (String::new(), 0),
             };
+            let pct = MODEL_GPU_PCT.load(core::sync::atomic::Ordering::Relaxed) as u64;
             let id = file.as_deref().map(model_id).map(String::from);
             let items = match id.as_ref() {
                 Some(n) => format!(
-                    "{{\"name\":\"{n}\",\"model\":\"{n}\",\"size\":0,\"size_vram\":0,\"digest\":\"{dg}\",\"details\":{{\"format\":\"gguf\"}},\"expires_at\":\"{e}\",\"context_length\":{c}}}",
+                    "{{\"name\":\"{n}\",\"model\":\"{n}\",\"size\":{sz},\"size_vram\":{sv},\"digest\":\"{dg}\",\"details\":{{\"format\":\"gguf\"}},\"expires_at\":\"{e}\",\"context_length\":{c}}}",
                     n = json_escape(n),
                     // Il modello resta caricato: scadenza lontana (il client vuole una data).
                     e = "2099-12-31T23:59:59Z",
                     dg = digest,
+                    sz = size,
+                    sv = size * pct / 100,
                     c = MODEL_CTX.load(core::sync::atomic::Ordering::Relaxed)
                 ),
                 None => String::new(),

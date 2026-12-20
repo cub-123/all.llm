@@ -147,11 +147,10 @@ pub fn step(name: &str) -> bool {
             use core::sync::atomic::Ordering::Relaxed;
             let v: usize = n[6..].parse().unwrap_or(1);
             gsp::llm::FLASH.store(v != 0, Relaxed);
-            gsp::llm::FLASH_ALL.store(v == 1, Relaxed);
             gsp::llm::FLASH_MIN.store(if v == 1 { 0 } else { v }, Relaxed);
             Ok(match v {
                 0 => String::from("al prossimo caricamento attenzione un token per gruppo nella domanda a blocchi (attn_part_b)"),
-                1 => String::from("attenzione a piastrelle (attn_flash_b) in tutti i blocchi della domanda, anche con gli strati a finestra e sulle GPU Ada (al prossimo caricamento)"),
+                1 => String::from("attenzione a piastrelle (attn_flash_b) in tutti i blocchi della domanda (al prossimo caricamento)"),
                 _ => format!("attenzione a piastrelle (attn_flash_b) nei blocchi da {} posizioni in su", v),
             })
         }

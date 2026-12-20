@@ -369,6 +369,7 @@ fn unload_all() {
     *http::MODEL_INFO.lock() = None;
     *http::MODEL_NAME.lock() = None;
     *http::MODEL_FILE.lock() = None;
+    http::MODEL_GPU_PCT.store(0, Ordering::Relaxed);
 }
 
 /// File del modello caricato (per scegliere il modello chiesto da un client).
@@ -403,6 +404,13 @@ fn publish_info(e: &Engine, tps: f64) {
     ));
     *http::MODEL_NAME.lock() = Some(e.name.clone());
     *http::MODEL_FILE.lock() = Some(e.file.clone());
+    let pct = match &e.gpu {
+        Some(g) if g.first_layer() > 0 => ((g.n_layer() - g.first_layer()) * 100 / g.n_layer().max(1)) as u32,
+        Some(g) if g.cpu_embed() => 99,
+        Some(_) => 100,
+        None => 0,
+    };
+    http::MODEL_GPU_PCT.store(pct, Ordering::Relaxed);
     http::MODEL_CTX.store(e.state.ctx, Ordering::Relaxed);
 }
 
@@ -1384,14 +1392,45 @@ pub fn show_json(name: &str) -> String {
             }
         }
     };
-    let (arch, ctx_train, embd) = file.as_ref().and_then(vision::header_of).unwrap_or_default();
-    // Parametri stimati dai byte e dai bit per peso del formato nel nome del file.
+    let h = file.as_ref().and_then(vision::header_of).unwrap_or_default();
+    let (arch, ctx_train, embd) = (h.arch, h.ctx, h.embd);
+    // Formato: general.file_type del GGUF (tipi di llama.cpp), altrimenti dal nome del file.
     let fname = file.as_ref().map(|f| f.name.to_ascii_uppercase()).unwrap_or_default();
-    let bpw = [("BF16", 16.0), ("F16", 16.0), ("Q8_0", 8.5), ("Q6_K", 6.56), ("Q5_K", 5.5), ("Q4_K", 4.5), ("Q4_0", 4.5), ("IQ4", 4.25), ("Q3_K", 3.4), ("Q2_K", 2.6)]
-        .iter()
-        .find(|(q, _)| fname.contains(q))
-        .map_or(4.5, |x| x.1);
-    let params = file.as_ref().map_or(0.0, |f| ((f.len as f64 * 8.0 / bpw / 1e8 + 0.5) as u64) as f64 * 1e8);
+    const FTYPES: [(u32, &str, f64); 22] = [
+        (0, "F32", 32.0), (1, "F16", 16.0), (2, "Q4_0", 4.5), (3, "Q4_1", 5.0), (7, "Q8_0", 8.5), (8, "Q5_0", 5.5),
+        (9, "Q5_1", 6.0), (10, "Q2_K", 2.6), (11, "Q3_K_S", 3.5), (12, "Q3_K_M", 3.9), (13, "Q3_K_L", 4.3),
+        (14, "Q4_K_S", 4.6), (15, "Q4_K_M", 4.85), (16, "Q5_K_S", 5.5), (17, "Q5_K_M", 5.7), (18, "Q6_K", 6.56),
+        (21, "Q2_K_S", 2.6), (25, "IQ4_NL", 4.5), (30, "IQ4_XS", 4.25), (32, "BF16", 16.0), (26, "IQ3_S", 3.4), (27, "IQ3_M", 3.7),
+    ];
+    let by_name = FTYPES.iter().filter(|t| fname.contains(t.1)).max_by_key(|t| t.1.len());
+    let mut ft = h.ftype.and_then(|n| FTYPES.iter().find(|t| t.0 == n)).or(by_name);
+    // Parametri: dall'etichetta del GGUF ("32B", "35B-A3B", "600M") o dal nome del file (il
+    // primo pezzo fra trattini come "30B"), altrimenti stimati dai byte del file e dai bit
+    // per peso del formato.
+    let size_of = |l: &str| -> Option<f64> {
+        let (num, mul) = match l.as_bytes().last()? {
+            b'B' | b'b' => (&l[..l.len() - 1], 1e9),
+            b'M' | b'm' => (&l[..l.len() - 1], 1e6),
+            b'T' | b't' => (&l[..l.len() - 1], 1e12),
+            _ => return None,
+        };
+        let v: f64 = num.parse().ok()?;
+        Some(v * mul)
+    };
+    let from_label = h.size_label.as_deref().and_then(|l| size_of(l.split('-').next()?));
+    let from_name = file.as_ref().and_then(|f| http::model_id(&f.name).split(['-', '_', ':']).find_map(size_of));
+    let known = from_label.or(from_name);
+    // Formato sconosciuto ma parametri noti: il formato con i bit per peso più vicini.
+    if ft.is_none() {
+        if let (Some(p), Some(f)) = (known, file.as_ref()) {
+            let b = f.len as f64 * 8.0 / p;
+            // Solo i formati K e IQ (i vecchi Q4_1/Q5_0 hanno bit per peso simili ai K misti).
+            ft = FTYPES.iter().filter(|t| t.1.contains("_K") || t.1.starts_with("IQ")).min_by(|x, y| (x.2 - b).abs().total_cmp(&(y.2 - b).abs()));
+        }
+    }
+    let quant = ft.map_or("", |t| t.1);
+    let bpw = ft.map_or(4.5, |t| t.2);
+    let params = known.unwrap_or_else(|| file.as_ref().map_or(0.0, |f| ((f.len as f64 * 8.0 / bpw / 1e8 + 0.5) as u64) as f64 * 1e8));
     let digest = file.as_ref().map(|f| f.sha256.clone()).unwrap_or_default();
     let mut caps = alloc::vec!["\"completion\"", "\"tools\""];
     if matches!(arch.as_str(), "qwen4exp" | "qwen3" | "muse-glimmer") {
@@ -1400,11 +1439,14 @@ pub fn show_json(name: &str) -> String {
     if vision::has_projector(&arch) {
         caps.push("\"vision\"");
     }
+    // Contesto: quello scelto al caricamento se è il modello caricato, altrimenti quello di
+    // addestramento.
+    let loaded = http::MODEL_FILE.try_lock().and_then(|g| g.clone());
+    let is_loaded = loaded.is_some() && loaded.as_deref() == file.as_ref().map(|f| f.name.as_str());
     let ctx = match http::MODEL_CTX.load(Ordering::Relaxed) {
-        0 => ctx_train as usize,
-        c => c,
+        c if is_loaded && c > 0 => c,
+        _ => ctx_train as usize,
     };
-    let quant = fname.rsplit(['-', '.']).nth(1).unwrap_or("");
     format!(
         "{{\"modelfile\":\"\",\"parameters\":\"num_ctx {c}\",\"template\":\"\",\"digest\":\"{d}\",\
          \"details\":{{\"format\":\"gguf\",\"family\":\"{a}\",\"parameter_size\":\"{ps:.1}B\",\"quantization_level\":\"{q}\"}},\

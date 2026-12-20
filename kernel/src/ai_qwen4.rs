@@ -156,6 +156,7 @@ fn publish_info(e: &Engine4, tps: f64) {
     ));
     *http::MODEL_NAME.lock() = Some(e.name.clone());
     *http::MODEL_FILE.lock() = Some(e.file.clone());
+    http::MODEL_GPU_PCT.store(if e.gpu.is_some() { 100 } else { 0 }, Ordering::Relaxed);
     http::MODEL_CTX.store(ctx_of(e), Ordering::Relaxed);
 }
 
