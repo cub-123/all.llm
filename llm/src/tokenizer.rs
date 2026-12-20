@@ -6,6 +6,13 @@
 //! con k = 1 per Qwen e k = 3 per Llama 3. Per Qwen4 (`pre = "qwen4"`, regola QWEN35 di
 //! llama.cpp) i segni combinanti `\p{M}` contano come lettere e ogni pezzo si cerca prima
 //! intero nel vocabolario (`ignore_merges`, come tiktoken).
+//!
+//! Per Muse-Glimmer (`pre = "inkling2"`, regola GPT4O di llama.cpp) le parole seguono
+//! l'espressione di o200k, con maiuscole e minuscole:
+//! `[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|`
+//! `[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|`
+//! `\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+`; `ignore_merges`. Il BOS
+//! (`<|begin_of_text|>`) si aggiunge, come fa llama.cpp con l'id del BOS del GGUF.
 
 use crate::gguf::Gguf;
 use alloc::collections::BTreeMap;
@@ -29,6 +36,8 @@ pub struct Tokenizer {
     pub pre: String,
     /// Qwen4: segni combinanti come lettere e pezzi interi prima delle merge.
     qwen4: bool,
+    /// Parole stile o200k (Muse-Glimmer); pezzi interi prima delle merge.
+    o200k: bool,
     /// Token di fine per Qwen4 (`<|im_end|>` e `<|endoftext|>`): gli altri token di
     /// controllo (`<think>`, `</think>`, ...) fanno parte del testo generato.
     stops: Vec<u32>,
@@ -83,6 +92,117 @@ impl Classes {
     fn other(self, c: char) -> bool {
         !c.is_whitespace() && !self.letter(c) && !is_number(c)
     }
+}
+
+/// Lettere "maiuscole" e "minuscole" di o200k: [Lu Lt Lm Lo M] e [Ll Lm Lo M] (dalle proprietà
+/// Uppercase/Lowercase di Unicode: le lettere né maiuscole né minuscole stanno in tutte e due).
+fn o200k_upper(c: char) -> bool {
+    (is_letter(c) && !c.is_lowercase()) || is_mark(c)
+}
+fn o200k_lower(c: char) -> bool {
+    (is_letter(c) && !c.is_uppercase()) || is_mark(c)
+}
+
+/// Pre-tokenizzazione di o200k (GPT-4o, Llama 4, Muse-Glimmer): vedi l'espressione in cima.
+pub fn pretokenize_o200k(text: &str) -> Vec<&str> {
+    let letter = |c: char| is_letter(c) || is_mark(c);
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let n = chars.len();
+    let off = |i: usize| if i < n { chars[i].0 } else { text.len() };
+    // Parola da `i` (senza il carattere iniziale facoltativo): U*L+ (prima) o U+L*, poi la
+    // contrazione; fine della parola o None.
+    let word = |i: usize| -> Option<usize> {
+        let run = |from: usize, f: &dyn Fn(char) -> bool| {
+            let mut j = from;
+            while j < n && f(chars[j].1) {
+                j += 1;
+            }
+            j
+        };
+        let ku = run(i, &o200k_upper);
+        // U*L+: il più lungo tratto di U seguito da almeno una L (all'indietro come una regex).
+        let mut end = None;
+        let mut k = ku;
+        loop {
+            if k < n && o200k_lower(chars[k].1) {
+                end = Some(run(k, &o200k_lower));
+                break;
+            }
+            if k == i {
+                break;
+            }
+            k -= 1;
+        }
+        // U+L*
+        if end.is_none() && ku > i {
+            end = Some(run(ku, &o200k_lower));
+        }
+        let mut e = end?;
+        // (?i:'s|'t|'re|'ve|'m|'ll|'d)
+        if e < n && chars[e].1 == '\'' {
+            let lower = |k: usize| chars.get(k).map(|x| x.1.to_ascii_lowercase());
+            e = match (lower(e + 1), lower(e + 2)) {
+                (Some('r'), Some('e')) | (Some('v'), Some('e')) | (Some('l'), Some('l')) => e + 3,
+                (Some('s'), _) | (Some('t'), _) | (Some('m'), _) | (Some('d'), _) => e + 2,
+                _ => e,
+            };
+        }
+        Some(e)
+    };
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < n {
+        let c = chars[i].1;
+        let mut end = None;
+        // 1-2) parole, con un eventuale carattere iniziale non lettera/cifra/a capo
+        if letter(c) {
+            end = word(i);
+        } else if c != '\r' && c != '\n' && !is_number(c) && i + 1 < n && letter(chars[i + 1].1) {
+            end = word(i + 1);
+        }
+        // 3) cifre (al massimo 3)
+        if end.is_none() && is_number(c) {
+            let mut j = i;
+            while j < n && j - i < 3 && is_number(chars[j].1) {
+                j += 1;
+            }
+            end = Some(j);
+        }
+        // 4) uno spazio facoltativo, punteggiatura, poi a capo e barre
+        let other = |c: char| !c.is_whitespace() && !letter(c) && !is_number(c);
+        if end.is_none() {
+            let j0 = if c == ' ' { i + 1 } else { i };
+            if j0 < n && other(chars[j0].1) {
+                let mut j = j0;
+                while j < n && other(chars[j].1) {
+                    j += 1;
+                }
+                while j < n && matches!(chars[j].1, '\r' | '\n' | '/') {
+                    j += 1;
+                }
+                end = Some(j);
+            }
+        }
+        // 5-7) spazi
+        if end.is_none() && c.is_whitespace() {
+            let mut ws = i;
+            while ws < n && chars[ws].1.is_whitespace() {
+                ws += 1;
+            }
+            let last_nl = (i..ws).rev().find(|&k| chars[k].1 == '\r' || chars[k].1 == '\n');
+            end = Some(if let Some(k) = last_nl {
+                k + 1
+            } else if ws == n || ws - i == 1 {
+                ws
+            } else {
+                ws - 1
+            });
+        }
+        let e = end.unwrap_or(i + 1).max(i + 1);
+        out.push(&text[off(i)..off(e)]);
+        i = e;
+    }
+    out
 }
 
 /// Spezza il testo in parti, secondo l'espressione regolare descritta sopra.
@@ -217,6 +337,7 @@ impl Tokenizer {
         let max_digits = if pre.starts_with("qwen") { 1 } else { 3 };
         let id = |k: &str| g.get_u64(k).map(|v| v as u32);
         let qwen4 = pre == "qwen4" || pre == "qwen35";
+        let o200k = matches!(pre.as_str(), "inkling2" | "gpt-4o" | "llama4");
         let stops = if qwen4 {
             [id("tokenizer.ggml.eos_token_id"), id("tokenizer.ggml.padding_token_id")].into_iter().flatten().collect()
         } else {
@@ -224,6 +345,7 @@ impl Tokenizer {
         };
         Ok(Tokenizer {
             qwen4,
+            o200k,
             stops,
             bos: id("tokenizer.ggml.bos_token_id"),
             eos: id("tokenizer.ggml.eos_token_id"),
@@ -260,8 +382,8 @@ impl Tokenizer {
 
     fn bpe(&self, piece: &str, out: &mut Vec<u32>) {
         let mut buf = [0u8; 4];
-        // ignore_merges (Qwen4, come tiktoken): il pezzo intero, se è nel vocabolario.
-        if self.qwen4 {
+        // ignore_merges (Qwen4 e o200k, come tiktoken): il pezzo intero, se è nel vocabolario.
+        if self.qwen4 || self.o200k {
             let whole: String = piece.bytes().map(|b| self.byte_enc[b as usize]).collect();
             if let Some(&id) = self.vocab.get(&whole) {
                 out.push(id);
@@ -323,7 +445,8 @@ impl Tokenizer {
                 Some((p, s, id)) => (&rest[..p], Some((s.len(), id, p))),
                 None => (rest, None),
             };
-            for piece in pretokenize_with(plain, self.max_digits, self.qwen4) {
+            let pieces = if self.o200k { pretokenize_o200k(plain) } else { pretokenize_with(plain, self.max_digits, self.qwen4) };
+            for piece in pieces {
                 self.bpe(piece, &mut out);
             }
             match special {
@@ -355,6 +478,9 @@ impl Tokenizer {
 /// Conversazione (ruolo, testo) nel formato del modello (per ora ChatML e Llama 3).
 pub fn chat_prompt_messages(arch: &str, messages: &[(&str, &str)]) -> String {
     let mut p = String::new();
+    if arch == "muse-glimmer" {
+        return muse_glimmer_prompt(messages);
+    }
     if arch.starts_with("llama") {
         p.push_str("<|begin_of_text|>");
         for (role, content) in messages {
@@ -388,8 +514,59 @@ pub fn chat_prompt_messages(arch: &str, messages: &[(&str, &str)]) -> String {
     p
 }
 
+/// Muse-Glimmer (modello di conversazione del GGUF, senza strumenti): messaggio di sistema
+/// con le istruzioni del primo messaggio system, livello di ragionamento 8 ("low") e i
+/// destinatari; turni `<|start|>ruolo<|message|>…<|eot|>`; risposta aperta già verso
+/// l'utente (`to=user`), senza la fase di ragionamento privato (`to=self`).
+fn muse_glimmer_prompt(messages: &[(&str, &str)]) -> String {
+    let mut parts: Vec<String> = alloc::vec![
+        String::from("You are an open source large language model trained by Meta Superintelligence Labs"),
+        String::from("Knowledge cutoff: 2026-02-28."),
+    ];
+    let (instructions, rest) = match messages.first() {
+        Some((r, c)) if *r == "system" || *r == "developer" => (Some(c.replace("Reasoning effort", "Reasoning strength").replace("reasoning effort", "reasoning strength")), &messages[1..]),
+        _ => (None, messages),
+    };
+    let has_strength = instructions.as_ref().is_some_and(|i| i.to_lowercase().contains("reasoning strength:"));
+    if let Some(i) = instructions {
+        parts.push(i);
+    }
+    if !has_strength {
+        parts.push(String::from("Reasoning strength: 8."));
+    }
+    parts.push(String::from(
+        "Use the appropriate recipient for each message:\n\n- \"self\": private reasoning and tool planning.\n- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n# Valid recipients: \"self\", \"commentary\", \"user\".",
+    ));
+    let mut p = String::from("<|start|>system<|message|>");
+    p.push_str(&parts.join("\n\n"));
+    p.push_str("<|eot|>");
+    for (role, content) in rest {
+        match *role {
+            "assistant" => p.push_str("<|start|>assistant to=user<|message|>"),
+            "system" | "developer" => {
+                p.push_str("<|start|>");
+                p.push_str(role);
+                p.push_str("<|message|>");
+            }
+            _ => p.push_str("<|start|>user<|message|>"),
+        }
+        p.push_str(content);
+        p.push_str("<|eot|>");
+    }
+    p.push_str("<|start|>assistant to=user<|message|>");
+    p
+}
+
 /// Prompt di chat nel formato del modello (per ora ChatML e Llama 3).
 pub fn chat_prompt(arch: &str, system: Option<&str>, user: &str) -> String {
+    if arch == "muse-glimmer" {
+        let mut m: Vec<(&str, &str)> = Vec::new();
+        if let Some(s) = system {
+            m.push(("system", s));
+        }
+        m.push(("user", user));
+        return muse_glimmer_prompt(&m);
+    }
     let mut p = String::new();
     if arch.starts_with("llama") {
         p.push_str("<|begin_of_text|>");

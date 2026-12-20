@@ -507,7 +507,10 @@ macro_rules! programma {
 }
 
 /// Programmi del motore (tools/gpu-programmi-nvidia.sh).
-static PROGRAMMI: [(&str, Bins); 33] = [
+static PROGRAMMI: [(&str, Bins); 35] = [
+    // Muse-Glimmer: norme sul posto (dopo attenzione e FFN, embedding) e softcap dei logit.
+    programma!("rms_scale"),
+    programma!("logit_cap"),
     // Domanda a blocchi (un token per gl_WorkGroupID.y, prodotti K a piastrelle).
     programma!("matmul_q4k_q8"),
     programma!("matmul_q6k_q8"),
@@ -751,8 +754,9 @@ pub struct NvModel {
     logits: Buf,
     /// Logit scritti dalla GPU nella VRAM (indirizzo virtuale), copiati poi in `logits`.
     logits_vram: u64,
-    /// Posti dei QMD di attn_part (griglia aggiornata a ogni token) e teste di Q.
-    attn_slots: Vec<usize>,
+    /// Posti dei QMD di attn_part (griglia aggiornata a ogni token), con la finestra dello
+    /// strato (0 = tutte le posizioni), e teste di Q.
+    attn_slots: Vec<(usize, usize)>,
     n_head: usize,
     arena: Arena,
     codes: Vec<Code>,
@@ -829,7 +833,7 @@ pub(super) static MAX_LAYERS: core::sync::atomic::AtomicUsize = core::sync::atom
 /// Byte nella VRAM di uno strato senza la cache KV (`None` se un formato non è gestito).
 fn layer_bytes(l: &allm_llm::model::Layer) -> Option<u64> {
     let mut n = 0;
-    for w in [&l.wq, &l.wk, &l.wv, &l.wo, &l.w_gate, &l.w_up, &l.w_down] {
+    for w in [&l.wq, &l.wk, &l.wv, &l.wo, &l.w_gate, &l.w_up, &l.w_down].into_iter().chain(l.attn_gate.as_ref()) {
         let b = mat_bytes(w);
         if b == 0 {
             return None;
@@ -839,6 +843,8 @@ fn layer_bytes(l: &allm_llm::model::Layer) -> Option<u64> {
     }
     let vecs = l.attn_norm.len()
         + l.ffn_norm.len()
+        + l.attn_post_norm.as_ref().map_or(0, |v| v.len())
+        + l.ffn_post_norm.as_ref().map_or(0, |v| v.len())
         + [&l.q_norm, &l.k_norm, &l.q_bias, &l.k_bias, &l.v_bias].iter().map(|v| v.as_ref().map_or(0, |v| v.len())).sum::<usize>();
     Some(n + vecs as u64 * 4 + (7 << 16))
 }
@@ -998,7 +1004,7 @@ struct Batch {
 }
 
 struct Built {
-    attn_slots: Vec<usize>,
+    attn_slots: Vec<(usize, usize)>,
     cmds: Vec<Launch>,
     arena: Arena,
     ctl: Buf,
@@ -1136,7 +1142,10 @@ fn build_inner(
     // successivo legge i suoi risultati). Q, K, V e gate, up sono indipendenti.
     let mut cmds: Vec<Launch> = Vec::new();
     // Posti dei QMD di attn_part: la loro griglia segue la posizione (vedi `set_pos`).
-    let mut attn_slots: Vec<usize> = Vec::new();
+    let mut attn_slots: Vec<(usize, usize)> = Vec::new();
+    // Muse-Glimmer: un vettore di uni per la norma dell'embedding, buffer del gate.
+    let ones = if c.embd_norm { Some(floats(gpu, rpc, st, vram, &alloc::vec![1.0f32; c.n_embd])?) } else { None };
+    let gate_buf = if m.layers.iter().any(|l| l.attn_gate.is_some()) { Some(vram.take(q_dim as u64 * 4)?) } else { None };
     let call_w = |cmds: &mut Vec<Launch>, arena: &mut Arena, name: &str, args: Args, groups: u32, wait: bool| -> Result<(), String> {
         let label = PROGRAMMI.iter().find(|p| p.0 == name).map(|p| p.0).unwrap_or("?");
         cmds.push((arena.launch(prog(name), &args.0, [groups.max(1), 1, 1])?, wait, label, groups));
@@ -1177,6 +1186,9 @@ fn build_inner(
             Kind::F16 => return Err(String::from("embedding F16 sulla GPU NVIDIA non ancora supportato")),
         };
         call(&mut cmds, &mut arena, embd.0, embd.1, g256(c.n_embd))?;
+        if let Some(o) = ones {
+            call(&mut cmds, &mut arena, "rms_scale", Args::new().ptr(a(x)).ptr(a(o)).u(c.n_embd as u32).f(c.rms_eps), 1)?;
+        }
     }
     // Somma residua (x += xb2, se `add`), RMSNorm in xb e, se uno dei prodotti che seguono
     // è in un formato K, quantizzazione di xb in Q8_K: un solo lancio.
@@ -1210,6 +1222,18 @@ fn build_inner(
         let wg = upload_mat(gpu, rpc, st, vram, &layer.w_gate)?;
         let wu = upload_mat(gpu, rpc, st, vram, &layer.w_up)?;
         let wd = upload_mat(gpu, rpc, st, vram, &layer.w_down)?;
+        let wgate = match &layer.attn_gate {
+            Some(t) => Some(upload_mat(gpu, rpc, st, vram, t)?),
+            None => None,
+        };
+        let attn_post = match &layer.attn_post_norm {
+            Some(v) => Some(floats(gpu, rpc, st, vram, v)?),
+            None => None,
+        };
+        let ffn_post = match &layer.ffn_post_norm {
+            Some(v) => Some(floats(gpu, rpc, st, vram, v)?),
+            None => None,
+        };
         let attn_norm = floats(gpu, rpc, st, vram, &layer.attn_norm)?;
         let ffn_norm = floats(gpu, rpc, st, vram, &layer.ffn_norm)?;
         let (qn, kn) = match (&layer.q_norm, &layer.k_norm) {
@@ -1220,10 +1244,17 @@ fn build_inner(
         let (kcl, vcl) = (a(kc + gl * kv_layer), a(vc + gl * kv_layer));
         // Dal secondo strato della GPU la somma residua dello strato precedente (x += xb2)
         // sta qui; nel primo lo stato è completo (embedding o CPU).
-        call(&mut cmds, &mut arena, "add_rmsnorm_q8k", add_rms(attn_norm, l > first, kq(&[&wq, &wk, &wv])), (c.n_embd / 256) as u32)?;
-        for (i, (w, dst)) in [(&wq, q), (&wk, k), (&wv, v)].into_iter().enumerate() {
+        let kq_in = kq(&[&wq, &wk, &wv]) || wgate.as_ref().is_some_and(|w| kq(&[w]));
+        call(&mut cmds, &mut arena, "add_rmsnorm_q8k", add_rms(attn_norm, l > first, kq_in), (c.n_embd / 256) as u32)?;
+        // Q, K, V (e il gate di Muse-Glimmer) dallo stesso ingresso: barriera dopo l'ultimo.
+        let mut proj: Vec<(&Mat, u64)> = alloc::vec![(&wq, q), (&wk, k), (&wv, v)];
+        if let (Some(w), Some(gb)) = (wgate.as_ref(), gate_buf) {
+            proj.push((w, gb));
+        }
+        let np = proj.len();
+        for (i, (w, dst)) in proj.into_iter().enumerate() {
             let (n, args, gr) = matvec(w, xb, a(dst));
-            call_w(&mut cmds, &mut arena, n, args, gr, i == 2)?;
+            call_w(&mut cmds, &mut arena, n, args, gr, i + 1 == np)?;
         }
         // Bias di Q, K, V (Qwen2/Qwen2.5): indipendenti fra loro, barriera dopo l'ultima.
         let mut bias_at: [Option<(u64, u32)>; 3] = [None; 3];
@@ -1279,10 +1310,17 @@ fn build_inner(
                 .f(1.0 / sqrt(c.head_dim as f32))
                 .u((c.rope == Rope::Neox) as u32)
                 .u((qn != 0) as u32)
-                .f(c.rms_eps),
+                .f(c.rms_eps)
+                .u(c.has_rope(l) as u32)
+                .u(if c.is_swa(l) { c.swa as u32 } else { 0 }),
             (c.n_head * nch) as u32,
         )?;
-        attn_slots.push(arena.used - 1);
+        let win = if c.is_swa(l) { c.swa } else { 0 };
+        attn_slots.push((arena.used - 1, win));
+        let (gate_va, gated) = match (wgate.is_some(), gate_buf) {
+            (true, Some(gb)) => (a(gb), 1u32),
+            _ => (0, 0),
+        };
         if kq(&[&wo]) {
             // attn_combine e quantizzazione per il prodotto O in un lancio.
             call(
@@ -1298,7 +1336,10 @@ fn build_inner(
                     .ptr(a(xd))
                     .ptr(a(xs))
                     .u(c.head_dim as u32)
-                    .u(nch as u32),
+                    .u(nch as u32)
+                    .ptr(gate_va)
+                    .u(gated)
+                    .u(win as u32),
                 (c.n_head * c.head_dim / 256) as u32,
             )?;
         } else {
@@ -1306,12 +1347,24 @@ fn build_inner(
                 &mut cmds,
                 &mut arena,
                 "attn_combine",
-                Args::new().ptr(a(part_o)).ptr(a(part_ms)).ptr(a(att_out)).ptr(ctl_va).u(c.head_dim as u32).u(nch as u32),
+                Args::new()
+                    .ptr(a(part_o))
+                    .ptr(a(part_ms))
+                    .ptr(a(att_out))
+                    .ptr(ctl_va)
+                    .u(c.head_dim as u32)
+                    .u(nch as u32)
+                    .ptr(gate_va)
+                    .u(gated)
+                    .u(win as u32),
                 c.n_head as u32,
             )?;
         }
         let (n, args, gr) = matvec(&wo, att_out, a(xb2));
         call(&mut cmds, &mut arena, n, args, gr)?;
+        if let Some(pn) = attn_post {
+            call(&mut cmds, &mut arena, "rms_scale", Args::new().ptr(a(xb2)).ptr(a(pn)).u(c.n_embd as u32).f(c.post_norm_eps), 1)?;
+        }
         call(&mut cmds, &mut arena, "add_rmsnorm_q8k", add_rms(ffn_norm, true, kq(&[&wg, &wu])), (c.n_embd / 256) as u32)?;
         let (n, args, gr) = matvec(&wg, xb, a(hb));
         call_w(&mut cmds, &mut arena, n, args, gr, false)?;
@@ -1330,15 +1383,26 @@ fn build_inner(
         }
         let (n, args, gr) = matvec(&wd, hb, a(xb2));
         call(&mut cmds, &mut arena, n, args, gr)?;
+        if let Some(pn) = ffn_post {
+            call(&mut cmds, &mut arena, "rms_scale", Args::new().ptr(a(xb2)).ptr(a(pn)).u(c.n_embd as u32).f(c.post_norm_eps), 1)?;
+        }
     }
     call(&mut cmds, &mut arena, "add_rmsnorm_q8k", add_rms(out_norm, true, kq(&[&output])), (c.n_embd / 256) as u32)?;
     // Logit nella VRAM: alla fine del token il copy engine li porta nella RAM di sistema in
     // un colpo (scritti uno per uno nella RAM, attraverso il PCIe, costavano 5 ms).
     let (n, args, gr) = matvec(&output, xb, a(logits_vram));
     call(&mut cmds, &mut arena, n, args, gr)?;
+    if c.logit_scale != 1.0 || c.softcap > 0.0 {
+        let args = Args::new().ptr(a(logits_vram)).u(m.output.rows as u32).f(c.logit_scale).f(c.softcap);
+        call(&mut cmds, &mut arena, "logit_cap", args, g256(m.output.rows))?;
+    }
     let dispatches = cmds.len();
-    // Domanda a blocchi: solo con il modello tutto sulla GPU (embedding compreso).
+    // Domanda a blocchi: solo con il modello tutto sulla GPU (embedding compreso), e non
+    // ancora per i modelli con finestra, gate, norme dopo i blocchi o softcap (Muse-Glimmer).
+    let special = c.embd_norm || c.swa > 0 || c.rope_swa_only || c.logit_scale != 1.0 || c.softcap > 0.0
+        || m.layers.iter().any(|l| l.attn_gate.is_some() || l.attn_post_norm.is_some() || l.ffn_post_norm.is_some());
     let (batch, batch_note) = match (cpu_embed, tok) {
+        _ if special => (None, String::from("non ancora per questa architettura (finestra, gate e norme dopo i blocchi)")),
         (false, Some(tok)) => {
             let ctx_b = BatchCtx { m, ctx, codes, layers: &layers_g, tok, output, out_norm, rope, logits_vram };
             match build_batch(&ctx_b, gpu) {
@@ -2262,8 +2326,10 @@ impl NvModel {
         self.ctl.w32(0, pos as u32);
         self.ctl.w32(4, token);
         crate::arch::cpu::clflush_range(self.ctl.pa, 8);
-        let groups = (self.n_head * (pos / 256 + 1)) as u32;
-        for &slot in &self.attn_slots {
+        for &(slot, win) in &self.attn_slots {
+            // Con la finestra i gruppi partono dal primo blocco da 256 che la tocca.
+            let lo = if win > 0 && pos + 1 > win { pos + 1 - win } else { 0 };
+            let groups = (self.n_head * (pos / 256 - lo / 256 + 1)) as u32;
             let off = slot * QMD_SLOT + canale::QMD_GRID_X[ada() as usize] * 4;
             self.arena.qmds.w32(off, groups);
             crate::arch::cpu::clflush_range(self.arena.qmds.pa + off as u64, 4);

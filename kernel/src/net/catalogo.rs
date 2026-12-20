@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 
 /// Architetture che il motore sa eseguire (con tokenizer BPE come Qwen e Llama 3).
 pub fn arch_supported(arch: &str) -> bool {
-    matches!(arch, "llama" | "qwen2" | "qwen3" | "qwen4exp")
+    matches!(arch, "llama" | "qwen2" | "qwen3" | "qwen4exp" | "muse-glimmer")
 }
 
 /// Formato di quantizzazione dal nome del file (convenzione di llama.cpp).

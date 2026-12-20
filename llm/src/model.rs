@@ -1,6 +1,10 @@
 //! Transformer stile Llama / Qwen (decoder, RMSNorm, RoPE, attenzione a
 //! gruppi GQA, MLP SwiGLU). Qwen3 aggiunge la normalizzazione per testa di
-//! Q e K prima della RoPE.
+//! Q e K prima della RoPE. Muse-Glimmer (Meta, `muse-glimmer`) aggiunge: embedding
+//! normalizzato, attenzione a finestra (2048 posizioni) con RoPE in 3 strati su 4 e
+//! attenzione piena senza RoPE negli altri, gate sigmoide sull'uscita dell'attenzione,
+//! norme dopo attenzione e FFN, scala e softcap dei logit (riferimento:
+//! src/models/muse-glimmer.cpp di llama.cpp).
 
 use crate::gguf::Gguf;
 use crate::quant::{self, Scratch, Tensor};
@@ -33,6 +37,33 @@ pub struct Config {
     pub rope_theta: f32,
     pub rms_eps: f32,
     pub rope: Rope,
+    /// Attenzione a finestra: posizioni guardate (0 = nessuna finestra) e strati che la
+    /// usano; con `rope_swa_only` la RoPE solo in quegli strati (gli altri senza posizione).
+    pub swa: usize,
+    pub swa_layers: Vec<bool>,
+    pub rope_swa_only: bool,
+    /// Embedding normalizzato (RMS senza pesi).
+    pub embd_norm: bool,
+    /// Epsilon delle norme dopo attenzione e FFN.
+    pub post_norm_eps: f32,
+    /// Logit moltiplicati per `logit_scale`, poi `cap · tanh(x / cap)` se `softcap` > 0.
+    pub logit_scale: f32,
+    pub softcap: f32,
+}
+
+impl Config {
+    /// Lo strato guarda solo le ultime `swa` posizioni.
+    pub fn is_swa(&self, l: usize) -> bool {
+        self.swa > 0 && self.swa_layers.get(l).copied().unwrap_or(false)
+    }
+    /// Lo strato applica la RoPE a Q e K.
+    pub fn has_rope(&self, l: usize) -> bool {
+        !self.rope_swa_only || self.is_swa(l)
+    }
+    /// Prima posizione guardata dallo strato `l` alla posizione `pos`.
+    pub fn first_pos(&self, l: usize, pos: usize) -> usize {
+        if self.is_swa(l) { (pos + 1).saturating_sub(self.swa) } else { 0 }
+    }
 }
 
 pub struct Layer<'a> {
@@ -51,6 +82,11 @@ pub struct Layer<'a> {
     pub w_gate: Tensor<'a>,
     pub w_up: Tensor<'a>,
     pub w_down: Tensor<'a>,
+    /// Muse-Glimmer: gate sigmoide sull'uscita dell'attenzione (dall'ingresso normalizzato)
+    /// e norme dopo attenzione e FFN.
+    pub attn_gate: Option<Tensor<'a>>,
+    pub attn_post_norm: Option<Vec<f32>>,
+    pub ffn_post_norm: Option<Vec<f32>>,
 }
 
 /// I campi sono pubblici per i motori su GPU, che copiano i pesi nella loro memoria.
@@ -86,7 +122,7 @@ impl<'a> Model<'a> {
     pub fn load(g: &Gguf<'a>) -> Result<Self, String> {
         let arch = String::from(g.get_str("general.architecture").ok_or("architettura non indicata")?);
         let rope = match arch.as_str() {
-            "llama" | "mistral" | "granite" => Rope::Normal,
+            "llama" | "mistral" | "granite" | "muse-glimmer" => Rope::Normal,
             "qwen2" | "qwen3" | "qwen2moe" | "qwen3moe" | "phi3" | "gemma" | "gemma2" | "gemma3" | "stablelm" => {
                 Rope::Neox
             }
@@ -115,8 +151,22 @@ impl<'a> Model<'a> {
             rope_theta: g.get_f32(&k("rope.freq_base")).unwrap_or(10000.0),
             rms_eps: g.get_f32(&k("attention.layer_norm_rms_epsilon")).unwrap_or(1e-6),
             rope,
+            swa: g.get_u64(&k("attention.sliding_window")).unwrap_or(0) as usize,
+            swa_layers: g
+                .get(&k("attention.sliding_window_pattern"))
+                .and_then(|v| v.as_arr())
+                .map(|a| a.iter().map(|v| matches!(v, crate::gguf::Value::Bool(true))).collect())
+                .unwrap_or_default(),
+            rope_swa_only: arch == "muse-glimmer",
+            embd_norm: arch == "muse-glimmer",
+            post_norm_eps: 1e-8,
+            logit_scale: g.get_f32(&k("logit_scale")).unwrap_or(1.0),
+            softcap: g.get_f32(&k("final_logit_softcapping")).unwrap_or(0.0),
             arch,
         };
+        if cfg.swa > 0 && cfg.swa_layers.len() < cfg.n_layer {
+            return Err(String::from("schema degli strati a finestra mancante o incompleto"));
+        }
         if cfg.n_head % cfg.n_head_kv != 0 || cfg.head_dim % 2 != 0 || cfg.head_dim > 512 {
             return Err(String::from("dimensioni delle teste di attenzione non valide"));
         }
@@ -138,6 +188,9 @@ impl<'a> Model<'a> {
                 w_gate: tensor(g, &b("ffn_gate.weight"))?,
                 w_up: tensor(g, &b("ffn_up.weight"))?,
                 w_down: tensor(g, &b("ffn_down.weight"))?,
+                attn_gate: tensor(g, &b("attn_gate.weight")).ok(),
+                attn_post_norm: vector(g, &b("post_attention_norm.weight")).ok(),
+                ffn_post_norm: vector(g, &b("post_ffw_norm.weight")).ok(),
             });
         }
         let out_norm = vector(g, "output_norm.weight")?;
@@ -152,6 +205,7 @@ impl<'a> Model<'a> {
         let mut s = t(&self.tok_embd) + if self.output.data.as_ptr() != self.tok_embd.data.as_ptr() { t(&self.output) } else { 0 };
         for l in &self.layers {
             s += t(&l.wq) + t(&l.wk) + t(&l.wv) + t(&l.wo) + t(&l.w_gate) + t(&l.w_up) + t(&l.w_down);
+            s += l.attn_gate.as_ref().map_or(0, t);
         }
         s
     }
@@ -371,6 +425,7 @@ impl Model<'_> {
         let c = &self.cfg;
         rmsnorm_inplace(&mut st.x, &self.out_norm, c.rms_eps);
         quant::matvec(par, simd, &self.output, &st.x, &mut st.logits, &mut st.scratch);
+        finish_logits(c, &mut st.logits);
         Ok(())
     }
 
@@ -392,6 +447,13 @@ impl Model<'_> {
         let kv_dim = c.n_head_kv * c.head_dim;
         let q_dim = c.n_head * c.head_dim;
         self.tok_embd.dequant_row(token as usize, &mut st.x);
+        if c.embd_norm {
+            let ss = st.x.iter().map(|v| v * v).sum::<f32>() / c.n_embd as f32;
+            let s = 1.0 / libm_sqrt(ss + c.rms_eps);
+            for v in st.x.iter_mut() {
+                *v *= s;
+            }
+        }
 
         for (l, layer) in self.layers.iter().enumerate().take(n) {
             rmsnorm(&mut st.xb[..c.n_embd], &st.x, &layer.attn_norm, c.rms_eps);
@@ -415,8 +477,10 @@ impl Model<'_> {
                     rmsnorm_inplace(h, kn, c.rms_eps);
                 }
             }
-            rope(&mut st.q, c.n_head, c.head_dim, pos, c.rope_theta, c.rope);
-            rope(&mut st.k, c.n_head_kv, c.head_dim, pos, c.rope_theta, c.rope);
+            if c.has_rope(l) {
+                rope(&mut st.q, c.n_head, c.head_dim, pos, c.rope_theta, c.rope);
+                rope(&mut st.k, c.n_head_kv, c.head_dim, pos, c.rope_theta, c.rope);
+            }
 
             let base = l * st.ctx * kv_dim;
             for i in 0..kv_dim {
@@ -433,14 +497,17 @@ impl Model<'_> {
             let att = SyncPtr(st.att.as_mut_ptr());
             let out = SyncPtr(st.att_out.as_mut_ptr());
             let ctx = st.ctx;
+            // Strati a finestra: solo le ultime `swa` posizioni.
+            let p0 = c.first_pos(l, pos);
             par.run(&|t| {
                 let (att, out) = (att, out);
                 for h in t * per..((t + 1) * per).min(c.n_head) {
                     let qh = &q[h * c.head_dim..(h + 1) * c.head_dim];
                     let kvh = h / group;
-                    let a = unsafe { core::slice::from_raw_parts_mut(att.0.add(h * ctx), pos + 1) };
+                    let a = unsafe { core::slice::from_raw_parts_mut(att.0.add(h * ctx), pos + 1 - p0) };
                     let mut max = f32::NEG_INFINITY;
                     for (ti, at) in a.iter_mut().enumerate() {
+                        let ti = ti + p0;
                         let ko = base + ti * kv_dim + kvh * c.head_dim;
                         let kh = &kc[ko..ko + c.head_dim];
                         let mut s = 0.0;
@@ -458,6 +525,7 @@ impl Model<'_> {
                     let o = unsafe { core::slice::from_raw_parts_mut(out.0.add(h * c.head_dim), c.head_dim) };
                     o.fill(0.0);
                     for (ti, at) in a.iter().enumerate() {
+                        let ti = ti + p0;
                         let w = at / sum;
                         let vo = base + ti * kv_dim + kvh * c.head_dim;
                         for d in 0..c.head_dim {
@@ -466,7 +534,17 @@ impl Model<'_> {
                     }
                 }
             });
+            // Gate sigmoide dall'ingresso normalizzato dell'attenzione (ancora in xb).
+            if let Some(gw) = &layer.attn_gate {
+                quant::matvec(par, simd, gw, &st.xb[..c.n_embd], &mut st.q, &mut st.scratch);
+                for i in 0..q_dim {
+                    st.att_out[i] *= 1.0 / (1.0 + exp(-st.q[i]));
+                }
+            }
             quant::matvec(par, simd, &layer.wo, &st.att_out[..q_dim], &mut st.xb[..c.n_embd], &mut st.scratch);
+            if let Some(pn) = &layer.attn_post_norm {
+                rmsnorm_inplace(&mut st.xb[..c.n_embd], pn, c.post_norm_eps);
+            }
             for i in 0..c.n_embd {
                 st.x[i] += st.xb[i];
             }
@@ -480,6 +558,9 @@ impl Model<'_> {
                 st.hb[i] = g / (1.0 + exp(-g)) * st.hb2[i];
             }
             quant::matvec(par, simd, &layer.w_down, &st.hb, &mut st.xb[..c.n_embd], &mut st.scratch);
+            if let Some(pn) = &layer.ffn_post_norm {
+                rmsnorm_inplace(&mut st.xb[..c.n_embd], pn, c.post_norm_eps);
+            }
             for i in 0..c.n_embd {
                 st.x[i] += st.xb[i];
             }
@@ -487,6 +568,31 @@ impl Model<'_> {
         st.pos += 1;
         Ok(())
     }
+}
+
+/// Logit finali: scala e softcap (`cap · tanh(x / cap)`), se il modello li ha.
+pub fn finish_logits(c: &Config, logits: &mut [f32]) {
+    if c.logit_scale != 1.0 {
+        for v in logits.iter_mut() {
+            *v *= c.logit_scale;
+        }
+    }
+    if c.softcap > 0.0 {
+        for v in logits.iter_mut() {
+            *v = c.softcap * tanh(*v / c.softcap);
+        }
+    }
+}
+
+pub(crate) fn tanh(x: f32) -> f32 {
+    if x > 15.0 {
+        return 1.0;
+    }
+    if x < -15.0 {
+        return -1.0;
+    }
+    let e = exp(2.0 * x);
+    (e - 1.0) / (e + 1.0)
 }
 
 /// Verifica delle funzioni matematiche interne.

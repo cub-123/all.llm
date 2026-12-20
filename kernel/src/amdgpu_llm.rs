@@ -510,6 +510,13 @@ pub fn load_layers(m: &Model, ctx: usize, end: usize) -> Result<GpuModel, String
 
 fn check_dims(m: &Model) -> Result<(), String> {
     let c = &m.cfg;
+    // Finestra, strati senza RoPE, gate, norme dopo i blocchi, softcap (Muse-Glimmer): non
+    // ancora nei programmi della GPU AMD.
+    if c.embd_norm || c.swa > 0 || c.rope_swa_only || c.logit_scale != 1.0 || c.softcap > 0.0
+        || m.layers.iter().any(|l| l.attn_gate.is_some() || l.attn_post_norm.is_some() || l.ffn_post_norm.is_some())
+    {
+        return Err(format!("architettura {} non ancora supportata sulla GPU AMD", c.arch));
+    }
     if c.head_dim > 128 || c.head_dim % 8 != 0 || c.n_embd % 256 != 0 || c.n_ff % 256 != 0 {
         return Err(String::from("dimensioni del modello non gestite sulla GPU"));
     }

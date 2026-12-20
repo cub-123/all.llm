@@ -16,7 +16,7 @@ if [ "$sm" != 120 ]; then
     mkdir -p "$out"
 fi
 nak() { tools/nak-compila.sh "$1" "$2" "$sm"; }
-for prog in attn_rope attn_combine swiglu add inc embed_q8 embed_q4k embed_q6k quant_q8k swiglu_q8k add_rmsnorm_q8k attn_combine_q8k matvec_q4k_q8 matvec_q6k_q8; do
+for prog in attn_rope attn_combine rms_scale logit_cap swiglu add inc embed_q8 embed_q4k embed_q6k quant_q8k swiglu_q8k add_rmsnorm_q8k attn_combine_q8k matvec_q4k_q8 matvec_q6k_q8; do
     def=$(tr '[:lower:]' '[:upper:]' <<<"$prog")
     NAK_DEFINES="-DPROG_$def" nak "$dir/inferenza.comp" "$out/$prog"
 done

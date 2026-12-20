@@ -112,7 +112,9 @@ model_test() {
     web=$!
     sleep 1
     curl -sf --max-time 5 -X POST --data "http://$myip:18000/$name" "http://$aip/api/scarica" >/dev/null || true
-    for _ in $(seq 1 240); do
+    # Attese proporzionali al modello (almeno 2 minuti; 20 MB/s per scaricarlo e caricarlo).
+    local attesa=$(( $(stat -L -c %s "$ALLM_MODELLO") / 20000000 + 120 ))
+    for _ in $(seq 1 $((attesa * 2))); do
         stato=$(curl -sf --max-time 5 "http://$aip/api/stato" | python3 -c "import json,sys; d=json.load(sys.stdin)['download']; print(d['stato'] if d else '')" 2>/dev/null || true)
         [ "$stato" = "completato" ] || [ "$stato" = "fallito" ] && break
         sleep 0.5
@@ -121,7 +123,7 @@ model_test() {
     echo "Download: ${stato:-nessuna risposta da all.llm} ($(curl -sf --max-time 5 "http://$aip/api/stato" | python3 -c "import json,sys; d=json.load(sys.stdin)['download']; print(round(d.get('media_bps',0)/1e6), 'MB/s in', d.get('secondi'), 's')" 2>/dev/null))"
     [ "$stato" = "completato" ] || return 0
     curl -sf --max-time 5 -X POST --data "$name" "http://$aip/api/carica" >/dev/null || true
-    for _ in $(seq 1 120); do grep -qE "Prova di generazione|Modello non caricato" "$out/console-rete.txt" && break; sleep 1; done
+    for _ in $(seq 1 "$attesa"); do grep -qE "Prova di generazione|Modello non caricato" "$out/console-rete.txt" && break; sleep 1; done
     python3 "$(dirname "$0")/verifica-api.py" --openai "http://$aip" --ollama "http://$aip:11434" \
         --modello "${name%.gguf}" 2>&1 | tee "$out/verifica-api.txt" || true
 }

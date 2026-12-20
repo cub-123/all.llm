@@ -1,6 +1,7 @@
 //! Prova del motore di inferenza su Linux, con un modello GGUF vero.
 //!
 //! Uso: cargo run --release --features std --bin allm-cli -- modello.gguf "domanda" [token_max] [thread]
+//! oppure `modello.gguf --token testo.txt` (solo i token del testo).
 //!
 //! Stampa i token del prompt e quelli generati (scelta greedy), così si
 //! possono confrontare con llama.cpp sullo stesso file.
@@ -31,6 +32,12 @@ fn main() {
     let file = std::fs::read(&args[1]).expect("lettura del modello");
     let g = Gguf::parse(&file).expect("GGUF non valido");
     let tk = Tokenizer::load(&g).expect("tokenizer non supportato");
+    // "--token": solo i token del testo (per confrontarli con llama-tokenize).
+    if args[2] == "--token" {
+        let text = std::fs::read_to_string(&args[3]).expect("lettura del testo");
+        println!("{:?}", tk.encode(&text, tk.add_bos));
+        return;
+    }
     let simd = if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") && is_x86_feature_detected!("f16c") {
         Simd::Avx2
     } else {

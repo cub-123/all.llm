@@ -683,6 +683,11 @@ layout(push_constant) uniform P {
     uint neox;
     uint norm;
     float eps;
+    // 0: niente RoPE (strati senza posizione di Muse-Glimmer).
+    uint rope_on;
+    // Finestra: solo le ultime `win` posizioni (0 = tutte); i gruppi partono dal primo
+    // blocco da 256 che la tocca.
+    uint win;
 } p;
 
 // Con -DHEAD_DIM=n la dimensione è una costante: i cicli si srotolano e le letture della
@@ -715,7 +720,9 @@ float norm_rope(F32R x, F32R w, uint base, uint i, uint pos) {
     }
     barrier();
     float r = 0.0;
-    if (i < HD) {
+    if (i < HD && p.rope_on == 0u) {
+        r = hv[i];
+    } else if (i < HD) {
         uint half_dim = HD >> 1;
         uint pair, j;
         bool first;
@@ -745,8 +752,10 @@ void main() {
     // Testa che varia più in fretta: la griglia (n_head * blocchi fino alla posizione)
     // la aggiorna la CPU a ogni token.
     uint h = gl_WorkGroupID.x % p.n_head;
-    uint c = gl_WorkGroupID.x / p.n_head;
     uint pos = p.ctl.v[0];
+    // Prima posizione guardata e primo blocco (con la finestra).
+    uint lo = p.win > 0u && pos + 1u > p.win ? pos + 1u - p.win : 0u;
+    uint c = lo / 256u + gl_WorkGroupID.x / p.n_head;
     uint t0 = c * 256u;
     if (t0 > pos) {
         return;
@@ -776,7 +785,7 @@ void main() {
     barrier();
     uint t = t0 + lid;
     float s = neg_inf();
-    if (t <= pos) {
+    if (t <= pos && t >= lo) {
         float d = 0.0;
         if (t == pos) {
             // Stessi conti e stesso ordine delle somme della lettura dalla cache.
@@ -801,7 +810,7 @@ void main() {
         s = d * p.scale;
     }
     float m = group_max(s);
-    float ev = t <= pos ? exp(s - m) : 0.0;
+    float ev = t <= pos && t >= lo ? exp(s - m) : 0.0;
     float sum = group_sum(ev);
     e[lid] = ev;
     barrier();
@@ -867,6 +876,11 @@ layout(push_constant) uniform P {
     uint nch;
 #ifdef BATCH
     uint n_head;
+#else
+    // Gate sigmoide dell'uscita (Muse-Glimmer; gated = 0: niente) e finestra.
+    F32R gate;
+    uint gated;
+    uint win;
 #endif
 } p;
 
@@ -880,22 +894,78 @@ void main() {
 #else
     uint h = gl_WorkGroupID.x;
 #endif
-    uint nc = pos_of(p.ctl) / 256u + 1u;
+    uint pos = pos_of(p.ctl);
+    uint nc = pos / 256u + 1u;
+    uint c0 = 0u;
+#ifndef BATCH
+    if (p.win > 0u && pos + 1u > p.win) {
+        c0 = (pos + 1u - p.win) / 256u;
+    }
+#endif
     uint ms = h * p.nch * 2u;
     float mx = neg_inf();
-    for (uint c = 0u; c < nc; c++) {
+    for (uint c = c0; c < nc; c++) {
         mx = max(mx, p.part_ms.v[ms + 2u * c]);
     }
     float tot = 0.0;
-    for (uint c = 0u; c < nc; c++) {
+    for (uint c = c0; c < nc; c++) {
         tot += exp(p.part_ms.v[ms + 2u * c] - mx) * p.part_ms.v[ms + 2u * c + 1u];
     }
     for (uint d = gl_LocalInvocationID.x; d < p.head_dim; d += 256u) {
         float o = 0.0;
-        for (uint c = 0u; c < nc; c++) {
+        for (uint c = c0; c < nc; c++) {
             o += exp(p.part_ms.v[ms + 2u * c] - mx) * p.part_o.v[(h * p.nch + c) * p.head_dim + d];
         }
-        p.outv.v[h * p.head_dim + d] = o / tot;
+        o = o / tot;
+#ifndef BATCH
+        if (p.gated != 0u) {
+            o *= 1.0 / (1.0 + exp(-p.gate.v[h * p.head_dim + d]));
+        }
+#endif
+        p.outv.v[h * p.head_dim + d] = o;
+    }
+}
+
+#elif defined(PROG_RMS_SCALE)
+// x = x / sqrt(media(x²) + eps) · w, sul posto (un gruppo): norme dopo attenzione e FFN e
+// norma dell'embedding di Muse-Glimmer (w = 1).
+layout(push_constant) uniform P {
+    F32 x;
+    F32R w;
+    uint n;
+    float eps;
+} p;
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    float s2 = 0.0;
+    for (uint i = lid; i < p.n; i += 256u) {
+        float v = p.x.v[i];
+        s2 += v * v;
+    }
+    float sc = 1.0 / sqrt(group_sum(s2) / float(p.n) + p.eps);
+    for (uint i = lid; i < p.n; i += 256u) {
+        p.x.v[i] = p.x.v[i] * sc * p.w.v[i];
+    }
+}
+
+#elif defined(PROG_LOGIT_CAP)
+// Logit finali: x · scala, poi cap · tanh(x / cap) se cap > 0 (Muse-Glimmer).
+layout(push_constant) uniform P {
+    F32 x;
+    uint n;
+    float scale;
+    float cap;
+} p;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i < p.n) {
+        float v = p.x.v[i] * p.scale;
+        if (p.cap > 0.0) {
+            v = p.cap * tanh(v / p.cap);
+        }
+        p.x.v[i] = v;
     }
 }
 
@@ -1062,6 +1132,11 @@ layout(push_constant) uniform P {
 #ifdef BATCH
     // Dimensione dell'uscita di un token (n_head * head_dim).
     uint n;
+#else
+    // Gate sigmoide dell'uscita (Muse-Glimmer; gated = 0: niente) e finestra.
+    F32R gate;
+    uint gated;
+    uint win;
 #endif
 } p;
 
@@ -1079,20 +1154,32 @@ void main() {
     // Testa fra quelle di tutti i token del blocco (le uscite di attn_part sono per token).
     uint h = TB * (nq / p.head_dim) + oi / p.head_dim;
     uint dd = oi % p.head_dim;
-    uint nc = pos_of(p.ctl) / 256u + 1u;
+    uint pos = pos_of(p.ctl);
+    uint nc = pos / 256u + 1u;
+    uint c0 = 0u;
+#ifndef BATCH
+    if (p.win > 0u && pos + 1u > p.win) {
+        c0 = (pos + 1u - p.win) / 256u;
+    }
+#endif
     uint ms = h * p.nch * 2u;
     float mx = neg_inf();
-    for (uint c = 0u; c < nc; c++) {
+    for (uint c = c0; c < nc; c++) {
         mx = max(mx, p.part_ms.v[ms + 2u * c]);
     }
     float tot = 0.0;
     float o = 0.0;
-    for (uint c = 0u; c < nc; c++) {
+    for (uint c = c0; c < nc; c++) {
         float e = exp(p.part_ms.v[ms + 2u * c] - mx);
         tot += e * p.part_ms.v[ms + 2u * c + 1u];
         o += e * p.part_o.v[(h * p.nch + c) * p.head_dim + dd];
     }
     o = o / tot;
+#ifndef BATCH
+    if (p.gated != 0u) {
+        o *= 1.0 / (1.0 + exp(-p.gate.v[oi]));
+    }
+#endif
     p.outv.v[TB * nq + oi] = o;
     quant_block(b + TB * (nq >> 8), o, true, p.q, p.d, p.s);
 }
