@@ -86,7 +86,7 @@ pub fn set_pci(pci: Pci) {
 }
 
 /// Passi del driver che si possono chiedere dalla rete (POST /api/nvidia/passo).
-pub const STEP_NAMES: &[&str] = &["firmware", "avvio-stato", "fwsec", "frts", "gsp", "info", "copia", "copia-vram", "calcolo", "memoria", "matvec", "barriere", "pstato", "potenza", "modello", "modello-profilo", "modello-energia", "modello-lungo", "barriera-0", "barriera-1", "barriera-2", "barriera-3", "barriera-4"];
+pub const STEP_NAMES: &[&str] = &["firmware", "avvio-stato", "fwsec", "frts", "gsp", "info", "copia", "copia-vram", "calcolo", "memoria", "matvec", "barriere", "pstato", "potenza", "modello", "modello-profilo", "modello-energia", "modello-lungo", "misto-0", "misto-1", "barriera-0", "barriera-1", "barriera-2", "barriera-3", "barriera-4"];
 
 /// Passo che si può chiedere dalla rete: quelli di `STEP_NAMES` e "strati-N".
 pub fn is_step(name: &str) -> bool {
@@ -111,6 +111,14 @@ pub fn step(name: &str) -> bool {
         "pstato" => gsp::pstate_test(),
         "potenza" => gsp::power_test(),
         n if n.starts_with("strati-") => gsp::set_max_layers(n[7..].parse().unwrap_or(0)),
+        "misto-0" | "misto-1" => {
+            crate::ai::NO_MIX.store(name == "misto-0", core::sync::atomic::Ordering::Relaxed);
+            Ok(String::from(if name == "misto-0" {
+                "al prossimo caricamento niente divisione con le schede AMD"
+            } else {
+                "al prossimo caricamento le schede AMD prendono gli strati che la NVIDIA non tiene"
+            }))
+        }
         b if b.starts_with("barriera-") => gsp::set_barrier(b[9..].parse().unwrap_or(99)),
         // Modello caricato: gli stessi token sulla CPU e sulla GPU (come per la GPU AMD).
         "modello" => crate::ai::gpu_test(),

@@ -471,10 +471,53 @@ fn plan(m: &Model, ctx: usize, exact: bool, cards: &[(usize, u64)]) -> Result<Pl
 /// gli ultimi strati e l'uscita; embedding e primi strati restano alla CPU.
 pub fn load(m: &Model, ctx: usize, exact: bool) -> Result<GpuModel, String> {
     let t0 = crate::arch::cpu::rdtsc();
+    check_dims(m)?;
+    let cards = cards_ready()?;
+    let p = plan(m, ctx, exact, &cards)?;
+    load_plan(m, p, true, t0)
+}
+
+/// Solo strati, senza uscita, per una GPU di un'altra marca che fa gli strati successivi e
+/// l'uscita (la NVIDIA, che parte dallo stato residuo): gli strati prima di `end` che entrano
+/// nelle schede AMD pronte, gli ultimi possibili. Alla fine lo stato residuo resta nella RAM
+/// di sistema (`forward_state`). Embedding sulla prima scheda se entrano tutti gli strati da
+/// 0, altrimenti la CPU fa embedding e primi strati.
+pub fn load_layers(m: &Model, ctx: usize, end: usize) -> Result<GpuModel, String> {
+    let t0 = crate::arch::cpu::rdtsc();
+    check_dims(m)?;
+    let cards = cards_ready()?;
+    let c = &m.cfg;
+    let layers: Vec<Option<u64>> = m.layers[..end].iter().map(layer_size).collect();
+    let (kv_dim, hd) = ((c.n_head_kv * c.head_dim) as u64, c.head_dim as u64);
+    let ctx = ctx / 256 * 256;
+    let embd = vram_size(&m.tok_embd);
+    let with_embed = if embd > 0 { assign(&cards, &layers, ctx as u64, kv_dim, hd, 0, Some(embd), end) } else { None };
+    let mut p = match with_embed {
+        Some((0, parts)) => Plan { ctx, cpu_embed: false, parts },
+        _ => match assign(&cards, &layers, ctx as u64, kv_dim, hd, 0, None, end) {
+            Some((first, parts)) if first < end => Plan { ctx, cpu_embed: true, parts },
+            _ => return Err(String::from("nessuno strato entra nelle schede AMD")),
+        },
+    };
+    // Schede senza strati: senza uscita non servono (tranne la prima con l'embedding).
+    let embed_card = if p.cpu_embed { None } else { p.parts.first().map(|x| x.0) };
+    p.parts.retain(|x| x.1 < x.2 || Some(x.0) == embed_card);
+    if p.parts.is_empty() {
+        return Err(String::from("nessuno strato entra nelle schede AMD"));
+    }
+    load_plan(m, p, false, t0)
+}
+
+fn check_dims(m: &Model) -> Result<(), String> {
     let c = &m.cfg;
     if c.head_dim > 128 || c.head_dim % 8 != 0 || c.n_embd % 256 != 0 || c.n_ff % 256 != 0 {
         return Err(String::from("dimensioni del modello non gestite sulla GPU"));
     }
+    Ok(())
+}
+
+/// Schede pronte per l'inferenza e VRAM a disposizione di ciascuna.
+fn cards_ready() -> Result<Vec<(usize, u64)>, String> {
     let mut cards = Vec::new();
     for i in ready_cards() {
         let t = target_of(i)?;
@@ -490,7 +533,13 @@ pub fn load(m: &Model, ctx: usize, exact: bool) -> Result<GpuModel, String> {
     if cards.is_empty() {
         return Err(String::from("GPU non pronta (motore di calcolo fermo)"));
     }
-    let p = plan(m, ctx, exact, &cards)?;
+    Ok(cards)
+}
+
+/// Carica i pesi secondo la divisione `p`; con `logits` l'ultima scheda fa l'uscita,
+/// altrimenti lascia lo stato residuo nella RAM di sistema.
+fn load_plan(m: &Model, p: Plan, logits_out: bool, t0: u64) -> Result<GpuModel, String> {
+    let c = &m.cfg;
     let n = c.n_layer;
     let staging = crate::phys::alloc(STAGING, 2 << 20, Some(AGP_END)).ok_or("RAM per il buffer di appoggio non disponibile")?;
     let n_vocab = m.output.rows;
@@ -527,7 +576,7 @@ pub fn load(m: &Model, ctx: usize, exact: bool) -> Result<GpuModel, String> {
             let vram_end = ((t.regs.r(CONFIG_MEMSIZE) as u64) << 20).saturating_sub(16 << 20);
             let mut alloc = Alloc { next: VRAM_BASE, end: vram_end };
             let input = if pi == 0 && !p.cpu_embed { None } else { Some(sys_x) };
-            let out = if pi == last { Out::Logits(logits) } else { Out::State(sys_x) };
+            let out = if pi == last && logits_out { Out::Logits(logits) } else { Out::State(sys_x) };
             let r = build(m, p.ctx, &t, &mut alloc, staging, first, end, input, out);
             MODEL_VRAM[card].store(alloc.next - VRAM_BASE, core::sync::atomic::Ordering::Relaxed);
             g.vram_bytes += alloc.next - VRAM_BASE;
@@ -815,6 +864,29 @@ impl GpuModel {
 
     /// Un token alla posizione `pos`: restituisce i logit (nella RAM di sistema).
     pub fn forward(&self, token: u32, pos: usize) -> Result<&[f32], String> {
+        self.run(token, pos)?;
+        crate::arch::cpu::clflush_range(self.logits, self.n_vocab as u64 * 4);
+        Ok(unsafe { core::slice::from_raw_parts(self.logits as *const f32, self.n_vocab) })
+    }
+
+    /// Modello caricato con `load_layers`: i suoi strati per il token (o a partire dallo stato
+    /// residuo `x` della CPU, se c'è); restituisce lo stato residuo alla fine.
+    pub fn forward_state(&self, token: u32, x: Option<&[f32]>, pos: usize) -> Result<&[f32], String> {
+        if let Some(x) = x {
+            if x.len() < self.n_embd {
+                return Err(String::from("stato residuo troppo corto"));
+            }
+            let dst = unsafe { core::slice::from_raw_parts_mut(self.sys_x as *mut f32, self.n_embd) };
+            dst.copy_from_slice(&x[..self.n_embd]);
+            crate::arch::cpu::clflush_range(self.sys_x, self.n_embd as u64 * 4);
+        }
+        self.run(token, pos)?;
+        crate::arch::cpu::clflush_range(self.sys_x, self.n_embd as u64 * 4);
+        Ok(unsafe { core::slice::from_raw_parts(self.sys_x as *const f32, self.n_embd) })
+    }
+
+    /// Le parti di tutte le schede, una dopo l'altra.
+    fn run(&self, token: u32, pos: usize) -> Result<(), String> {
         if pos >= self.ctx {
             return Err(String::from("contesto pieno"));
         }
@@ -839,8 +911,6 @@ impl GpuModel {
             run_ring(&t, &body, t.fb_base + CTL_PROG).map(|_| ())
         });
         *SH_MEM.lock() = saved;
-        res?;
-        crate::arch::cpu::clflush_range(self.logits, self.n_vocab as u64 * 4);
-        Ok(unsafe { core::slice::from_raw_parts(self.logits as *const f32, self.n_vocab) })
+        res
     }
 }

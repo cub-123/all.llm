@@ -47,10 +47,14 @@ struct Engine {
     _mem: Option<file::Resident>,
 }
 
-/// Copia del modello su una GPU (AMD o NVIDIA).
+/// Copia del modello su una GPU (AMD o NVIDIA), o divisa fra GPU di marche diverse.
 enum Gpu {
     Amd(crate::amdgpu::llm::GpuModel),
     Nvidia(crate::nvidia::NvModel),
+    /// Modello diviso a strati: le schede AMD fanno gli strati prima di quelli della NVIDIA
+    /// (dall'embedding o dallo stato della CPU) e passano lo stato residuo alla NVIDIA
+    /// attraverso la RAM di sistema; la NVIDIA fa gli ultimi strati e l'uscita.
+    Mixed { amd: crate::amdgpu::llm::GpuModel, nv: crate::nvidia::NvModel },
 }
 
 impl Gpu {
@@ -59,12 +63,21 @@ impl Gpu {
             Gpu::Amd(g) if g.cards() > 1 => format!("AMD ({} schede)", g.cards()),
             Gpu::Amd(_) => String::from("AMD"),
             Gpu::Nvidia(_) => String::from("NVIDIA"),
+            Gpu::Mixed { amd, .. } if amd.cards() > 1 => format!("AMD ({} schede) e NVIDIA", amd.cards()),
+            Gpu::Mixed { .. } => String::from("AMD e NVIDIA"),
         }
     }
     /// Divisione fra più schede (vuoto con una scheda sola).
     fn split(&self) -> String {
         match self {
             Gpu::Amd(g) if g.cards() > 1 => format!(" ({})", g.split_text()),
+            Gpu::Mixed { amd, nv } => format!(
+                " (AMD {}; NVIDIA: strati {}-{} e uscita, {} MiB)",
+                amd.split_text(),
+                nv.first_layer,
+                nv.n_layer - 1,
+                nv.vram_bytes >> 20
+            ),
             _ => String::new(),
         }
     }
@@ -72,6 +85,7 @@ impl Gpu {
         match self {
             Gpu::Amd(g) => g.ctx,
             Gpu::Nvidia(g) => g.ctx,
+            Gpu::Mixed { nv, .. } => nv.ctx,
         }
     }
     /// Primo strato calcolato dalla GPU (prima: CPU).
@@ -79,48 +93,56 @@ impl Gpu {
         match self {
             Gpu::Amd(g) => g.first_layer,
             Gpu::Nvidia(g) => g.first_layer,
+            Gpu::Mixed { amd, .. } => amd.first_layer,
         }
     }
     fn n_layer(&self) -> usize {
         match self {
             Gpu::Amd(g) => g.n_layer,
             Gpu::Nvidia(g) => g.n_layer,
+            Gpu::Mixed { nv, .. } => nv.n_layer,
         }
     }
     fn cpu_embed(&self) -> bool {
         match self {
             Gpu::Amd(g) => g.cpu_embed,
             Gpu::Nvidia(g) => g.cpu_embed,
+            Gpu::Mixed { amd, .. } => amd.cpu_embed,
         }
     }
     fn vram_bytes(&self) -> u64 {
         match self {
             Gpu::Amd(g) => g.vram_bytes,
             Gpu::Nvidia(g) => g.vram_bytes,
+            Gpu::Mixed { amd, nv } => amd.vram_bytes + nv.vram_bytes,
         }
     }
     fn upload_ms(&self) -> u64 {
         match self {
             Gpu::Amd(g) => g.upload_ms,
             Gpu::Nvidia(g) => g.upload_ms,
+            Gpu::Mixed { amd, nv } => amd.upload_ms + nv.upload_ms,
         }
     }
     fn dispatches(&self) -> usize {
         match self {
             Gpu::Amd(g) => g.dispatches,
             Gpu::Nvidia(g) => g.dispatches,
+            Gpu::Mixed { amd, nv } => amd.dispatches + nv.dispatches,
         }
     }
     fn forward(&self, t: u32, pos: usize) -> Result<&[f32], String> {
         match self {
             Gpu::Amd(g) => g.forward(t, pos),
             Gpu::Nvidia(g) => g.forward(t, pos),
+            Gpu::Mixed { amd, nv } => nv.forward_x(amd.forward_state(t, None, pos)?, pos),
         }
     }
     fn forward_x(&self, x: &[f32], pos: usize) -> Result<&[f32], String> {
         match self {
             Gpu::Amd(g) => g.forward_x(x, pos),
             Gpu::Nvidia(g) => g.forward_x(x, pos),
+            Gpu::Mixed { amd, nv } => nv.forward_x(amd.forward_state(0, Some(x), pos)?, pos),
         }
     }
     /// Perché la domanda a blocchi non c'è.
@@ -128,19 +150,20 @@ impl Gpu {
         match self {
             Gpu::Amd(_) => String::from("solo sulla GPU NVIDIA"),
             Gpu::Nvidia(g) => g.batch_note.clone(),
+            Gpu::Mixed { .. } => String::from("solo con il modello tutto sulla GPU NVIDIA"),
         }
     }
     /// Token per blocco della domanda a blocchi (0: un token alla volta).
     fn batch(&self) -> usize {
         match self {
-            Gpu::Amd(_) => 0,
             Gpu::Nvidia(g) => g.batch_size(),
+            _ => 0,
         }
     }
     fn forward_batch(&self, t: &[u32], pos: usize, logits: bool) -> Result<Option<&[f32]>, String> {
         match self {
-            Gpu::Amd(_) => Err(String::from("domanda a blocchi non disponibile")),
             Gpu::Nvidia(g) => g.forward_batch(t, pos, logits),
+            _ => Err(String::from("domanda a blocchi non disponibile")),
         }
     }
 }
@@ -166,13 +189,26 @@ fn gpu_prompt(g: &Gpu, ids: &[u32], logits: &mut [f32]) -> Result<(), String> {
 /// tutto, la divisione usa al massimo 8192 posizioni (più strati sulla GPU).
 fn load_gpu(m: &Model, ctx: usize, exact: bool) -> Option<Result<Gpu, String>> {
     if crate::nvidia::llm_ready() {
-        Some(crate::nvidia::llm_load(m, ctx, exact).map(Gpu::Nvidia))
+        // Se il modello non entra tutto nella NVIDIA, le schede AMD pronte prendono gli
+        // strati subito prima dei suoi (più veloci della CPU anche se più lente della NVIDIA).
+        Some(crate::nvidia::llm_load(m, ctx, exact).map(|nv| {
+            if nv.cpu_embed && crate::amdgpu::ready() && !NO_MIX.load(Ordering::Relaxed) {
+                match crate::amdgpu::llm::load_layers(m, nv.ctx, nv.first_layer) {
+                    Ok(amd) => return Gpu::Mixed { amd, nv },
+                    Err(e) => crate::warn!("Schede AMD non usate insieme alla NVIDIA: {}", e),
+                }
+            }
+            Gpu::Nvidia(nv)
+        }))
     } else if crate::amdgpu::ready() {
         Some(crate::amdgpu::llm::load(m, ctx, exact).map(Gpu::Amd))
     } else {
         None
     }
 }
+
+/// Prove: niente divisione fra marche diverse (passo NVIDIA "misto-0"; "misto-1" la riattiva).
+pub static NO_MIX: AtomicBool = AtomicBool::new(false);
 
 /// Contesto massimo accettato in ogni caso.
 const CTX_MAX: usize = 131_072;

@@ -261,6 +261,7 @@ fn argmax(v: &[f32]) -> usize {
 }
 
 fn gpu_test_inner(e: &mut Engine4, g: &crate::nvidia::NvQwen4) -> Result<String, String> {
+    let mut ple_us = 0u64;
     let msgs = [("user", "Qual è la capitale d'Italia? Rispondi in una frase.")];
     let prompt = tokenizer::chat_prompt_messages("qwen4exp", &msgs);
     let mut ids = e.tok.encode(&prompt, false);
@@ -312,7 +313,9 @@ fn gpu_test_inner(e: &mut Engine4, g: &crate::nvidia::NvQwen4) -> Result<String,
     let t0 = cpu::rdtsc();
     for k in 0..n_speed {
         e.model.embed_row(t, &mut emb);
+        let tp = cpu::rdtsc();
         let ple = e.model.ple_input(t, prev)?;
+        ple_us += cpu::elapsed_us(tp);
         let gl = g.forward(&emb, &ple, i + k)?;
         prev = [t as i64, prev[0]];
         t = argmax(gl) as u32;
@@ -320,7 +323,7 @@ fn gpu_test_inner(e: &mut Engine4, g: &crate::nvidia::NvQwen4) -> Result<String,
     let us = cpu::elapsed_us(t0).max(1);
     let txt = |b: &[u8]| String::from_utf8_lossy(b).replace('\n', " ");
     Ok(format!(
-        "{} posizioni: stesso token più probabile in {}/{}, differenza massima dei logit {:.3} (logit fino a {:.1}); CPU \"{}\", GPU \"{}\"; GPU {:.1} token/s su {} token (nel confronto: GPU {:.1} ms/token, CPU {:.1})",
+        "{} posizioni: stesso token più probabile in {}/{}, differenza massima dei logit {:.3} (logit fino a {:.1}); CPU \"{}\", GPU \"{}\"; GPU {:.1} token/s su {} token, di cui {} µs per token per le righe della tabella a n-grammi ({}) (nel confronto: GPU {:.1} ms/token, CPU {:.1})",
         total,
         same,
         total,
@@ -330,6 +333,8 @@ fn gpu_test_inner(e: &mut Engine4, g: &crate::nvidia::NvQwen4) -> Result<String,
         txt(&gpu_text),
         n_speed as f64 * 1e6 / us as f64,
         n_speed,
+        ple_us / n_speed.max(1) as u64,
+        if e.model.table_in_memory() { "dalla RAM" } else { "dall'SSD" },
         gpu_us as f64 / 1000.0 / total.max(1) as f64,
         cpu_us as f64 / 1000.0 / total.max(1) as f64
     ))
