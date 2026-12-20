@@ -660,7 +660,10 @@ void main() {
 // cache per i token successivi: nessun gruppo dipende da un altro, quindi niente lancio
 // e barriera a parte per norma e RoPE. Ogni gruppo lascia massimo, somma degli
 // esponenziali e somma pesata (non normalizzata) dei valori V del suo blocco.
-// head_dim multiplo di 8 e al massimo 128.
+// head_dim multiplo di 8 e al massimo 128. Con `ring` > 0 la posizione t sta nel posto
+// t % ring della cache (strati a finestra: anello di `ring` posizioni, multiplo di 256).
+// Con -DKV8 la cache è a 8 bit: valori int8 (4 per parola) e una scala f32 ogni 32 valori
+// (un warp = 32 dimensioni; head_dim multiplo di 32).
 layout(push_constant) uniform P {
     F32R q;
     F32R k;
@@ -671,8 +674,13 @@ layout(push_constant) uniform P {
     U4R kc;
     U32R vc;
     // Le stesse cache, per scrivere K e V della posizione corrente.
+#ifdef KV8
+    U32W kcw;
+    U32W vcw;
+#else
     H16W kcw;
     H16W vcw;
+#endif
     F32W part_o;
     F32W part_ms;
     U32R ctl;
@@ -689,7 +697,23 @@ layout(push_constant) uniform P {
     // Finestra: solo le ultime `win` posizioni (0 = tutte); i gruppi partono dal primo
     // blocco da 256 che la tocca.
     uint win;
+    uint ring;
+#ifdef KV8
+    // Scale dei blocchi da 32 valori di K e V (lette e scritte).
+    F32 ksc;
+    F32 vsc;
+#endif
 } p;
+
+// Posto nella cache della posizione t.
+uint slot_of(uint t) {
+    return p.ring > 0u ? t % p.ring : t;
+}
+
+#ifdef KV8
+// Somma di qs[o..o+16] per i 16 valori int8 di kk.
+float dot16(uvec4 kk, uint o);
+#endif
 
 // Con -DHEAD_DIM=n la dimensione è una costante: i cicli si srotolano e le letture della
 // cache K e V partono tutte insieme (il programma è limitato dalla latenza).
@@ -748,6 +772,20 @@ float norm_rope(F32R x, F32R w, uint base, uint i, uint pos) {
     return r;
 }
 
+#ifdef KV8
+float dot16(uvec4 kk, uint o) {
+    int a = int(kk.x), b = int(kk.y), c = int(kk.z), d = int(kk.w);
+    return qs[o] * float(bitfieldExtract(a, 0, 8)) + qs[o + 1u] * float(bitfieldExtract(a, 8, 8)) +
+           qs[o + 2u] * float(bitfieldExtract(a, 16, 8)) + qs[o + 3u] * float(a >> 24) +
+           qs[o + 4u] * float(bitfieldExtract(b, 0, 8)) + qs[o + 5u] * float(bitfieldExtract(b, 8, 8)) +
+           qs[o + 6u] * float(bitfieldExtract(b, 16, 8)) + qs[o + 7u] * float(b >> 24) +
+           qs[o + 8u] * float(bitfieldExtract(c, 0, 8)) + qs[o + 9u] * float(bitfieldExtract(c, 8, 8)) +
+           qs[o + 10u] * float(bitfieldExtract(c, 16, 8)) + qs[o + 11u] * float(c >> 24) +
+           qs[o + 12u] * float(bitfieldExtract(d, 0, 8)) + qs[o + 13u] * float(bitfieldExtract(d, 8, 8)) +
+           qs[o + 14u] * float(bitfieldExtract(d, 16, 8)) + qs[o + 15u] * float(d >> 24);
+}
+#endif
+
 void main() {
     uint lid = gl_LocalInvocationID.x;
     // Testa che varia più in fretta: la griglia (n_head * blocchi fino alla posizione)
@@ -772,15 +810,43 @@ void main() {
     if (cur) {
         float kv = norm_rope(p.k, p.kn, kvh * HD, lid, pos);
         if (lid < HD) {
+#ifdef KV8
+            // Blocchi da 32 dimensioni = un warp: scala dal massimo del warp, valori int8
+            // (gli stessi usati qui per la posizione corrente).
+            float vv = p.v.v[kvh * HD + lid];
+            float kd = subgroupMax(abs(kv)) / 127.0;
+            float vd = subgroupMax(abs(vv)) / 127.0;
+            int kq = kd > 0.0 ? int(round(kv / kd)) : 0;
+            int vq = vd > 0.0 ? int(round(vv / vd)) : 0;
+            kp[lid] = float(kq) * kd;
+            vp[lid] = float(vq) * vd;
+            uint l4 = gl_SubgroupInvocationID & ~3u;
+            uint kw = (uint(subgroupShuffle(kq, l4)) & 0xffu) | ((uint(subgroupShuffle(kq, l4 + 1u)) & 0xffu) << 8) |
+                      ((uint(subgroupShuffle(kq, l4 + 2u)) & 0xffu) << 16) | ((uint(subgroupShuffle(kq, l4 + 3u)) & 0xffu) << 24);
+            uint vw = (uint(subgroupShuffle(vq, l4)) & 0xffu) | ((uint(subgroupShuffle(vq, l4 + 1u)) & 0xffu) << 8) |
+                      ((uint(subgroupShuffle(vq, l4 + 2u)) & 0xffu) << 16) | ((uint(subgroupShuffle(vq, l4 + 3u)) & 0xffu) << 24);
+            if (h % (p.n_head / p.n_head_kv) == 0u) {
+                uint o = slot_of(pos) * kv_dim + kvh * HD + lid;
+                if ((lid & 3u) == 0u) {
+                    p.kcw.v[o >> 2] = kw;
+                    p.vcw.v[o >> 2] = vw;
+                }
+                if ((lid & 31u) == 0u) {
+                    p.ksc.v[o >> 5] = kd;
+                    p.vsc.v[o >> 5] = vd;
+                }
+            }
+#else
             float16_t k16 = float16_t(kv);
             float16_t v16 = float16_t(p.v.v[kvh * HD + lid]);
             kp[lid] = float(k16);
             vp[lid] = float(v16);
             if (h % (p.n_head / p.n_head_kv) == 0u) {
-                uint o = pos * kv_dim + kvh * HD + lid;
+                uint o = slot_of(pos) * kv_dim + kvh * HD + lid;
                 p.kcw.v[o] = k16;
                 p.vcw.v[o] = v16;
             }
+#endif
         }
     }
     barrier();
@@ -796,7 +862,13 @@ void main() {
                      qs[o + 4u] * kp[o + 4u] + qs[o + 5u] * kp[o + 5u] + qs[o + 6u] * kp[o + 6u] + qs[o + 7u] * kp[o + 7u];
             }
         } else {
-            uint kb = (t * kv_dim + kvh * HD) >> 3;
+#ifdef KV8
+            uint kb8 = slot_of(t) * kv_dim + kvh * HD;
+            for (uint i = 0u; i < (HD >> 4); i++) {
+                d += p.ksc.v[(kb8 >> 5) + (i >> 1)] * dot16(p.kc.v[(kb8 >> 4) + i], 16u * i);
+            }
+#else
+            uint kb = (slot_of(t) * kv_dim + kvh * HD) >> 3;
             for (uint i = 0u; i < (HD >> 3); i++) {
                 uvec4 kk = p.kc.v[kb + i];
                 vec2 a = unpackHalf2x16(kk.x);
@@ -807,6 +879,7 @@ void main() {
                 d += qs[o] * a.x + qs[o + 1u] * a.y + qs[o + 2u] * b.x + qs[o + 3u] * b.y + qs[o + 4u] * cc.x +
                      qs[o + 5u] * cc.y + qs[o + 6u] * dd.x + qs[o + 7u] * dd.y;
             }
+#endif
         }
         s = d * p.scale;
     }
@@ -824,8 +897,19 @@ void main() {
         // Posizioni lette dalla cache: nel blocco corrente tutte tranne l'ultima.
         uint nread = cur ? last : last + 1u;
         uint j = wq;
+        // Il blocco non attraversa la fine dell'anello (anello multiplo di 256).
+        uint s0 = slot_of(t0);
+#ifdef KV8
+        for (; j < nread; j += 8u) {
+            uint vo = (s0 + j) * kv_dim + kvh * HD + 4u * lane;
+            uint w8 = p.vc.v[vo >> 2];
+            float sc = p.vsc.v[vo >> 5];
+            int iw = int(w8);
+            o += e[j] * sc * vec4(float(bitfieldExtract(iw, 0, 8)), float(bitfieldExtract(iw, 8, 8)), float(bitfieldExtract(iw, 16, 8)), float(iw >> 24));
+        }
+#else
         uint vstep = (8u * kv_dim) >> 1;
-        uint vb = (((t0 + j) * kv_dim + kvh * HD) >> 1) + 2u * lane;
+        uint vb = (((s0 + j) * kv_dim + kvh * HD) >> 1) + 2u * lane;
         // Quattro posizioni per giro: prima le letture, poi i conti.
         for (; j + 24u < nread; j += 32u) {
             uvec2 v0 = uvec2(p.vc.v[vb], p.vc.v[vb + 1u]);
@@ -842,6 +926,7 @@ void main() {
             o += e[j] * vec4(unpackHalf2x16(p.vc.v[vb]), unpackHalf2x16(p.vc.v[vb + 1u]));
             vb += vstep;
         }
+#endif
         // V della posizione corrente (l'ultima del blocco, dello stesso warp).
         if (cur && (last & 7u) == wq) {
             o += e[last] * vec4(vp[4u * lane], vp[4u * lane + 1u], vp[4u * lane + 2u], vp[4u * lane + 3u]);

@@ -211,7 +211,7 @@ fn load_gpu(m: &Model, ctx: usize, exact: bool) -> Option<Result<Gpu, String>> {
 pub static NO_MIX: AtomicBool = AtomicBool::new(false);
 
 /// Contesto massimo accettato in ogni caso.
-const CTX_MAX: usize = 131_072;
+const CTX_MAX: usize = 1 << 20;
 
 /// Posizioni che la RAM consente per la cache KV della CPU di `layers` strati, al massimo
 /// `want` (multiplo di 256). Le allocazioni grandi vanno in un blocco fisico contiguo: conta
@@ -405,12 +405,17 @@ pub fn load(file_name: &str, ctx_req: usize) -> Result<String, String> {
     );
     let mut e = Engine { name, file: String::from(file_name), model, tok, state, gpu: None, ctx_req, _mem: mem };
     if let Some(g) = gpu {
+        let kv8 = match &g {
+            Gpu::Nvidia(n) | Gpu::Mixed { nv: n, .. } => n.kv8,
+            _ => false,
+        };
         summary = format!(
-            "{}; sulla GPU {}: {} MiB nella VRAM{} in {} ms",
+            "{}; sulla GPU {}: {} MiB nella VRAM{}{} in {} ms",
             summary,
             g.name(),
             g.vram_bytes() >> 20,
             g.split(),
+            if kv8 { ", cache KV a 8 bit" } else { "" },
             g.upload_ms()
         );
         e.gpu = Some(g);

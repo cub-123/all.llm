@@ -645,7 +645,11 @@ macro_rules! programma {
 }
 
 /// Programmi del motore (tools/gpu-programmi-nvidia.sh).
-static PROGRAMMI: [(&str, Bins); 39] = [
+static PROGRAMMI: [(&str, Bins); 42] = [
+    // Cache KV a 8 bit (contesti lunghi).
+    programma!("attn_rope_h128_kv8"),
+    programma!("attn_rope_h64_kv8"),
+    programma!("attn_rope_kv8"),
     // Formati Q2_K, Q3_K, IQ4_XS, Q5_K (kformati.glsl).
     programma!("matvec_q5k_q8"),
     programma!("matvec_q2k_q8"),
@@ -993,6 +997,8 @@ pub struct NvModel {
     /// Domanda a blocchi (None: un token alla volta, il motivo in `batch_note`).
     batch: Option<Batch>,
     pub batch_note: String,
+    /// Cache KV a 8 bit (contesti lunghi).
+    pub kv8: bool,
 }
 
 /// VRAM occupata dal modello caricato (per la pagina).
@@ -1069,7 +1075,31 @@ fn layer_bytes(l: &allm_llm::model::Layer) -> Option<u64> {
 /// con il contesto più grande che entra, fino a quello voluto; altrimenti la GPU prende
 /// gli ultimi strati che ci stanno e l'uscita, la CPU l'embedding e i primi strati, con al
 /// massimo 8192 posizioni (più strati sulla GPU) salvo un contesto chiesto (`exact`).
-fn plan(m: &Model, ctx: usize, exact: bool, free: u64) -> Result<(usize, usize), String> {
+/// Posizioni dell'anello della cache degli strati a finestra (0 = niente anello).
+fn ring_len(c: &allm_llm::model::Config) -> usize {
+    if c.swa > 0 { c.swa.next_multiple_of(256) } else { 0 }
+}
+
+/// Il modello ha la domanda a blocchi sulla GPU NVIDIA (niente finestra, gate, norme dopo i
+/// blocchi, softcap, né formati senza programmi a piastrelle).
+fn batch_capable(m: &Model) -> bool {
+    let c = &m.cfg;
+    let special = c.embd_norm || c.swa > 0 || c.rope_swa_only || c.logit_scale != 1.0 || c.softcap > 0.0
+        || m.layers.iter().any(|l| l.attn_gate.is_some() || l.attn_post_norm.is_some() || l.ffn_post_norm.is_some());
+    let single = |t: &Tensor| matches!(t.ty, GgmlType::Q2K | GgmlType::Q3K | GgmlType::IQ4XS | GgmlType::Q5K);
+    let any_single = single(&m.output)
+        || m.layers.iter().any(|l| [&l.wq, &l.wk, &l.wv, &l.wo, &l.w_gate, &l.w_up, &l.w_down].iter().any(|t| single(t)));
+    !special && !any_single
+}
+
+/// Divisione scelta: primo strato sulla GPU, contesto, cache KV a 8 bit.
+struct NvPlan {
+    first: usize,
+    ctx: usize,
+    kv8: bool,
+}
+
+fn plan(m: &Model, ctx: usize, exact: bool, free: u64) -> Result<NvPlan, String> {
     let c = &m.cfg;
     let n = c.n_layer;
     // Margine per programmi, buffer di lavoro, tabelle e frammentazione.
@@ -1078,21 +1108,40 @@ fn plan(m: &Model, ctx: usize, exact: bool, free: u64) -> Result<(usize, usize),
     let out_w = mat_bytes(&m.output) + (64 << 10);
     let embd_w = if tied { Some(0) } else { Some(mat_bytes(&m.tok_embd)).filter(|&b| b > 0) };
     let layers: Vec<Option<u64>> = m.layers.iter().map(layer_bytes).collect();
-    let kv_pos = (c.n_head_kv * c.head_dim * 2 * 2) as u64; // K e V in f16, per strato e posizione
+    let kv_dim = (c.n_head_kv * c.head_dim) as u64;
+    // K e V per strato e posizione: f16, oppure int8 con una scala f32 ogni 32 valori.
+    let kv_pos = kv_dim * 2 * 2;
+    let kv_pos8 = kv_dim * 2 + kv_dim / 32 * 4 * 2;
+    let batch = batch_capable(m);
     // Per posizione fuori dagli strati: tabella RoPE e risultati parziali dell'attenzione
-    // (un token e i NB della domanda a blocchi: o e massimo/somma per pezzo da 256 posizioni).
-    let pos_fixed = (c.head_dim * 4 + (1 + NB) * (c.n_head * c.head_dim * 4 + c.n_head * 8) / 256 + 16) as u64;
+    // (un token e, se c'è la domanda a blocchi, i suoi NB: o e massimo/somma per pezzo da 256).
+    let parts = if batch { 1 + NB } else { 1 };
+    let pos_fixed = (c.head_dim * 4 + parts * (c.n_head * c.head_dim * 4 + c.n_head * 8) / 256 + 16) as u64;
     let max_layers = match MAX_LAYERS.load(core::sync::atomic::Ordering::Relaxed) {
         0 => n,
         k => k.min(n),
     };
     let want = (ctx / 256 * 256).max(256);
+    // Strati a finestra: anello di posizioni fisso; gli altri crescono con il contesto.
+    let ring = ring_len(c) as u64;
+    let n_ring = (0..n).filter(|&l| c.is_swa(l)).count() as u64;
     if let (Some(ew), true, true) = (embd_w, layers.iter().all(|l| l.is_some()), max_layers == n) {
         let w = ew + out_w + layers.iter().map(|l| l.unwrap()).sum::<u64>();
-        let per_pos = n as u64 * kv_pos + pos_fixed;
-        let ctx_full = ((avail.saturating_sub(w) / per_pos) as usize).min(want) / 256 * 256;
+        let fit = |kvp: u64| {
+            let per_pos = (n as u64 - n_ring) * kvp + pos_fixed;
+            ((avail.saturating_sub(w + n_ring * ring * kvp) / per_pos) as usize).min(want) / 256 * 256
+        };
+        let ctx_full = fit(kv_pos);
+        // A 8 bit solo se a 16 il contesto voluto non entra, per i modelli senza domanda a
+        // blocchi (che con la cache a 8 bit non c'è) o se il contesto l'ha chiesto l'utente.
+        if ctx_full < want && (!batch || exact) && c.head_dim % 32 == 0 {
+            let ctx8 = fit(kv_pos8);
+            if ctx8 > ctx_full && ctx8 >= want.min(4096) {
+                return Ok(NvPlan { first: 0, ctx: ctx8, kv8: true });
+            }
+        }
         if ctx_full >= want.min(4096) {
-            return Ok((0, ctx_full));
+            return Ok(NvPlan { first: 0, ctx: ctx_full, kv8: false });
         }
     }
     let want = if exact { want } else { want.min(8192) };
@@ -1100,7 +1149,8 @@ fn plan(m: &Model, ctx: usize, exact: bool, free: u64) -> Result<(usize, usize),
     let mut first = n;
     for l in (0..n).rev() {
         let Some(w) = layers[l] else { break };
-        let need = w + want as u64 * kv_pos;
+        let slots = if c.is_swa(l) && ring > 0 { (want as u64).min(ring) } else { want as u64 };
+        let need = w + slots * kv_pos;
         if n - l > max_layers || used + need > avail {
             break;
         }
@@ -1110,7 +1160,7 @@ fn plan(m: &Model, ctx: usize, exact: bool, free: u64) -> Result<(usize, usize),
     if first == n {
         return Err(format!("il modello non entra nella VRAM nemmeno in parte ({} MiB liberi)", free >> 20));
     }
-    Ok((first, want))
+    Ok(NvPlan { first, ctx: want, kv8: false })
 }
 
 /// Carica i pesi nella VRAM e prepara la lista dei lanci di un token. Se il modello non
@@ -1138,11 +1188,11 @@ pub fn load(m: &Model, ctx: usize, exact: bool) -> Result<NvModel, String> {
     let gpu = gl.as_mut().ok_or("canale di calcolo non pronto (passo calcolo)")?;
     // Contesto: multiplo di 256 (blocchi dell'attenzione), secondo la VRAM libera.
     let free = mem::VRAM.lock().as_ref().map_or(0, |v| v.free_total());
-    let (first, ctx) = plan(m, ctx, exact, free)?;
+    let NvPlan { first, ctx, kv8 } = plan(m, ctx, exact, free)?;
     let mut vram = VramSet(Vec::new());
     let mut codes: Vec<Code> = Vec::new();
     let mut bufs: Vec<Buf> = Vec::new();
-    let res = build(m, ctx, first, gpu, rpc, &mut vram, &mut codes, &mut bufs);
+    let res = build(m, ctx, first, kv8, gpu, rpc, &mut vram, &mut codes, &mut bufs);
     match res {
         Ok(mut b) => Ok(NvModel {
             logits_vram: b.logits_vram,
@@ -1162,6 +1212,7 @@ pub fn load(m: &Model, ctx: usize, exact: bool) -> Result<NvModel, String> {
             },
             batch: b.batch.take(),
             batch_note: core::mem::take(&mut b.batch_note),
+            kv8,
             vram,
             n_vocab: m.output.rows,
             n_embd: c.n_embd,
@@ -1241,6 +1292,7 @@ fn build(
     m: &Model,
     ctx: usize,
     first: usize,
+    kv8: bool,
     gpu: &mut Gpu,
     rpc: &mut Rpc,
     vram: &mut VramSet,
@@ -1259,7 +1311,7 @@ fn build(
     // Appoggio per le copie (liberato alla fine).
     let (stage_buf, stage_va) = sys_buf(gpu, STAGE)?;
     let mut st = Stager { buf: stage_buf, va: stage_va, bytes: 0 };
-    let res = build_inner(m, ctx, first, gpu, rpc, vram, codes, bufs, &mut st);
+    let res = build_inner(m, ctx, first, kv8, gpu, rpc, vram, codes, bufs, &mut st);
     gpu.vmm.unmap_4k(st.va, st.buf.len);
     crate::phys::free(st.buf.pa, st.buf.len);
     res
@@ -1270,6 +1322,7 @@ fn build_inner(
     m: &Model,
     ctx: usize,
     first: usize,
+    kv8: bool,
     gpu: &mut Gpu,
     rpc: &mut Rpc,
     vram: &mut VramSet,
@@ -1318,22 +1371,26 @@ fn build_inner(
     let xd = vram.take(n_max / 256 * 4)?;
     let xs = vram.take(n_max / 16 * 4)?;
     // Tabella RoPE: (cos, sin) per posizione e coppia, come la CPU.
-    let mut table: Vec<u8> = Vec::with_capacity(ctx * c.head_dim * 4);
-    for pos in 0..ctx {
-        for i in 0..c.head_dim / 2 {
-            let (co, si) = allm_llm::model::rope_cos_sin(c.rope_theta, c.head_dim, pos, i);
-            table.extend_from_slice(&co.to_le_bytes());
-            table.extend_from_slice(&si.to_le_bytes());
-        }
-    }
+    let table = allm_llm::model::rope_table(c.rope_theta, c.head_dim, ctx);
     let rope = vram.take(table.len() as u64)?;
     st.put(gpu, rpc, rope, &table)?;
     drop(table);
-    // Cache KV in f16, uno strato dopo l'altro.
-    let kv_layer = (ctx * kv_dim * 2) as u64;
-    let gpu_layers = (c.n_layer - first) as u64;
-    let kc = vram.take(kv_layer * gpu_layers)?;
-    let vc = vram.take(kv_layer * gpu_layers)?;
+    // Cache KV uno strato dopo l'altro: f16, oppure int8 con le scale a parte (`kv8`). Gli
+    // strati a finestra hanno un anello di `ring_len` posizioni (se il contesto è più lungo).
+    let ring = ring_len(c);
+    let ring_of = |l: usize| if c.is_swa(l) && ring > 0 && ctx > ring { ring } else { 0 };
+    let bpv = if kv8 { 1u64 } else { 2 };
+    let mut kv_off: Vec<(u64, u64)> = Vec::new();
+    let (mut kv_tot, mut sc_tot) = (0u64, 0u64);
+    for l in first..c.n_layer {
+        let slots = if ring_of(l) > 0 { ring_of(l) } else { ctx } as u64;
+        kv_off.push((kv_tot, sc_tot));
+        kv_tot += slots * kv_dim as u64 * bpv;
+        sc_tot += slots * (kv_dim / 32) as u64 * 4;
+    }
+    let kc = vram.take(kv_tot)?;
+    let vc = vram.take(kv_tot)?;
+    let (ksc, vsc) = if kv8 { (vram.take(sc_tot)?, vram.take(sc_tot)?) } else { (0, 0) };
     // Modello diviso: lo stato residuo arriva dalla CPU attraverso questo buffer.
     let cpu_embed = first > 0;
     let xin = if cpu_embed { Some(sys(gpu, (c.n_embd as u64 * 4).next_multiple_of(PAGE))?.0) } else { None };
@@ -1464,8 +1521,9 @@ fn build_inner(
             (Some(qn), Some(kn)) => (a(floats(gpu, rpc, st, vram, qn)?), a(floats(gpu, rpc, st, vram, kn)?)),
             _ => (0, 0),
         };
-        let gl = (l - first) as u64;
-        let (kcl, vcl) = (a(kc + gl * kv_layer), a(vc + gl * kv_layer));
+        let (ko, so) = kv_off[l - first];
+        let (kcl, vcl) = (a(kc + ko), a(vc + ko));
+        let (kscl, vscl) = if kv8 { (a(ksc + so), a(vsc + so)) } else { (0, 0) };
         // Dal secondo strato della GPU la somma residua dello strato precedente (x += xb2)
         // sta qui; nel primo lo stato è completo (embedding o CPU).
         let kq_in = kq(&[&wq, &wk, &wv]) || wgate.as_ref().is_some_and(|w| kq(&[w]));
@@ -1504,41 +1562,43 @@ fn build_inner(
         }
         // Norma e RoPE di Q e K, K e V nella cache e attenzione in un lancio (attn_rope:
         // niente lancio e barriera di qk_rope); variante con head_dim costante, se c'è.
-        let attn = match c.head_dim {
-            128 => "attn_rope_h128",
-            64 => "attn_rope_h64",
-            _ => "attn_rope",
+        let attn = match (c.head_dim, kv8) {
+            (128, false) => "attn_rope_h128",
+            (64, false) => "attn_rope_h64",
+            (_, false) => "attn_rope",
+            (128, true) => "attn_rope_h128_kv8",
+            (64, true) => "attn_rope_h64_kv8",
+            (_, true) => "attn_rope_kv8",
         };
-        call(
-            &mut cmds,
-            &mut arena,
-            attn,
-            Args::new()
-                .ptr(a(q))
-                .ptr(a(k))
-                .ptr(a(v))
-                .ptr(qn)
-                .ptr(kn)
-                .ptr(a(rope))
-                .ptr(kcl)
-                .ptr(vcl)
-                .ptr(kcl)
-                .ptr(vcl)
-                .ptr(a(part_o))
-                .ptr(a(part_ms))
-                .ptr(ctl_va)
-                .u(c.n_head as u32)
-                .u(c.n_head_kv as u32)
-                .u(c.head_dim as u32)
-                .u(nch as u32)
-                .f(1.0 / sqrt(c.head_dim as f32))
-                .u((c.rope == Rope::Neox) as u32)
-                .u((qn != 0) as u32)
-                .f(c.rms_eps)
-                .u(c.has_rope(l) as u32)
-                .u(if c.is_swa(l) { c.swa as u32 } else { 0 }),
-            (c.n_head * nch) as u32,
-        )?;
+        let mut rargs = Args::new()
+            .ptr(a(q))
+            .ptr(a(k))
+            .ptr(a(v))
+            .ptr(qn)
+            .ptr(kn)
+            .ptr(a(rope))
+            .ptr(kcl)
+            .ptr(vcl)
+            .ptr(kcl)
+            .ptr(vcl)
+            .ptr(a(part_o))
+            .ptr(a(part_ms))
+            .ptr(ctl_va)
+            .u(c.n_head as u32)
+            .u(c.n_head_kv as u32)
+            .u(c.head_dim as u32)
+            .u(nch as u32)
+            .f(1.0 / sqrt(c.head_dim as f32))
+            .u((c.rope == Rope::Neox) as u32)
+            .u((qn != 0) as u32)
+            .f(c.rms_eps)
+            .u(c.has_rope(l) as u32)
+            .u(if c.is_swa(l) { c.swa as u32 } else { 0 })
+            .u(ring_of(l) as u32);
+        if kv8 {
+            rargs = rargs.ptr(kscl).ptr(vscl);
+        }
+        call(&mut cmds, &mut arena, attn, rargs, (c.n_head * nch) as u32)?;
         let win = if c.is_swa(l) { c.swa } else { 0 };
         attn_slots.push((arena.used - 1, win));
         let (gate_va, gated) = match (wgate.is_some(), gate_buf) {
@@ -1628,6 +1688,7 @@ fn build_inner(
     // Q2_K, Q3_K, IQ4_XS: niente programmi a piastrelle.
     let single = output.kind.single_only() || layers_g.iter().any(|l| l.w.iter().any(|w| w.kind.single_only()));
     let (batch, batch_note) = match (cpu_embed, tok) {
+        _ if kv8 => (None, String::from("non con la cache KV a 8 bit")),
         _ if special => (None, String::from("non ancora per questa architettura (finestra, gate e norme dopo i blocchi)")),
         _ if single => (None, String::from("non ancora per i formati Q2_K, Q3_K, Q5_K e IQ4_XS")),
         (false, Some(tok)) => {

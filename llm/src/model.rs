@@ -263,7 +263,9 @@ impl State {
             k: vec![0.0; kv],
             v: vec![0.0; kv],
             att_out: vec![0.0; qd],
-            att: vec![0.0; cfg.n_head * ctx],
+            // Punteggi dell'attenzione: solo se la CPU ha strati (con tutto sulla GPU e
+            // contesti lunghi sarebbero centinaia di MiB inutili).
+            att: vec![0.0; if kv_layers > 0 { cfg.n_head * ctx } else { 0 }],
             hb: vec![0.0; cfg.n_ff],
             hb2: vec![0.0; cfg.n_ff],
             logits: vec![0.0; cfg.n_vocab],
@@ -391,6 +393,23 @@ fn sin_cos_f64(x: f64) -> (f64, f64) {
         tc *= -r2 / (((n - 1) * n) as f64);
     }
     (s, c)
+}
+
+/// Tabella della RoPE per i motori su GPU: (cos, sin) di ogni posizione `0..ctx` e coppia
+/// `0..head_dim/2`, in f32, una posizione dopo l'altra; gli stessi valori di `rope_cos_sin`
+/// (frequenze calcolate una volta: con contesti da un milione di posizioni conta).
+pub fn rope_table(theta: f32, head_dim: usize, ctx: usize) -> Vec<u8> {
+    let half = head_dim / 2;
+    let freqs: Vec<f64> = (0..half).map(|i| powf(theta, -2.0 * i as f32 / head_dim as f32) as f64).collect();
+    let mut t = Vec::with_capacity(ctx * half * 8);
+    for pos in 0..ctx {
+        for f in &freqs {
+            let (s, c) = sin_cos_f64(pos as f64 * f);
+            t.extend_from_slice(&(c as f32).to_le_bytes());
+            t.extend_from_slice(&(s as f32).to_le_bytes());
+        }
+    }
+    t
 }
 
 /// Coseno e seno della RoPE per la coppia `i` alla posizione `pos` (gli stessi

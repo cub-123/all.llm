@@ -25,7 +25,10 @@ done
 # dimensioni "attn_rope" generico.
 for hd in 128 64; do
     NAK_DEFINES="-DPROG_ATTN_ROPE -DHEAD_DIM=$hd" nak "$dir/inferenza.comp" "$out/attn_rope_h$hd"
+    # Cache KV a 8 bit (contesti lunghi).
+    NAK_DEFINES="-DPROG_ATTN_ROPE -DHEAD_DIM=$hd -DKV8" nak "$dir/inferenza.comp" "$out/attn_rope_h${hd}_kv8"
 done
+NAK_DEFINES="-DPROG_ATTN_ROPE -DKV8" nak "$dir/inferenza.comp" "$out/attn_rope_kv8"
 # Prodotto F16 in f32 (4 righe per thread).
 NAK_DEFINES="-DPROG_MATVEC_F16 -DROWS=4" nak "$dir/inferenza.comp" "$out/matvec_f16"
 for u in 1 2 4; do
