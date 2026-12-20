@@ -155,7 +155,7 @@ pub fn load(m: &Model4, ctx: usize, exact: bool) -> Result<NvQwen4, String> {
     let n_gdn = (0..c.n_layer).filter(|&l| !c.is_qsa(l)).count() as u64;
     let recur = n_gdn * ((4 * 8192 + 32 * 128 * 128) * 4) as u64 + 9 * 8192 * 4;
     let fixed = weights + recur + (m.output.rows as u64 * 4) + (64 << 20);
-    let free = mem::VRAM.lock().as_ref().map_or(0, |v| v.free_total());
+    let free = mem::VRAM.lock().as_ref().map_or(0, |v| v.free_total()).saturating_sub(VRAM_RESERVE.load(core::sync::atomic::Ordering::Relaxed));
     let room = free.saturating_sub(fixed + (256 << 20));
     let fit = (room / per_pos(m)) as usize / 256 * 256;
     let ctx = if exact { ctx } else { ctx.min(fit) } / 256 * 256;

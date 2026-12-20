@@ -1,0 +1,329 @@
+// Programmi dei moduli visivi (mmproj) per la GPU NVIDIA: un programma per -DPROG_<NOME>
+// (tools/gpu-programmi-nvidia.sh). Stessi conti di llm/src/visione.rs, con molte patch
+// alla volta: prodotti matrice × matrice a piastrelle, LayerNorm, RoPE 2D, softmax,
+// raccolta per il pixel shuffle. Gli indirizzi nei parametri sono indirizzi virtuali.
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32R { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32R { uint v[]; };
+
+shared float tmp[8];
+
+float group_sum(float v) {
+    v = subgroupAdd(v);
+    if (subgroupElect()) {
+        tmp[gl_SubgroupID] = v;
+    }
+    barrier();
+    float s = 0.0;
+    for (uint k = 0u; k < gl_NumSubgroups; k++) {
+        s += tmp[k];
+    }
+    barrier();
+    return s;
+}
+
+float group_max(float v) {
+    v = subgroupMax(v);
+    if (subgroupElect()) {
+        tmp[gl_SubgroupID] = v;
+    }
+    barrier();
+    float s = tmp[0];
+    for (uint k = 1u; k < gl_NumSubgroups; k++) {
+        s = max(s, tmp[k]);
+    }
+    barrier();
+    return s;
+}
+
+#if defined(PROG_V_GEMM)
+// Y[z][m][n] = alpha · Σ_k X[z][m][k] · W[z][n][k], più bias[n], GELU e somma in Y secondo
+// `flags`. Piastrelle da 64 × 64 con passi di 32 in k; ogni thread 4 × 4 uscite, somme f32.
+// Formati di W (-DWF32, -DWBF16, -DWF16, -DWQ41, -DWQ80): f32/bf16/f16 riga per riga con
+// `ldw` elementi per riga; Q4_1 nei blocchi del GGUF (20 byte), Q8_0 in blocchi da 36 byte
+// (scala f16, 2 byte vuoti, 32 int8): `ldw` = blocchi per riga, K multiplo di 32.
+// flags: bit 0 somma in Y, bit 1-2 GELU (1 tanh, 2 erf), bit 3 W trasposta (solo f32:
+// elemento (n, k) a k·ldw + n), bit 4 bias.
+layout(push_constant) uniform P {
+    F32R x;
+    U32R w;
+    F32R bias;
+    F32 y;
+    uint m;
+    uint n;
+    uint k;
+    uint ldx;
+    uint ldw;
+    uint ldy;
+    uint sx;
+    uint sw;
+    uint sy;
+    float alpha;
+    uint flags;
+} p;
+
+shared vec4 xs[32][17];
+shared vec4 ws[32][17];
+
+float erf_as(float x) {
+    float s = sign(x);
+    x = abs(x);
+    float t = 1.0 / (1.0 + 0.3275911 * x);
+    float y = 1.0 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * exp(-x * x);
+    return x > 6.0 ? s : s * y;
+}
+
+float act(float v, uint a) {
+    if (a == 1u) {
+        return 0.5 * v * (1.0 + tanh(0.7978846 * (v + 0.044715 * v * v * v)));
+    }
+    if (a == 2u) {
+        return 0.5 * v * (1.0 + erf_as(v * 0.70710678));
+    }
+    return v;
+}
+
+// Otto valori di W, riga `row`, colonne k .. k+7 (k multiplo di 8; 0 fuori dai limiti).
+void load_w(uint row, uint k, uint z, out float o[8]) {
+    [[unroll]] for (uint q = 0u; q < 8u; q++) {
+        o[q] = 0.0;
+    }
+    if (row >= p.n || k >= p.k) {
+        return;
+    }
+#if defined(WF32)
+    if ((p.flags & 8u) != 0u) {
+        [[unroll]] for (uint q = 0u; q < 8u; q++) {
+            if (k + q < p.k) {
+                o[q] = uintBitsToFloat(p.w.v[z * p.sw + (k + q) * p.ldw + row]);
+            }
+        }
+    } else {
+        uint b = z * p.sw + row * p.ldw + k;
+        [[unroll]] for (uint q = 0u; q < 8u; q++) {
+            if (k + q < p.k) {
+                o[q] = uintBitsToFloat(p.w.v[b + q]);
+            }
+        }
+    }
+#elif defined(WBF16) || defined(WF16)
+    // Riga di ldw valori da 16 bit (ldw pari): coppie in una parola.
+    uint b = (row * p.ldw + k) >> 1;
+    [[unroll]] for (uint q = 0u; q < 4u; q++) {
+        uint wd = p.w.v[b + q];
+#if defined(WBF16)
+        float lo = uintBitsToFloat(wd << 16), hi = uintBitsToFloat(wd & 0xffff0000u);
+#else
+        vec2 h = unpackHalf2x16(wd);
+        float lo = h.x, hi = h.y;
+#endif
+        if (k + 2u * q < p.k) {
+            o[2u * q] = lo;
+        }
+        if (k + 2u * q + 1u < p.k) {
+            o[2u * q + 1u] = hi;
+        }
+    }
+#elif defined(WQ41)
+    uint blk = (row * p.ldw + (k >> 5)) * 5u;
+    vec2 dm = unpackHalf2x16(p.w.v[blk]);
+    uint kb = k & 31u;
+    uint w0 = p.w.v[blk + 1u + ((kb & 15u) >> 2)], w1 = p.w.v[blk + 2u + ((kb & 15u) >> 2)];
+    uint sh = kb < 16u ? 0u : 4u;
+    [[unroll]] for (uint q = 0u; q < 8u; q++) {
+        uint wd = q < 4u ? w0 : w1;
+        float nib = float((wd >> (8u * (q & 3u) + sh)) & 15u);
+        o[q] = dm.x * nib + dm.y;
+    }
+#elif defined(WQ80)
+    uint blk = (row * p.ldw + (k >> 5)) * 9u;
+    float d = unpackHalf2x16(p.w.v[blk]).x;
+    uint kb = k & 31u;
+    uint w0 = p.w.v[blk + 1u + (kb >> 2)], w1 = p.w.v[blk + 2u + (kb >> 2)];
+    [[unroll]] for (uint q = 0u; q < 8u; q++) {
+        uint wd = q < 4u ? w0 : w1;
+        o[q] = d * float(bitfieldExtract(int(wd), int(8u * (q & 3u)), 8));
+    }
+#endif
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint tx = tid & 15u, ty = tid >> 4;
+    uint m0 = gl_WorkGroupID.y * 64u, n0 = gl_WorkGroupID.x * 64u, z = gl_WorkGroupID.z;
+    uint lr = tid >> 2, lk = (tid & 3u) * 8u;
+    vec4 acc[4];
+    [[unroll]] for (uint i = 0u; i < 4u; i++) {
+        acc[i] = vec4(0.0);
+    }
+    for (uint k0 = 0u; k0 < p.k; k0 += 32u) {
+        // X: riga m0 + lr, colonne k0 + lk .. + 7.
+        uint mr = m0 + lr;
+        [[unroll]] for (uint q = 0u; q < 8u; q++) {
+            uint kk = k0 + lk + q;
+            float v = (mr < p.m && kk < p.k) ? p.x.v[z * p.sx + mr * p.ldx + kk] : 0.0;
+            xs[lk + q][lr >> 2][lr & 3u] = v;
+        }
+        float wv[8];
+        load_w(n0 + lr, k0 + lk, z, wv);
+        [[unroll]] for (uint q = 0u; q < 8u; q++) {
+            ws[lk + q][lr >> 2][lr & 3u] = wv[q];
+        }
+        barrier();
+        [[unroll]] for (uint kk = 0u; kk < 32u; kk++) {
+            vec4 a = xs[kk][ty];
+            vec4 b = ws[kk][tx];
+            acc[0] += a.x * b;
+            acc[1] += a.y * b;
+            acc[2] += a.z * b;
+            acc[3] += a.w * b;
+        }
+        barrier();
+    }
+    uint a = (p.flags >> 1) & 3u;
+    [[unroll]] for (uint i = 0u; i < 4u; i++) {
+        uint mi = m0 + ty * 4u + i;
+        if (mi >= p.m) {
+            continue;
+        }
+        [[unroll]] for (uint j = 0u; j < 4u; j++) {
+            uint nj = n0 + tx * 4u + j;
+            if (nj >= p.n) {
+                continue;
+            }
+            float v = acc[i][j] * p.alpha;
+            if ((p.flags & 16u) != 0u) {
+                v += p.bias.v[nj];
+            }
+            v = act(v, a);
+            uint o = z * p.sy + mi * p.ldy + nj;
+            if ((p.flags & 1u) != 0u) {
+                p.y.v[o] += v;
+            } else {
+                p.y.v[o] = v;
+            }
+        }
+    }
+}
+
+#elif defined(PROG_V_LN)
+// LayerNorm con bias su ogni riga (un gruppo per riga), anche sul posto (y = x).
+layout(push_constant) uniform P {
+    F32R x;
+    F32R w;
+    F32R b;
+    F32 y;
+    uint d;
+    float eps;
+} p;
+
+void main() {
+    uint r = gl_WorkGroupID.x;
+    uint lid = gl_LocalInvocationID.x;
+    float v[8];
+    float s = 0.0;
+    [[unroll]] for (uint q = 0u; q < 8u; q++) {
+        uint i = lid + q * 256u;
+        v[q] = i < p.d ? p.x.v[r * p.d + i] : 0.0;
+        s += v[q];
+    }
+    float mean = group_sum(s) / float(p.d);
+    float s2 = 0.0;
+    [[unroll]] for (uint q = 0u; q < 8u; q++) {
+        uint i = lid + q * 256u;
+        float t = i < p.d ? v[q] - mean : 0.0;
+        s2 += t * t;
+    }
+    float inv = 1.0 / sqrt(group_sum(s2) / float(p.d) + p.eps);
+    [[unroll]] for (uint q = 0u; q < 8u; q++) {
+        uint i = lid + q * 256u;
+        if (i < p.d) {
+            p.y.v[r * p.d + i] = (v[q] - mean) * inv * p.w.v[i] + p.b.v[i];
+        }
+    }
+}
+
+#elif defined(PROG_V_ROPE)
+// RoPE 2D sul posto: riga t (passo ld), teste da hd, tabella (cos, sin) per riga e coppia.
+// adj = 1: coppie adiacenti (2j, 2j + 1); 0: (j, j + hd/2).
+layout(push_constant) uniform P {
+    F32 t;
+    F32R tab;
+    uint ld;
+    uint nh;
+    uint hd;
+    uint adj;
+} p;
+
+void main() {
+    uint r = gl_WorkGroupID.x;
+    uint half_ = p.hd / 2u;
+    for (uint i = gl_LocalInvocationID.x; i < p.nh * half_; i += 256u) {
+        uint h = i / half_, j = i % half_;
+        uint ia = p.adj != 0u ? 2u * j : j;
+        uint ib = p.adj != 0u ? 2u * j + 1u : j + half_;
+        uint o = r * p.ld + h * p.hd;
+        float c = p.tab.v[(r * half_ + j) * 2u], sn = p.tab.v[(r * half_ + j) * 2u + 1u];
+        float a = p.t.v[o + ia], b = p.t.v[o + ib];
+        p.t.v[o + ia] = a * c - b * sn;
+        p.t.v[o + ib] = b * c + a * sn;
+    }
+}
+
+#elif defined(PROG_V_SOFTMAX)
+// Softmax sul posto di ogni riga da `l` valori (riga r del lotto z a z·sz + r·l).
+layout(push_constant) uniform P {
+    F32 s;
+    uint l;
+    uint sz;
+} p;
+
+void main() {
+    uint r = gl_WorkGroupID.x, z = gl_WorkGroupID.y;
+    uint base = z * p.sz + r * p.l;
+    float mx = uintBitsToFloat(0xff800000u);
+    for (uint i = gl_LocalInvocationID.x; i < p.l; i += 256u) {
+        mx = max(mx, p.s.v[base + i]);
+    }
+    mx = group_max(mx);
+    float sum = 0.0;
+    for (uint i = gl_LocalInvocationID.x; i < p.l; i += 256u) {
+        float e = exp(p.s.v[base + i] - mx);
+        p.s.v[base + i] = e;
+        sum += e;
+    }
+    float inv = 1.0 / group_sum(sum);
+    for (uint i = gl_LocalInvocationID.x; i < p.l; i += 256u) {
+        p.s.v[base + i] *= inv;
+    }
+}
+
+#elif defined(PROG_V_GATHER)
+// Pixel shuffle (e ordine delle finestre): riga o dell'uscita = 4 righe di x, canale
+// esterno: y[o][c·4 + s] = x[idx[o·4 + s]][c].
+layout(push_constant) uniform P {
+    F32R x;
+    U32R idx;
+    F32 y;
+    uint d;
+} p;
+
+void main() {
+    uint o = gl_WorkGroupID.x;
+    for (uint e = gl_LocalInvocationID.x; e < 4u * p.d; e += 256u) {
+        uint c = e >> 2, s = e & 3u;
+        p.y.v[o * 4u * p.d + e] = p.x.v[p.idx.v[o * 4u + s] * p.d + c];
+    }
+}
+#endif

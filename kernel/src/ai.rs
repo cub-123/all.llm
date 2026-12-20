@@ -21,7 +21,7 @@ mod qwen4;
 mod file;
 #[path = "ai_visione.rs"]
 mod vision;
-pub use vision::loaded_file as vision_file;
+pub use vision::{gpu_test as vision_gpu_test, loaded_file as vision_file};
 pub use file::progress_json as load_progress_json;
 
 /// Le CPU del sistema come esecutore parallelo per il motore.
@@ -370,7 +370,10 @@ pub fn load(file_name: &str, ctx_req: usize) -> Result<String, String> {
     *ENGINE.lock() = None;
     // Prima la GPU (decide contesto e strati), poi la cache KV della CPU solo per gli strati
     // che restano alla CPU.
-    let (gpu, gpu_note) = match load_gpu(&model, want, ctx_req > 0) {
+    crate::nvidia::set_vram_reserve(vision::reserve_for(&model.cfg.arch));
+    let gpu_res = load_gpu(&model, want, ctx_req > 0);
+    crate::nvidia::set_vram_reserve(0);
+    let (gpu, gpu_note) = match gpu_res {
         Some(Ok(g)) => (Some(g), String::new()),
         Some(Err(err)) => (None, format!("; GPU non usata: {}", err)),
         None => (None, String::new()),

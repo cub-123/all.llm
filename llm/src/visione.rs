@@ -32,8 +32,8 @@ pub struct Lin<'a> {
 }
 
 pub struct VLayer<'a> {
-    ln1: (Vec<f32>, Vec<f32>),
-    ln2: (Vec<f32>, Vec<f32>),
+    pub ln1: (Vec<f32>, Vec<f32>),
+    pub ln2: (Vec<f32>, Vec<f32>),
     /// q, k, v fusi (Qwen3-VL) o separati (Muse).
     pub qkv: Option<Lin<'a>>,
     pub q: Option<Lin<'a>>,
@@ -56,13 +56,13 @@ pub struct Vision<'a> {
     /// Larghezza dei vettori d'uscita (= larghezza del modello di testo).
     pub out_dim: usize,
     /// Pesi dell'embedding delle patch (n_embd × 3·p·p, i due tap temporali sommati).
-    patch_w: Vec<f32>,
-    patch_b: Option<Vec<f32>>,
+    pub patch_w: Vec<f32>,
+    pub patch_b: Option<Vec<f32>>,
     /// Posizioni apprese (lato × lato righe da n_embd).
     pos: Vec<f32>,
     pos_side: usize,
-    pre_ln: Option<(Vec<f32>, Vec<f32>)>,
-    post_ln: (Vec<f32>, Vec<f32>),
+    pub pre_ln: Option<(Vec<f32>, Vec<f32>)>,
+    pub post_ln: (Vec<f32>, Vec<f32>),
     pub layers: Vec<VLayer<'a>>,
     pub mm: Vec<Lin<'a>>,
     /// GELU del merger con erf (fedele all'addestramento) o tanh (come llama.cpp).
@@ -330,6 +330,68 @@ impl<'a> Vision<'a> {
         Ok(Picture { gw, gh, nx, ny, px, py, pxc })
     }
 
+    /// Posizioni apprese interpolate da sommare alle patch (S × n_embd, ordine di `pic`).
+    pub fn pos_grid(&self, pic: &Picture) -> Vec<f32> {
+        let mut x = vec![0.0f32; pic.gw * pic.gh * self.n_embd];
+        match self.proj {
+            Proj::Qwen3VL => self.add_pos_qwen(&mut x, pic),
+            Proj::Muse => self.add_pos_muse(&mut x, pic),
+        }
+        x
+    }
+
+    /// Strato con l'attenzione su tutte le patch (Muse: gli altri a finestre).
+    pub fn is_global(&self, il: usize) -> bool {
+        self.proj != Proj::Muse || il == self.layers.len() - 1 || (il + 1) % 4 == 0
+    }
+
+    /// RoPE 2D a coppie adiacenti (Muse) o a metà testa (Qwen).
+    pub fn rope_adjacent(&self) -> bool {
+        self.proj == Proj::Muse
+    }
+
+    /// Muse: patch in ordine di finestra (raster delle finestre, raster dentro la finestra)
+    /// e intervalli delle finestre in quell'ordine. None senza finestre.
+    pub fn window_order(&self, pic: &Picture) -> Option<(Vec<u32>, Vec<(usize, usize)>)> {
+        if self.proj != Proj::Muse {
+            return None;
+        }
+        let w = self.pos_side;
+        let (nww, nwh) = (pic.gw.div_ceil(w), pic.gh.div_ceil(w));
+        let mut perm = Vec::with_capacity(pic.gw * pic.gh);
+        let mut ranges = Vec::new();
+        for wy in 0..nwh {
+            for wx in 0..nww {
+                let a = perm.len();
+                for hh in 0..w {
+                    for ww in 0..w {
+                        let (gy, gx) = (wy * w + hh, wx * w + ww);
+                        if gy < pic.gh && gx < pic.gw {
+                            perm.push((gy * pic.gw + gx) as u32);
+                        }
+                    }
+                }
+                if perm.len() > a {
+                    ranges.push((a, perm.len()));
+                }
+            }
+        }
+        Some((perm, ranges))
+    }
+
+    /// Patch (indice in `pic`) che va nel posto `s` (0..4) del vettore d'uscita `o`.
+    pub fn merge_source(&self, pic: &Picture, o: usize, s: usize) -> usize {
+        match self.proj {
+            Proj::Qwen3VL => 4 * o + s,
+            Proj::Muse => (2 * (o / pic.nx) + s / 2) * pic.gw + 2 * (o % pic.nx) + s % 2,
+        }
+    }
+
+    /// Larghezza delle patch (3·p·p valori).
+    pub fn patch_len(&self) -> usize {
+        3 * self.patch * self.patch
+    }
+
     /// Vettori d'uscita (tokens × out_dim, in ordine di riga sulla griglia dei token).
     pub fn encode(&self, pic: &Picture, par: &dyn Parallel, simd: Simd) -> Result<Vec<f32>, String> {
         let d = self.n_embd;
@@ -498,7 +560,7 @@ impl<'a> Vision<'a> {
     /// Coseni e seni della RoPE 2D per ogni patch: (S × hd/2) coppie. Qwen: la prima metà
     /// delle coppie con la riga, la seconda con la colonna; Muse: la prima con la colonna
     /// + 1, la seconda con la riga + 1.
-    fn rope_tables(&self, pic: &Picture, hd: usize) -> Vec<(f32, f32)> {
+    pub fn rope_tables(&self, pic: &Picture, hd: usize) -> Vec<(f32, f32)> {
         let half = hd / 2;
         let nf = half / 2;
         let s = pic.gw * pic.gh;

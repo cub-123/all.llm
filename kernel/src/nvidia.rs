@@ -74,6 +74,17 @@ pub fn llm_load(m: &allm_llm::model::Model, ctx: usize, exact: bool) -> Result<N
 }
 
 pub use gsp::llm::qwen4::NvQwen4;
+pub use gsp::llm::visione::NvVision;
+
+/// Carica un modulo visivo (mmproj) nella VRAM.
+pub fn vision_load(v: &allm_llm::visione::Vision) -> Result<NvVision, String> {
+    gsp::llm::visione::load(v)
+}
+
+/// VRAM da lasciare libera al prossimo caricamento di un modello di testo (byte).
+pub fn set_vram_reserve(bytes: u64) {
+    gsp::llm::VRAM_RESERVE.store(bytes, core::sync::atomic::Ordering::Relaxed);
+}
 
 /// Qwen4 sulla GPU NVIDIA (contesto: quello chiesto se `exact`, altrimenti il più grande
 /// che entra fino a `ctx`).
@@ -91,7 +102,7 @@ pub fn set_pci(pci: Pci) {
 }
 
 /// Passi del driver che si possono chiedere dalla rete (POST /api/nvidia/passo).
-pub const STEP_NAMES: &[&str] = &["firmware", "avvio-stato", "fwsec", "frts", "gsp", "info", "copia", "copia-vram", "calcolo", "memoria", "matvec", "formati", "barriere", "pstato", "potenza", "modello", "modello-profilo", "modello-energia", "modello-lungo", "misto-0", "misto-1", "salva", "dimentica", "barriera-0", "barriera-1", "barriera-2", "barriera-3", "barriera-4"];
+pub const STEP_NAMES: &[&str] = &["firmware", "avvio-stato", "fwsec", "frts", "gsp", "info", "copia", "copia-vram", "calcolo", "memoria", "matvec", "formati", "visione", "barriere", "pstato", "potenza", "modello", "modello-profilo", "modello-energia", "modello-lungo", "misto-0", "misto-1", "salva", "dimentica", "barriera-0", "barriera-1", "barriera-2", "barriera-3", "barriera-4"];
 
 /// Passo che si può chiedere dalla rete: quelli di `STEP_NAMES` e "strati-N".
 pub fn is_step(name: &str) -> bool {
@@ -113,6 +124,7 @@ pub fn step(name: &str) -> bool {
         "memoria" => gsp::memory_test(),
         "matvec" => gsp::matvec_test(),
         "formati" => gsp::formats_test(),
+        "visione" => crate::ai::vision_gpu_test(),
         "barriere" => gsp::barrier_test(),
         "pstato" => gsp::pstate_test(),
         "potenza" => gsp::power_test(),

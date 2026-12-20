@@ -68,6 +68,15 @@ for f in q2k q3k iq4xs q5k; do
     NAK_DEFINES="-DPROG_MATVEC_KX_SEL -DFMT_$F" nak "$dir/qwen4.comp" "$out/matvec_${f}_sel"
     NAK_DEFINES="-DPROG_MOE_DOWN_KX -DFMT_$F" nak "$dir/qwen4.comp" "$out/moe_down_${f}"
 done
+# Moduli visivi (mmproj): gpu/nvidia/visione.comp.
+for f in f32 bf16 f16 q41 q80; do
+    F=$(echo "$f" | tr a-z A-Z)
+    NAK_DEFINES="-DPROG_V_GEMM -DW$F" nak "$dir/visione.comp" "$out/v_gemm_$f"
+done
+for prog in v_ln v_rope v_softmax v_gather; do
+    def=$(echo "$prog" | tr a-z A-Z)
+    NAK_DEFINES="-DPROG_$def" nak "$dir/visione.comp" "$out/$prog"
+done
 for p in leggi prova; do
     nak "$dir/$p.comp" "$out/$p"
 done

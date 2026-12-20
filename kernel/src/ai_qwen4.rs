@@ -128,7 +128,11 @@ pub(super) fn load(files: &[http::MemFile], g: Gguf<'static>, mem: Option<super:
     // serve solo per le prove di confronto (1024 posizioni).
     let want = if ctx_req > 0 { ctx_req.clamp(512, native) } else { native } / 256 * 256;
     let (gpu, gpu_note) = if crate::nvidia::llm_ready() {
-        match crate::nvidia::qwen4_load(&model, want, ctx_req > 0) {
+        // VRAM lasciata al modulo visivo, se nell'archivio c'è.
+        crate::nvidia::set_vram_reserve(super::vision::reserve_for("qwen4exp"));
+        let r = crate::nvidia::qwen4_load(&model, want, ctx_req > 0);
+        crate::nvidia::set_vram_reserve(0);
+        match r {
             Ok(g) => {
                 let note = format!(
                     "; sulla GPU NVIDIA: {} MiB nella VRAM in {} ms, {} lanci per token",

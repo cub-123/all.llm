@@ -9,6 +9,8 @@ use allm_llm::visione::{self, Vision};
 pub(super) struct VisionEngine {
     pub v: Vision<'static>,
     pub file: String,
+    /// Copia nella VRAM della GPU NVIDIA, se c'è posto (altrimenti si codifica sulla CPU).
+    gpu: Option<crate::nvidia::NvVision>,
     /// Immagini già codificate (SHA-256 dei byte del file, vettori, colonne, righe): la chat
     /// rielabora tutta la conversazione a ogni messaggio.
     cache: Vec<([u8; 32], Vec<f32>, usize, usize)>,
@@ -41,6 +43,22 @@ fn projector_of(f: &http::MemFile) -> Option<&'static str> {
     r
 }
 
+/// File mmproj dell'archivio per `arch`.
+fn find_for(arch: &str) -> Option<http::MemFile> {
+    let candidates: Vec<http::MemFile> =
+        http::FILES.lock().iter().filter(|f| f.name.to_ascii_lowercase().starts_with("mmproj") && f.name.ends_with(".gguf")).cloned().collect();
+    candidates.into_iter().find(|f| projector_of(f) == Some(arch))
+}
+
+/// VRAM da lasciare al modulo visivo quando si carica il modello di testo `arch` sulla GPU
+/// NVIDIA: pesi (Q8_0 riallineato: + 8 %) e lavoro di un'immagine grande.
+pub(super) fn reserve_for(arch: &str) -> u64 {
+    if !matches!(arch, "muse-glimmer" | "qwen4exp") || !crate::nvidia::llm_ready() {
+        return 0;
+    }
+    find_for(arch).map_or(0, |f| f.len * 108 / 100 + (512 << 20))
+}
+
 /// Toglie il modulo visivo (con il modello).
 pub(super) fn unload() {
     *VISION.lock() = None;
@@ -53,9 +71,7 @@ pub(super) fn load_for(arch: &str) -> String {
     if !matches!(arch, "muse-glimmer" | "qwen4exp") {
         return String::new();
     }
-    let candidates: Vec<http::MemFile> =
-        http::FILES.lock().iter().filter(|f| f.name.to_ascii_lowercase().starts_with("mmproj") && f.name.ends_with(".gguf")).cloned().collect();
-    let Some(f) = candidates.into_iter().find(|f| projector_of(f) == Some(arch)) else {
+    let Some(f) = find_for(arch) else {
         return String::from("; immagini: manca il modulo visivo (file mmproj del modello)");
     };
     let t0 = cpu::rdtsc();
@@ -65,14 +81,27 @@ pub(super) fn load_for(arch: &str) -> String {
     });
     match res {
         Ok((v, mem)) => {
+            // Pesi nella VRAM, se la GPU NVIDIA è pronta e c'è posto.
+            let (gpu, where_) = if crate::nvidia::llm_ready() {
+                match crate::nvidia::vision_load(&v) {
+                    Ok(g) => {
+                        let w = format!("sulla GPU NVIDIA, {} MiB nella VRAM in {} ms", g.vram_bytes >> 20, g.upload_ms);
+                        (Some(g), w)
+                    }
+                    Err(e) => (None, format!("sulla CPU (GPU: {})", e)),
+                }
+            } else {
+                (None, String::from("sulla CPU"))
+            };
             let note = format!(
-                "; immagini: {} ({} strati, {} MiB, in {} ms)",
+                "; immagini: {} ({} strati, {} MiB, {}, in {} ms)",
                 f.name,
                 v.layers.len(),
                 f.len >> 20,
+                where_,
                 cpu::elapsed_us(t0) / 1000
             );
-            *VISION.lock() = Some(VisionEngine { v, file: f.name.clone(), cache: Vec::new(), _mem: mem });
+            *VISION.lock() = Some(VisionEngine { v, file: f.name.clone(), gpu, cache: Vec::new(), _mem: mem });
             note
         }
         Err(e) => format!("; immagini: modulo visivo {} non caricato: {}", f.name, e),
@@ -98,14 +127,23 @@ pub(super) fn encode(bytes: &[u8]) -> Result<(Vec<f32>, usize, usize), String> {
     let t0 = cpu::rdtsc();
     let img = immagine::decode(bytes)?;
     let pic = ve.v.prepare(&img, 0)?;
-    let e = ve.v.encode(&pic, &SmpPar, simd())?;
+    let gpu_res = ve.gpu.as_ref().map(|g| g.encode(&ve.v, &pic));
+    let (e, dev) = match gpu_res {
+        Some(Ok(e)) => (e, "sulla GPU NVIDIA"),
+        Some(Err(err)) => {
+            crate::warn!("Modulo visivo sulla GPU: {}; si codifica sulla CPU", err);
+            (ve.v.encode(&pic, &SmpPar, simd())?, "sulla CPU")
+        }
+        None => (ve.v.encode(&pic, &SmpPar, simd())?, "sulla CPU"),
+    };
     crate::info!(
-        "Immagine {}x{}: {} token ({}x{}) codificati sulla CPU in {} ms",
+        "Immagine {}x{}: {} token ({}x{}) codificati {} in {} ms",
         img.w,
         img.h,
         pic.tokens(),
         pic.nx,
         pic.ny,
+        dev,
         cpu::elapsed_us(t0) / 1000
     );
     if ve.cache.len() >= CACHE_MAX {
@@ -113,6 +151,64 @@ pub(super) fn encode(bytes: &[u8]) -> Result<(Vec<f32>, usize, usize), String> {
     }
     ve.cache.push((key, e.clone(), pic.nx, pic.ny));
     Ok((e, pic.nx, pic.ny))
+}
+
+/// Passo "visione": la stessa immagine (sintetica, 640×488) sulla GPU e sulla CPU, coseno
+/// fra le uscite (globale, medio e minimo per vettore) e tempi.
+pub fn gpu_test() -> Result<String, String> {
+    let g = VISION.lock();
+    let ve = g.as_ref().ok_or("nessun modulo visivo caricato (serve un modello con il suo mmproj)")?;
+    let gpu = ve.gpu.as_ref().ok_or("il modulo visivo non è sulla GPU")?;
+    let (w, h) = (640usize, 488usize);
+    let mut data = alloc::vec![0u8; w * h * 3];
+    for y in 0..h {
+        for x in 0..w {
+            let o = (y * w + x) * 3;
+            data[o] = (x * 255 / w) as u8;
+            data[o + 1] = (y * 255 / h) as u8;
+            data[o + 2] = (((x / 40) ^ (y / 40)) * 37 % 256) as u8;
+        }
+    }
+    let img = immagine::Rgb { w, h, data };
+    let pic = ve.v.prepare(&img, 0)?;
+    let t0 = cpu::rdtsc();
+    let eg = gpu.encode(&ve.v, &pic)?;
+    let tg = cpu::elapsed_us(t0);
+    let t1 = cpu::rdtsc();
+    let ec = ve.v.encode(&pic, &SmpPar, simd())?;
+    let tc = cpu::elapsed_us(t1);
+    let n = ve.v.out_dim;
+    let cos = |a: &[f32], b: &[f32]| {
+        let (mut ab, mut aa, mut bb) = (0.0f64, 0.0f64, 0.0f64);
+        for (x, y) in a.iter().zip(b) {
+            ab += (*x as f64) * (*y as f64);
+            aa += (*x as f64) * (*x as f64);
+            bb += (*y as f64) * (*y as f64);
+        }
+        ab / libm_sqrt64(aa * bb).max(1e-30)
+    };
+    let tot = cos(&eg, &ec);
+    let per: Vec<f64> = (0..pic.tokens()).map(|i| cos(&eg[i * n..(i + 1) * n], &ec[i * n..(i + 1) * n])).collect();
+    let mean = per.iter().sum::<f64>() / per.len().max(1) as f64;
+    let min = per.iter().cloned().fold(1.0, f64::min);
+    Ok(format!(
+        "{} token ({}x{}): GPU {} ms, CPU {} ms; coseno globale {:.6}, medio per vettore {:.6}, minimo {:.6}",
+        pic.tokens(),
+        pic.nx,
+        pic.ny,
+        tg / 1000,
+        tc / 1000,
+        tot,
+        mean,
+        min
+    ))
+}
+
+fn libm_sqrt64(x: f64) -> f64 {
+    unsafe {
+        use core::arch::x86_64::*;
+        _mm_cvtsd_f64(_mm_sqrt_sd(_mm_setzero_pd(), _mm_set_sd(x)))
+    }
 }
 
 /// Prompt con le immagini: codifica ogni immagine (in ordine) e tokenizza il testo con i

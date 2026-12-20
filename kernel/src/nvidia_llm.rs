@@ -1004,6 +1004,9 @@ pub struct NvModel {
     pub kv8: bool,
 }
 
+/// VRAM da lasciare libera al caricamento del prossimo modello di testo (modulo visivo).
+pub(crate) static VRAM_RESERVE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 /// VRAM occupata dal modello caricato (per la pagina).
 pub(super) static MODEL_VRAM: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
@@ -1190,7 +1193,8 @@ pub fn load(m: &Model, ctx: usize, exact: bool) -> Result<NvModel, String> {
     let mut gl = GPU.lock();
     let gpu = gl.as_mut().ok_or("canale di calcolo non pronto (passo calcolo)")?;
     // Contesto: multiplo di 256 (blocchi dell'attenzione), secondo la VRAM libera.
-    let free = mem::VRAM.lock().as_ref().map_or(0, |v| v.free_total());
+    // Senza la VRAM riservata al modulo visivo (se il modello ne ha uno).
+    let free = mem::VRAM.lock().as_ref().map_or(0, |v| v.free_total()).saturating_sub(VRAM_RESERVE.load(core::sync::atomic::Ordering::Relaxed));
     let NvPlan { first, ctx, kv8 } = plan(m, ctx, exact, free)?;
     let mut vram = VramSet(Vec::new());
     let mut codes: Vec<Code> = Vec::new();
@@ -2644,3 +2648,7 @@ impl NvModel {
 /// Qwen4-35B-A3B (qwen4exp): motore a parte, con i suoi programmi.
 #[path = "nvidia_qwen4.rs"]
 pub(crate) mod qwen4;
+
+/// Moduli visivi (mmproj): codifica delle immagini.
+#[path = "nvidia_visione.rs"]
+pub(crate) mod visione;
