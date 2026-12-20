@@ -231,6 +231,48 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// Metadato `key` dall'inizio di un file GGUF anche troncato (le chiavi che vengono prima
+/// del vocabolario).
+pub fn first_value(head: &[u8], key: &str) -> Option<Value> {
+    if !head.starts_with(b"GGUF") {
+        return None;
+    }
+    let mut r = Reader { buf: head, pos: 4 };
+    r.u32().ok()?;
+    r.u64().ok()?;
+    let nkv = r.u64().ok()?;
+    for _ in 0..nkv {
+        let k = r.string().ok()?;
+        let ty = r.u32().ok()?;
+        let v = r.value(ty, 0).ok()?;
+        if k == key {
+            return Some(v);
+        }
+    }
+    None
+}
+
+/// Primo metadato stringa `key` dall'inizio di un file GGUF anche troncato (per esempio
+/// l'architettura dal primo MiB, quando il vocabolario non ci entra).
+pub fn first_string(head: &[u8], key: &str) -> Option<String> {
+    if !head.starts_with(b"GGUF") {
+        return None;
+    }
+    let mut r = Reader { buf: head, pos: 4 };
+    r.u32().ok()?;
+    r.u64().ok()?;
+    let nkv = r.u64().ok()?;
+    for _ in 0..nkv {
+        let k = r.string().ok()?;
+        let ty = r.u32().ok()?;
+        let v = r.value(ty, 0).ok()?;
+        if k == key {
+            return v.as_str().map(String::from);
+        }
+    }
+    None
+}
+
 impl<'a> Gguf<'a> {
     /// File intero in memoria.
     pub fn parse(file: &'a [u8]) -> Result<Gguf<'a>, Error> {

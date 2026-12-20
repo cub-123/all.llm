@@ -231,6 +231,51 @@ impl Json {
         }
     }
 
+    /// Come `json.dumps(x, indent=n)` di Python (`tojson(indent=4)` di Llama 3.1).
+    pub fn dump_indent(&self, n: usize) -> String {
+        let mut s = String::new();
+        self.write_indent(&mut s, n, 0);
+        s
+    }
+
+    fn write_indent(&self, out: &mut String, n: usize, level: usize) {
+        let pad = |out: &mut String, l: usize| {
+            out.push('\n');
+            for _ in 0..n * l {
+                out.push(' ');
+            }
+        };
+        match self {
+            Json::Arr(a) if !a.is_empty() => {
+                out.push('[');
+                for (i, v) in a.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    pad(out, level + 1);
+                    v.write_indent(out, n, level + 1);
+                }
+                pad(out, level);
+                out.push(']');
+            }
+            Json::Obj(o) if !o.is_empty() => {
+                out.push('{');
+                for (i, (k, v)) in o.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    pad(out, level + 1);
+                    quote(k, out);
+                    out.push_str(": ");
+                    v.write_indent(out, n, level + 1);
+                }
+                pad(out, level);
+                out.push('}');
+            }
+            v => v.write(out, ", ", ": "),
+        }
+    }
+
     pub fn as_obj(&self) -> Option<&[(String, Json)]> {
         if let Json::Obj(o) = self { Some(o) } else { None }
     }

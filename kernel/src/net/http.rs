@@ -66,8 +66,9 @@ pub fn split_name(name: &str, k: usize) -> String {
 }
 
 /// File che si possono caricare come modello: i GGUF, dei modelli divisi solo il primo pezzo.
+/// File di un modello di testo da elencare (primo pezzo; niente moduli visivi mmproj).
 pub fn is_model_file(name: &str) -> bool {
-    name.ends_with(".gguf") && split_part(name).is_none_or(|(k, _)| k == 1)
+    name.ends_with(".gguf") && split_part(name).is_none_or(|(k, _)| k == 1) && !name.to_ascii_lowercase().starts_with("mmproj")
 }
 
 pub fn files_json() -> String {
@@ -166,6 +167,8 @@ enum Reply {
 /// sul motore: la pagina di stato deve rispondere anche durante la generazione).
 pub static MODEL_INFO: Mutex<Option<String>> = Mutex::new(None);
 pub static MODEL_NAME: Mutex<Option<String>> = Mutex::new(None);
+/// File del modello caricato (per /api/ps; il gestore HTTP non può prendere i lock del motore).
+pub static MODEL_FILE: Mutex<Option<String>> = Mutex::new(None);
 /// Contesto del modello caricato (per /api/show e /api/ps di Ollama).
 pub static MODEL_CTX: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
@@ -628,23 +631,40 @@ fn handle(
         ("GET", "/api/version") => json_response("200 OK", "{\"version\":\"0.9.0\"}"),
         ("GET", "/api/tags") => json_response("200 OK", &ollama_tags()),
         ("GET", "/api/ps") => {
-            let items = match MODEL_NAME.lock().as_ref() {
+            // Nome con cui il client può richiamare il modello (file senza .gguf) e hash.
+            let file = MODEL_FILE.try_lock().and_then(|g| g.clone());
+            let digest = match file.as_ref() {
+                Some(f) => FILES.lock().iter().find(|x| &x.name == f).map(|x| x.sha256.clone()).unwrap_or_default(),
+                None => String::new(),
+            };
+            let id = file.as_deref().map(model_id).map(String::from);
+            let items = match id.as_ref() {
                 Some(n) => format!(
-                    "{{\"name\":\"{n}\",\"model\":\"{n}\",\"size\":0,\"digest\":\"\",\"expires_at\":\"\",\"context_length\":{c}}}",
+                    "{{\"name\":\"{n}\",\"model\":\"{n}\",\"size\":0,\"size_vram\":0,\"digest\":\"{dg}\",\"details\":{{\"format\":\"gguf\"}},\"expires_at\":\"{e}\",\"context_length\":{c}}}",
                     n = json_escape(n),
+                    // Il modello resta caricato: scadenza lontana (il client vuole una data).
+                    e = "2099-12-31T23:59:59Z",
+                    dg = digest,
                     c = MODEL_CTX.load(core::sync::atomic::Ordering::Relaxed)
                 ),
                 None => String::new(),
             };
             json_response("200 OK", &format!("{{\"models\":[{}]}}", items))
         }
-        ("POST", "/api/show") => json_response(
-            "200 OK",
-            &format!(
-                "{{\"modelfile\":\"\",\"parameters\":\"num_ctx {c}\",\"template\":\"\",\"details\":{{\"format\":\"gguf\"}},\"model_info\":{{\"general.context_length\":{c}}},\"capabilities\":[\"completion\"]}}",
-                c = MODEL_CTX.load(core::sync::atomic::Ordering::Relaxed)
-            ),
-        ),
+        ("POST", "/api/show") => {
+            // Capacità del modello chiesto (strumenti, ragionamento, immagini), per i client
+            // come `ollama run`.
+            let name = core::str::from_utf8(body)
+                .ok()
+                .and_then(|t| crate::json::parse(t).ok())
+                .and_then(|j| {
+                    // Il client di Ollama manda "model" vuoto e il nome in "name".
+                    let m = j.get("model").and_then(crate::json::Json::as_str).filter(|s| !s.is_empty());
+                    m.or_else(|| j.get("name").and_then(crate::json::Json::as_str)).map(String::from)
+                })
+                .unwrap_or_default();
+            json_response("200 OK", &crate::ai::show_json(&name))
+        }
         ("POST", "/api/chat") => return later(actions, Api::OllamaChat),
         ("POST", "/api/generate") => return later(actions, Api::OllamaGenerate),
         _ => response("404 Not Found", "text/plain; charset=utf-8", "Pagina non trovata".as_bytes()),

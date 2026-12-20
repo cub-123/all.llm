@@ -487,7 +487,7 @@ impl Tokenizer {
 /// Muse-Glimmer), pronta per la risposta: `strumenti::chat_prompt` senza strumenti.
 pub fn chat_prompt_messages(arch: &str, messages: &[(&str, &str)]) -> String {
     let msgs: Vec<crate::strumenti::Msg> = messages.iter().map(|(r, c)| crate::strumenti::Msg::new(r, c)).collect();
-    crate::strumenti::chat_prompt(arch, &msgs, &[])
+    crate::strumenti::chat_prompt(arch, &msgs, &[], crate::strumenti::Effort::Off)
 }
 
 /// Domanda singola (con un messaggio di sistema facoltativo) nel formato del modello.

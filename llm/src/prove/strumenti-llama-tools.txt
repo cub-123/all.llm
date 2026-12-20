@@ -1,0 +1,61 @@
+<|begin_of_text|><|start_header_id|>system<|end_header_id|>
+
+Environment: ipython
+Cutting Knowledge Date: December 2023
+Today Date: 26 Jul 2024
+
+Sei un assistente.<|eot_id|><|start_header_id|>user<|end_header_id|>
+
+Given the following functions, please respond with a JSON for a function call with its proper arguments that best answers the given prompt.
+
+Respond in the format {"name": function name, "parameters": dictionary of argument name and its value}.Do not use variables.
+
+{
+    "type": "function",
+    "function": {
+        "name": "get_weather",
+        "description": "Meteo di una città",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "city": {
+                    "type": "string",
+                    "description": "Città"
+                },
+                "days": {
+                    "type": "integer"
+                }
+            },
+            "required": [
+                "city"
+            ]
+        }
+    }
+}
+
+{
+    "type": "function",
+    "function": {
+        "name": "list_files",
+        "description": "Elenca i file",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string"
+                }
+            }
+        }
+    }
+}
+
+Che tempo fa a Roma?<|eot_id|><|start_header_id|>assistant<|end_header_id|>
+
+{"name": "get_weather", "parameters": {"city": "Roma", "days": 2}}<|eot_id|><|start_header_id|>ipython<|end_header_id|>
+
+"Sole, 25 gradi"<|eot_id|><|start_header_id|>assistant<|end_header_id|>
+
+A Roma c'è il sole.<|eot_id|><|start_header_id|>user<|end_header_id|>
+
+Grazie<|eot_id|><|start_header_id|>assistant<|end_header_id|>
+

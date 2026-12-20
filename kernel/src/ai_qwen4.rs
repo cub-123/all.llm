@@ -155,6 +155,7 @@ fn publish_info(e: &Engine4, tps: f64) {
         device(e)
     ));
     *http::MODEL_NAME.lock() = Some(e.name.clone());
+    *http::MODEL_FILE.lock() = Some(e.file.clone());
     http::MODEL_CTX.store(ctx_of(e), Ordering::Relaxed);
 }
 
@@ -252,14 +253,15 @@ pub(super) fn chat(
     messages: &[Msg],
     images: &[Vec<u8>],
     tools: &[Json],
+    effort: Effort,
     max_tokens: usize,
     temperature: f32,
     top_p: f32,
-    on_text: &mut dyn FnMut(&str) -> bool,
+    on_text: &mut super::OnText,
 ) -> Result<ChatResult, String> {
     let mut guard = ENGINE4.lock();
     let e = guard.as_mut().ok_or("nessun modello caricato")?;
-    let prompt = strumenti::chat_prompt("qwen4exp", messages, tools);
+    let prompt = strumenti::chat_prompt("qwen4exp", messages, tools, effort);
     // Con immagini: vettori del modulo visivo al posto dei token <|image_pad|> e posizioni
     // M-RoPE (si impostano dopo `reset`).
     let (ids, img_pos, img_vec, pos3) = if images.is_empty() {
@@ -328,7 +330,7 @@ pub(super) fn chat(
     let prompt_ns = cpu::elapsed_us(t_prompt) * 1000;
     // Campionamento consigliato senza ragionamento: top_k 20.
     let mut sampler = if temperature <= 0.0 { Sampler::greedy() } else { Sampler::new(temperature, 20, top_p, cpu::rdtsc()) };
-    let mut out = super::Out::new("qwen4exp", tools);
+    let mut out = super::Out::new("qwen4exp", tools, effort);
     let mut n = 0usize;
     let mut finish = "length";
     let t0 = cpu::rdtsc();
@@ -359,6 +361,7 @@ pub(super) fn chat(
     publish_info(e, tps);
     Ok(ChatResult {
         text: out.text,
+        reasoning: out.reasoning,
         calls,
         reused: start,
         prompt_tokens: ids.len(),

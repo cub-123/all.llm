@@ -39,6 +39,32 @@ pub struct Msg {
     /// Risultato di uno strumento: chiamata a cui risponde e nome dello strumento.
     pub tool_call_id: Option<String>,
     pub name: Option<String>,
+    /// Ragionamento dell'assistente in questo messaggio (se il client lo rimanda).
+    pub reasoning: String,
+}
+
+/// Livello di ragionamento chiesto dal client (`reasoning_effort` di OpenAI, `think` di
+/// Ollama). Off: risposta diretta.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Effort {
+    #[default]
+    Off,
+    Low,
+    Medium,
+    High,
+    XHigh,
+}
+
+impl Effort {
+    pub fn parse(s: &str) -> Effort {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "" | "none" | "minimal" | "off" | "false" | "no" => Effort::Off,
+            "low" => Effort::Low,
+            "high" => Effort::High,
+            "xhigh" | "max" | "maximum" => Effort::XHigh,
+            _ => Effort::Medium,
+        }
+    }
 }
 
 impl Msg {
@@ -53,12 +79,15 @@ pub enum Format {
     Hermes,
     QwenXml,
     Muse,
+    /// Llama 3.1: {"name": …, "parameters": …}.
+    Llama,
 }
 
 pub fn format_of(arch: &str) -> Format {
     match arch {
         "qwen4exp" => Format::QwenXml,
         "muse-glimmer" => Format::Muse,
+        a if a.starts_with("llama") => Format::Llama,
         _ => Format::Hermes,
     }
 }
@@ -80,14 +109,14 @@ fn params_of<'a>(tools: &'a [Json], name: &str) -> Option<&'a Json> {
 
 // ------------------------------------------------------------------ conversazioni
 
-/// Conversazione nel formato del modello, con gli strumenti (vuoto = nessuno), pronta per
-/// la risposta dell'assistente.
-pub fn chat_prompt(arch: &str, msgs: &[Msg], tools: &[Json]) -> String {
+/// Conversazione nel formato del modello, con gli strumenti (vuoto = nessuno) e il livello
+/// di ragionamento, pronta per la risposta dell'assistente.
+pub fn chat_prompt(arch: &str, msgs: &[Msg], tools: &[Json], effort: Effort) -> String {
     match arch {
-        "muse-glimmer" => muse_prompt(msgs, tools),
-        "qwen4exp" => qwen4_prompt(msgs, tools),
+        "muse-glimmer" => muse_prompt(msgs, tools, effort),
+        "qwen4exp" => qwen4_prompt(msgs, tools, effort),
         a if a.starts_with("llama") => llama_prompt(msgs, tools),
-        a => chatml_prompt(a, msgs, tools),
+        a => chatml_prompt(a, msgs, tools, effort),
     }
 }
 
@@ -112,7 +141,7 @@ fn args_text(a: &Json) -> String {
 }
 
 /// ChatML con gli strumenti Hermes (Qwen3, Qwen2.5, ...).
-fn chatml_prompt(arch: &str, msgs: &[Msg], tools: &[Json]) -> String {
+fn chatml_prompt(arch: &str, msgs: &[Msg], tools: &[Json], effort: Effort) -> String {
     let mut p = String::new();
     let mut rest = msgs;
     if !tools.is_empty() {
@@ -167,16 +196,22 @@ fn chatml_prompt(arch: &str, msgs: &[Msg], tools: &[Json]) -> String {
         i += 1;
     }
     p.push_str("<|im_start|>assistant\n");
-    if arch == "qwen3" {
+    if arch == "qwen3" && effort == Effort::Off {
         // Risposta diretta, senza la fase di "ragionamento".
         p.push_str("<think>\n\n</think>\n\n");
     }
     p
 }
 
-/// Qwen4: primo blocco system con il livello di ragionamento (spento) e gli strumenti.
-fn qwen4_prompt(msgs: &[Msg], tools: &[Json]) -> String {
-    let mut p = String::from("<|im_start|>system\nReasoning effort is set to off.");
+/// Qwen4: primo blocco system con il livello di ragionamento e gli strumenti.
+fn qwen4_prompt(msgs: &[Msg], tools: &[Json], effort: Effort) -> String {
+    let level = match effort {
+        Effort::Off => "off",
+        Effort::Low => "low",
+        Effort::Medium | Effort::High => "high",
+        Effort::XHigh => "xhigh",
+    };
+    let mut p = format!("<|im_start|>system\nReasoning effort is set to {}.", level);
     if !tools.is_empty() {
         p.push_str("\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n");
         for t in tools {
@@ -195,7 +230,9 @@ fn qwen4_prompt(msgs: &[Msg], tools: &[Json]) -> String {
     for m in msgs {
         match m.role.as_str() {
             "assistant" => {
-                p.push_str("<|im_start|>assistant\n<think></think>");
+                p.push_str("<|im_start|>assistant\n<think>");
+                p.push_str(m.reasoning.trim());
+                p.push_str("</think>");
                 p.push_str(m.content.trim());
                 for c in &m.calls {
                     p.push_str("<tool_call>\n<function=");
@@ -231,26 +268,52 @@ fn qwen4_prompt(msgs: &[Msg], tools: &[Json]) -> String {
             }
         }
     }
-    p.push_str("<|im_start|>assistant\n<think></think>");
+    p.push_str("<|im_start|>assistant\n<think>");
+    if effort == Effort::Off {
+        p.push_str("</think>");
+    }
     p
 }
 
-/// Llama 3: strumenti nel formato Hermes dentro il messaggio di sistema (il modello di
-/// conversazione di Llama 3.1 ne ha uno suo, non ancora seguito qui).
+/// Llama 3. Con gli strumenti il formato di Llama 3.1 (modello di conversazione ufficiale):
+/// "Environment: ipython" e data nel sistema, strumenti nel primo messaggio dell'utente,
+/// chiamate {"name": …, "parameters": …}, risultati nel ruolo ipython.
 fn llama_prompt(msgs: &[Msg], tools: &[Json]) -> String {
     let mut p = String::from("<|begin_of_text|>");
-    let mut rest = msgs;
     if !tools.is_empty() {
-        p.push_str("<|start_header_id|>system<|end_header_id|>\n\n");
-        if let Some(m) = msgs.first().filter(|m| m.role == "system") {
-            p.push_str(&m.content);
-            p.push_str("\n\n");
-            rest = &msgs[1..];
-        }
-        p.push_str(&hermes_tools(tools));
+        let (system, mut rest) = match msgs.first() {
+            Some(m) if m.role == "system" => (m.content.trim(), &msgs[1..]),
+            _ => ("", msgs),
+        };
+        p.push_str("<|start_header_id|>system<|end_header_id|>\n\nEnvironment: ipython\nCutting Knowledge Date: December 2023\nToday Date: 26 Jul 2024\n\n");
+        p.push_str(system);
         p.push_str("<|eot_id|>");
+        p.push_str("<|start_header_id|>user<|end_header_id|>\n\nGiven the following functions, please respond with a JSON for a function call with its proper arguments that best answers the given prompt.\n\nRespond in the format {\"name\": function name, \"parameters\": dictionary of argument name and its value}.Do not use variables.\n\n");
+        for t in tools {
+            p.push_str(&t.dump_indent(4));
+            p.push_str("\n\n");
+        }
+        if let Some(m) = rest.first() {
+            p.push_str(m.content.trim());
+            rest = &rest[1..];
+        }
+        p.push_str("<|eot_id|>");
+        for m in rest {
+            if let Some(c) = m.calls.first() {
+                p.push_str(&format!("<|start_header_id|>assistant<|end_header_id|>\n\n{{\"name\": \"{}\", \"parameters\": {}}}<|eot_id|>", c.name, c.args.dump()));
+            } else if m.role == "tool" || m.role == "ipython" {
+                // Per il modello di conversazione anche una stringa è "iterable": va in JSON.
+                let mut q = String::new();
+                json::quote(&m.content, &mut q);
+                p.push_str(&format!("<|start_header_id|>ipython<|end_header_id|>\n\n{}<|eot_id|>", q));
+            } else {
+                p.push_str(&format!("<|start_header_id|>{}<|end_header_id|>\n\n{}<|eot_id|>", m.role, m.content.trim()));
+            }
+        }
+        p.push_str("<|start_header_id|>assistant<|end_header_id|>\n\n");
+        return p;
     }
-    for m in rest {
+    for m in msgs {
         let role = if m.role == "tool" { "ipython" } else { m.role.as_str() };
         p.push_str("<|start_header_id|>");
         p.push_str(role);
@@ -327,10 +390,17 @@ fn muse_recipients(tools: &[Json]) -> String {
 }
 
 /// Muse-Glimmer (modello di conversazione del GGUF, funzioni senza spazi dei nomi):
-/// istruzioni del primo messaggio system, livello di ragionamento 8 ("low"), destinatari.
-/// Senza strumenti la risposta si apre già verso l'utente (`to=user`); con gli strumenti
-/// il destinatario lo sceglie il modello.
-fn muse_prompt(msgs: &[Msg], tools: &[Json]) -> String {
+/// istruzioni del primo messaggio system, livello di ragionamento (8 "low" senza
+/// ragionamento, poi 32, 256, 512), destinatari. Senza strumenti né ragionamento la
+/// risposta si apre già verso l'utente (`to=user`); altrimenti il destinatario lo sceglie il
+/// modello (`to=self` per il ragionamento).
+fn muse_prompt(msgs: &[Msg], tools: &[Json], effort: Effort) -> String {
+    let strength = match effort {
+        Effort::Off | Effort::Low => 8,
+        Effort::Medium => 32,
+        Effort::High => 256,
+        Effort::XHigh => 512,
+    };
     let mut parts: Vec<String> = alloc::vec![
         String::from("You are an open source large language model trained by Meta Superintelligence Labs"),
         String::from("Knowledge cutoff: 2026-02-28."),
@@ -356,7 +426,7 @@ fn muse_prompt(msgs: &[Msg], tools: &[Json]) -> String {
         parts.push(muse_tool_defs(tools));
     }
     if !has_strength {
-        parts.push(String::from("Reasoning strength: 8."));
+        parts.push(format!("Reasoning strength: {}.", strength));
     }
     parts.push(muse_recipients(tools));
     let mut p = String::from("<|start|>system<|message|>");
@@ -386,6 +456,9 @@ fn muse_prompt(msgs: &[Msg], tools: &[Json]) -> String {
             }
             "assistant" => {
                 let body = esc(&m.content);
+                if !m.reasoning.is_empty() {
+                    p.push_str(&format!("<|start|>assistant to=self<|message|>{}<|eom|>", esc(&m.reasoning)));
+                }
                 if !m.calls.is_empty() {
                     if !body.is_empty() {
                         p.push_str(&format!("<|start|>assistant to=commentary<|message|>{}<|eom|>", body));
@@ -409,7 +482,7 @@ fn muse_prompt(msgs: &[Msg], tools: &[Json]) -> String {
                         let last = k + 1 == m.calls.len();
                         p.push_str(if last && !next_same { "<|eot|>" } else { "<|eom|>" });
                     }
-                } else {
+                } else if !body.is_empty() || m.reasoning.is_empty() {
                     p.push_str(&format!("<|start|>assistant to=user<|message|>{}<|eot|>", body));
                 }
             }
@@ -418,7 +491,7 @@ fn muse_prompt(msgs: &[Msg], tools: &[Json]) -> String {
             }
         }
     }
-    p.push_str(if tools.is_empty() { "<|start|>assistant to=user<|message|>" } else { "<|start|>assistant" });
+    p.push_str(if tools.is_empty() && effort == Effort::Off { "<|start|>assistant to=user<|message|>" } else { "<|start|>assistant" });
     p
 }
 
@@ -446,17 +519,28 @@ fn unescape_attr(s: &str) -> String {
     s.replace("&quot;", "\"").replace("&#39;", "'").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
 }
 
-/// Legge il testo generato man mano: dà il testo da mostrare all'utente (anche a flusso)
-/// e alla fine le chiamate agli strumenti.
+/// Legge il testo generato man mano: separa il ragionamento (Qwen: fino a `</think>`;
+/// Muse: messaggi `to=self`) dal testo per l'utente (anche a flusso) e alla fine dà le
+/// chiamate agli strumenti.
 pub struct OutParser {
     fmt: Format,
     tools: Vec<Json>,
-    /// Testo generato (token speciali compresi).
+    /// Qwen3/Qwen4 con il ragionamento: ancora dentro il ragionamento, suo testo trattenuto
+    /// (la coda potrebbe essere l'inizio di "</think>") e già passato; Qwen3 lo apre con
+    /// "<think>" (da togliere).
+    in_think: bool,
+    think_buf: String,
+    think_shown: usize,
+    think_tag: bool,
+    /// Dopo il ragionamento si tolgono gli a capo iniziali del testo.
+    lead_ws: bool,
+    /// Testo generato dopo il ragionamento (token speciali compresi).
     raw: String,
-    /// Byte di `raw` già passati come testo visibile (Hermes, XML di Qwen4).
+    /// Byte di `raw` già passati come testo visibile (Hermes, XML di Qwen4, Llama).
     shown: usize,
-    /// Muse: posizione in `raw` da cui leggere il prossimo messaggio, testo visibile già
-    /// dato del messaggio in corso, fine della risposta.
+    /// Muse con il destinatario scelto dal modello (strumenti o ragionamento): posizione in
+    /// `raw` del prossimo messaggio, byte del messaggio in corso già passati, testo già dato.
+    muse_open: bool,
     muse_at: usize,
     muse_shown: usize,
     muse_any: bool,
@@ -467,14 +551,34 @@ pub struct OutParser {
 
 const TC_OPEN: &str = "<tool_call>";
 
+/// Lunghezza della coda di `s` che potrebbe essere l'inizio di `tag` (da trattenere).
+fn partial_tail(s: &str, tag: &str) -> usize {
+    let mut k = 0;
+    for n in 1..tag.len() {
+        if s.len() >= n && s.is_char_boundary(s.len() - n) && s.ends_with(&tag[..n]) {
+            k = n;
+        }
+    }
+    k
+}
+
 impl OutParser {
-    /// `tools` vuoto: testo semplice (nessuna lettura delle chiamate). `seed` per gli id.
-    pub fn new(arch: &str, tools: &[Json], seed: u64) -> OutParser {
+    /// `tools` vuoto: niente chiamate; `effort` diverso da Off: il modello ragiona prima di
+    /// rispondere (Qwen3, Qwen4, Muse). `seed` per gli id delle chiamate.
+    pub fn new(arch: &str, tools: &[Json], effort: Effort, seed: u64) -> OutParser {
+        let fmt = format_of(arch);
+        let qwen_think = effort != Effort::Off && matches!(arch, "qwen4exp" | "qwen3");
         OutParser {
-            fmt: format_of(arch),
+            fmt,
             tools: tools.to_vec(),
+            in_think: qwen_think,
+            think_buf: String::new(),
+            think_shown: 0,
+            think_tag: arch == "qwen3",
+            lead_ws: qwen_think,
             raw: String::new(),
             shown: 0,
+            muse_open: fmt == Format::Muse && (!tools.is_empty() || effort != Effort::Off),
             muse_at: 0,
             muse_shown: 0,
             muse_any: false,
@@ -488,10 +592,10 @@ impl OutParser {
         !self.tools.is_empty()
     }
 
-    /// Fine della generazione con il token `t` (con gli strumenti Muse continua fino a
-    /// `<|eot|>`: i messaggi intermedi finiscono con `<|eom|>`).
+    /// Fine della generazione con il token `t` (Muse con il destinatario scelto dal modello
+    /// continua fino a `<|eot|>`: i messaggi intermedi finiscono con `<|eom|>`).
     pub fn is_end(&self, tok: &Tokenizer, t: u32) -> bool {
-        if self.active() && self.fmt == Format::Muse {
+        if self.muse_open {
             return Some(t) == tok.eos || tok.token_bytes(t) == b"<|eot|>";
         }
         tok.is_end(t)
@@ -507,43 +611,104 @@ impl OutParser {
         format!("call_{:016x}", self.seed)
     }
 
-    /// Aggiunge il testo di un token; restituisce il testo da mostrare ora.
-    pub fn push(&mut self, text: &str) -> String {
-        if !self.active() {
-            return String::from(text);
+    /// Aggiunge il testo di un token; restituisce (testo da mostrare ora, ragionamento).
+    pub fn push(&mut self, text: &str) -> (String, String) {
+        if self.muse_open {
+            self.raw.push_str(text);
+            return self.muse_step();
         }
-        self.raw.push_str(text);
-        match self.fmt {
-            Format::Muse => self.muse_step(),
-            _ => {
-                // Visibile: tutto prima del primo "<tool_call>"; si trattiene la coda che
-                // potrebbe esserne l'inizio.
-                let end = match self.raw.find(TC_OPEN) {
-                    Some(p) => p,
-                    None => {
-                        let mut e = self.raw.len();
-                        for k in 1..TC_OPEN.len() {
-                            if self.raw.len() >= k && self.raw.ends_with(&TC_OPEN[..k]) && self.raw.is_char_boundary(self.raw.len() - k) {
-                                e = self.raw.len() - k;
-                            }
-                        }
-                        e
+        let mut reasoning = String::new();
+        let mut text = String::from(text);
+        if self.in_think {
+            self.think_buf.push_str(&text);
+            text.clear();
+            if self.think_tag {
+                // Qwen3: "<think>" in testa (se manca, niente ragionamento).
+                let t = self.think_buf.trim_start();
+                if t.len() >= 7 || !"<think>".starts_with(t) {
+                    if let Some(r) = t.strip_prefix("<think>") {
+                        self.think_buf = String::from(r.trim_start_matches('\n'));
+                        self.think_tag = false;
+                    } else if !"<think>".starts_with(t) {
+                        self.in_think = false;
+                        self.lead_ws = false;
+                        text = core::mem::take(&mut self.think_buf);
                     }
-                };
-                if end > self.shown {
-                    let s = String::from(&self.raw[self.shown..end]);
-                    self.shown = end;
-                    s
-                } else {
-                    String::new()
+                }
+                if self.think_tag {
+                    return (String::new(), String::new());
+                }
+            }
+            if self.in_think {
+                // Niente spazi all'inizio del ragionamento.
+                if self.think_shown == 0 {
+                    let lead = self.think_buf.len() - self.think_buf.trim_start().len();
+                    self.think_buf.drain(..lead);
+                }
+                match self.think_buf.find("</think>") {
+                    Some(p) => {
+                        reasoning.push_str(self.think_buf[self.think_shown.min(p)..p].trim_end());
+                        text = String::from(&self.think_buf[p + 8..]);
+                        self.in_think = false;
+                    }
+                    None => {
+                        // Si trattengono anche gli spazi finali (prima di "</think>" spariscono).
+                        let mut end = self.think_buf.len() - partial_tail(&self.think_buf, "</think>");
+                        while end > self.think_shown && self.think_buf[..end].ends_with(char::is_whitespace) {
+                            end = self.think_buf[..end].trim_end().len().max(self.think_shown);
+                        }
+                        if end > self.think_shown {
+                            reasoning.push_str(&self.think_buf[self.think_shown..end]);
+                            self.think_shown = end;
+                        }
+                        return (String::new(), reasoning);
+                    }
                 }
             }
         }
+        if self.lead_ws {
+            let t = text.trim_start();
+            if t.is_empty() {
+                return (String::new(), reasoning);
+            }
+            text = String::from(t);
+            self.lead_ws = false;
+        }
+        if !self.active() {
+            return (text, reasoning);
+        }
+        self.raw.push_str(&text);
+        let end = match self.fmt {
+            Format::Llama => {
+                // Una chiamata è un JSON (o <|python_tag|>) all'inizio: si trattiene tutto.
+                let t = self.raw.trim_start();
+                if t.starts_with('{') || t.starts_with("<|python_tag|>") || (t.is_empty() || "<|python_tag|>".starts_with(t)) {
+                    self.shown
+                } else {
+                    self.raw.len()
+                }
+            }
+            // Visibile: tutto prima del primo "<tool_call>", trattenendo la coda che potrebbe
+            // esserne l'inizio.
+            _ => match self.raw.find(TC_OPEN) {
+                Some(p) => p,
+                None => self.raw.len() - partial_tail(&self.raw, TC_OPEN),
+            },
+        };
+        let out = if end > self.shown {
+            let s = String::from(&self.raw[self.shown..end]);
+            self.shown = end;
+            s
+        } else {
+            String::new()
+        };
+        (out, reasoning)
     }
 
-    /// Muse: messaggi " to=X<|message|>corpo<|eom|><|start|>assistant to=Y…".
-    fn muse_step(&mut self) -> String {
-        let mut out = String::new();
+    /// Muse: messaggi " to=X<|message|>corpo<|eom|><|start|>assistant to=Y…": `user` e
+    /// `commentary` visibili, `self` ragionamento, gli altri chiamate.
+    fn muse_step(&mut self) -> (String, String) {
+        let (mut out, mut reasoning) = (String::new(), String::new());
         loop {
             let rest = &self.raw[self.muse_at..];
             let Some(hm) = rest.find("<|message|>") else { break };
@@ -561,25 +726,25 @@ impl OutParser {
             // sua fine (<|eom|> o <|eot|>).
             let mut safe = body.len();
             if closed.is_none() {
-                for k in 1..7 {
-                    if body.len() >= k && body.is_char_boundary(body.len() - k) && (body.ends_with(&"<|eom|>"[..k]) || body.ends_with(&"<|eot|>"[..k])) {
-                        safe = body.len() - k;
-                    }
-                }
+                safe = body.len() - partial_tail(body, "<|eom|>").max(partial_tail(body, "<|eot|>"));
             }
             let body = &body[..safe];
-            if visible && body.len() > self.muse_shown {
-                if self.muse_shown == 0 && self.muse_any {
-                    out.push_str("\n\n");
+            if (visible || recipient == "self") && body.len() > self.muse_shown {
+                if visible {
+                    if self.muse_shown == 0 && self.muse_any {
+                        out.push_str("\n\n");
+                    }
+                    out.push_str(&body[self.muse_shown..]);
+                    self.muse_any = true;
+                } else {
+                    reasoning.push_str(&body[self.muse_shown..]);
                 }
-                out.push_str(&body[self.muse_shown..]);
                 self.muse_shown = body.len();
-                self.muse_any = true;
             }
             match closed {
                 Some(n) => {
                     let body = String::from(body);
-                    if !visible && recipient != "self" {
+                    if !visible && recipient != "self" && self.active() {
                         self.muse_call(&recipient, &body);
                     }
                     if recipient == "user" {
@@ -591,7 +756,7 @@ impl OutParser {
                 None => break,
             }
         }
-        out
+        (out, reasoning)
     }
 
     fn muse_call(&mut self, recipient: &str, body: &str) {
@@ -619,25 +784,40 @@ impl OutParser {
         self.calls.push(ToolCall { id, name, args: Json::Obj(args) });
     }
 
-    /// Fine: testo visibile rimasto e chiamate lette.
-    pub fn finish(&mut self) -> String {
-        if !self.active() {
-            return String::new();
-        }
-        if self.fmt == Format::Muse {
+    /// Fine: (testo visibile rimasto, ragionamento rimasto); le chiamate in `calls`.
+    pub fn finish(&mut self) -> (String, String) {
+        if self.muse_open {
             // Un messaggio a uno strumento non chiuso conta lo stesso.
-            let out = self.muse_step();
+            let r = self.muse_step();
             let rest = String::from(&self.raw[self.muse_at..]);
             if let Some(hm) = rest.find("<|message|>") {
                 let header = rest[..hm].trim().trim_start_matches("<|start|>").trim_start_matches("assistant").trim();
                 let recipient = String::from(header.strip_prefix("to=").unwrap_or(header).trim());
-                if !matches!(recipient.as_str(), "user" | "commentary" | "self") && !recipient.is_empty() {
+                if self.active() && !matches!(recipient.as_str(), "user" | "commentary" | "self") && !recipient.is_empty() {
                     self.muse_call(&recipient, &rest[hm + 11..]);
                 }
             }
-            return out;
+            return r;
+        }
+        let mut reasoning = String::new();
+        if self.in_think {
+            // Ragionamento senza fine: è tutto ragionamento.
+            reasoning.push_str(&self.think_buf[self.think_shown.min(self.think_buf.len())..]);
+            self.in_think = false;
+            return (String::new(), reasoning);
+        }
+        if !self.active() {
+            return (String::new(), reasoning);
         }
         let mut out = String::new();
+        if self.fmt == Format::Llama {
+            let t = String::from(self.raw.trim().trim_start_matches("<|python_tag|>").trim());
+            if !(t.starts_with('{') && self.llama_call(&t)) {
+                out.push_str(&self.raw[self.shown..]);
+            }
+            self.shown = self.raw.len();
+            return (out, reasoning);
+        }
         let first = self.raw.find(TC_OPEN).unwrap_or(self.raw.len());
         if first > self.shown {
             out.push_str(&self.raw[self.shown..first]);
@@ -654,7 +834,22 @@ impl OutParser {
             }
             rest = String::from(&after[(end + 12).min(after.len())..]);
         }
-        out
+        (out, reasoning)
+    }
+
+    /// Llama 3.1: {"name": …, "parameters": {…}} (anche "arguments"); true se è una chiamata.
+    fn llama_call(&mut self, t: &str) -> bool {
+        let Ok(j) = json::parse(t) else { return false };
+        let Some(name) = j.get("name").and_then(Json::as_str) else { return false };
+        let name = String::from(name);
+        let args = match j.get("parameters").or_else(|| j.get("arguments")) {
+            Some(Json::Str(s)) => json::parse(s).unwrap_or(Json::Str(s.clone())),
+            Some(a) => a.clone(),
+            None => Json::Obj(Vec::new()),
+        };
+        let id = self.new_id();
+        self.calls.push(ToolCall { id, name, args });
+        true
     }
 
     fn hermes_call(&mut self, block: &str) {

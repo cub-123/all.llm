@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 use allm_llm::gguf::Gguf;
 use allm_llm::model::{Model, State};
 use allm_llm::sampler::Sampler;
-use allm_llm::strumenti::{self, Msg, OutParser, ToolCall};
+use allm_llm::strumenti::{self, Effort, Msg, OutParser, ToolCall};
 use allm_llm::tokenizer::{self, Tokenizer};
 use allm_llm::{Parallel, Simd};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -368,6 +368,7 @@ fn unload_all() {
     qwen4::unload();
     *http::MODEL_INFO.lock() = None;
     *http::MODEL_NAME.lock() = None;
+    *http::MODEL_FILE.lock() = None;
 }
 
 /// File del modello caricato (per scegliere il modello chiesto da un client).
@@ -401,6 +402,7 @@ fn publish_info(e: &Engine, tps: f64) {
         device(e)
     ));
     *http::MODEL_NAME.lock() = Some(e.name.clone());
+    *http::MODEL_FILE.lock() = Some(e.file.clone());
     http::MODEL_CTX.store(e.state.ctx, Ordering::Relaxed);
 }
 
@@ -609,7 +611,7 @@ pub fn gpu_long_test() -> Result<String, String> {
     }
     text.push_str("\n\nQual è il codice segreto scritto all'inizio? Rispondi solo con il numero.");
     let mut answer = String::new();
-    let r = chat(&[Msg::new("user", &text)], &[], &[], 64, 0.0, 1.0, |t| {
+    let r = chat(&[Msg::new("user", &text)], &[], &[], Effort::Off, 64, 0.0, 1.0, |t, _| {
         answer.push_str(t);
         true
     })?;
@@ -885,6 +887,8 @@ fn gpu_test_inner(e: &mut Engine) -> Result<String, String> {
 
 pub struct ChatResult {
     pub text: String,
+    /// Ragionamento del modello (vuoto se non chiesto).
+    pub reasoning: String,
     /// Chiamate agli strumenti (finish = "tool_calls").
     pub calls: Vec<ToolCall>,
     /// Token della domanda già nella cache KV (riusati dalla conversazione precedente).
@@ -905,11 +909,15 @@ pub(super) struct Out {
     bytes: Vec<u8>,
     emitted: usize,
     pub text: String,
+    pub reasoning: String,
 }
 
+/// Testo dato al client: (pezzo, true se è ragionamento); false: il client non vuole altro.
+pub(super) type OnText<'a> = dyn FnMut(&str, bool) -> bool + 'a;
+
 impl Out {
-    pub fn new(arch: &str, tools: &[Json]) -> Out {
-        Out { parser: OutParser::new(arch, tools, cpu::rdtsc()), bytes: Vec::new(), emitted: 0, text: String::new() }
+    pub fn new(arch: &str, tools: &[Json], effort: Effort) -> Out {
+        Out { parser: OutParser::new(arch, tools, effort, cpu::rdtsc()), bytes: Vec::new(), emitted: 0, text: String::new(), reasoning: String::new() }
     }
     /// Fine della generazione con il token `t`.
     pub fn is_end(&self, tok: &Tokenizer, t: u32) -> bool {
@@ -920,7 +928,7 @@ impl Out {
         self.parser.done()
     }
     /// Aggiunge un token; false se il client non vuole altro testo.
-    pub fn push(&mut self, tok: &Tokenizer, t: u32, on_text: &mut dyn FnMut(&str) -> bool) -> bool {
+    pub fn push(&mut self, tok: &Tokenizer, t: u32, on_text: &mut OnText) -> bool {
         self.bytes.extend_from_slice(&tok.token_bytes(t));
         let valid = match core::str::from_utf8(&self.bytes[self.emitted..]) {
             Ok(s) => s.len(),
@@ -931,20 +939,25 @@ impl Out {
         }
         let s = String::from(core::str::from_utf8(&self.bytes[self.emitted..self.emitted + valid]).unwrap_or(""));
         self.emitted += valid;
-        let vis = self.parser.push(&s);
-        if vis.is_empty() {
-            return true;
+        let (vis, reason) = self.parser.push(&s);
+        self.give(&vis, &reason, on_text)
+    }
+    fn give(&mut self, vis: &str, reason: &str, on_text: &mut OnText) -> bool {
+        let mut go = true;
+        if !reason.is_empty() {
+            self.reasoning.push_str(reason);
+            go &= on_text(reason, true);
         }
-        self.text.push_str(&vis);
-        on_text(&vis)
+        if !vis.is_empty() {
+            self.text.push_str(vis);
+            go &= on_text(vis, false);
+        }
+        go
     }
     /// Fine: testo rimasto e chiamate.
-    pub fn finish(&mut self, on_text: &mut dyn FnMut(&str) -> bool) -> Vec<ToolCall> {
-        let tail = self.parser.finish();
-        if !tail.is_empty() {
-            self.text.push_str(&tail);
-            on_text(&tail);
-        }
+    pub fn finish(&mut self, on_text: &mut OnText) -> Vec<ToolCall> {
+        let (vis, reason) = self.parser.finish();
+        self.give(&vis, &reason, on_text);
         core::mem::take(&mut self.parser.calls)
     }
 }
@@ -954,21 +967,23 @@ impl Out {
 /// `visione::MARK` nei messaggi.
 /// `tools`: strumenti nel formato di OpenAI (vuoto = nessuno).
 #[allow(clippy::too_many_arguments)]
+/// `effort`: ragionamento prima della risposta (Off = risposta diretta).
 pub fn chat(
     messages: &[Msg],
     images: &[Vec<u8>],
     tools: &[Json],
+    effort: Effort,
     max_tokens: usize,
     temperature: f32,
     top_p: f32,
-    mut on_text: impl FnMut(&str) -> bool,
+    mut on_text: impl FnMut(&str, bool) -> bool,
 ) -> Result<ChatResult, String> {
     if qwen4::loaded() {
-        return qwen4::chat(messages, images, tools, max_tokens, temperature, top_p, &mut on_text);
+        return qwen4::chat(messages, images, tools, effort, max_tokens, temperature, top_p, &mut on_text);
     }
     let mut guard = ENGINE.lock();
     let e = guard.as_mut().ok_or("nessun modello caricato")?;
-    let prompt = strumenti::chat_prompt(&e.model.cfg.arch, messages, tools);
+    let prompt = strumenti::chat_prompt(&e.model.cfg.arch, messages, tools, effort);
     // Con immagini: vettori del modulo visivo al posto dei segnaposto.
     let (ids, img_pos, img_vec) = if images.is_empty() {
         (e.tok.encode(&prompt, e.tok.add_bos), Vec::new(), Vec::new())
@@ -1054,7 +1069,7 @@ pub fn chat(
         Sampler::new(temperature, 40, top_p, cpu::rdtsc())
     };
     let prompt_ns = cpu::elapsed_us(t_prompt) * 1000;
-    let mut out = Out::new(&e.model.cfg.arch, tools);
+    let mut out = Out::new(&e.model.cfg.arch, tools, effort);
     // Posizioni nella cache KV: la domanda, poi i token generati passati al modello.
     let mut done_keys = keys;
     let mut n = 0usize;
@@ -1090,6 +1105,7 @@ pub fn chat(
     publish_info(e, tps);
     Ok(ChatResult {
         text: out.text,
+        reasoning: out.reasoning,
         calls,
         reused: start,
         prompt_tokens: ids.len(),
@@ -1114,7 +1130,7 @@ pub fn run_job(job: http::Action) {
                     // Prova: una domanda breve, con la risposta mostrata a schermo.
                     let q = "Qual è la capitale d'Italia? Rispondi in una frase.";
                     crate::kprint!("         Domanda di prova: {}\n         Risposta: ", q);
-                    match chat(&[Msg::new("user", q)], &[], &[], 64, 0.0, 1.0, |t| {
+                    match chat(&[Msg::new("user", q)], &[], &[], Effort::Off, 64, 0.0, 1.0, |t, _| {
                         crate::kprint!("{}", t);
                         true
                     }) {
@@ -1173,6 +1189,8 @@ struct Request {
     images: Vec<Vec<u8>>,
     /// Strumenti (formato di OpenAI, anche per Ollama); vuoto con tool_choice "none".
     tools: Vec<Json>,
+    /// Ragionamento chiesto (reasoning_effort di OpenAI, think di Ollama).
+    effort: Effort,
     max_tokens: usize,
     temperature: f32,
     top_p: f32,
@@ -1261,6 +1279,8 @@ fn parse_request(body: &[u8], api: http::Api) -> Result<Request, String> {
                 });
             }
             msg.tool_call_id = m.get("tool_call_id").and_then(Json::as_str).map(String::from);
+            // Ragionamento dei turni precedenti (OpenAI: reasoning_content; Ollama: thinking).
+            msg.reasoning = String::from(m.get("reasoning_content").or_else(|| m.get("reasoning")).or_else(|| m.get("thinking")).and_then(Json::as_str).unwrap_or(""));
             msg.name = m.get("name").or_else(|| m.get("tool_name")).and_then(Json::as_str).map(String::from);
             messages.push(msg);
         }
@@ -1268,6 +1288,23 @@ fn parse_request(body: &[u8], api: http::Api) -> Result<Request, String> {
     if messages.iter().all(|m| m.content.is_empty() && m.calls.is_empty()) {
         return Err(String::from("nessun messaggio"));
     }
+    // Ragionamento: reasoning_effort (OpenAI), reasoning.effort, think (Ollama: sì/no o
+    // livello), chat_template_kwargs.enable_thinking.
+    let effort = match (
+        req.get("reasoning_effort").or_else(|| req.get("reasoning").and_then(|r| r.get("effort"))),
+        req.get("think"),
+        req.get("chat_template_kwargs").and_then(|k| k.get("enable_thinking")),
+    ) {
+        (Some(Json::Str(s)), _, _) | (_, Some(Json::Str(s)), _) => Effort::parse(s),
+        (_, Some(Json::Bool(b)), _) | (_, _, Some(Json::Bool(b))) => {
+            if *b {
+                Effort::Medium
+            } else {
+                Effort::Off
+            }
+        }
+        _ => Effort::Off,
+    };
     let tools: Vec<Json> = match (req.get("tools"), req.get("tool_choice").and_then(Json::as_str)) {
         (_, Some("none")) => Vec::new(),
         (Some(Json::Arr(a)), _) => a.clone(),
@@ -1280,6 +1317,7 @@ fn parse_request(body: &[u8], api: http::Api) -> Result<Request, String> {
         messages,
         images,
         tools,
+        effort,
         max_tokens: if ollama {
             opt("num_predict").filter(|v| *v > 0.0).unwrap_or(1024.0) as usize
         } else {
@@ -1297,10 +1335,13 @@ fn parse_request(body: &[u8], api: http::Api) -> Result<Request, String> {
 fn ensure_model(requested: &str, num_ctx: usize) -> Result<(), String> {
     let loaded = loaded_file();
     let loaded_req = ENGINE.lock().as_ref().map(|e| e.ctx_req).or_else(|| qwen4::ENGINE4.lock().as_ref().map(|e| e.ctx_req)).unwrap_or(0);
+    // Nome del file, o senza ".gguf"; senza distinzione fra maiuscole e minuscole e senza
+    // il tag ":latest" che aggiungono i client di Ollama.
+    let req_n = requested.strip_suffix(":latest").unwrap_or(requested);
     let wanted = http::FILES
         .lock()
         .iter()
-        .find(|f| !requested.is_empty() && (f.name == requested || http::model_id(&f.name) == requested))
+        .find(|f| !req_n.is_empty() && http::is_model_file(&f.name) && (f.name.eq_ignore_ascii_case(req_n) || http::model_id(&f.name).eq_ignore_ascii_case(req_n)))
         .map(|f| f.name.clone());
     match (loaded, wanted) {
         (Some(l), Some(w)) if l != w => load(&w, num_ctx).map(|_| ()),
@@ -1309,6 +1350,69 @@ fn ensure_model(requested: &str, num_ctx: usize) -> Result<(), String> {
         (Some(_), _) => Ok(()),
         (None, None) => Err(String::from("nessun modello caricato: scaricalo e caricalo prima")),
     }
+}
+
+/// Risposta di /api/show di Ollama per il modello `name` (o quello caricato): capacità
+/// (strumenti, ragionamento, immagini) secondo l'architettura letta dall'intestazione.
+pub fn show_json(name: &str) -> String {
+    let req_n = name.strip_suffix(":latest").unwrap_or(name);
+    // Attenzione: siamo nel gestore HTTP, dentro net::poll(), che la chat chiama tenendo i
+    // lock del motore: qui solo try_lock per il motore, e mai due lock di FILES nella stessa
+    // istruzione (il primo resterebbe preso fino alla fine: il kernel si bloccava).
+    let found = {
+        let fl = http::FILES.lock();
+        fl.iter().find(|f| http::is_model_file(&f.name) && (f.name.eq_ignore_ascii_case(req_n) || http::model_id(&f.name).eq_ignore_ascii_case(req_n))).cloned()
+    };
+    let file = match found {
+        Some(f) => Some(f),
+        None => {
+            let loaded = ENGINE
+                .try_lock()
+                .and_then(|g| g.as_ref().map(|e| e.file.clone()))
+                .or_else(|| qwen4::ENGINE4.try_lock().and_then(|g| g.as_ref().map(|e| e.file.clone())));
+            match loaded {
+                Some(l) => {
+                    let fl = http::FILES.lock();
+                    fl.iter().find(|f| f.name == l).cloned()
+                }
+                None => None,
+            }
+        }
+    };
+    let (arch, ctx_train, embd) = file.as_ref().and_then(vision::header_of).unwrap_or_default();
+    // Parametri stimati dai byte e dai bit per peso del formato nel nome del file.
+    let fname = file.as_ref().map(|f| f.name.to_ascii_uppercase()).unwrap_or_default();
+    let bpw = [("BF16", 16.0), ("F16", 16.0), ("Q8_0", 8.5), ("Q6_K", 6.56), ("Q5_K", 5.5), ("Q4_K", 4.5), ("Q4_0", 4.5), ("IQ4", 4.25), ("Q3_K", 3.4), ("Q2_K", 2.6)]
+        .iter()
+        .find(|(q, _)| fname.contains(q))
+        .map_or(4.5, |x| x.1);
+    let params = file.as_ref().map_or(0.0, |f| ((f.len as f64 * 8.0 / bpw / 1e8 + 0.5) as u64) as f64 * 1e8);
+    let digest = file.as_ref().map(|f| f.sha256.clone()).unwrap_or_default();
+    let mut caps = alloc::vec!["\"completion\"", "\"tools\""];
+    if matches!(arch.as_str(), "qwen4exp" | "qwen3" | "muse-glimmer") {
+        caps.push("\"thinking\"");
+    }
+    if vision::has_projector(&arch) {
+        caps.push("\"vision\"");
+    }
+    let ctx = match http::MODEL_CTX.load(Ordering::Relaxed) {
+        0 => ctx_train as usize,
+        c => c,
+    };
+    let quant = fname.rsplit(['-', '.']).nth(1).unwrap_or("");
+    format!(
+        "{{\"modelfile\":\"\",\"parameters\":\"num_ctx {c}\",\"template\":\"\",\"digest\":\"{d}\",\
+         \"details\":{{\"format\":\"gguf\",\"family\":\"{a}\",\"parameter_size\":\"{ps:.1}B\",\"quantization_level\":\"{q}\"}},\
+         \"model_info\":{{\"general.architecture\":\"{a}\",\"general.parameter_count\":{p},\"{a}.context_length\":{c},\"{a}.embedding_length\":{e}}},\"capabilities\":[{caps}]}}",
+        c = ctx,
+        d = digest,
+        a = http::json_escape(&arch),
+        ps = params / 1e9,
+        q = http::json_escape(quant),
+        p = params as u64,
+        e = embd,
+        caps = caps.join(",")
+    )
 }
 
 fn api_error(api: http::Api, code: &str, msg: &str) -> Vec<u8> {
@@ -1379,21 +1483,26 @@ fn serve_chat(conn: usize, epoch: u64, body: &[u8], api: http::Api) {
         if api == http::Api::OpenAiChat {
             net::stream_push(conn, epoch, openai_chunk("{\"role\":\"assistant\",\"content\":\"\"}", "null").as_bytes());
         }
-        let result = chat(&req.messages, &req.images, &req.tools, req.max_tokens, req.temperature, req.top_p, |t| {
+        let result = chat(&req.messages, &req.images, &req.tools, req.effort, req.max_tokens, req.temperature, req.top_p, |t, reasoning| {
             crate::kprint!("{}", t);
             let piece = http::json_escape(t);
+            // Ragionamento: reasoning_content (OpenAI), thinking (Ollama).
+            let (ok, ol) = if reasoning { ("reasoning_content", "thinking") } else { ("content", "content") };
             let line = match api {
-                http::Api::OpenAiChat => openai_chunk(&format!("{{\"content\":\"{}\"}}", piece), "null"),
+                http::Api::OpenAiChat => openai_chunk(&format!("{{\"{}\":\"{}\"}}", ok, piece), "null"),
                 http::Api::OllamaChat => format!(
-                    "{{\"model\":\"{}\",\"created_at\":\"{}\",\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"}},\"done\":false}}\n",
+                    "{{\"model\":\"{}\",\"created_at\":\"{}\",\"message\":{{\"role\":\"assistant\",\"content\":\"\",\"{}\":\"{}\"}},\"done\":false}}\n",
                     model_j,
                     now_iso(),
+                    ol,
                     piece
-                ),
+                )
+                .replace(",\"content\":\"\",\"content\"", ",\"content\""),
                 http::Api::OllamaGenerate => format!(
-                    "{{\"model\":\"{}\",\"created_at\":\"{}\",\"response\":\"{}\",\"done\":false}}\n",
+                    "{{\"model\":\"{}\",\"created_at\":\"{}\",\"{}\":\"{}\",\"done\":false}}\n",
                     model_j,
                     now_iso(),
+                    if reasoning { "thinking" } else { "response" },
                     piece
                 ),
             };
@@ -1459,7 +1568,7 @@ fn serve_chat(conn: usize, epoch: u64, body: &[u8], api: http::Api) {
     }
 
     // Risposta unica.
-    let r = match chat(&req.messages, &req.images, &req.tools, req.max_tokens, req.temperature, req.top_p, |t| {
+    let r = match chat(&req.messages, &req.images, &req.tools, req.effort, req.max_tokens, req.temperature, req.top_p, |t, _| {
         crate::kprint!("{}", t);
         true
     }) {
@@ -1470,6 +1579,8 @@ fn serve_chat(conn: usize, epoch: u64, body: &[u8], api: http::Api) {
     let text = http::json_escape(&r.text);
     let finish = if r.finish == "length" { "length" } else { "stop" };
     // Con le chiamate: content null se non c'è testo, tool_calls e finish_reason "tool_calls".
+    let reason_oa = if r.reasoning.is_empty() { String::new() } else { format!(",\"reasoning_content\":\"{}\"", http::json_escape(&r.reasoning)) };
+    let reason_ol = if r.reasoning.is_empty() { String::new() } else { format!(",\"thinking\":\"{}\"", http::json_escape(&r.reasoning)) };
     let (content_j, calls_j, finish_oa) = if r.calls.is_empty() {
         (format!("\"{}\"", text), String::new(), finish)
     } else {
@@ -1482,12 +1593,13 @@ fn serve_chat(conn: usize, epoch: u64, body: &[u8], api: http::Api) {
     let body = match api {
         http::Api::OpenAiChat => format!(
             "{{\"id\":\"chatcmpl-allm-{}\",\"object\":\"chat.completion\",\"created\":{},\"model\":\"{}\",\
-             \"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":{}{}}},\"finish_reason\":\"{}\"}}],\
+             \"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":{}{}{}}},\"finish_reason\":\"{}\"}}],\
              \"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{}}}}},\"token_al_secondo\":{:.1}}}",
             id,
             created,
             model_j,
             content_j,
+            reason_oa,
             calls_j,
             finish_oa,
             r.prompt_tokens,
@@ -1499,9 +1611,9 @@ fn serve_chat(conn: usize, epoch: u64, body: &[u8], api: http::Api) {
         _ => {
             let content = if api == http::Api::OllamaChat {
                 let calls = if r.calls.is_empty() { String::new() } else { format!(",\"tool_calls\":{}", ollama_calls(&r.calls)) };
-                format!("\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"{}}}", text, calls)
+                format!("\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"{}{}}}", text, reason_ol, calls)
             } else {
-                format!("\"response\":\"{}\"", text)
+                format!("\"response\":\"{}\"{}", text, reason_ol)
             };
             format!(
                 "{{\"model\":\"{}\",\"created_at\":\"{}\",{},\"done\":true,\"done_reason\":\"{}\",\"total_duration\":{},\

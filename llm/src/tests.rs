@@ -439,9 +439,20 @@ fn strumenti_conversazioni() {
         Msg::new("assistant", "A Roma c'è il sole."),
         Msg::new("user", "Grazie"),
     ];
-    assert_eq!(chat_prompt("qwen3", &msgs, &tools), include_str!("prove/strumenti-qwen3.txt"));
-    assert_eq!(chat_prompt("qwen4exp", &msgs, &tools), include_str!("prove/strumenti-qwen4.txt"));
-    assert_eq!(chat_prompt("muse-glimmer", &msgs, &tools), include_str!("prove/strumenti-muse.txt"));
+    use crate::strumenti::Effort;
+    assert_eq!(chat_prompt("qwen3", &msgs, &tools, Effort::Off), include_str!("prove/strumenti-qwen3.txt"));
+    assert_eq!(chat_prompt("qwen4exp", &msgs, &tools, Effort::Off), include_str!("prove/strumenti-qwen4.txt"));
+    assert_eq!(chat_prompt("muse-glimmer", &msgs, &tools, Effort::Off), include_str!("prove/strumenti-muse.txt"));
+    assert_eq!(chat_prompt("llama", &msgs, &tools, Effort::Off), include_str!("prove/strumenti-llama-tools.txt"));
+    // Ragionamento: livello e ragionamento dei turni precedenti.
+    let msgs_r = alloc::vec![
+        Msg::new("user", "Quanto fa 2+2?"),
+        Msg { role: "assistant".into(), content: "4".into(), reasoning: "Somma semplice: 2+2=4.".into(), ..Default::default() },
+        Msg::new("user", "E 3+3?"),
+    ];
+    assert_eq!(chat_prompt("qwen4exp", &msgs_r, &[], Effort::High), include_str!("prove/strumenti-qwen4-think.txt"));
+    assert_eq!(chat_prompt("muse-glimmer", &msgs_r, &[], Effort::Medium), include_str!("prove/strumenti-muse-think.txt"));
+    assert_eq!(chat_prompt("qwen3", &msgs_r, &[], Effort::Medium), include_str!("prove/strumenti-qwen3-think.txt"));
 }
 
 #[test]
@@ -453,14 +464,23 @@ fn strumenti_uscita() {
         _ => unreachable!(),
     };
     // Il testo arriva a pezzi qualunque: si spezza a ogni carattere.
-    let run = |arch: &str, out: &str| {
-        let mut p = OutParser::new(arch, &tools, 7);
-        let mut shown = alloc::string::String::new();
+    use crate::strumenti::Effort;
+    let run_e = |arch: &str, out: &str, tools: &[Json], effort: Effort| {
+        let mut p = OutParser::new(arch, tools, effort, 7);
+        let (mut shown, mut reason) = (alloc::string::String::new(), alloc::string::String::new());
         for c in out.chars() {
-            shown.push_str(&p.push(&alloc::string::String::from(c)));
+            let (a, b) = p.push(&alloc::string::String::from(c));
+            shown.push_str(&a);
+            reason.push_str(&b);
         }
-        shown.push_str(&p.finish());
-        (shown, p.calls)
+        let (a, b) = p.finish();
+        shown.push_str(&a);
+        reason.push_str(&b);
+        (shown, reason, p.calls)
+    };
+    let run = |arch: &str, out: &str| {
+        let (s, _, c) = run_e(arch, out, &tools, Effort::Off);
+        (s, c)
     };
     let (s, calls) = run("qwen3", "Controllo.\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Roma\", \"days\": 2}}\n</tool_call>");
     assert_eq!(s, "Controllo.\n");
@@ -488,4 +508,28 @@ fn strumenti_uscita() {
     // Muse: risposta all'utente, nessuna chiamata.
     let (s, calls) = run("muse-glimmer", " to=user<|message|>Ciao!<|eot|>");
     assert_eq!((s.as_str(), calls.len()), ("Ciao!", 0));
+    // Ragionamento: Qwen4 (il <think> sta nella domanda), Qwen3 (lo scrive il modello),
+    // Muse (messaggi to=self), anche con una chiamata dopo.
+    let (s, r, c) = run_e("qwen4exp", "Devo sommare.\n</think>\n\nFa 6.", &[], Effort::High);
+    assert_eq!((s.as_str(), r.as_str(), c.len()), ("Fa 6.", "Devo sommare.", 0));
+    let (s, r, _) = run_e("qwen3", "<think>\nSomma.\n</think>\n\n6", &[], Effort::Medium);
+    assert_eq!((s.as_str(), r.as_str()), ("6", "Somma."));
+    let (s, r, c) = run_e("qwen4exp", "Uso lo strumento.</think><tool_call>\n<function=get_weather>\n<parameter=city>\nRoma\n</parameter>\n</function>\n</tool_call>", &tools, Effort::High);
+    assert_eq!((s.as_str(), r.as_str(), c.len()), ("", "Uso lo strumento.", 1));
+    let (s, r, _) = run_e("muse-glimmer", " to=self<|message|>Penso.<|eom|><|start|>assistant to=user<|message|>Fatto.<|eot|>", &[], Effort::Medium);
+    assert_eq!((s.as_str(), r.as_str()), ("Fatto.", "Penso."));
+    // Llama 3.1: chiamata in JSON; testo normale invariato.
+    let (s, c) = run("llama", "{\"name\": \"get_weather\", \"parameters\": {\"city\": \"Roma\"}}");
+    assert_eq!((s.as_str(), c.len(), c[0].args.compact().as_str()), ("", 1, r#"{"city":"Roma"}"#));
+    let (s, c) = run("llama", "Ciao, come posso aiutarti?");
+    assert_eq!((s.as_str(), c.len()), ("Ciao, come posso aiutarti?", 0));
+}
+
+#[test]
+fn gguf_prima_stringa() {
+    // L'architettura si legge anche da un'intestazione troncata.
+    use crate::gguf::writer::{write, Meta};
+    let b = write(&[("general.architecture", Meta::Str("qwen3".into())), ("general.name", Meta::Str("prova".into()))], &[]);
+    assert_eq!(crate::gguf::first_string(&b, "general.architecture").as_deref(), Some("qwen3"));
+    assert_eq!(crate::gguf::first_string(&b[..40], "general.name"), None);
 }
