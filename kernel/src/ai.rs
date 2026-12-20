@@ -194,11 +194,13 @@ static ENGINE: Mutex<Option<Engine>> = Mutex::new(None);
 static AVX2: AtomicBool = AtomicBool::new(false);
 static REQUESTS: AtomicU64 = AtomicU64::new(0);
 
-/// Blocco di RAM più grande occupato dal modello letto dall'SSD: torna libero quando se ne
-/// carica un altro (per la compatibilità nel catalogo).
-pub fn resident_largest() -> u64 {
-    let a = ENGINE.try_lock().and_then(|e| e.as_ref().and_then(|e| e._mem.as_ref().map(|m| m.largest()))).unwrap_or(0);
-    a.max(qwen4::resident_largest())
+/// Blocco di RAM contiguo più grande dopo aver tolto il modello letto dall'SSD (che si toglie
+/// prima di caricarne un altro): per la compatibilità nel catalogo.
+pub fn largest_after_unload() -> u64 {
+    let mut blocks: Vec<(u64, u64)> =
+        ENGINE.try_lock().and_then(|e| e.as_ref().and_then(|e| e._mem.as_ref().map(|m| m.blocks().to_vec()))).unwrap_or_default();
+    blocks.extend(qwen4::resident_blocks());
+    crate::phys::largest_if_freed(&blocks)
 }
 
 /// Toglie il modello caricato (di qualunque motore) e la sua memoria.

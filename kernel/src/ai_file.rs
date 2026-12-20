@@ -10,9 +10,9 @@ pub(super) struct Resident {
 }
 
 impl Resident {
-    /// Il blocco più grande (dopo aver tolto il modello torna libero).
-    pub(super) fn largest(&self) -> u64 {
-        self.blocks.iter().map(|b| b.1).max().unwrap_or(0)
+    /// I blocchi di memoria (tornano liberi quando si toglie il modello).
+    pub(super) fn blocks(&self) -> &[(u64, u64)] {
+        &self.blocks
     }
 }
 

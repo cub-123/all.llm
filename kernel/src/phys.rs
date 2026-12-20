@@ -97,6 +97,16 @@ pub fn free(addr: u64, bytes: u64) {
     insert(&mut FREE.lock(), Range { start: addr, end: addr + bytes.div_ceil(4096) * 4096 });
 }
 
+/// Blocco contiguo più grande se si liberassero anche `blocks` (indirizzo, byte): per sapere
+/// quanta memoria avrà un modello nuovo dopo aver tolto quello caricato.
+pub fn largest_if_freed(blocks: &[(u64, u64)]) -> u64 {
+    let mut list: Vec<Range> = FREE.lock().iter().map(|r| Range { start: r.start, end: r.end }).collect();
+    for &(a, l) in blocks {
+        insert(&mut list, Range { start: a, end: a + l.div_ceil(4096) * 4096 });
+    }
+    list.iter().map(|r| r.end - r.start).max().unwrap_or(0)
+}
+
 /// (byte liberi in totale, blocco contiguo più grande).
 pub fn stats() -> (u64, u64) {
     let list = FREE.lock();

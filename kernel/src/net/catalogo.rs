@@ -71,7 +71,7 @@ pub fn compat_parts(arch: Option<&str>, quant: Option<&str>, parts: &[u64]) -> C
     // Con l'archivio sull'SSD il modello in uso si toglie prima di leggere il nuovo: torna
     // libera anche la sua memoria.
     let ssd_free = crate::disco::archive_free();
-    let largest = crate::phys::stats().1.max(if ssd_free.is_some() { crate::ai::resident_largest() } else { 0 });
+    let largest = if ssd_free.is_some() { crate::ai::largest_after_unload() } else { crate::phys::stats().1 };
     // Qwen4 con l'archivio sull'SSD: la tabella a n-grammi resta sul disco (si legge per righe).
     let table = if arch == Some("qwen4exp") && ssd_free.is_some() { qwen4_table(quant, parts) } else { 0 };
     // In RAM: il file (senza la tabella che resta sull'SSD) + cache KV (contesto 8192) + margine;

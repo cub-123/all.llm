@@ -27,9 +27,9 @@ pub(super) fn loaded() -> bool {
     ENGINE4.lock().is_some()
 }
 
-/// Blocco di RAM più grande del modello letto dall'SSD (0 se non c'è).
-pub(super) fn resident_largest() -> u64 {
-    ENGINE4.try_lock().and_then(|e| e.as_ref().and_then(|e| e._mem.as_ref().map(|m| m.largest()))).unwrap_or(0)
+/// Blocchi di RAM del modello letto dall'SSD (vuoto se non c'è).
+pub(super) fn resident_blocks() -> Vec<(u64, u64)> {
+    ENGINE4.try_lock().and_then(|e| e.as_ref().and_then(|e| e._mem.as_ref().map(|m| m.blocks().to_vec()))).unwrap_or_default()
 }
 
 /// Toglie il modello Qwen4 dalla memoria (prima di caricarne un altro).
