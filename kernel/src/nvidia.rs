@@ -73,7 +73,7 @@ pub fn llm_load(m: &allm_llm::model::Model, ctx: usize, exact: bool) -> Result<N
     gsp::llm::load(m, ctx, exact)
 }
 
-pub use gsp::llm::qwen4::NvQwen4;
+pub use gsp::llm::qwen4::{NvQwen4, NB4};
 pub use gsp::llm::visione::NvVision;
 
 /// Carica un modulo visivo (mmproj) nella VRAM.

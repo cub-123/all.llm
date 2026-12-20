@@ -52,6 +52,87 @@ static PROG4: [(&str, Bins); 27] = [
 /// Parti dell'attenzione per testa nei programmi (NCH di qwen4.comp).
 const NCH: usize = 16;
 
+/// Token per blocco della domanda a blocchi di Qwen4.
+pub const NB4: usize = 16;
+
+/// Un lancio della lista di un token, da replicare per i token del blocco.
+struct Proto {
+    prog: &'static str,
+    params: Vec<u8>,
+    /// Posizioni degli indirizzi in `params`.
+    ptrs: Vec<usize>,
+    groups: u32,
+    wait: bool,
+}
+
+/// Tappa della lista del blocco: i lanci di ogni token, barriera alla fine (`wait`) e, per
+/// le tappe che leggono lo stato lasciato dal token precedente (DeltaNet, conv del PLE,
+/// chiavi dell'indicizzatore), anche fra un token e l'altro (`seq`); `last_only`: solo per
+/// l'ultimo token (lettura finale e logit).
+struct Stage {
+    launches: Vec<Vec<u32>>,
+    wait: bool,
+    seq: bool,
+    last_only: bool,
+}
+
+/// Lista della domanda a blocchi: tappe, lanci nella loro arena, posti dei QMD di qsa_attn
+/// per token (griglia secondo le celle di quel token).
+struct Block {
+    stages: Vec<Stage>,
+    arena: Arena,
+    attn_slots: Vec<Vec<usize>>,
+}
+
+/// Costruisce la lista del blocco dai prototipi: per ogni token gli indirizzi che cadono in
+/// una delle zone per token (`regions`: inizio della copia del token 0, lunghezza) si
+/// spostano alla copia del token.
+fn build_block(gpu: &mut Gpu, bufs: &mut Vec<Buf>, codes: &[Code], protos: &[Proto], out_from: usize, regions: &[(u64, u64)], attn: &[usize]) -> Result<Block, String> {
+    let slots = protos.len() * NB4;
+    let (params, params_va) = sys_buf(gpu, (slots * PARAMS_SLOT) as u64)?;
+    bufs.push(Buf { pa: params.pa, len: params.len });
+    let (qmds, qmds_va) = sys_buf(gpu, (slots * QMD_SLOT) as u64)?;
+    bufs.push(Buf { pa: qmds.pa, len: qmds.len });
+    let mut arena = Arena { params, params_va, qmds, qmds_va, slots, used: 0 };
+    let code = |name: &str| &codes[PROG4.iter().position(|p| p.0 == name).unwrap()];
+    let mut stages: Vec<Stage> = Vec::new();
+    let mut attn_slots: Vec<Vec<usize>> = alloc::vec![Vec::new(); NB4];
+    let mut i = 0;
+    while i < protos.len() {
+        // Tappa: fino al primo lancio con la barriera.
+        let mut j = i;
+        while j < protos.len() && !protos[j].wait {
+            j += 1;
+        }
+        let end = (j + 1).min(protos.len());
+        let group = &protos[i..end];
+        let seq = group.iter().any(|p| matches!(p.prog, "gdn_step" | "ple_mix" | "qsa_prep"));
+        let last_only = i >= out_from;
+        let mut launches = Vec::with_capacity(NB4);
+        for t in 0..NB4 {
+            let mut words = Vec::new();
+            for (k, pr) in group.iter().enumerate() {
+                let mut params = pr.params.clone();
+                for &o in &pr.ptrs {
+                    let v = u64::from_le_bytes(params[o..o + 8].try_into().unwrap());
+                    if let Some(&(b, l)) = regions.iter().find(|(b, l)| v >= *b && v < b + l) {
+                        let _ = b;
+                        params[o..o + 8].copy_from_slice(&(v + t as u64 * l).to_le_bytes());
+                    }
+                }
+                if attn.contains(&(i + k)) {
+                    attn_slots[t].push(arena.used);
+                }
+                words.extend_from_slice(&arena.launch(code(pr.prog), &params, [pr.groups, 1, 1])?);
+            }
+            launches.push(words);
+        }
+        stages.push(Stage { launches, wait: protos[end - 1].wait, seq, last_only });
+        i = end;
+    }
+    Ok(Block { stages, arena, attn_slots })
+}
+
 /// Copia di Qwen4 sulla GPU NVIDIA, pronta per i token.
 pub struct NvQwen4 {
     cmds: Vec<Launch>,
@@ -70,6 +151,10 @@ pub struct NvQwen4 {
     /// copia (riuso della domanda precedente).
     recur: (u64, u64),
     snap: u64,
+    /// Domanda a blocchi di NB4 token (lanci rilocati nelle copie per token).
+    block: Block,
+    /// Byte dell'ingresso di un token (passo fra le copie).
+    inp_len: u64,
     n_vocab: usize,
     d: usize,
     dense_limit: usize,
@@ -87,7 +172,7 @@ impl Drop for NvQwen4 {
         for c in &self.codes {
             mem::vram_free(c.pa, c.len);
         }
-        let sys: [&Buf; 5] = [&self.ctl, &self.inp, &self.logits, &self.arena.params, &self.arena.qmds];
+        let sys: [&Buf; 7] = [&self.ctl, &self.inp, &self.logits, &self.arena.params, &self.arena.qmds, &self.block.arena.params, &self.block.arena.qmds];
         if let Some(gpu) = GPU.lock().as_mut() {
             for b in &sys {
                 gpu.vmm.unmap_4k(VA_SYS + b.pa, b.len);
@@ -287,8 +372,13 @@ fn build(
         Ok((b, va))
     };
     let d = c.d;
-    let (ctl, ctl_va) = sys(gpu, PAGE)?;
-    let (inp, inp_va) = sys(gpu, (2 * d as u64 * 4).next_multiple_of(PAGE))?;
+    // Controllo e ingresso del token, una pagina (o più) per token del blocco.
+    let mut regions: Vec<(u64, u64)> = Vec::new();
+    let (ctl, ctl_va) = sys(gpu, PAGE * NB4 as u64)?;
+    regions.push((ctl_va, PAGE));
+    let inp_len = (2 * d as u64 * 4).next_multiple_of(PAGE);
+    let (inp, inp_va) = sys(gpu, inp_len * NB4 as u64)?;
+    regions.push((inp_va, inp_len));
     let (logits, _) = sys(gpu, (m.output.rows as u64 * 4).next_multiple_of(PAGE))?;
     let logits_vram = vram.take(m.output.rows as u64 * 4)?;
     let slots = 40 * c.n_layer + 64;
@@ -296,48 +386,57 @@ fn build(
     let (qmds, qmds_va) = sys(gpu, (slots * QMD_SLOT) as u64)?;
     let mut arena = Arena { params, params_va, qmds, qmds_va, slots, used: 0 };
 
-    // Buffer di lavoro (byte).
+    // Buffer di lavoro (byte), uno per token del blocco (NB4 copie consecutive): le copie
+    // del token t stanno a t · lunghezza (arrotondata) dalla prima.
     let f = |n: usize| (n * 4) as u64;
+    let mut vram_w: (&mut VramSet, &mut Vec<(u64, u64)>) = (&mut *vram, &mut regions);
+    fn wt(w: &mut (&mut VramSet, &mut Vec<(u64, u64)>), len: u64) -> Result<u64, String> {
+        let l = len.max(256).next_multiple_of(256);
+        let pa = w.0.take(l * NB4 as u64)?;
+        w.1.push((VA_VRAM + pa, l));
+        Ok(pa)
+    }
     let nr = c.hc * d;
-    let ra = vram.take(f(nr))?;
-    let rb = vram.take(f(nr))?;
-    let lo = [vram.take(f(c.hc_rank + c.hc))?, vram.take(f(c.hc_rank + c.hc))?];
-    let scale = vram.take(f(c.hc))?;
-    let x = vram.take(f(d))?;
-    let pe = vram.take(f(d))?;
-    let y = vram.take(f(d))?;
+    let ra = wt(&mut vram_w, f(nr))?;
+    let rb = wt(&mut vram_w, f(nr))?;
+    let lo = [wt(&mut vram_w, f(c.hc_rank + c.hc))?, wt(&mut vram_w, f(c.hc_rank + c.hc))?];
+    let scale = wt(&mut vram_w, f(c.hc))?;
+    let x = wt(&mut vram_w, f(d))?;
+    let pe = wt(&mut vram_w, f(d))?;
+    let y = wt(&mut vram_w, f(d))?;
     let ff_all = c.n_used * c.exp_ff;
     let qn_max = ff_all.max(d);
-    let xq = vram.take(qn_max as u64)?;
-    let xd = vram.take(f(qn_max / 256))?;
-    let xs = vram.take(f(qn_max / 16))?;
+    let xq = wt(&mut vram_w, qn_max as u64)?;
+    let xd = wt(&mut vram_w, f(qn_max / 256))?;
+    let xs = wt(&mut vram_w, f(qn_max / 16))?;
     let conv_ch = 2 * c.gdn_hk * c.gdn_s + c.gdn_hv * c.gdn_s;
-    let raw = vram.take(f(conv_ch + c.gdn_hv * c.gdn_s))?;
-    let ba = vram.take(f(2 * c.gdn_hv))?;
-    let gy = vram.take(f(c.gdn_hv * c.gdn_s))?;
-    let qg = vram.take(f(c.n_head * 2 * c.head_dim))?;
-    let kk = vram.take(f(c.n_head_kv * c.head_dim))?;
-    let vv = vram.take(f(c.n_head_kv * c.head_dim))?;
-    let iq = vram.take(f(c.idx_heads * c.idx_dim))?;
-    let ik = vram.take(f(c.idx_dim))?;
-    let qh = vram.take(f(c.n_head * c.head_dim))?;
-    let iqh = vram.take(f(c.idx_heads * c.idx_dim))?;
-    let att = vram.take(f(c.n_head * c.head_dim))?;
-    let part_o = vram.take(f(c.n_head * NCH * c.head_dim))?;
-    let part_ms = vram.take(f(c.n_head * NCH * 2))?;
-    let score = vram.take(f(ctx / c.idx_block))?;
-    let cells = vram.take(f(NCH * 256))?;
-    let logit = vram.take(f(c.n_exp + 1))?;
-    let ids = vram.take(f(16))?;
-    let ew = vram.take(f(16))?;
-    let shg = vram.take(f(1))?;
-    let gbuf = vram.take(f(ff_all))?;
-    let ubuf = vram.take(f(ff_all))?;
+    let raw = wt(&mut vram_w, f(conv_ch + c.gdn_hv * c.gdn_s))?;
+    let ba = wt(&mut vram_w, f(2 * c.gdn_hv))?;
+    let gy = wt(&mut vram_w, f(c.gdn_hv * c.gdn_s))?;
+    let qg = wt(&mut vram_w, f(c.n_head * 2 * c.head_dim))?;
+    let kk = wt(&mut vram_w, f(c.n_head_kv * c.head_dim))?;
+    let vv = wt(&mut vram_w, f(c.n_head_kv * c.head_dim))?;
+    let iq = wt(&mut vram_w, f(c.idx_heads * c.idx_dim))?;
+    let ik = wt(&mut vram_w, f(c.idx_dim))?;
+    let qh = wt(&mut vram_w, f(c.n_head * c.head_dim))?;
+    let iqh = wt(&mut vram_w, f(c.idx_heads * c.idx_dim))?;
+    let att = wt(&mut vram_w, f(c.n_head * c.head_dim))?;
+    let part_o = wt(&mut vram_w, f(c.n_head * NCH * c.head_dim))?;
+    let part_ms = wt(&mut vram_w, f(c.n_head * NCH * 2))?;
+    let score = wt(&mut vram_w, f(ctx / c.idx_block))?;
+    let cells = wt(&mut vram_w, f(NCH * 256))?;
+    let logit = wt(&mut vram_w, f(c.n_exp + 1))?;
+    let ids = wt(&mut vram_w, f(16))?;
+    let ew = wt(&mut vram_w, f(16))?;
+    let shg = wt(&mut vram_w, f(1))?;
+    let gbuf = wt(&mut vram_w, f(ff_all))?;
+    let ubuf = wt(&mut vram_w, f(ff_all))?;
     let sh_ff = m.layers[0].moe.sh_gate.rows;
-    let sg = vram.take(f(sh_ff))?;
-    let su = vram.take(f(sh_ff))?;
-    let key = vram.take(f(nr))?;
-    let value = vram.take(f(d))?;
+    let sg = wt(&mut vram_w, f(sh_ff))?;
+    let su = wt(&mut vram_w, f(sh_ff))?;
+    let key = wt(&mut vram_w, f(nr))?;
+    let value = wt(&mut vram_w, f(d))?;
+    drop(vram_w);
     // Tabella RoPE (64 dimensioni): (cos, sin) per posizione e coppia, come la CPU.
     let half = c.rope_dims / 2;
     let mut table: Vec<u8> = Vec::with_capacity(ctx * half * 8);
@@ -369,9 +468,13 @@ fn build(
 
     let mut cmds: Vec<Launch> = Vec::new();
     let mut attn_slots: Vec<usize> = Vec::new();
+    // Prototipi dei lanci (programma, parametri, indirizzi da rilocare, gruppi, barriera):
+    // da qui la lista del blocco di NB4 token.
+    let protos: core::cell::RefCell<Vec<Proto>> = core::cell::RefCell::new(Vec::new());
     let call_w = |cmds: &mut Vec<Launch>, arena: &mut Arena, name: &str, args: Args, groups: u32, wait: bool| -> Result<(), String> {
         let label = PROG4.iter().find(|p| p.0 == name).map(|p| p.0).unwrap_or("?");
         cmds.push((arena.launch(prog(name), &args.0, [groups.max(1), 1, 1])?, wait, label, groups));
+        protos.borrow_mut().push(Proto { prog: label, params: args.0, ptrs: args.1, groups: groups.max(1), wait });
         Ok(())
     };
     let q8 = |w: &Mat, src: u64, dst: u64| -> (Args, u32) {
@@ -649,13 +752,18 @@ fn build(
         pending = true;
     }
     let _ = qi;
-    // Uscita: lettura HC finale (con la scrittura in sospeso dell'ultimo MoE), logit.
+    // Uscita: lettura HC finale (con la scrittura in sospeso dell'ultimo MoE), logit (nella
+    // domanda a blocchi solo per l'ultimo token).
+    let out_from = protos.borrow().len();
     hc_read(&mut cmds, &mut arena, gpu, rpc, st, vram, &m.out_hc, pending, &mut cur, &mut li)?;
     let wout = quant_mat(gpu, rpc, st, vram, &m.output, Kind::Q8)?;
     let (ar, g) = q8(&wout, a(x), a(logits_vram));
     call_w(&mut cmds, &mut arena, "matvec_q8_u2", ar, g, true)?;
     let dispatches = cmds.len();
+    let block = build_block(gpu, bufs, codes, &protos.into_inner(), out_from, &regions, &attn_slots)?;
     Ok(NvQwen4 {
+        block,
+        inp_len,
         cmds,
         ctl,
         inp,
@@ -702,21 +810,15 @@ impl NvQwen4 {
 
     /// Un token alla posizione `pos`: `emb` = riga di embedding, `ple` = ingresso del blocco
     /// PLE (d valori ciascuno). Restituisce i logit.
-    /// Un token: `emb` riga di embedding (o vettore dell'immagine), `ple` ingresso del PLE,
-    /// `pos` cella; `p3` posizioni RoPE (t, h, w) della cella e `pb3` della prima cella
-    /// del blocco dell'indicizzatore (per il testo puro tutte uguali all'indice di cella).
-    pub fn forward(&self, emb: &[f32], ple: &[f32], pos: usize, p3: [u32; 3], pb3: [u32; 3]) -> Result<&[f32], String> {
-        if pos >= self.ctx {
-            return Err(String::from("contesto pieno"));
-        }
+    /// Ingresso e controllo del token `t` del blocco (0 = un token alla volta): restituisce i
+    /// gruppi di qsa_attn (teste × parti secondo le celle).
+    fn set_token(&self, t: usize, emb: &[f32], ple: &[f32], pos: usize, p3: [u32; 3], pb3: [u32; 3]) -> u32 {
         let d = self.d;
-        if emb.len() < d || ple.len() < d {
-            return Err(String::from("ingresso del token troppo corto"));
-        }
-        let inp = unsafe { core::slice::from_raw_parts_mut(self.inp.pa as *mut f32, 2 * d) };
+        let ipa = self.inp.pa + t as u64 * self.inp_len;
+        let inp = unsafe { core::slice::from_raw_parts_mut(ipa as *mut f32, 2 * d) };
         inp[..d].copy_from_slice(&emb[..d]);
         inp[d..].copy_from_slice(&ple[..d]);
-        crate::arch::cpu::clflush_range(self.inp.pa, 2 * d as u64 * 4);
+        crate::arch::cpu::clflush_range(ipa, 2 * d as u64 * 4);
         // Celle dell'attenzione: fino al limite denso tutte, poi quelle dell'indicizzatore.
         let n_kv = pos + 1;
         let cells = n_kv.min(self.dense_limit);
@@ -733,11 +835,88 @@ impl NvQwen4 {
             (budget / self.blk) as u32,
             (budget % self.blk) as u32,
         ];
+        let co = t * PAGE as usize;
         for (i, v) in vals.iter().chain(p3.iter()).chain(pb3.iter()).enumerate() {
-            self.ctl.w32(i * 4, *v);
+            self.ctl.w32(co + i * 4, *v);
         }
-        crate::arch::cpu::clflush_range(self.ctl.pa, 64);
-        let groups = (16 * cells.div_ceil(256)) as u32;
+        crate::arch::cpu::clflush_range(self.ctl.pa + co as u64, 64);
+        (16 * cells.div_ceil(256)) as u32
+    }
+
+    /// Domanda a blocchi: `n` token (1..=NB4) alle celle pos0.. con i loro ingressi
+    /// (`embs` e `ples`: n × d) e posizioni RoPE; i logit solo dell'ultimo, se `logits`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_block(&self, embs: &[f32], ples: &[f32], pos0: usize, p3: &[[u32; 3]], pb3: &[[u32; 3]], logits: bool) -> Result<Option<&[f32]>, String> {
+        let d = self.d;
+        let n = p3.len();
+        if n == 0 || n > NB4 || embs.len() < n * d || ples.len() < n * d || pb3.len() < n {
+            return Err(String::from("blocco di Qwen4 non valido"));
+        }
+        if pos0 + n > self.ctx {
+            return Err(String::from("contesto pieno"));
+        }
+        for t in 0..n {
+            let groups = self.set_token(t, &embs[t * d..(t + 1) * d], &ples[t * d..(t + 1) * d], pos0 + t, p3[t], pb3[t]);
+            for &slot in &self.block.attn_slots[t] {
+                let off = slot * QMD_SLOT + canale::QMD_GRID_X[ada() as usize] * 4;
+                self.block.arena.qmds.w32(off, groups);
+                crate::arch::cpu::clflush_range(self.block.arena.qmds.pa + off as u64, 4);
+            }
+        }
+        let mut g = RPC.lock();
+        let rpc = g.as_mut().ok_or("GSP-RM non avviato")?;
+        let mut gl = GPU.lock();
+        let gpu = gl.as_mut().ok_or("canale di calcolo non pronto")?;
+        let b = barrier_words(BARRIER.load(core::sync::atomic::Ordering::Relaxed));
+        // Le tappe in ordine; i token di una tappa senza barriera fra loro (salvo le tappe
+        // sequenziali); la lettura finale e i logit solo per l'ultimo token. Invio a pezzi
+        // (l'anello dei comandi è da 256 KiB).
+        let mut cmds: Vec<u32> = Vec::with_capacity(32 << 10);
+        let mut seqs = Vec::new();
+        for st in &self.block.stages {
+            if st.last_only && !logits {
+                break;
+            }
+            let toks = if st.last_only { n - 1..n } else { 0..n };
+            for t in toks {
+                cmds.extend_from_slice(&st.launches[t]);
+                if st.seq && st.wait {
+                    cmds.extend_from_slice(&b);
+                }
+            }
+            if st.wait && !st.seq {
+                cmds.extend_from_slice(&b);
+            }
+            if cmds.len() > 24 << 10 {
+                seqs.push(gpu.submit(rpc, &cmds)?);
+                cmds.clear();
+            }
+        }
+        if !cmds.is_empty() {
+            seqs.push(gpu.submit(rpc, &cmds)?);
+        }
+        if let Some(&last) = seqs.last() {
+            gpu.wait(rpc, last, 10_000_000)?;
+        }
+        if !logits {
+            return Ok(None);
+        }
+        gpu.copy(rpc, self.logits_vram, VA_SYS + self.logits.pa, (self.n_vocab as u64 * 4).next_multiple_of(4))?;
+        Ok(Some(unsafe { core::slice::from_raw_parts(self.logits.pa as *const f32, self.n_vocab) }))
+    }
+
+    /// Un token: `emb` riga di embedding (o vettore dell'immagine), `ple` ingresso del PLE,
+    /// `pos` cella; `p3` posizioni RoPE (t, h, w) della cella e `pb3` della prima cella
+    /// del blocco dell'indicizzatore (per il testo puro tutte uguali all'indice di cella).
+    pub fn forward(&self, emb: &[f32], ple: &[f32], pos: usize, p3: [u32; 3], pb3: [u32; 3]) -> Result<&[f32], String> {
+        if pos >= self.ctx {
+            return Err(String::from("contesto pieno"));
+        }
+        let d = self.d;
+        if emb.len() < d || ple.len() < d {
+            return Err(String::from("ingresso del token troppo corto"));
+        }
+        let groups = self.set_token(0, emb, ple, pos, p3, pb3);
         for &slot in &self.attn_slots {
             let off = slot * QMD_SLOT + canale::QMD_GRID_X[ada() as usize] * 4;
             self.arena.qmds.w32(off, groups);

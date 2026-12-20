@@ -89,6 +89,55 @@ fn step_in(e: &mut Engine4, t: u32, img: Option<&[f32]>, pos: usize, prev: &mut 
     Ok(())
 }
 
+/// Domanda sulla GPU a blocchi di NB4 token dalla cella `start`: ingressi (righe di
+/// embedding o vettori d'immagine, PLE) e posizioni RoPE preparati dalla CPU; logit
+/// dell'ultimo token in `e.state.logits`.
+fn prompt_block<'a>(e: &mut Engine4, ids: &[u32], start: usize, img_of: &dyn Fn(usize) -> Option<&'a [f32]>, prev: &mut [i64; 2]) -> Result<(), String> {
+    let g = e.gpu.as_ref().ok_or("Qwen4 non è sulla GPU")?;
+    prompt_block_with(&e.model, &mut e.state, g, ids, start, img_of, prev)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prompt_block_with<'a>(
+    model: &Model4,
+    state: &mut State4,
+    g: &crate::nvidia::NvQwen4,
+    ids: &[u32],
+    start: usize,
+    img_of: &dyn Fn(usize) -> Option<&'a [f32]>,
+    prev: &mut [i64; 2],
+) -> Result<(), String> {
+    use crate::nvidia::NB4;
+    let d = model.cfg.d;
+    let blk = model.cfg.idx_block;
+    let u = |p: [usize; 3]| [p[0] as u32, p[1] as u32, p[2] as u32];
+    let mut i = start;
+    while i < ids.len() {
+        let end = (i + NB4).min(ids.len());
+        let n = end - i;
+        let mut embs = alloc::vec![0.0f32; n * d];
+        let mut ples: Vec<f32> = Vec::with_capacity(n * d);
+        let (mut p3, mut pb3) = (Vec::with_capacity(n), Vec::with_capacity(n));
+        for (k, p) in (i..end).enumerate() {
+            let t = ids[p];
+            match img_of(p) {
+                Some(v) => embs[k * d..(k + 1) * d].copy_from_slice(v),
+                None => model.embed_row(t, &mut embs[k * d..(k + 1) * d]),
+            }
+            ples.extend_from_slice(&model.ple_input(t, *prev)?);
+            p3.push(u(state.pos_of(p)));
+            pb3.push(u(state.pos_of(p / blk * blk)));
+            *prev = [t as i64, prev[0]];
+        }
+        if let Some(l) = g.forward_block(&embs, &ples, i, &p3, &pb3, end == ids.len())? {
+            state.logits.copy_from_slice(l);
+        }
+        i = end;
+        net::poll();
+    }
+    Ok(())
+}
+
 fn publish_info(e: &Engine4, tps: f64) {
     let c = &e.model.cfg;
     *http::MODEL_INFO.lock() = Some(format!(
@@ -258,7 +307,12 @@ pub(super) fn chat(
     let mut prev = [if start >= 1 { tok_at(start - 1) } else { -1 }, if start >= 2 { tok_at(start - 2) } else { -1 }];
     let mut emb = alloc::vec![0.0f32; e.model.cfg.d];
     let t_prompt = cpu::rdtsc();
-    for (i, &t) in ids.iter().enumerate().skip(start) {
+    // Sulla GPU la domanda va a blocchi di NB4 token.
+    if e.gpu.is_some() && ids.len() > start + 1 {
+        prompt_block(e, &ids, start, &img_of, &mut prev)?;
+    }
+    let rest = if e.gpu.is_some() && ids.len() > start + 1 { ids.len() } else { start };
+    for (i, &t) in ids.iter().enumerate().skip(rest) {
         step_in(e, t, img_of(i), i, &mut prev, &mut emb)?;
         if i % 8 == 0 {
             net::poll();
@@ -357,6 +411,7 @@ fn gpu_test_inner(e: &mut Engine4, g: &crate::nvidia::NvQwen4) -> Result<String,
     let mut gpu_text: Vec<u8> = Vec::new();
     let mut cpu_text: Vec<u8> = Vec::new();
     let (mut cpu_us, mut gpu_us) = (0u64, 0u64);
+    let (mut cpu_last, mut gpu_last): (Vec<f32>, Vec<f32>) = (Vec::new(), Vec::new());
     let mut i = 0;
     while i < total {
         let t = ids[i];
@@ -377,6 +432,10 @@ fn gpu_test_inner(e: &mut Engine4, g: &crate::nvidia::NvQwen4) -> Result<String,
         let (ca, ga) = (argmax(cl), argmax(gl));
         if ca == ga {
             same += 1;
+        }
+        if i + 1 == prompt_len {
+            cpu_last = cl.clone();
+            gpu_last = gl.to_vec();
         }
         if i + 1 >= prompt_len {
             cpu_text.extend_from_slice(&e.tok.token_bytes(ca as u32));
@@ -402,6 +461,46 @@ fn gpu_test_inner(e: &mut Engine4, g: &crate::nvidia::NvQwen4) -> Result<String,
         t = argmax(gl) as u32;
     }
     let us = cpu::elapsed_us(t0).max(1);
+    // Domanda a blocchi: la stessa domanda, logit dell'ultimo token contro la CPU e contro la
+    // GPU un token alla volta; poi la velocità su 512 token (domanda ripetuta).
+    let none = |_: usize| -> Option<&[f32]> { None };
+    g.reset()?;
+    let mut prevb = [-1i64, -1];
+    let mut st_b = core::mem::replace(&mut e.state.logits, Vec::new());
+    e.state.logits = alloc::vec![0.0; st_b.len()];
+    prompt_block_with(&e.model, &mut e.state, g, &ids[..prompt_len], 0, &none, &mut prevb)?;
+    let bl = e.state.logits.clone();
+    core::mem::swap(&mut e.state.logits, &mut st_b);
+    let md = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+    let (d_cpu, d_one) = (md(&bl, &cpu_last), md(&bl, &gpu_last));
+    let same_b = !cpu_last.is_empty() && argmax(&bl) == argmax(&cpu_last);
+    let long: Vec<u32> = ids[..prompt_len].iter().cycle().take(512.min(g.ctx - 1)).copied().collect();
+    g.reset()?;
+    let mut pv = [-1i64, -1];
+    let tb0 = cpu::rdtsc();
+    for (k, &t) in long.iter().enumerate() {
+        e.model.embed_row(t, &mut emb);
+        let ple = e.model.ple_input(t, pv)?;
+        g.forward(&emb, &ple, k, [k as u32; 3], [(k / 4 * 4) as u32; 3])?;
+        pv = [t as i64, pv[0]];
+    }
+    let one_us = cpu::elapsed_us(tb0).max(1);
+    g.reset()?;
+    let mut pv = [-1i64, -1];
+    let tb1 = cpu::rdtsc();
+    prompt_block_with(&e.model, &mut e.state, g, &long, 0, &none, &mut pv)?;
+    let blk_us = cpu::elapsed_us(tb1).max(1);
+    let block_note = format!(
+        "; domanda a blocchi di {} token ({} per blocco): differenza massima dei logit dell'ultimo token rispetto alla CPU {:.3}, alla GPU un token alla volta {:.3}, stesso token più probabile: {}; {} token: uno alla volta {:.0} token/s, a blocchi {:.0} token/s",
+        prompt_len,
+        crate::nvidia::NB4,
+        d_cpu,
+        d_one,
+        if same_b { "sì" } else { "no" },
+        long.len(),
+        long.len() as f64 * 1e6 / one_us as f64,
+        long.len() as f64 * 1e6 / blk_us as f64
+    );
     let txt = |b: &[u8]| String::from_utf8_lossy(b).replace('\n', " ");
     Ok(format!(
         "{} posizioni: stesso token più probabile in {}/{}, differenza massima dei logit {:.3} (logit fino a {:.1}); CPU \"{}\", GPU \"{}\"; GPU {:.1} token/s su {} token, di cui {} µs per token per le righe della tabella a n-grammi ({}) (nel confronto: GPU {:.1} ms/token, CPU {:.1})",
@@ -418,5 +517,5 @@ fn gpu_test_inner(e: &mut Engine4, g: &crate::nvidia::NvQwen4) -> Result<String,
         if e.model.table_in_memory() { "dalla RAM" } else { "dall'SSD" },
         gpu_us as f64 / 1000.0 / total.max(1) as f64,
         cpu_us as f64 / 1000.0 / total.max(1) as f64
-    ))
+    ) + &block_note)
 }

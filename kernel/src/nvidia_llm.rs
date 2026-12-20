@@ -735,17 +735,19 @@ impl Arena {
 }
 
 /// Parametri di un programma con l'allineamento dei push constant std430
-/// (indirizzi a 8 byte, poi valori da 4 byte).
-struct Args(Vec<u8>);
+/// (indirizzi a 8 byte, poi valori da 4 byte); il secondo campo ricorda dove stanno gli
+/// indirizzi (per rilocarli nelle copie per token della domanda a blocchi di Qwen4).
+struct Args(Vec<u8>, Vec<usize>);
 
 impl Args {
     fn new() -> Args {
-        Args(Vec::new())
+        Args(Vec::new(), Vec::new())
     }
     fn ptr(mut self, v: u64) -> Args {
         while self.0.len() % 8 != 0 {
             self.0.push(0);
         }
+        self.1.push(self.0.len());
         self.0.extend_from_slice(&v.to_le_bytes());
         self
     }
