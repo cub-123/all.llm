@@ -83,16 +83,20 @@ impl Config4 {
     }
 }
 
+// I campi sono pubblici per i motori su GPU, che copiano i pesi nella loro memoria.
+
 /// Lettura/scrittura di una hyper-connection: γ per flusso, proiezione giù (rango 256),
 /// iniezione (un valore per flusso; assente nella lettura finale), proiezione su.
-struct Hc<'a> {
-    norm: Vec<f32>,
-    down: Tensor<'a>,
-    inject: Option<Tensor<'a>>,
-    up: Tensor<'a>,
+pub struct Hc<'a> {
+    pub norm: Vec<f32>,
+    pub down: Tensor<'a>,
+    pub inject: Option<Tensor<'a>>,
+    pub up: Tensor<'a>,
+    /// Proiezione giù e iniezione unite come nel file (righe: rango, poi una per flusso).
+    pub fused: Tensor<'a>,
 }
 
-enum Mixer<'a> {
+pub enum Mixer<'a> {
     Gdn {
         qkv: Tensor<'a>,
         z: Tensor<'a>,
@@ -103,6 +107,9 @@ enum Mixer<'a> {
         a: Vec<f32>,
         norm: Vec<f32>,
         out: Tensor<'a>,
+        /// q|k|v e z uniti come nel file; β e α uniti come nel file.
+        qkvz: Tensor<'a>,
+        ba: Tensor<'a>,
     },
     Qsa {
         q: Tensor<'a>,
@@ -118,22 +125,22 @@ enum Mixer<'a> {
     },
 }
 
-struct Moe<'a> {
-    router: Tensor<'a>,
-    gate: Tensor<'a>,
-    up: Tensor<'a>,
-    down: Tensor<'a>,
-    sh_gate: Tensor<'a>,
-    sh_up: Tensor<'a>,
-    sh_down: Tensor<'a>,
-    sh_gate_inp: Vec<f32>,
+pub struct Moe<'a> {
+    pub router: Tensor<'a>,
+    pub gate: Tensor<'a>,
+    pub up: Tensor<'a>,
+    pub down: Tensor<'a>,
+    pub sh_gate: Tensor<'a>,
+    pub sh_up: Tensor<'a>,
+    pub sh_down: Tensor<'a>,
+    pub sh_gate_inp: Vec<f32>,
 }
 
-struct Layer4<'a> {
-    hc_attn: Hc<'a>,
-    mixer: Mixer<'a>,
-    hc_ffn: Hc<'a>,
-    moe: Moe<'a>,
+pub struct Layer4<'a> {
+    pub hc_attn: Hc<'a>,
+    pub mixer: Mixer<'a>,
+    pub hc_ffn: Hc<'a>,
+    pub moe: Moe<'a>,
 }
 
 /// Lettore delle righe della tabella a n-grammi quando non è in memoria: riceve il pezzo
@@ -141,13 +148,13 @@ struct Layer4<'a> {
 /// riempie `out` con le righe una dopo l'altra.
 pub type RowReader = alloc::boxed::Box<dyn Fn(usize, &[u64], usize, &mut [u8]) -> Result<(), String> + Send + Sync>;
 
-struct Ple<'a> {
-    key: Tensor<'a>,
-    value: Tensor<'a>,
-    norm_key: Vec<f32>,
-    norm_query: Vec<f32>,
-    norm_conv: Vec<f32>,
-    conv: Vec<f32>,
+pub struct Ple<'a> {
+    pub key: Tensor<'a>,
+    pub value: Tensor<'a>,
+    pub norm_key: Vec<f32>,
+    pub norm_query: Vec<f32>,
+    pub norm_conv: Vec<f32>,
+    pub conv: Vec<f32>,
     /// Tabella: in memoria (`data` pieno) oppure sul disco, nel pezzo e alla posizione indicati.
     table: Tensor<'a>,
     table_at: (usize, u64),
@@ -155,11 +162,11 @@ struct Ple<'a> {
 
 pub struct Model4<'a> {
     pub cfg: Config4,
-    tok_embd: Tensor<'a>,
-    output: Tensor<'a>,
-    out_hc: Hc<'a>,
-    layers: Vec<Layer4<'a>>,
-    ple: Ple<'a>,
+    pub tok_embd: Tensor<'a>,
+    pub output: Tensor<'a>,
+    pub out_hc: Hc<'a>,
+    pub layers: Vec<Layer4<'a>>,
+    pub ple: Ple<'a>,
     reader: Option<RowReader>,
 }
 
@@ -266,13 +273,14 @@ impl<'a> Model4<'a> {
         }
         let hc = |pfx: &str, inject: bool| -> Result<Hc<'a>, String> {
             let norm = vector(g, &format!("{}_norm.weight", pfx))?;
-            let (down, inj) = if inject {
+            let (down, inj, fused) = if inject {
                 let di = tensor(g, &format!("{}_down_inject.weight", pfx))?;
-                (rows(&di, 0, c.hc_rank), Some(rows(&di, c.hc_rank, c.hc)))
+                (rows(&di, 0, c.hc_rank), Some(rows(&di, c.hc_rank, c.hc)), di)
             } else {
-                (tensor(g, &format!("{}_down.weight", pfx))?, None)
+                let d = tensor(g, &format!("{}_down.weight", pfx))?;
+                (d, None, d)
             };
-            Ok(Hc { norm, down, inject: inj, up: tensor(g, &format!("{}_up.weight", pfx))? })
+            Ok(Hc { norm, down, inject: inj, up: tensor(g, &format!("{}_up.weight", pfx))?, fused })
         };
         let mut layers = Vec::with_capacity(c.n_layer);
         for l in 0..c.n_layer {
@@ -299,6 +307,8 @@ impl<'a> Model4<'a> {
                     z: rows(&qkvg, conv_ch, c.gdn_hv * c.gdn_s),
                     beta: rows(&ba, 0, c.gdn_hv),
                     alpha: rows(&ba, c.gdn_hv, c.gdn_hv),
+                    qkvz: qkvg,
+                    ba,
                     conv: vector(g, &b("ssm_conv1d.weight"))?,
                     dt_bias: vector(g, &b("ssm_dt.bias"))?,
                     a: vector(g, &b("ssm_a"))?,
@@ -363,13 +373,19 @@ impl<'a> Model4<'a> {
 
     /// Byte dei pesi usati per un token (senza la tabella PLE e gli esperti non scelti).
     pub fn weight_bytes(&self) -> usize {
+        let c = &self.cfg;
         let t = |x: &Tensor| x.data.len();
-        let mut s = t(&self.tok_embd) + t(&self.output) + t(&self.ple.key) + t(&self.ple.value);
+        // Embedding: una riga per token; esperti: solo quelli scelti.
+        let mut s = self.tok_embd.row_bytes() + t(&self.output) + t(&self.ple.key) + t(&self.ple.value);
+        s += t(&self.out_hc.fused) + t(&self.out_hc.up);
         for l in &self.layers {
-            s += t(&l.moe.gate) + t(&l.moe.up) + t(&l.moe.down);
+            let m = &l.moe;
+            s += (t(&m.gate) + t(&m.up) + t(&m.down)) / c.n_exp * c.n_used;
+            s += t(&m.router) + t(&m.sh_gate) + t(&m.sh_up) + t(&m.sh_down);
+            s += t(&l.hc_attn.fused) + t(&l.hc_attn.up) + t(&l.hc_ffn.fused) + t(&l.hc_ffn.up);
             s += match &l.mixer {
-                Mixer::Gdn { qkv, z, out, .. } => t(qkv) + t(z) + t(out),
-                Mixer::Qsa { q, k, v, out, .. } => t(q) + t(k) + t(v) + t(out),
+                Mixer::Gdn { qkvz, ba, out, .. } => t(qkvz) + t(ba) + t(out),
+                Mixer::Qsa { q, k, v, out, idx_q, idx_k, .. } => t(q) + t(k) + t(v) + t(out) + t(idx_q) + t(idx_k),
             };
         }
         s
@@ -508,13 +524,13 @@ impl Model4<'_> {
         rows
     }
 
-    /// Blocco PLE sullo stack (prima della lettura HC dello strato `ple_layer`).
-    fn ple(&self, st: &mut State4, token: u32, par: &dyn Parallel, simd: Simd) -> Result<(), String> {
+    /// Ingresso del blocco PLE per il token `token` con i predecessori `prev`: le 16 righe
+    /// della tabella (dalla memoria o dal lettore), in f32, una dopo l'altra (`d` valori).
+    pub fn ple_input(&self, token: u32, prev: [i64; 2]) -> Result<Vec<f32>, String> {
         let c = &self.cfg;
         let p = &self.ple;
-        let n = c.hc * c.d;
         let mut emb = vec![0.0; c.d];
-        let rows = self.ple_rows(token, st.prev);
+        let rows = self.ple_rows(token, prev);
         if self.table_in_memory() {
             for (h, &row) in rows.iter().enumerate() {
                 p.table.dequant_row(row as usize, &mut emb[h * c.ple_dim..(h + 1) * c.ple_dim]);
@@ -529,6 +545,20 @@ impl Model4<'_> {
                 quant::dequant(p.table.ty, &raw[h * rb..(h + 1) * rb], &mut emb[h * c.ple_dim..(h + 1) * c.ple_dim]);
             }
         }
+        Ok(emb)
+    }
+
+    /// Riga di embedding del token (per i motori su GPU, che la ricevono dalla CPU).
+    pub fn embed_row(&self, token: u32, out: &mut [f32]) {
+        self.tok_embd.dequant_row(token as usize, out);
+    }
+
+    /// Blocco PLE sullo stack (prima della lettura HC dello strato `ple_layer`).
+    fn ple(&self, st: &mut State4, token: u32, par: &dyn Parallel, simd: Simd) -> Result<(), String> {
+        let c = &self.cfg;
+        let p = &self.ple;
+        let n = c.hc * c.d;
+        let emb = self.ple_input(token, st.prev)?;
         let mut key = vec![0.0; n];
         quant::matvec(par, simd, &p.key, &emb, &mut key, &mut st.scratch);
         let mut keyn = vec![0.0; n];
@@ -565,7 +595,7 @@ impl Model4<'_> {
     /// Gated DeltaNet (§3.6): `gi` è l'indice dello strato fra quelli GDN.
     #[allow(clippy::too_many_arguments)]
     fn gdn(&self, mx: &Mixer, st: &mut State4, gi: usize, x: &[f32], par: &dyn Parallel, simd: Simd) -> Vec<f32> {
-        let Mixer::Gdn { qkv, z, beta, alpha, conv, dt_bias, a, norm, out } = mx else { unreachable!() };
+        let Mixer::Gdn { qkv, z, beta, alpha, conv, dt_bias, a, norm, out, .. } = mx else { unreachable!() };
         let c = &self.cfg;
         let (hk, hv, s) = (c.gdn_hk, c.gdn_hv, c.gdn_s);
         let ch = 2 * hk * s + hv * s;

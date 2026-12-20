@@ -2,7 +2,7 @@
 # Compila i programmi dell'inferenza per la GPU NVIDIA con NAK di Mesa:
 # kernel/src/gpu/nvidia/inferenza.comp, un programma per -DPROG_<NOME>, più il
 # prodotto Q8_0 (matvec_q8.comp), la lettura della banda e la prova. I .bin e i .qmd
-# vanno committati.
+# vanno committati. Qwen4 ha i suoi programmi in qwen4.comp.
 #
 # Uso: tools/gpu-programmi-nvidia.sh [sm]   (120 = Blackwell GB20x, in gpu/nvidia/;
 #                                            89 = Ada AD10x, in gpu/nvidia/sm89/)
@@ -48,6 +48,16 @@ for prog in matmul_q4k_q8 matmul_q6k_q8; do
 done
 NAK_DEFINES="-DPROG_MATVEC_F16 -DROWS=4 -DBATCH" nak "$dir/inferenza.comp" "$out/matvec_f16_b"
 NAK_DEFINES="-DUNROLL=2 -DBATCH" nak "$dir/matvec_q8.comp" "$out/matvec_q8_b"
+# Qwen4-35B-A3B (qwen4exp): gpu/nvidia/qwen4.comp; varianti _f32 con i pesi in f32 (dal BF16).
+for prog in q4_embed hc_down hc_up matvec_f32 gdn_step qsa_prep qsa_score qsa_attn qsa_combine moe_route matvec_q4k_sel moe_down ple_mix; do
+    def=$(tr '[:lower:]' '[:upper:]' <<<"$prog")
+    NAK_DEFINES="-DPROG_$def" nak "$dir/qwen4.comp" "$out/$prog"
+done
+for prog in hc_down hc_up; do
+    def=$(tr '[:lower:]' '[:upper:]' <<<"$prog")
+    NAK_DEFINES="-DPROG_$def -DWF32" nak "$dir/qwen4.comp" "$out/${prog}_f32"
+done
+NAK_DEFINES="-DPROG_QSA_SELECT -DWG=1024" nak "$dir/qwen4.comp" "$out/qsa_select"
 for p in leggi prova; do
     nak "$dir/$p.comp" "$out/$p"
 done

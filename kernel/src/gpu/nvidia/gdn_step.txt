@@ -1,0 +1,853 @@
+sm 120
+codice 11760 byte
+registri 32
+barriere 1
+istruzioni 735
+memoria locale 0
+memoria condivisa 3104
+crs 0
+locale 256 1 1
+qmd 384 byte
+griglia x 1248-1280 y 1280-1296 z 1312-1328
+cbuf0 spostamento 6 basso 1344-1376 alto 1376-1395
+indirizzo del programma, bit che cambiano: 1028 1029 1030 1031 1032 1033 1034 1035 1036 1037 1038 1039 1040 1041 1042 1043 1044 1045 1046 1047 1048 1049 1050 1051 1052 1053 1054 1055 1056 1057 1058 1059 1060 1061 1062 1063
+
+block.u 0 L3 [] -> {
+      b0       = bclear                                        // delay=1
+      b0       = bssy b0 pT L0                                 // delay=1
+                 bsync b0 pT                                   // delay=1 yld
+                 nop L0                                        // delay=1
+      ur0      = s2r sr[0x25]                                  // delay=2 wr:0
+      ur1      = lop3.LUT[0xc0] ur0 0xf rZ                     // delay=1 wt=000001
+      r0       = s2r sr[0x21]                                  // delay=1 wr:0
+      ur3      = ldc.b32 c[0x0][+0x4c]                         // delay=1 wr:1
+      ur2      = ldc.b32 c[0x0][+0x48]                         // delay=2 wr:2
+      r1       = ld.global.a64.constant.b32 [rZ+ur2..4], pT    // delay=2 wt=000110 wr:1
+      ur2      = r2ur r1                                       // delay=5 wt=000010 rd:1 wr:2
+      r2       = mov ur1                                       // delay=1
+      ur3      = shf.l.w.i32 ur1 rZ 0x7                        // delay=1
+      r1       = lop3.LUT[0xc0] r0 0x7f rZ                     // delay=1 wt=000011
+      r3       = mov 0x800                                     // delay=4
+      r2       = lea r2 7 r1                                   // delay=1
+      r3       = iadd3 r3 ur3 r1                               // delay=1
+      ur3      = iadd3 ur2 0x1 rZ                              // delay=1 wt=000100
+      ur4      = lop3.LUT[0xc0] ur2 0x3 rZ                     // delay=1
+      ur5      = iadd3 ur2 0x2 rZ                              // delay=1
+      ur2      = iadd3 ur2 0x3 rZ                              // delay=1
+      ur1      = shf.l.w.i32 ur0 rZ 0x7                        // delay=1
+      ur3      = lop3.LUT[0xc0] ur3 0x3 rZ                     // delay=1
+      r4       = mov 0x1000                                    // delay=1
+      p0       = isetp.lt.u32 r0 0x80                          // delay=2
+      ur5      = lop3.LUT[0xc0] ur5 0x3 rZ                     // delay=1
+      ur2      = lop3.LUT[0xc0] ur2 0x3 rZ                     // delay=1
+      up0      = isetp.lt.u32 ur0 0x10                         // delay=1
+      r4       = iadd3 r4 ur1 r1                               // delay=1
+      ur6      = ldc.b32 c[0x0][+0x14]                         // delay=1 wr:0
+      ur7      = ldc.b32 c[0x0][+0x10]                         // delay=1 wr:1
+      ur8      = ldc.b32 c[0x0][+0x1c]                         // delay=1 wr:2
+      ur9      = ldc.b32 c[0x0][+0x18]                         // delay=1 wr:3
+      ur10     = ldc.b32 c[0x0][+0x4]                          // delay=1 wr:4
+      ur11     = ldc.b32 c[0x0][+0x0]                          // delay=1 wr:5
+      b0       = bclear                                        // delay=1
+      b0       = bssy b0 pT L1                                 // delay=1
+@!p0             bra pT L2                                     // delay=1 wt=111111
+} -> [1, 3]
+block 1 L5 [0] -> {
+      r10      = lea r2 2 0x1                                  // delay=2
+      r3       = lea r2 2 0x2                                  // delay=3
+      r15      = prmt r10 [0xbbbb] rZ                          // delay=1
+      r18 p3   = lea r10 2 ur7                                 // delay=1
+      r5       = prmt r3 [0xbbbb] rZ                           // delay=1
+      r6 p1    = lea r3 2 ur7                                  // delay=2
+      r9       = mov ur3                                       // delay=1
+      r8       = shf.l.w.i32 r2 rZ 0x2                         // delay=1
+      r19      = lea.x.hi r10 2 ur6 r15 p3                     // delay=1
+      r11      = lea.x.hi r3 2 ur6 r5 p1                       // delay=1
+      r13      = mov ur5                                       // delay=1
+      r9       = lea r9 13 r2                                  // delay=1
+      r5       = prmt r8 [0xbbbb] rZ                           // delay=1
+      r12 p1   = lea r8 2 ur7                                  // delay=1
+      r7       = mov ur2                                       // delay=1
+      r13      = lea r13 13 r2                                 // delay=1
+      r14      = prmt r9 [0xbbbb] rZ                           // delay=1
+      r16 p2   = lea r9 2 ur9                                  // delay=1
+      r25      = lea.x.hi r8 2 ur6 r5 p1                       // delay=1
+      r7       = lea r7 13 r2                                  // delay=1
+      r17      = prmt r13 [0xbbbb] rZ                          // delay=1
+      r20 p4   = lea r13 2 ur9                                 // delay=1
+      r9       = lea.x.hi r9 2 ur8 r14 p2                      // delay=1
+      r15      = mov r25                                       // delay=1
+      r3       = prmt r7 [0xbbbb] rZ                           // delay=1
+      r22 p5   = lea r7 2 ur9                                  // delay=1
+      r21      = lea.x.hi r13 2 ur8 r17 p4                     // delay=1
+      r13      = mov r9                                        // delay=1
+      r14      = mov r12                                       // delay=1
+      r12      = mov r16                                       // delay=1
+      r23      = lea.x.hi r7 2 ur8 r3 p5                       // delay=1
+      r3       = lea r2 2 0x3                                  // delay=2
+      r17      = mov r11                                       // delay=1
+      r5       = ld.global.a64.constant.b32 [r14..16+rZ], pT   // delay=1 rd:0 wr:1
+      r7       = ld.global.a64.strong.gpu.b32 [r12..14+rZ], pT // delay=1 rd:2 wr:3
+      r10      = prmt r3 [0xbbbb] rZ                           // delay=1
+      r12 p1   = lea r3 2 ur7                                  // delay=2 wt=000100
+      r16      = mov r6                                        // delay=1
+      r8       = ld.global.a64.constant.b32 [r18..20+rZ], pT   // delay=1 wr:2
+      r9       = ld.global.a64.strong.gpu.b32 [r20..22+rZ], pT // delay=1 wr:4
+      r11      = lea.x.hi r3 2 ur6 r10 p1                      // delay=1
+      r13      = prmt r2 [0xbbbb] rZ                           // delay=1
+      r14 p2   = lea r2 2 ur11                                 // delay=1 wt=000001
+      r6       = ld.global.a64.constant.b32 [r16..18+rZ], pT   // delay=2 rd:0 wr:5
+      r17      = mov r11                                       // delay=1 wt=000001
+      r16      = mov r12                                       // delay=1
+      r15      = lea.x.hi r2 2 ur10 r13 p2                     // delay=4
+      r3       = ld.global.a64.strong.gpu.b32 [r22..24+rZ], pT // delay=1 wr:0
+      r10      = ld.global.a64.constant.b32 [r16..18+rZ], pT   // delay=1 wt=000010 wr:1
+      r11      = ld.global.a64.constant.b32 [r14..16+rZ], pT   // delay=1 wt=001000 wr:3
+      r8       = fmul.ftz r8 r9                                // delay=5 wt=010100
+      r5       = ffma.ftz r5 r7 r8                             // delay=5
+      r3       = ffma.ftz r6 r3 r5                             // delay=5 wt=100001
+      r3       = ffma.ftz r10 r11 r3                           // delay=5 wt=001010
+      r5       = fmul.ftz -r3 0x3fb8aa3b                       // delay=5
+      r5       = mufu.exp2.f32 r5                              // delay=2 wr:0
+      r5       = fadd.ftz r5 0x3f800000                        // delay=5 wt=000001
+      r5       = mufu.rcp.f32 r5                               // delay=1 wr:0
+      r10      = shf.l.w.i32 r4 rZ 0x2                         // delay=3
+      r13      = mov ur3                                       // delay=1
+      r3       = fmul.ftz r3 r5                                // delay=1 wt=000001
+      r5       = prmt r10 [0xbbbb] rZ                          // delay=1
+      r14 p2   = lea r10 2 ur7                                 // delay=2
+      r13      = lea r13 13 r4                                 // delay=3
+      r27      = lea.x.hi r10 2 ur6 r5 p2                      // delay=1
+      r6       = lea r4 2 0x2                                  // delay=1
+      r17      = prmt r13 [0xbbbb] rZ                          // delay=1
+      r18 p3   = lea r13 2 ur9                                 // delay=1
+      r9       = mov ur2                                       // delay=1
+      r15      = lea r4 2 0x1                                  // delay=1
+      r7       = prmt r6 [0xbbbb] rZ                           // delay=1
+      r16      = mov ur5                                       // delay=1
+      r8 p1    = lea r6 2 ur7                                  // delay=1
+      r9       = lea r9 13 r4                                  // delay=1
+      r5       = lea.x.hi r13 2 ur8 r17 p3                     // delay=1
+      r19      = prmt r15 [0xbbbb] rZ                          // delay=1
+      r16      = lea r16 13 r4                                 // delay=1
+      r7       = lea.x.hi r6 2 ur6 r7 p1                       // delay=1
+      r6       = prmt r9 [0xbbbb] rZ                           // delay=1
+      r12 p1   = lea r9 2 ur9                                  // delay=1
+      r20 p4   = lea r15 2 ur7                                 // delay=1
+      r21      = prmt r16 [0xbbbb] rZ                          // delay=1
+      r22 p5   = lea r16 2 ur9                                 // delay=1
+      r17      = mov r27                                       // delay=1
+      r25      = lea.x.hi r9 2 ur8 r6 p1                       // delay=1
+      r6       = lea.x.hi r15 2 ur6 r19 p4                     // delay=1
+      r15      = mov r5                                        // delay=1
+      r23      = lea.x.hi r16 2 ur8 r21 p5                     // delay=1
+      r16      = mov r14                                       // delay=1
+      r14      = mov r18                                       // delay=4
+                 st.shared.strong.cta.b32 [r1.x4+rZ+0x20] r3   // delay=1 rd:0
+      r9       = ld.global.a64.constant.b32 [r16..18+rZ], pT   // delay=1 rd:1 wr:2
+      r5       = ld.global.a64.strong.gpu.b32 [r14..16+rZ], pT // delay=2 rd:3 wr:4
+      r15      = mov r6                                        // delay=1 wt=001000
+      r14      = mov r20                                       // delay=2
+      r3       = lea r4 2 0x3                                  // delay=2 wt=000001
+      r19      = mov r7                                        // delay=1
+      r18      = mov r8                                        // delay=1
+      r6       = ld.global.a64.constant.b32 [r14..16+rZ], pT   // delay=1 rd:0 wr:3
+      r13      = prmt r3 [0xbbbb] rZ                           // delay=1
+      r14 p1   = lea r3 2 ur7                                  // delay=2 wt=000001
+      r10      = ld.global.a64.strong.gpu.b32 [r22..24+rZ], pT // delay=1 wr:0
+      r7       = ld.global.a64.constant.b32 [r18..20+rZ], pT   // delay=1 wt=000010 rd:5 wr:1
+      r15      = prmt r4 [0xbbbb] rZ                           // delay=1
+      r19      = lea.x.hi r3 2 ur6 r13 p1                      // delay=2 wt=100000
+      r16 p2   = lea r4 2 ur11                                 // delay=1
+      r21      = mov r25                                       // delay=1
+      r20      = mov r12                                       // delay=1
+      r13      = mov r19                                       // delay=1
+      r12      = mov r14                                       // delay=2
+      r17      = lea.x.hi r4 2 ur10 r15 p2                     // delay=3
+      r3       = ld.global.a64.strong.gpu.b32 [r20..22+rZ], pT // delay=1 wr:5
+      r8       = ld.global.a64.constant.b32 [r12..14+rZ], pT   // delay=2 wt=010100 rd:2 wr:4
+      r12      = ld.global.a64.constant.b32 [r16..18+rZ], pT   // delay=1 wt=000100 wr:2
+      r6       = fmul.ftz r6 r10                               // delay=5 wt=001001
+      r5       = ffma.ftz r9 r5 r6                             // delay=5
+      r3       = ffma.ftz r7 r3 r5                             // delay=5 wt=100010
+      r3       = ffma.ftz r8 r12 r3                            // delay=5 wt=010100
+      r5       = fmul.ftz -r3 0x3fb8aa3b                       // delay=5
+      r5       = mufu.exp2.f32 r5                              // delay=2 wr:0
+      r5       = fadd.ftz r5 0x3f800000                        // delay=5 wt=000001
+      r5       = mufu.rcp.f32 r5                               // delay=1 wr:0
+      r6       = mov ur4                                       // delay=5
+      r4       = lea r6 13 r4                                  // delay=5
+      r6       = prmt r4 [0xbbbb] rZ                           // delay=1
+      r8 p1    = lea r4 2 ur9                                  // delay=4
+      r3       = fmul.ftz r3 r5                                // delay=1 wt=000001
+      r9       = lea.x.hi r4 2 ur8 r6 p1                       // delay=5
+                 st.shared.strong.cta.b32 [r1.x4+rZ+0x220] r3  // delay=1 rd:0
+                 st.global.a64.strong.gpu.b32 [r8..10+rZ] r12  // delay=2 rd:1
+                 bra !up0 L8                                   // delay=1 wt=000011
+} -> [2, 5]
+block 2 L7 [1] -> {
+      r3       = mov ur4                                       // delay=5
+      r2       = lea r3 13 r2                                  // delay=5
+      r3       = prmt r2 [0xbbbb] rZ                           // delay=1
+      r4 p1    = lea r2 2 ur9                                  // delay=5
+      r5       = lea.x.hi r2 2 ur8 r3 p1                       // delay=6
+                 st.global.a64.strong.gpu.b32 [r4..6+rZ] r11   // delay=2 rd:0
+                 bra pT L8                                     // delay=1 wt=000001
+} -> [5]
+block 3 L2 [0] -> {
+      r11      = lea r3 2 0x1                                  // delay=1
+      r2       = lea r3 2 0x2                                  // delay=4
+      r15      = prmt r11 [0xbbbb] rZ                          // delay=1
+      r4       = prmt r2 [0xbbbb] rZ                           // delay=1
+      r8       = mov ur3                                       // delay=1
+      r5       = mov ur2                                       // delay=1
+      r6 p1    = lea r2 2 ur7                                  // delay=1
+      r7       = shf.l.w.i32 r3 rZ 0x2                         // delay=1
+      r16 p3   = lea r11 2 ur7                                 // delay=1
+      r8       = lea r8 13 r3                                  // delay=1
+      r5       = lea r5 13 r3                                  // delay=1
+      r9       = lea.x.hi r2 2 ur6 r4 p1                       // delay=1
+      r4       = prmt r7 [0xbbbb] rZ                           // delay=1
+      r10 p1   = lea r7 2 ur7                                  // delay=1
+      r13      = prmt r8 [0xbbbb] rZ                           // delay=1
+      r14 p2   = lea r8 2 ur9                                  // delay=1
+      r2       = prmt r5 [0xbbbb] rZ                           // delay=1
+      r20 p5   = lea r5 2 ur9                                  // delay=1
+      r23      = lea.x.hi r7 2 ur6 r4 p1                       // delay=2
+      r25      = lea.x.hi r8 2 ur8 r13 p2                      // delay=1
+      r27      = lea.x.hi r11 2 ur6 r15 p3                     // delay=1
+      r21      = lea.x.hi r5 2 ur8 r2 p5                       // delay=1
+      r5       = mov r23                                       // delay=1
+      r4       = mov r10                                       // delay=1
+      r11      = mov r25                                       // delay=1
+      r12      = mov ur5                                       // delay=1
+      r10      = mov r14                                       // delay=3
+      r4       = ld.global.a64.constant.b32 [r4..6+rZ], pT     // delay=1 rd:0 wr:1
+      r12      = lea r12 13 r3                                 // delay=2
+      r5       = ld.global.a64.strong.gpu.b32 [r10..12+rZ], pT // delay=2 wt=000001 rd:0 wr:2
+      r11      = mov r27                                       // delay=1 wt=000001
+      r17      = prmt r12 [0xbbbb] rZ                          // delay=1
+      r18 p4   = lea r12 2 ur9                                 // delay=1
+      r10      = mov r16                                       // delay=4
+      r19      = lea.x.hi r12 2 ur8 r17 p4                     // delay=2
+      r7       = ld.global.a64.constant.b32 [r10..12+rZ], pT   // delay=1 rd:0 wr:3
+      r2       = lea r3 2 0x3                                  // delay=1
+      r11      = prmt r3 [0xbbbb] rZ                           // delay=1 wt=000001
+      r17      = mov r9                                        // delay=1
+      r8       = ld.global.a64.strong.gpu.b32 [r18..20+rZ], pT // delay=1 wr:0
+      r16      = mov r6                                        // delay=1
+      r10      = prmt r2 [0xbbbb] rZ                           // delay=1
+      r12 p1   = lea r2 2 ur7                                  // delay=1
+      r14 p2   = lea r3 2 ur11                                 // delay=3
+      r6       = ld.global.a64.constant.b32 [r16..18+rZ], pT   // delay=1 wr:4
+      r13      = lea.x.hi r2 2 ur6 r10 p1                      // delay=1
+      r15      = lea.x.hi r3 2 ur10 r11 p2                     // delay=4
+      r2       = ld.global.a64.strong.gpu.b32 [r20..22+rZ], pT // delay=1 wr:5
+      r9       = ld.global.a64.constant.b32 [r12..14+rZ], pT   // delay=1 wt=000010 wr:1
+      r10      = ld.global.a64.constant.b32 [r14..16+rZ], pT   // delay=1 wt=000100 wr:2
+      r7       = fmul.ftz r7 r8                                // delay=5 wt=001001
+      r4       = ffma.ftz r4 r5 r7                             // delay=5
+      r2       = ffma.ftz r6 r2 r4                             // delay=5 wt=110000
+      r2       = ffma.ftz r9 r10 r2                            // delay=5 wt=000110
+      r4       = fmul.ftz -r2 0x3fb8aa3b                       // delay=5
+      r4       = mufu.exp2.f32 r4                              // delay=2 wr:0
+      r4       = fadd.ftz r4 0x3f800000                        // delay=5 wt=000001
+      r4       = mufu.rcp.f32 r4                               // delay=2 wr:0
+      r2       = fmul.ftz r2 r4                                // delay=6 wt=000001
+                 st.shared.strong.cta.b32 [r1.x4+rZ+0x420] r2  // delay=2 rd:0
+                 bra !up0 L8                                   // delay=1 wt=000001
+} -> [4, 5]
+block 4 L11 [3] -> {
+      r2       = mov ur4                                       // delay=5
+      r2       = lea r2 13 r3                                  // delay=5
+      r3       = prmt r2 [0xbbbb] rZ                           // delay=1
+      r4 p1    = lea r2 2 ur9                                  // delay=5
+      r5       = lea.x.hi r2 2 ur8 r3 p1                       // delay=6
+                 st.global.a64.strong.gpu.b32 [r4..6+rZ] r10   // delay=2 rd:0
+} -> [5]
+block.u 5 L8 [1, 2, 3, 4] -> {
+                 bsync b0 pT                                   // delay=1 yld
+                 nop L1                                        // delay=1
+                 bar.sync                                      // delay=6 yld
+                 nop                                           // delay=2
+                 membar.sc.cta                                 // delay=6
+                 nop                                           // delay=2
+      b0       = bclear                                        // delay=1
+      b0       = bssy b0 pT L12                                // delay=1
+@!p0             bra pT L13                                    // delay=1 wt=000001
+} -> [6, 7]
+block 6 L15 [5] -> {
+      r2       = ld.shared.strong.cta.b32 [r1.x4+rZ+0x20], pT  // delay=2 wr:0
+      r2       = fmul.ftz r2 r2                                // delay=1 wt=000001
+                 bra pT L14                                    // delay=1
+} -> [8]
+block 7 L13 [5] -> {
+      r2       = mov rZ                                        // delay=1
+} -> [8]
+block.u 8 L14 [6, 7] -> {
+                 bsync b0 pT                                   // delay=1 yld
+                 nop L12                                       // delay=1
+      ur2      = vote.any pT                                   // delay=3
+      up0      = isetp.eq.i32 ur2 0xffffffff                   // delay=10
+                 bra !up0 L16                                  // delay=1
+} -> [9, 10]
+block.u 9 L18 [8] -> {
+      r3       = shfl.bfly r2 0x1 0x1f                         // delay=2 wr:0
+      r2       = fadd.ftz r2 r3                                // delay=6 wt=000001
+      r3       = shfl.bfly r2 0x2 0x1f                         // delay=2 wr:0
+      r2       = fadd.ftz r2 r3                                // delay=6 wt=000001
+      r3       = shfl.bfly r2 0x4 0x1f                         // delay=2 wr:0
+      r2       = fadd.ftz r2 r3                                // delay=6 wt=000001
+      r3       = shfl.bfly r2 0x8 0x1f                         // delay=2 wr:0
+      r2       = fadd.ftz r2 r3                                // delay=6 wt=000001
+      r3       = shfl.bfly r2 0x10 0x1f                        // delay=2 wr:0
+      r2       = fadd.ftz r2 r3                                // delay=1 wt=000001
+                 bra pT L17                                    // delay=1
+} -> [11]
+block.u 10 L16 [8] -> {
+      r3       = s2r sr[0x39]                                  // delay=2 wr:0
+      r3       = lop3.LUT[0xc0] r3 ur2 rZ                      // delay=5 wt=000001
+      r4       = flo r3                                        // delay=2 wr:0
+      r5       = shfl.idx r3 r4 0x1f                           // delay=1 wt=000001 wr:0
+      p1       = isetp.ne.i32 r3 rZ                            // delay=5
+      r3       = sel p1 r5 rZ                                  // delay=5 wt=000001
+      r5       = flo r3                                        // delay=1 wr:0
+      r4       = shfl.idx r2 r4 0x1f                           // delay=1 wr:1
+      r6       = shfl.idx r3 r5 0x1f                           // delay=1 wt=000001 rd:0 wr:2
+      p2       = isetp.ne.i32 r3 rZ                            // delay=1
+      r3       = fadd.ftz r2 r4                                // delay=5 wt=000011
+      r4       = sel p2 r6 rZ                                  // delay=1 wt=000100
+      r2       = sel p1 r3 r2                                  // delay=5
+      r3       = flo r4                                        // delay=1 wr:0
+      r5       = shfl.idx r2 r5 0x1f                           // delay=1 wr:1
+      r6       = shfl.idx r4 r3 0x1f                           // delay=1 wt=000001 wr:0
+      r5       = fadd.ftz r2 r5                                // delay=6 wt=000010
+      r2       = sel p2 r5 r2                                  // delay=1
+      p1       = isetp.ne.i32 r4 rZ                            // delay=5
+      r4       = sel p1 r6 rZ                                  // delay=4 wt=000001
+      r3       = shfl.idx r2 r3 0x1f                           // delay=1 wr:0
+      r5       = flo r4                                        // delay=1 wr:1
+      r3       = fadd.ftz r2 r3                                // delay=5 wt=000001
+      r6       = shfl.idx r4 r5 0x1f                           // delay=1 wt=000010 wr:0
+      r2       = sel p1 r3 r2                                  // delay=6
+      r3       = shfl.idx r2 r5 0x1f                           // delay=1 rd:1 wr:2
+      p1       = isetp.ne.i32 r4 rZ                            // delay=5
+      r4       = sel p1 r6 rZ                                  // delay=5 wt=000001
+      r5       = flo r4                                        // delay=1 wt=000010 wr:0
+      r3       = fadd.ftz r2 r3                                // delay=6 wt=000100
+      r2       = sel p1 r3 r2                                  // delay=6
+      r3       = shfl.idx r2 r5 0x1f                           // delay=1 wt=000001 wr:0
+      ur2      = flo ur2                                       // delay=1 wr:1
+      r3       = fadd.ftz r2 r3                                // delay=1 wt=000001
+      p1       = isetp.ne.i32 r4 rZ                            // delay=5
+      r2       = sel p1 r3 r2                                  // delay=1
+      r3       = mov ur2                                       // delay=6 wt=000010
+      r2       = shfl.idx r2 r3 0x1f                           // delay=2 wr:0
+      ur2      = r2ur r2                                       // delay=14 wt=000001 wr:0
+      r2       = mov ur2                                       // delay=1 wt=000001
+} -> [11]
+block.u 11 L17 [9, 10] -> {
+      ur2      = vote.any pT                                   // delay=3
+      ur2      = brev ur2                                      // delay=5 wr:0
+      ur2      = flo.samt ur2                                  // delay=5 wt=000001 wr:0
+      r3       = s2r sr[0x0]                                   // delay=2 wr:1
+      p1       = isetp.eq.i32 r3 ur2                           // delay=12 wt=000011
+      b0       = bclear                                        // delay=1
+      b0       = bssy b0 pT L19                                // delay=1
+@!p1             bra pT L21                                    // delay=1
+} -> [12, 13]
+block 12 L22 [11] -> {
+      r4       = shf.r.w.u32.hi rZ r0 0x5                      // delay=6
+                 st.shared.strong.cta.b32 [r4.x4+rZ] r2        // delay=2 rd:0
+} -> [13]
+block.u 13 L21 [11, 12] -> {
+                 bsync b0 pT                                   // delay=1 yld
+                 nop L19                                       // delay=1
+                 bar.sync                                      // delay=6 yld
+                 nop                                           // delay=2
+                 membar.sc.cta                                 // delay=6
+                 nop                                           // delay=2
+      r2       = ld.shared.strong.cta.b32 [rZ+rZ], pT          // delay=1 wt=000001 wr:0
+      r4       = ld.shared.strong.cta.b32 [rZ+rZ+0x4], pT      // delay=1 wr:1
+      r5       = ld.shared.strong.cta.b32 [rZ+rZ+0x8], pT      // delay=1 wr:2
+      r6       = ld.shared.strong.cta.b32 [rZ+rZ+0xc], pT      // delay=1 wr:3
+      r7       = ld.shared.strong.cta.b32 [rZ+rZ+0x10], pT     // delay=1 wr:4
+      r8       = ld.shared.strong.cta.b32 [rZ+rZ+0x14], pT     // delay=1 wr:5
+      r9       = ld.shared.strong.cta.b32 [rZ+rZ+0x18], pT     // delay=1 wt=000001 wr:0
+      r10      = ld.shared.strong.cta.b32 [rZ+rZ+0x1c], pT     // delay=1 wt=000010 wr:1
+                 bar.sync                                      // delay=6 yld
+                 nop                                           // delay=2
+                 membar.sc.cta                                 // delay=6
+                 nop                                           // delay=2
+      p1       = isetp.ge.u32 r0 0x80                          // delay=12
+      b0       = bclear                                        // delay=1
+      b0       = bssy b0 pT L23                                // delay=1
+@!p1             bra pT L24                                    // delay=1 wt=111111
+} -> [14, 15]
+block 14 L26 [13] -> {
+      r11      = ld.shared.strong.cta.b32 [r1.x4+rZ+0x420], pT // delay=2 wr:0
+      r11      = fmul.ftz r11 r11                              // delay=1 wt=000001
+                 bra pT L25                                    // delay=1
+} -> [16]
+block 15 L24 [13] -> {
+      r11      = mov rZ                                        // delay=1
+} -> [16]
+block.u 16 L25 [14, 15] -> {
+                 bsync b0 pT                                   // delay=1 yld
+                 nop L23                                       // delay=1
+      ur2      = vote.any pT                                   // delay=3
+      up0      = isetp.eq.i32 ur2 0xffffffff                   // delay=10
+                 bra !up0 L27                                  // delay=1
+} -> [17, 18]
+block.u 17 L29 [16] -> {
+      r12      = shfl.bfly r11 0x1 0x1f                        // delay=2 wr:0
+      r11      = fadd.ftz r11 r12                              // delay=6 wt=000001
+      r12      = shfl.bfly r11 0x2 0x1f                        // delay=2 wr:0
+      r11      = fadd.ftz r11 r12                              // delay=6 wt=000001
+      r12      = shfl.bfly r11 0x4 0x1f                        // delay=2 wr:0
+      r11      = fadd.ftz r11 r12                              // delay=6 wt=000001
+      r12      = shfl.bfly r11 0x8 0x1f                        // delay=2 wr:0
+      r11      = fadd.ftz r11 r12                              // delay=6 wt=000001
+      r12      = shfl.bfly r11 0x10 0x1f                       // delay=2 wr:0
+      r11      = fadd.ftz r11 r12                              // delay=1 wt=000001
+                 bra pT L28                                    // delay=1
+} -> [19]
+block.u 18 L27 [16] -> {
+      r12      = s2r sr[0x39]                                  // delay=2 wr:0
+      r12      = lop3.LUT[0xc0] r12 ur2 rZ                     // delay=5 wt=000001
+      r13      = flo r12                                       // delay=2 wr:0
+      r14      = shfl.idx r12 r13 0x1f                         // delay=1 wt=000001 wr:0
+      p1       = isetp.ne.i32 r12 rZ                           // delay=5
+      r12      = sel p1 r14 rZ                                 // delay=5 wt=000001
+      r14      = flo r12                                       // delay=1 wr:0
+      r13      = shfl.idx r11 r13 0x1f                         // delay=1 wr:1
+      r15      = shfl.idx r12 r14 0x1f                         // delay=1 wt=000001 rd:0 wr:2
+      p2       = isetp.ne.i32 r12 rZ                           // delay=1
+      r12      = fadd.ftz r11 r13                              // delay=5 wt=000011
+      r13      = sel p2 r15 rZ                                 // delay=1 wt=000100
+      r11      = sel p1 r12 r11                                // delay=5
+      r12      = flo r13                                       // delay=1 wr:0
+      r14      = shfl.idx r11 r14 0x1f                         // delay=1 wr:1
+      r15      = shfl.idx r13 r12 0x1f                         // delay=1 wt=000001 wr:0
+      r14      = fadd.ftz r11 r14                              // delay=6 wt=000010
+      r11      = sel p2 r14 r11                                // delay=1
+      p1       = isetp.ne.i32 r13 rZ                           // delay=5
+      r13      = sel p1 r15 rZ                                 // delay=4 wt=000001
+      r12      = shfl.idx r11 r12 0x1f                         // delay=1 wr:0
+      r14      = flo r13                                       // delay=1 wr:1
+      r12      = fadd.ftz r11 r12                              // delay=5 wt=000001
+      r15      = shfl.idx r13 r14 0x1f                         // delay=1 wt=000010 wr:0
+      r11      = sel p1 r12 r11                                // delay=6
+      r12      = shfl.idx r11 r14 0x1f                         // delay=1 rd:1 wr:2
+      p1       = isetp.ne.i32 r13 rZ                           // delay=5
+      r13      = sel p1 r15 rZ                                 // delay=5 wt=000001
+      r14      = flo r13                                       // delay=1 wt=000010 wr:0
+      r12      = fadd.ftz r11 r12                              // delay=6 wt=000100
+      r11      = sel p1 r12 r11                                // delay=6
+      r12      = shfl.idx r11 r14 0x1f                         // delay=1 wt=000001 wr:0
+      ur2      = flo ur2                                       // delay=1 wr:1
+      r12      = fadd.ftz r11 r12                              // delay=1 wt=000001
+      p1       = isetp.ne.i32 r13 rZ                           // delay=5
+      r11      = sel p1 r12 r11                                // delay=1
+      r12      = mov ur2                                       // delay=6 wt=000010
+      r11      = shfl.idx r11 r12 0x1f                         // delay=2 wr:0
+      ur2      = r2ur r11                                      // delay=14 wt=000001 wr:0
+      r11      = mov ur2                                       // delay=1 wt=000001
+} -> [19]
+block.u 19 L28 [17, 18] -> {
+      ur2      = vote.any pT                                   // delay=3
+      ur2      = brev ur2                                      // delay=5 wr:0
+      ur2      = flo.samt ur2                                  // delay=7 wt=000001 wr:0
+      p1       = isetp.eq.i32 r3 ur2                           // delay=12 wt=000001
+      b0       = bclear                                        // delay=1
+      b0       = bssy b0 pT L30                                // delay=1
+@!p1             bra pT L32                                    // delay=1
+} -> [20, 21]
+block 20 L33 [19] -> {
+      r12      = shf.r.w.u32.hi rZ r0 0x5                      // delay=6
+                 st.shared.strong.cta.b32 [r12.x4+rZ] r11      // delay=2 rd:0
+} -> [21]
+block.u 21 L32 [19, 20] -> {
+                 bsync b0 pT                                   // delay=1 yld
+                 nop L30                                       // delay=1
+                 bar.sync                                      // delay=6 yld
+                 nop                                           // delay=2
+                 membar.sc.cta                                 // delay=6
+                 nop                                           // delay=2
+      r11      = ld.shared.strong.cta.b32 [rZ+rZ], pT          // delay=1 wt=000001 wr:0
+      r12      = ld.shared.strong.cta.b32 [rZ+rZ+0x4], pT      // delay=1 wr:1
+      r13      = ld.shared.strong.cta.b32 [rZ+rZ+0x8], pT      // delay=1 wr:2
+      r14      = ld.shared.strong.cta.b32 [rZ+rZ+0xc], pT      // delay=1 wr:3
+      r15      = ld.shared.strong.cta.b32 [rZ+rZ+0x10], pT     // delay=1 wr:4
+      r16      = ld.shared.strong.cta.b32 [rZ+rZ+0x14], pT     // delay=1 wr:5
+      r17      = ld.shared.strong.cta.b32 [rZ+rZ+0x18], pT     // delay=1 wt=000001 wr:0
+      r18      = ld.shared.strong.cta.b32 [rZ+rZ+0x1c], pT     // delay=1 wt=000010 wr:1
+                 bar.sync                                      // delay=6 yld
+                 nop                                           // delay=2
+                 membar.sc.cta                                 // delay=6
+                 nop                                           // delay=2
+      b0       = bclear                                        // delay=1
+      b0       = bssy b0 pT L34                                // delay=1
+@!p0             bra pT L35                                    // delay=1 wt=111111
+} -> [22, 23]
+block 22 L37 [21] -> {
+      r2       = fadd.ftz r2 0x358637bd                        // delay=5
+      r2       = fadd.ftz r2 r4                                // delay=5
+      r2       = fadd.ftz r2 r5                                // delay=5
+      r2       = fadd.ftz r2 r6                                // delay=4
+      r4       = ld.shared.strong.cta.b32 [r1.x4+rZ+0x20], pT  // delay=1 wr:0
+      r2       = fadd.ftz r2 r7                                // delay=5
+      r2       = fadd.ftz r2 r8                                // delay=5
+      r2       = fadd.ftz r2 r9                                // delay=5
+      r2       = fadd.ftz r2 r10                               // delay=5
+      r2       = mufu.rsq.f32 r2                               // delay=1 wr:1
+      r4       = fmul.ftz r4 0x3db504f3                        // delay=5 wt=000001
+      r2       = fmul.ftz r4 r2                                // delay=6 wt=000010
+                 st.shared.strong.cta.b32 [r1.x4+rZ+0x20] r2   // delay=2 rd:0
+                 bra pT L36                                    // delay=1 wt=000001
+} -> [24]
+block 23 L35 [21] -> {
+      r2       = fadd.ftz r11 0x358637bd                       // delay=5
+      r2       = fadd.ftz r2 r12                               // delay=5
+      r2       = fadd.ftz r2 r13                               // delay=5
+      r2       = fadd.ftz r2 r14                               // delay=5
+      r2       = fadd.ftz r2 r15                               // delay=4
+      r4       = ld.shared.strong.cta.b32 [r1.x4+rZ+0x420], pT // delay=1 wr:0
+      r2       = fadd.ftz r2 r16                               // delay=5
+      r2       = fadd.ftz r2 r17                               // delay=5
+      r2       = fadd.ftz r2 r18                               // delay=5
+      r2       = mufu.rsq.f32 r2                               // delay=2 wr:1
+      r2       = fmul.ftz r4 r2                                // delay=6 wt=000011
+                 st.shared.strong.cta.b32 [r1.x4+rZ+0x420] r2  // delay=2 rd:0
+} -> [24]
+block.u 24 L36 [22, 23] -> {
+                 bsync b0 pT                                   // delay=1 yld
+                 nop L34                                       // delay=1
+                 bar.sync                                      // delay=6 yld
+                 nop                                           // delay=2
+      ur2      = ldc.b32 c[0x0][+0x8]                          // delay=1 wr:1
+      ur3      = prmt ur0 [0xbbbb] rZ                          // delay=1
+      ur4 up0  = lea ur0 2 ur2                                 // delay=3 wt=000010
+      ur5      = ldc.b32 c[0x0][+0xc]                          // delay=2 wr:1
+      ur7      = lea.x.hi ur0 2 ur5 ur3 up0                    // delay=8 wt=000010
+      ur9      = mov ur7                                       // delay=1
+      ur8      = mov ur4                                       // delay=1
+                 membar.sc.cta                                 // delay=6
+                 nop                                           // delay=2
+      r2       = ld.global.a64.constant.b32 [rZ+ur8..10], pT   // delay=1 wt=000001 rd:0 wr:1
+      ur4      = iadd3 ur0 0x20 rZ                             // delay=5
+      ur8 up0  = lea ur4 2 ur2                                 // delay=1 wt=000001
+      ur2      = ldc.b32 c[0x0][+0x20]                         // delay=1 wr:0
+      ur6      = prmt ur4 [0xbbbb] rZ                          // delay=1
+      ur12 up1 = lea ur0 2 ur2                                 // delay=1 wt=000001
+      ur2      = r2ur r2                                       // delay=10 wt=000010 wr:0
+      ur9      = lea.x.hi ur4 2 ur5 ur6 up0                    // delay=1
+      ur4      = ldc.b32 c[0x0][+0x24]                         // delay=2 wr:1
+      ur13     = lea.x.hi ur0 2 ur4 ur3 up1                    // delay=1 wt=000010
+      ur2      = fmul.ftz -ur2 0x3fb8aa3b                      // delay=8 wt=000001
+      r2       = ld.global.a64.constant.b32 [rZ+ur8..10], pT   // delay=1 wr:0
+      r4       = ld.global.a64.constant.b32 [rZ+ur12..14], pT  // delay=1 wr:1
+      r5       = mufu.exp2.f32 ur2                             // delay=2 wr:2
+      ur2      = r2ur r5                                       // delay=5 wt=000100 wr:2
+      r2       = fadd.ftz r2 r4                                // delay=6 wt=000011
+      ur4      = r2ur r2                                       // delay=3 rd:0 wr:1
+      ur2      = fadd.ftz ur2 0x3f800000                       // delay=10 wt=000100
+      r2       = mufu.rcp.f32 ur2                              // delay=1 wt=000001 wr:0
+      up0      = fsetp.leu.ftz ur4 0x41a00000                  // delay=10 wt=000010
+                 bra !up0 L39                                  // delay=1 wt=000001
+} -> [25, 26]
+block.u 25 L40 [24] -> {
+      ur2      = fmul.ftz ur4 0x3fb8aa3b                       // delay=10
+      r4       = mufu.exp2.f32 ur2                             // delay=2 wr:0
+      ur2      = r2ur r4                                       // delay=14 wt=000001 wr:0
+      ur2      = fadd.ftz ur2 0x3f800000                       // delay=10 wt=000001
+      r4       = mufu.log2.f32 ur2                             // delay=2 wr:0
+      ur2      = r2ur r4                                       // delay=14 wt=000001 wr:0
+      ur4      = fmul.ftz ur2 0x3f317218                       // delay=1 wt=000001
+} -> [26]
+block.u 26 L39 [24, 25] -> {
+      ur2      = ldc.b32 c[0x0][+0x28]                         // delay=2 wr:0
+      ur6 up0  = lea ur0 2 ur2                                 // delay=3 wt=000001
+      ur2      = ldc.b32 c[0x0][+0x2c]                         // delay=2 wr:0
+      ur7      = lea.x.hi ur0 2 ur2 ur3 up0                    // delay=10 wt=000001
+      r4       = ld.global.a64.constant.b32 [rZ+ur6..8], pT    // delay=2 wr:0
+      ur2      = r2ur r4                                       // delay=9 wt=000001 wr:0
+      ur3      = fmul.ftz ur4 0x3fb8aa3b                       // delay=5
+      ur2      = fmul.ftz ur3 ur2                              // delay=6 wt=000001
+      r6       = mov ur0                                       // delay=1
+      r4       = shf.r.w.u32.hi rZ r0 0x7                      // delay=3
+      r5       = mufu.exp2.f32 ur2                             // delay=1 rd:0 wr:1
+      r6       = lea r6 14 r1                                  // delay=1
+      r7       = shf.l.w.i32 r4 rZ 0x6                         // delay=1
+      r4       = lea r4 6 0x40                                 // delay=1
+      ur2      = ldc.b32 c[0x0][+0x3c]                         // delay=1 wt=000001 wr:0
+      ur3      = ldc.b32 c[0x0][+0x38]                         // delay=1 wr:2
+      b0       = bclear                                        // delay=1
+      b0       = bssy b0 pT L41                                // delay=1
+      r8       = mov rZ                                        // delay=1
+      r9       = mov r7                                        // delay=3
+} -> [27]
+block 27 L42 [26, 51] -> {
+      b1       = bclear                                        // delay=1
+      b1       = bssy b1 pT L43                                // delay=1
+      p1       = isetp.ge.u32 r9 r4                            // delay=14
+@!p1             bra pT L47                                    // delay=1 wt=000111
+} -> [28, 29]
+block 28 L46 [27] -> {
+      r10      = mov 0x1                                       // delay=1
+      r11      = mov r8                                        // delay=1
+                 bra pT L45                                    // delay=1
+} -> [30]
+block 29 L47 [27] -> {
+      r10      = lea r9 7 r6                                   // delay=5
+      r11      = prmt r10 [0xbbbb] rZ                          // delay=1
+      r12 p1   = lea r10 2 ur3                                 // delay=5
+      r13      = lea.x.hi r10 2 ur2 r11 p1                     // delay=6
+      r10      = ld.global.a64.strong.gpu.b32 [r12..14+rZ], pT // delay=1 wr:0
+      r11      = ld.shared.strong.cta.b32 [r9.x4+rZ+0x420], pT // delay=1 rd:1 wr:2
+      r10      = fmul.ftz r10 r5                               // delay=4 wt=000001
+      r9       = iadd3 r9 0x1 rZ                               // delay=1 wt=000010
+      r11      = ffma.ftz r10 r11 r8                           // delay=1 wt=000100
+      r10      = mov 0xffffffff                                // delay=3
+} -> [30]
+block 30 L45 [28, 29] -> {
+                 bsync b1 pT                                   // delay=1 yld
+                 nop L43                                       // delay=1
+      p1       = isetp.lt.u32 r10 0x2                          // delay=14
+@!p1             bra pT L48                                    // delay=1
+} -> [31, 51]
+block.u 31 L50 [30] -> {
+} -> [32]
+block.u 32 L49 [31] -> {
+                 bsync b0 pT                                   // delay=1 yld
+                 nop L41                                       // delay=1
+                 st.shared.strong.cta.b32 [r0.x4+rZ+0x620] r8  // delay=1 rd:0
+                 bar.sync                                      // delay=6 yld
+                 nop                                           // delay=2
+                 membar.sc.cta                                 // delay=6
+                 nop                                           // delay=2
+      b0       = bclear                                        // delay=1
+      b0       = bssy b0 pT L51                                // delay=1
+@!p0             bra pT L53                                    // delay=1 wt=000001
+} -> [33, 34]
+block 33 L54 [32] -> {
+      r8       = ld.shared.strong.cta.b32 [r1.x4+rZ+0x220], pT // delay=1 wr:0
+      r9       = ld.shared.strong.cta.b32 [r1.x4+rZ+0x620], pT // delay=1 wr:1
+      r10      = ld.shared.strong.cta.b32 [r1.x4+rZ+0x820], pT // delay=2 wr:2
+      r9       = fadd.ftz -r9 -r10                             // delay=5 wt=000110
+      r8       = fadd.ftz r8 r9                                // delay=5 wt=000001
+      r2       = fmul.ftz r8 r2                                // delay=6
+                 st.shared.strong.cta.b32 [r1.x4+rZ+0xa20] r2  // delay=2 rd:0
+} -> [34]
+block.u 34 L53 [32, 33] -> {
+                 bsync b0 pT                                   // delay=1 yld
+                 nop L51                                       // delay=1
+                 bar.sync                                      // delay=6 yld
+                 nop                                           // delay=2
+                 membar.sc.cta                                 // delay=6
+                 nop                                           // delay=2
+      r2       = ld.shared.strong.cta.b32 [r1.x4+rZ+0xa20], pT // delay=1 wt=000001 wr:0
+      b0       = bclear                                        // delay=1
+      b0       = bssy b0 pT L55                                // delay=1
+      r8       = mov rZ                                        // delay=1
+} -> [35]
+block 35 L56 [34, 50] -> {
+      b1       = bclear                                        // delay=1
+      b1       = bssy b1 pT L57                                // delay=1
+      p1       = isetp.ge.u32 r7 r4                            // delay=14
+@!p1             bra pT L61                                    // delay=1 wt=000001
+} -> [36, 37]
+block 36 L60 [35] -> {
+      r9       = mov 0x1                                       // delay=1
+      r10      = mov r8                                        // delay=1
+                 bra pT L59                                    // delay=1
+} -> [38]
+block 37 L61 [35] -> {
+      r9       = lea r7 7 r6                                   // delay=5
+      r10      = prmt r9 [0xbbbb] rZ                           // delay=1
+      r12 p1   = lea r9 2 ur3                                  // delay=5
+      r13      = lea.x.hi r9 2 ur2 r10 p1                      // delay=6
+      r9       = ld.global.a64.strong.gpu.b32 [r12..14+rZ], pT // delay=1 wr:0
+      r10      = ld.shared.strong.cta.b32 [r7.x4+rZ+0x420], pT // delay=2 wr:1
+      r10      = fmul.ftz r10 r2                               // delay=5 wt=000010
+      r9       = ffma.ftz r9 r5 r10                            // delay=6 wt=000001
+                 st.global.a64.strong.gpu.b32 [r12..14+rZ] r9  // delay=1 rd:0
+      r10      = ld.shared.strong.cta.b32 [r7.x4+rZ+0x20], pT  // delay=2 rd:1 wr:2
+      r7       = iadd3 r7 0x1 rZ                               // delay=1 wt=000010
+      r10      = ffma.ftz r9 r10 r8                            // delay=1 wt=000100
+      r9       = mov 0xffffffff                                // delay=3 wt=000001
+} -> [38]
+block 38 L59 [36, 37] -> {
+                 bsync b1 pT                                   // delay=1 yld
+                 nop L57                                       // delay=1
+      p1       = isetp.lt.u32 r9 0x2                           // delay=14
+@!p1             bra pT L62                                    // delay=1
+} -> [39, 50]
+block.u 39 L64 [38] -> {
+} -> [40]
+block.u 40 L63 [39] -> {
+                 bsync b0 pT                                   // delay=1 yld
+                 nop L55                                       // delay=1
+                 st.shared.strong.cta.b32 [r0.x4+rZ+0x620] r8  // delay=1 rd:0
+                 bar.sync                                      // delay=6 yld
+                 nop                                           // delay=2
+                 membar.sc.cta                                 // delay=6
+                 nop                                           // delay=2
+      b0       = bclear                                        // delay=1
+      b0       = bssy b0 pT L65                                // delay=1
+@!p0             bra pT L66                                    // delay=1 wt=000001
+} -> [41, 42]
+block 41 L68 [40] -> {
+      r2       = ld.shared.strong.cta.b32 [r1.x4+rZ+0x620], pT // delay=1 wr:0
+      r4       = ld.shared.strong.cta.b32 [r1.x4+rZ+0x820], pT // delay=2 wr:1
+      r2       = fadd.ftz r2 r4                                // delay=1 wt=000011
+                 bra pT L67                                    // delay=1
+} -> [43]
+block 42 L66 [40] -> {
+      r2       = mov rZ                                        // delay=1
+} -> [43]
+block.u 43 L67 [41, 42] -> {
+                 bsync b0 pT                                   // delay=1 yld
+                 nop L65                                       // delay=1
+      ur2      = vote.any pT                                   // delay=3
+      up0      = isetp.eq.i32 ur2 0xffffffff                   // delay=5
+      r4       = fmul.ftz r2 r2                                // delay=5
+                 bra !up0 L69                                  // delay=1
+} -> [44, 45]
+block.u 44 L71 [43] -> {
+      r5       = shfl.bfly r4 0x1 0x1f                         // delay=2 wr:0
+      r4       = fadd.ftz r4 r5                                // delay=6 wt=000001
+      r5       = shfl.bfly r4 0x2 0x1f                         // delay=2 wr:0
+      r4       = fadd.ftz r4 r5                                // delay=6 wt=000001
+      r5       = shfl.bfly r4 0x4 0x1f                         // delay=2 wr:0
+      r4       = fadd.ftz r4 r5                                // delay=6 wt=000001
+      r5       = shfl.bfly r4 0x8 0x1f                         // delay=2 wr:0
+      r4       = fadd.ftz r4 r5                                // delay=6 wt=000001
+      r5       = shfl.bfly r4 0x10 0x1f                        // delay=2 wr:0
+      r4       = fadd.ftz r4 r5                                // delay=1 wt=000001
+                 bra pT L70                                    // delay=1
+} -> [46]
+block.u 45 L69 [43] -> {
+      r5       = s2r sr[0x39]                                  // delay=2 wr:0
+      r5       = lop3.LUT[0xc0] r5 ur2 rZ                      // delay=5 wt=000001
+      r6       = flo r5                                        // delay=2 wr:0
+      r7       = shfl.idx r5 r6 0x1f                           // delay=1 wt=000001 wr:0
+      p1       = isetp.ne.i32 r5 rZ                            // delay=5
+      r5       = sel p1 r7 rZ                                  // delay=5 wt=000001
+      r7       = flo r5                                        // delay=1 wr:0
+      r6       = shfl.idx r4 r6 0x1f                           // delay=1 wr:1
+      r8       = shfl.idx r5 r7 0x1f                           // delay=1 wt=000001 rd:0 wr:2
+      p2       = isetp.ne.i32 r5 rZ                            // delay=1
+      r5       = fadd.ftz r4 r6                                // delay=5 wt=000011
+      r6       = sel p2 r8 rZ                                  // delay=1 wt=000100
+      r4       = sel p1 r5 r4                                  // delay=5
+      r5       = flo r6                                        // delay=1 wr:0
+      r7       = shfl.idx r4 r7 0x1f                           // delay=1 wr:1
+      r8       = shfl.idx r6 r5 0x1f                           // delay=1 wt=000001 wr:0
+      r7       = fadd.ftz r4 r7                                // delay=6 wt=000010
+      r4       = sel p2 r7 r4                                  // delay=1
+      p1       = isetp.ne.i32 r6 rZ                            // delay=5
+      r6       = sel p1 r8 rZ                                  // delay=4 wt=000001
+      r5       = shfl.idx r4 r5 0x1f                           // delay=1 wr:0
+      r7       = flo r6                                        // delay=1 wr:1
+      r5       = fadd.ftz r4 r5                                // delay=5 wt=000001
+      r8       = shfl.idx r6 r7 0x1f                           // delay=1 wt=000010 wr:0
+      r4       = sel p1 r5 r4                                  // delay=6
+      r5       = shfl.idx r4 r7 0x1f                           // delay=1 rd:1 wr:2
+      p1       = isetp.ne.i32 r6 rZ                            // delay=5
+      r6       = sel p1 r8 rZ                                  // delay=5 wt=000001
+      r7       = flo r6                                        // delay=1 wt=000010 wr:0
+      r5       = fadd.ftz r4 r5                                // delay=6 wt=000100
+      r4       = sel p1 r5 r4                                  // delay=6
+      r5       = shfl.idx r4 r7 0x1f                           // delay=1 wt=000001 wr:0
+      ur2      = flo ur2                                       // delay=1 wr:1
+      r5       = fadd.ftz r4 r5                                // delay=1 wt=000001
+      p1       = isetp.ne.i32 r6 rZ                            // delay=5
+      r4       = sel p1 r5 r4                                  // delay=1
+      r5       = mov ur2                                       // delay=6 wt=000010
+      r4       = shfl.idx r4 r5 0x1f                           // delay=2 wr:0
+      ur2      = r2ur r4                                       // delay=14 wt=000001 wr:0
+      r4       = mov ur2                                       // delay=1 wt=000001
+} -> [46]
+block.u 46 L70 [44, 45] -> {
+      ur2      = vote.any pT                                   // delay=3
+      ur2      = brev ur2                                      // delay=5 wr:0
+      ur2      = flo.samt ur2                                  // delay=7 wt=000001 wr:0
+      p1       = isetp.eq.i32 r3 ur2                           // delay=12 wt=000001
+      b0       = bclear                                        // delay=1
+      b0       = bssy b0 pT L72                                // delay=1
+@!p1             bra pT L74                                    // delay=1
+} -> [47, 48]
+block 47 L75 [46] -> {
+      r0       = shf.r.w.u32.hi rZ r0 0x5                      // delay=6
+                 st.shared.strong.cta.b32 [r0.x4+rZ] r4        // delay=2 rd:0
+} -> [48]
+block.u 48 L74 [46, 47] -> {
+                 bsync b0 pT                                   // delay=1 yld
+                 nop L72                                       // delay=1
+                 bar.sync                                      // delay=6 yld
+                 nop                                           // delay=2
+                 membar.sc.cta                                 // delay=6
+                 nop                                           // delay=2
+      r0       = ld.shared.strong.cta.b32 [rZ+rZ], pT          // delay=1 wt=000001 wr:0
+      r3       = ld.shared.strong.cta.b32 [rZ+rZ+0x4], pT      // delay=1 wr:1
+      r4       = ld.shared.strong.cta.b32 [rZ+rZ+0x8], pT      // delay=1 wr:2
+      r5       = ld.shared.strong.cta.b32 [rZ+rZ+0xc], pT      // delay=1 wr:3
+      r6       = ld.shared.strong.cta.b32 [rZ+rZ+0x10], pT     // delay=1 wr:4
+      r7       = ld.shared.strong.cta.b32 [rZ+rZ+0x14], pT     // delay=1 wr:5
+      r8       = ld.shared.strong.cta.b32 [rZ+rZ+0x18], pT     // delay=1 wt=000001 wr:0
+      r9       = ld.shared.strong.cta.b32 [rZ+rZ+0x1c], pT     // delay=1 wt=000010 wr:1
+      r0       = fadd.ftz r0 r3                                // delay=5
+      r0       = fadd.ftz r0 r4                                // delay=5 wt=000100
+      r0       = fadd.ftz r0 r5                                // delay=5 wt=001000
+      r0       = fadd.ftz r0 r6                                // delay=5 wt=010000
+      r0       = fadd.ftz r0 r7                                // delay=5 wt=100000
+      r0       = fadd.ftz r0 r8                                // delay=5 wt=000001
+      r0       = fadd.ftz r0 r9                                // delay=1 wt=000010
+                 bar.sync                                      // delay=6 yld
+                 nop                                           // delay=2
+                 membar.sc.cta                                 // delay=6
+                 nop                                           // delay=2
+@!p0             exit                                          // delay=1
+} -> [49]
+block 49 L78 [48] -> {
+      r3       = mov 0x2000                                    // delay=5
+      r3       = iadd3 r3 ur1 r1                               // delay=1
+      r4       = ldc.b32 c[0x0][+0x30]                         // delay=1 wr:0
+      r7       = ldc.b32 c[0x0][+0x34]                         // delay=1 wr:1
+      r5       = prmt r1 [0xbbbb] rZ                           // delay=1
+      r6 p0    = lea r1 2 r4                                   // delay=1 wt=000001
+      r4       = prmt r3 [0xbbbb] rZ                           // delay=1
+      r8 p1    = lea r3 2 ur11                                 // delay=4
+      r7       = lea.x.hi r1 2 r7 r5 p0                        // delay=1 wt=000010
+      r9       = lea.x.hi r3 2 ur10 r4 p1                      // delay=5
+      r3       = ld.global.a64.constant.b32 [r6..8+rZ], pT     // delay=1 wr:0
+      r4       = ld.global.a64.constant.b32 [r8..10+rZ], pT    // delay=2 wr:1
+      r4       = fmul.ftz -r4 0x3fb8aa3b                       // delay=5 wt=000010
+      r4       = mufu.exp2.f32 r4                              // delay=1 wr:1
+      r5       = ldc.b32 c[0x0][+0x50]                         // delay=2 wr:2
+      r0       = ffma.ftz r0 0x3c000000 r5                     // delay=5 wt=000100
+      r0       = mufu.rsq.f32 r0                               // delay=1 wr:2
+      r4       = fadd.ftz r4 0x3f800000                        // delay=5 wt=000010
+      r4       = mufu.rcp.f32 r4                               // delay=1 wr:1
+      r5       = mov ur0                                       // delay=4
+      r0       = fmul.ftz r2 r0                                // delay=1 wt=000100
+      r1       = lea r5 7 r1                                   // delay=3
+      r2       = ldc.b32 c[0x0][+0x40]                         // delay=1 wr:2
+      r0       = fmul.ftz r0 r3                                // delay=1 wt=000001
+      r6 p0    = lea r1 2 r2                                   // delay=1 wt=000100
+      r3       = prmt r1 [0xbbbb] rZ                           // delay=3
+      r2       = ldc.b32 c[0x0][+0x44]                         // delay=1 wr:0
+      r0       = fmul.ftz r0 r4                                // delay=1 wt=000010
+      r7       = lea.x.hi r1 2 r2 r3 p0                        // delay=6 wt=000001
+                 st.global.a64.strong.gpu.b32 [r6..8+rZ] r0    // delay=2 rd:0
+                 exit                                          // delay=1 wt=000001
+} -> []
+block 50 L62 [38] -> {
+      r8       = mov r10                                       // delay=1
+                 bra pT L56                                    // delay=1
+} -> [35]
+block 51 L48 [30] -> {
+      r8       = mov r11                                       // delay=1
+                 bra pT L42                                    // delay=1
+} -> [27]

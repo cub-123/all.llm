@@ -2270,3 +2270,7 @@ impl NvModel {
         }
     }
 }
+
+/// Qwen4-35B-A3B (qwen4exp): motore a parte, con i suoi programmi.
+#[path = "nvidia_qwen4.rs"]
+pub(crate) mod qwen4;

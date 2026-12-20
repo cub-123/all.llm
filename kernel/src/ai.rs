@@ -203,6 +203,14 @@ pub fn largest_after_unload() -> u64 {
     crate::phys::largest_if_freed(&blocks)
 }
 
+/// Dove gira il modello caricato (per i messaggi).
+fn loaded_device() -> String {
+    if let Some(e) = ENGINE.lock().as_ref() {
+        return device(e);
+    }
+    qwen4::ENGINE4.lock().as_ref().map(qwen4::device).unwrap_or_default()
+}
+
 /// Toglie il modello caricato (di qualunque motore) e la sua memoria.
 fn unload_all() {
     *ENGINE.lock() = None;
@@ -480,6 +488,9 @@ pub fn gpu_energy() -> Result<String, String> {
 /// Prova del motore sulla GPU: gli stessi token sulla CPU e sulla GPU, confronto
 /// dei logit; poi 32 token greedy su entrambe e velocità.
 pub fn gpu_test() -> Result<String, String> {
+    if qwen4::loaded() {
+        return qwen4::gpu_test();
+    }
     let mut guard = ENGINE.lock();
     let e = guard.as_mut().ok_or("nessun modello caricato (POST /api/carica)")?;
     gpu_test_inner(e)
@@ -842,10 +853,10 @@ pub fn run_job(job: http::Action) {
                         true
                     }) {
                         Ok(r) => crate::kprintln!(
-                            "\n  \x1b[92m[ ok ]\x1b[0m Prova di generazione: {} token in risposta, {:.1} token/s su {} CPU",
+                            "\n  \x1b[92m[ ok ]\x1b[0m Prova di generazione: {} token in risposta, {:.1} token/s su {}",
                             r.completion_tokens,
                             r.tokens_per_s,
-                            smp::online()
+                            loaded_device()
                         ),
                         Err(e) => crate::warn!("Prova di generazione fallita: {}", e),
                     }

@@ -68,6 +68,14 @@ pub fn llm_load(m: &allm_llm::model::Model, ctx: usize, exact: bool) -> Result<N
     gsp::llm::load(m, ctx, exact)
 }
 
+pub use gsp::llm::qwen4::NvQwen4;
+
+/// Qwen4 sulla GPU NVIDIA (contesto: quello chiesto se `exact`, altrimenti il più grande
+/// che entra fino a `ctx`).
+pub fn qwen4_load(m: &allm_llm::qwen4::Model4, ctx: usize, exact: bool) -> Result<NvQwen4, String> {
+    gsp::llm::qwen4::load(m, ctx, exact)
+}
+
 static CAPTURE: Mutex<Vec<Capture>> = Mutex::new(Vec::new());
 static PCI: Mutex<Option<Pci>> = Mutex::new(None);
 /// Esiti dei passi del driver (per il rapporto).

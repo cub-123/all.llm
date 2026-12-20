@@ -1,4 +1,6 @@
-//! Qwen4-35B-A3B (`qwen4exp`) in all.llm: caricamento e chat, per ora sulla CPU.
+//! Qwen4-35B-A3B (`qwen4exp`) in all.llm: caricamento e chat, sulla GPU NVIDIA se è pronta
+//! (`nvidia_qwen4.rs`: la CPU prepara embedding e righe della tabella a n-grammi, la GPU fa
+//! il resto), altrimenti sulla CPU.
 //!
 //! Il modello (residuo a 4 flussi, Gated DeltaNet, attenzione QSA con l'indicizzatore,
 //! MoE 256/8, tabella a n-grammi) sta in `allm_llm::qwen4`; qui c'è la parte del sistema:
@@ -16,6 +18,8 @@ pub(super) struct Engine4 {
     state: State4,
     /// Contesto chiesto al caricamento (0 = automatico).
     pub ctx_req: usize,
+    /// Copia sulla GPU NVIDIA (None: tutto sulla CPU).
+    gpu: Option<crate::nvidia::NvQwen4>,
     /// Memoria del file letto dall'SSD (ultimo campo: si libera dopo il modello).
     _mem: Option<super::file::Resident>,
 }
@@ -37,23 +41,53 @@ pub(super) fn unload() {
     *ENGINE4.lock() = None;
 }
 
+/// Dove gira il modello, per la pagina e i messaggi.
+pub(super) fn device(e: &Engine4) -> String {
+    match &e.gpu {
+        Some(_) => String::from("GPU NVIDIA"),
+        None => format!("{} CPU", smp::online()),
+    }
+}
+
+/// Contesto del modello caricato (quello della GPU, se c'è).
+fn ctx_of(e: &Engine4) -> usize {
+    e.gpu.as_ref().map_or(e.state.ctx, |g| g.ctx)
+}
+
+/// Un token alla posizione `pos`: logit in `e.state.logits`. `prev` = ultimi due token
+/// (per la tabella a n-grammi, sulla GPU; la CPU li tiene nel suo stato).
+fn step(e: &mut Engine4, t: u32, pos: usize, prev: &mut [i64; 2], emb: &mut [f32]) -> Result<(), String> {
+    match &e.gpu {
+        Some(g) => {
+            e.model.embed_row(t, emb);
+            let ple = e.model.ple_input(t, *prev)?;
+            let l = g.forward(emb, &ple, pos)?;
+            e.state.logits.copy_from_slice(l);
+        }
+        None => e.model.forward(&mut e.state, t, &SmpPar, simd())?,
+    }
+    *prev = [t as i64, prev[0]];
+    Ok(())
+}
+
 fn publish_info(e: &Engine4, tps: f64) {
     let c = &e.model.cfg;
     *http::MODEL_INFO.lock() = Some(format!(
         "{{\"nome\":\"{}\",\"file\":\"{}\",\"architettura\":\"qwen4exp\",\"strati\":{},\"dimensione\":{},\"vocabolario\":{},\
-         \"contesto\":{},\"pesi_byte\":{},\"cache_kv_byte\":{},\"token_al_secondo\":{:.1},\"dispositivo\":\"CPU\"}}",
+         \"contesto\":{},\"pesi_byte\":{},\"cache_kv_byte\":{},\"token_al_secondo\":{:.1},\"dispositivo\":\"{}\"}}",
         http::json_escape(&e.name),
         http::json_escape(&e.file),
         c.n_layer,
         c.d,
         c.n_vocab,
-        e.state.ctx,
+        ctx_of(e),
         e.model.weight_bytes(),
         e.state.state_bytes(),
-        tps
+        tps,
+        device(e)
     ));
     *http::MODEL_NAME.lock() = Some(e.name.clone());
-    http::MODEL_CTX.store(e.state.ctx, Ordering::Relaxed);
+    http::MODEL_CTX.store(ctx_of(e), Ordering::Relaxed);
 }
 
 /// Carica Qwen4 dal file letto (in memoria tutto o senza la tabella a n-grammi, che allora
@@ -77,11 +111,33 @@ pub(super) fn load(files: &[http::MemFile], g: Gguf<'static>, mem: Option<super:
     let tok = Tokenizer::load(&g)?;
     let c = &model.cfg;
     let native = c.ctx_train.clamp(512, 131_072);
-    let ctx = if ctx_req > 0 { ctx_req.clamp(512, native) } else { native.min(8192) } / 256 * 256;
-    let state = State4::new(&model, ctx, smp::online());
+    // Prima la GPU (decide il contesto secondo la VRAM), poi lo stato della CPU: con la GPU
+    // serve solo per le prove di confronto (1024 posizioni).
+    let want = if ctx_req > 0 { ctx_req.clamp(512, native) } else { native } / 256 * 256;
+    let (gpu, gpu_note) = if crate::nvidia::llm_ready() {
+        match crate::nvidia::qwen4_load(&model, want, ctx_req > 0) {
+            Ok(g) => {
+                let note = format!(
+                    "; sulla GPU NVIDIA: {} MiB nella VRAM in {} ms, {} lanci per token",
+                    g.vram_bytes >> 20,
+                    g.upload_ms,
+                    g.dispatches
+                );
+                (Some(g), note)
+            }
+            Err(e) => (None, format!("; GPU non usata: {}", e)),
+        }
+    } else {
+        (None, String::new())
+    };
+    let ctx = match &gpu {
+        Some(g) => g.ctx,
+        None => if ctx_req > 0 { want } else { want.min(8192) },
+    };
+    let state = State4::new(&model, if gpu.is_some() { ctx.min(1024) } else { ctx }, smp::online());
     let name = if c.name.is_empty() { String::from(file_name) } else { c.name.clone() };
     let summary = format!(
-        "{} (qwen4exp): {} strati ({} con attenzione piena), dimensione {}, {} esperti ({} attivi), vocabolario {}, pesi per token circa {} MiB, contesto {} (nativo {}{}), stato {} MiB{}; calcolo: CPU",
+        "{} (qwen4exp): {} strati ({} con attenzione piena), dimensione {}, {} esperti ({} attivi), vocabolario {}, pesi per token circa {} MiB, contesto {} (nativo {}{}), stato {} MiB{}{}; calcolo: {}",
         name,
         c.n_layer,
         (0..c.n_layer).filter(|&l| c.is_qsa(l)).count(),
@@ -94,9 +150,11 @@ pub(super) fn load(files: &[http::MemFile], g: Gguf<'static>, mem: Option<super:
         native,
         if ctx_req > 0 { format!(", chiesto {}", ctx_req) } else { String::new() },
         state.state_bytes() >> 20,
-        table_note
+        table_note,
+        gpu_note,
+        if gpu.is_some() { String::from("GPU NVIDIA") } else { String::from("CPU") }
     );
-    let e = Engine4 { name, file: String::from(file_name), model, tok, state, ctx_req, _mem: mem };
+    let e = Engine4 { name, file: String::from(file_name), model, tok, state, ctx_req, gpu, _mem: mem };
     publish_info(&e, 0.0);
     *ENGINE4.lock() = Some(e);
     Ok(summary)
@@ -115,17 +173,20 @@ pub(super) fn chat(
     let msgs: Vec<(&str, &str)> = messages.iter().map(|(r, c)| (r.as_str(), c.as_str())).collect();
     let prompt = tokenizer::chat_prompt_messages("qwen4exp", &msgs);
     let ids = e.tok.encode(&prompt, false);
-    let ctx = e.state.ctx;
+    let ctx = ctx_of(e);
     if ids.len() + 1 >= ctx {
         return Err(format!("conversazione troppo lunga: {} token, contesto {}", ids.len(), ctx));
     }
     let max_tokens = max_tokens.min(ctx - ids.len() - 1);
-    let par = SmpPar;
-    let simd = simd();
     e.state.reset();
+    if let Some(g) = &e.gpu {
+        g.reset()?;
+    }
+    let mut prev = [-1i64, -1];
+    let mut emb = alloc::vec![0.0f32; e.model.cfg.d];
     let t_prompt = cpu::rdtsc();
     for (i, &t) in ids.iter().enumerate() {
-        e.model.forward(&mut e.state, t, &par, simd)?;
+        step(e, t, i, &mut prev, &mut emb)?;
         if i % 8 == 0 {
             net::poll();
         }
@@ -159,7 +220,7 @@ pub(super) fn chat(
             }
         }
         if n < max_tokens {
-            e.model.forward(&mut e.state, next, &par, simd)?;
+            step(e, next, ids.len() + n - 1, &mut prev, &mut emb)?;
         }
         net::poll();
     }
@@ -175,4 +236,101 @@ pub(super) fn chat(
         prompt_ns,
         gen_ns: gen_us * 1000,
     })
+}
+
+/// Prova di Qwen4 sulla GPU (passo "modello"): gli stessi token sulla CPU e sulla GPU (la
+/// domanda di prova, poi la continuazione greedy della CPU), confronto dei logit e del token
+/// più probabile; poi la velocità della GPU su 64 token.
+pub(super) fn gpu_test() -> Result<String, String> {
+    let mut guard = ENGINE4.lock();
+    let e = guard.as_mut().ok_or("nessun modello caricato")?;
+    let g = e.gpu.take().ok_or("Qwen4 non è sulla GPU (passi gsp, info, calcolo prima del caricamento)")?;
+    let r = gpu_test_inner(e, &g);
+    e.gpu = Some(g);
+    r
+}
+
+fn argmax(v: &[f32]) -> usize {
+    let mut best = 0;
+    for (i, &x) in v.iter().enumerate() {
+        if x > v[best] {
+            best = i;
+        }
+    }
+    best
+}
+
+fn gpu_test_inner(e: &mut Engine4, g: &crate::nvidia::NvQwen4) -> Result<String, String> {
+    let msgs = [("user", "Qual è la capitale d'Italia? Rispondi in una frase.")];
+    let prompt = tokenizer::chat_prompt_messages("qwen4exp", &msgs);
+    let mut ids = e.tok.encode(&prompt, false);
+    let prompt_len = ids.len();
+    let total = (prompt_len + 16).min(e.state.ctx);
+    e.state.reset();
+    g.reset()?;
+    let d = e.model.cfg.d;
+    let mut emb = alloc::vec![0.0f32; d];
+    let mut prev = [-1i64, -1];
+    let (mut maxdiff, mut maxlog, mut same) = (0.0f32, 0.0f32, 0usize);
+    let mut gpu_text: Vec<u8> = Vec::new();
+    let mut cpu_text: Vec<u8> = Vec::new();
+    let (mut cpu_us, mut gpu_us) = (0u64, 0u64);
+    let mut i = 0;
+    while i < total {
+        let t = ids[i];
+        let t0 = cpu::rdtsc();
+        e.model.forward(&mut e.state, t, &SmpPar, simd())?;
+        let t1 = cpu::rdtsc();
+        e.model.embed_row(t, &mut emb);
+        let ple = e.model.ple_input(t, prev)?;
+        let gl = g.forward(&emb, &ple, i)?;
+        gpu_us += cpu::elapsed_us(t1);
+        cpu_us += cpu::elapsed_us(t0) - cpu::elapsed_us(t1);
+        prev = [t as i64, prev[0]];
+        let cl = &e.state.logits;
+        for (a, b) in cl.iter().zip(gl.iter()) {
+            maxdiff = maxdiff.max((a - b).abs());
+            maxlog = maxlog.max(a.abs());
+        }
+        let (ca, ga) = (argmax(cl), argmax(gl));
+        if ca == ga {
+            same += 1;
+        }
+        if i + 1 >= prompt_len {
+            cpu_text.extend_from_slice(&e.tok.token_bytes(ca as u32));
+            gpu_text.extend_from_slice(&e.tok.token_bytes(ga as u32));
+            if ids.len() == i + 1 {
+                ids.push(ca as u32);
+            }
+        }
+        i += 1;
+        net::poll();
+    }
+    // Velocità della sola GPU: 64 token greedy dopo quelli del confronto.
+    let n_speed = 64.min(g.ctx.saturating_sub(i + 1));
+    let mut t = *ids.last().unwrap_or(&0);
+    let t0 = cpu::rdtsc();
+    for k in 0..n_speed {
+        e.model.embed_row(t, &mut emb);
+        let ple = e.model.ple_input(t, prev)?;
+        let gl = g.forward(&emb, &ple, i + k)?;
+        prev = [t as i64, prev[0]];
+        t = argmax(gl) as u32;
+    }
+    let us = cpu::elapsed_us(t0).max(1);
+    let txt = |b: &[u8]| String::from_utf8_lossy(b).replace('\n', " ");
+    Ok(format!(
+        "{} posizioni: stesso token più probabile in {}/{}, differenza massima dei logit {:.3} (logit fino a {:.1}); CPU \"{}\", GPU \"{}\"; GPU {:.1} token/s su {} token (nel confronto: GPU {:.1} ms/token, CPU {:.1})",
+        total,
+        same,
+        total,
+        maxdiff,
+        maxlog,
+        txt(&cpu_text),
+        txt(&gpu_text),
+        n_speed as f64 * 1e6 / us as f64,
+        n_speed,
+        gpu_us as f64 / 1000.0 / total.max(1) as f64,
+        cpu_us as f64 / 1000.0 / total.max(1) as f64
+    ))
 }
