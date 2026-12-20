@@ -234,7 +234,10 @@ void main() {
 // Per la domanda a blocchi (-DBATCH): un gruppo per (testa, token), prima le n_head teste
 // di Q e poi le n_head_kv di K: RMSNorm della testa (se norm != 0), RoPE con la tabella
 // (cos, sin) della posizione del token, poi K e V nella cache in f16. Dopo una barriera
-// attn_part trova nella cache anche K e V degli altri token del blocco.
+// attn_part trova nella cache anche K e V degli altri token del blocco. rope_on = 0: niente
+// RoPE (strati senza posizione di Muse-Glimmer); ring > 0: posto t % ring (strati a
+// finestra). Con -DKV8 la cache è a 8 bit (int8 e una scala f32 ogni 32 valori, come
+// attn_rope_kv8): head_dim multiplo di 32.
 layout(push_constant) uniform P {
     F32 q;
     F32 k;
@@ -242,8 +245,13 @@ layout(push_constant) uniform P {
     F32R qn;
     F32R kn;
     F32R rope;
+#ifdef KV8
+    U32W kc;
+    U32W vc;
+#else
     H16W kc;
     H16W vc;
+#endif
     U32R ctl;
     uint n_head;
     uint n_head_kv;
@@ -251,6 +259,12 @@ layout(push_constant) uniform P {
     uint neox;
     uint norm;
     float eps;
+    uint rope_on;
+    uint ring;
+#ifdef KV8
+    F32 ksc;
+    F32 vsc;
+#endif
 } p;
 
 shared float hv[256];
@@ -284,6 +298,7 @@ void main() {
     }
     barrier();
     uint half_dim = p.head_dim >> 1;
+    float r = 0.0;
     if (i < p.head_dim) {
         uint pair, j;
         bool first;
@@ -301,16 +316,46 @@ void main() {
         float s = p.rope.v[ro + 1u];
         float x0 = first ? hv[i] : hv[j];
         float x1 = first ? hv[j] : hv[i];
-        float r = first ? x0 * c - x1 * s : x0 * s + x1 * c;
+        r = p.rope_on != 0u ? (first ? x0 * c - x1 * s : x0 * s + x1 * c) : hv[i];
         if (is_k) {
             p.k.v[base + i] = r;
-            uint o = (pos * p.n_head_kv + hh) * p.head_dim + i;
-            p.kc.v[o] = float16_t(r);
-            p.vc.v[o] = float16_t(p.v.v[vbase + i]);
         } else {
             p.q.v[base + i] = r;
         }
     }
+    if (!is_k) {
+        return;
+    }
+    uint slot = p.ring > 0u ? pos % p.ring : pos;
+    uint o = (slot * p.n_head_kv + hh) * p.head_dim + i;
+#ifdef KV8
+    // Blocchi da 32 valori = un warp (tutti i thread del warp partecipano).
+    float vv = i < p.head_dim ? p.v.v[vbase + i] : 0.0;
+    float kd = subgroupMax(abs(r)) / 127.0;
+    float vd = subgroupMax(abs(vv)) / 127.0;
+    int kq = kd > 0.0 ? int(round(r / kd)) : 0;
+    int vq = vd > 0.0 ? int(round(vv / vd)) : 0;
+    uint l4 = gl_SubgroupInvocationID & ~3u;
+    uint kw = (uint(subgroupShuffle(kq, l4)) & 0xffu) | ((uint(subgroupShuffle(kq, l4 + 1u)) & 0xffu) << 8) |
+              ((uint(subgroupShuffle(kq, l4 + 2u)) & 0xffu) << 16) | ((uint(subgroupShuffle(kq, l4 + 3u)) & 0xffu) << 24);
+    uint vw = (uint(subgroupShuffle(vq, l4)) & 0xffu) | ((uint(subgroupShuffle(vq, l4 + 1u)) & 0xffu) << 8) |
+              ((uint(subgroupShuffle(vq, l4 + 2u)) & 0xffu) << 16) | ((uint(subgroupShuffle(vq, l4 + 3u)) & 0xffu) << 24);
+    if (i < p.head_dim) {
+        if ((i & 3u) == 0u) {
+            p.kc.v[o >> 2] = kw;
+            p.vc.v[o >> 2] = vw;
+        }
+        if ((i & 31u) == 0u) {
+            p.ksc.v[o >> 5] = kd;
+            p.vsc.v[o >> 5] = vd;
+        }
+    }
+#else
+    if (i < p.head_dim) {
+        p.kc.v[o] = float16_t(r);
+        p.vc.v[o] = float16_t(p.v.v[vbase + i]);
+    }
+#endif
 }
 
 #elif defined(PROG_ATTN_PART)
@@ -320,6 +365,9 @@ void main() {
 // la sua posizione escono subito. Ogni
 // gruppo lascia massimo, somma degli esponenziali e somma pesata (non normalizzata)
 // dei valori V del suo blocco. head_dim multiplo di 8 e al massimo 128.
+// win > 0: solo le ultime `win` posizioni di ogni token (i pezzi partono dal primo blocco
+// da 256 della finestra del primo token del blocco); ring > 0: posto t % ring (multiplo di
+// 256: un pezzo non attraversa la fine). -DKV8: cache a 8 bit.
 layout(push_constant) uniform P {
     F32R q;
     U4R kc;
@@ -332,6 +380,12 @@ layout(push_constant) uniform P {
     uint head_dim;
     uint nch;
     float scale;
+    uint win;
+    uint ring;
+#ifdef KV8
+    F32R ksc;
+    F32R vsc;
+#endif
 } p;
 
 // Con -DHEAD_DIM=n la dimensione è una costante: i cicli si srotolano e le letture della
@@ -346,15 +400,36 @@ shared float qs[128];
 shared float e[256];
 shared float acc[8][128];
 
+uint slot_of(uint t) {
+    return p.ring > 0u ? t % p.ring : t;
+}
+
+#ifdef KV8
+float dot16(uvec4 kk, uint o) {
+    int a = int(kk.x), b = int(kk.y), c = int(kk.z), d = int(kk.w);
+    return qs[o] * float(bitfieldExtract(a, 0, 8)) + qs[o + 1u] * float(bitfieldExtract(a, 8, 8)) +
+           qs[o + 2u] * float(bitfieldExtract(a, 16, 8)) + qs[o + 3u] * float(a >> 24) +
+           qs[o + 4u] * float(bitfieldExtract(b, 0, 8)) + qs[o + 5u] * float(bitfieldExtract(b, 8, 8)) +
+           qs[o + 6u] * float(bitfieldExtract(b, 16, 8)) + qs[o + 7u] * float(b >> 24) +
+           qs[o + 8u] * float(bitfieldExtract(c, 0, 8)) + qs[o + 9u] * float(bitfieldExtract(c, 8, 8)) +
+           qs[o + 10u] * float(bitfieldExtract(c, 16, 8)) + qs[o + 11u] * float(c >> 24) +
+           qs[o + 12u] * float(bitfieldExtract(d, 0, 8)) + qs[o + 13u] * float(bitfieldExtract(d, 8, 8)) +
+           qs[o + 14u] * float(bitfieldExtract(d, 16, 8)) + qs[o + 15u] * float(d >> 24);
+}
+#endif
+
 void main() {
     uint lid = gl_LocalInvocationID.x;
     // Testa che varia più in fretta: la griglia (n_head * blocchi fino alla posizione)
     // la aggiorna la CPU a ogni token.
     uint h = gl_WorkGroupID.x % p.n_head;
-    uint c = gl_WorkGroupID.x / p.n_head;
+    uint first = p.ctl.v[0];
+    uint lo_first = p.win > 0u && first + 1u > p.win ? first + 1u - p.win : 0u;
+    uint c = lo_first / 256u + gl_WorkGroupID.x / p.n_head;
     uint pos = pos_of(p.ctl);
+    uint lo = p.win > 0u && pos + 1u > p.win ? pos + 1u - p.win : 0u;
     uint t0 = c * 256u;
-    if (!slot_used(p.ctl) || t0 > pos) {
+    if (!slot_used(p.ctl) || t0 > pos || t0 + 255u < lo) {
         return;
     }
     // Testa fra quelle di tutti i token del blocco.
@@ -367,9 +442,16 @@ void main() {
     barrier();
     uint t = t0 + lid;
     float s = neg_inf();
-    if (t <= pos) {
-        uint kb = (t * kv_dim + kvh * HD) >> 3;
+    bool valid = t <= pos && t >= lo;
+    if (valid) {
         float d = 0.0;
+#ifdef KV8
+        uint kb8 = slot_of(t) * kv_dim + kvh * HD;
+        for (uint i = 0u; i < (HD >> 4); i++) {
+            d += p.ksc.v[(kb8 >> 5) + (i >> 1)] * dot16(p.kc.v[(kb8 >> 4) + i], 16u * i);
+        }
+#else
+        uint kb = (slot_of(t) * kv_dim + kvh * HD) >> 3;
         for (uint i = 0u; i < (HD >> 3); i++) {
             uvec4 kk = p.kc.v[kb + i];
             vec2 a = unpackHalf2x16(kk.x);
@@ -380,10 +462,11 @@ void main() {
             d += qs[o] * a.x + qs[o + 1u] * a.y + qs[o + 2u] * b.x + qs[o + 3u] * b.y + qs[o + 4u] * cc.x +
                  qs[o + 5u] * cc.y + qs[o + 6u] * dd.x + qs[o + 7u] * dd.y;
         }
+#endif
         s = d * p.scale;
     }
     float m = group_max(s);
-    float ev = t <= pos ? exp(s - m) : 0.0;
+    float ev = valid ? exp(s - m) : 0.0;
     float sum = group_sum(ev);
     e[lid] = ev;
     barrier();
@@ -394,8 +477,17 @@ void main() {
         vec4 o = vec4(0.0);
         uint last = min(pos - t0, 255u);
         uint j = wq;
+        uint s0 = slot_of(t0);
+#ifdef KV8
+        for (; j <= last; j += 8u) {
+            uint vo = (s0 + j) * kv_dim + kvh * HD + 4u * lane;
+            int iw = int(p.vc.v[vo >> 2]);
+            float sc = p.vsc.v[vo >> 5];
+            o += e[j] * sc * vec4(float(bitfieldExtract(iw, 0, 8)), float(bitfieldExtract(iw, 8, 8)), float(bitfieldExtract(iw, 16, 8)), float(iw >> 24));
+        }
+#else
         uint vstep = (8u * kv_dim) >> 1;
-        uint vb = (((t0 + j) * kv_dim + kvh * HD) >> 1) + 2u * lane;
+        uint vb = (((s0 + j) * kv_dim + kvh * HD) >> 1) + 2u * lane;
         // Quattro posizioni per giro: prima le letture, poi i conti.
         for (; j + 24u <= last; j += 32u) {
             uvec2 v0 = uvec2(p.vc.v[vb], p.vc.v[vb + 1u]);
@@ -412,6 +504,7 @@ void main() {
             o += e[j] * vec4(unpackHalf2x16(p.vc.v[vb]), unpackHalf2x16(p.vc.v[vb + 1u]));
             vb += vstep;
         }
+#endif
         acc[wq][4u * lane] = o.x;
         acc[wq][4u * lane + 1u] = o.y;
         acc[wq][4u * lane + 2u] = o.z;
@@ -962,12 +1055,11 @@ layout(push_constant) uniform P {
     uint nch;
 #ifdef BATCH
     uint n_head;
-#else
+#endif
     // Gate sigmoide dell'uscita (Muse-Glimmer; gated = 0: niente) e finestra.
     F32R gate;
     uint gated;
     uint win;
-#endif
 } p;
 
 void main() {
@@ -983,11 +1075,9 @@ void main() {
     uint pos = pos_of(p.ctl);
     uint nc = pos / 256u + 1u;
     uint c0 = 0u;
-#ifndef BATCH
     if (p.win > 0u && pos + 1u > p.win) {
         c0 = (pos + 1u - p.win) / 256u;
     }
-#endif
     uint ms = h * p.nch * 2u;
     float mx = neg_inf();
     for (uint c = c0; c < nc; c++) {
@@ -1003,11 +1093,9 @@ void main() {
             o += exp(p.part_ms.v[ms + 2u * c] - mx) * p.part_o.v[(h * p.nch + c) * p.head_dim + d];
         }
         o = o / tot;
-#ifndef BATCH
         if (p.gated != 0u) {
             o *= 1.0 / (1.0 + exp(-p.gate.v[h * p.head_dim + d]));
         }
-#endif
         p.outv.v[h * p.head_dim + d] = o;
     }
 }
@@ -1020,18 +1108,29 @@ layout(push_constant) uniform P {
     F32R w;
     uint n;
     float eps;
+#ifdef BATCH
+    U32R ctl;
+#endif
 } p;
 
+// Con -DBATCH un gruppo per token (gl_WorkGroupID.y), vettori uno dopo l'altro.
 void main() {
+#ifdef BATCH
+    U32R ctl = p.ctl;
+    if (!slot_used(ctl)) {
+        return;
+    }
+#endif
     uint lid = gl_LocalInvocationID.x;
+    uint o = TB * p.n;
     float s2 = 0.0;
     for (uint i = lid; i < p.n; i += 256u) {
-        float v = p.x.v[i];
+        float v = p.x.v[o + i];
         s2 += v * v;
     }
     float sc = 1.0 / sqrt(group_sum(s2) / float(p.n) + p.eps);
     for (uint i = lid; i < p.n; i += 256u) {
-        p.x.v[i] = p.x.v[i] * sc * p.w.v[i];
+        p.x.v[o + i] = p.x.v[o + i] * sc * p.w.v[i];
     }
 }
 
@@ -1218,12 +1317,11 @@ layout(push_constant) uniform P {
 #ifdef BATCH
     // Dimensione dell'uscita di un token (n_head * head_dim).
     uint n;
-#else
+#endif
     // Gate sigmoide dell'uscita (Muse-Glimmer; gated = 0: niente) e finestra.
     F32R gate;
     uint gated;
     uint win;
-#endif
 } p;
 
 void main() {
@@ -1243,11 +1341,9 @@ void main() {
     uint pos = pos_of(p.ctl);
     uint nc = pos / 256u + 1u;
     uint c0 = 0u;
-#ifndef BATCH
     if (p.win > 0u && pos + 1u > p.win) {
         c0 = (pos + 1u - p.win) / 256u;
     }
-#endif
     uint ms = h * p.nch * 2u;
     float mx = neg_inf();
     for (uint c = c0; c < nc; c++) {
@@ -1261,11 +1357,9 @@ void main() {
         o += e * p.part_o.v[(h * p.nch + c) * p.head_dim + dd];
     }
     o = o / tot;
-#ifndef BATCH
     if (p.gated != 0u) {
-        o *= 1.0 / (1.0 + exp(-p.gate.v[oi]));
+        o *= 1.0 / (1.0 + exp(-p.gate.v[TB * nq + oi]));
     }
-#endif
     p.outv.v[TB * nq + oi] = o;
     quant_block(b + TB * (nq >> 8), o, true, p.q, p.d, p.s);
 }

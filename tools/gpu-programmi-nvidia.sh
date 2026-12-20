@@ -37,13 +37,17 @@ done
 
 # Domanda a blocchi (-DBATCH: un token per gl_WorkGroupID.y), con il suffisso _b; prodotti
 # nei formati K a piastrelle di 8 token (matmul_*).
-for prog in embed_q8 embed_q4k embed_q6k add_rmsnorm_q8k swiglu_q8k swiglu attn_combine_q8k attn_combine add qk_rope attn_part; do
+for prog in embed_q8 embed_q4k embed_q6k add_rmsnorm_q8k swiglu_q8k swiglu attn_combine_q8k attn_combine add qk_rope attn_part rms_scale; do
     def=$(tr '[:lower:]' '[:upper:]' <<<"$prog")
     NAK_DEFINES="-DPROG_$def -DBATCH" nak "$dir/inferenza.comp" "$out/${prog}_b"
 done
 for hd in 128 64; do
     NAK_DEFINES="-DPROG_ATTN_PART -DBATCH -DHEAD_DIM=$hd" nak "$dir/inferenza.comp" "$out/attn_part_b_h$hd"
+    NAK_DEFINES="-DPROG_ATTN_PART -DBATCH -DHEAD_DIM=$hd -DKV8" nak "$dir/inferenza.comp" "$out/attn_part_b_h${hd}_kv8"
 done
+# Cache KV a 8 bit nella domanda a blocchi.
+NAK_DEFINES="-DPROG_ATTN_PART -DBATCH -DKV8" nak "$dir/inferenza.comp" "$out/attn_part_b_kv8"
+NAK_DEFINES="-DPROG_QK_ROPE -DBATCH -DKV8" nak "$dir/inferenza.comp" "$out/qk_rope_b_kv8"
 # Gruppi da 128 thread: con ~170 registri per thread ne entrano 3 per SM (12 warp).
 for prog in matmul_q4k_q8 matmul_q6k_q8; do
     def=$(tr '[:lower:]' '[:upper:]' <<<"$prog")

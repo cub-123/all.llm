@@ -204,9 +204,49 @@ impl Gpu {
             _ => Err(String::from("domanda a blocchi non disponibile")),
         }
     }
+    /// Blocco con i vettori d'ingresso già pronti (n × n_embd).
+    fn forward_batch_x(&self, v: &[f32], pos: usize, logits: bool) -> Result<Option<&[f32]>, String> {
+        match self {
+            Gpu::Nvidia(g) => g.forward_batch_x(v, pos, logits),
+            _ => Err(String::from("domanda a blocchi non disponibile")),
+        }
+    }
 }
 
 /// Domanda elaborata a blocchi sulla GPU: logit dell'ultimo token in `logits`.
+/// Domanda a blocchi con immagini: i blocchi che contengono posizioni d'immagine passano i
+/// vettori (righe di embedding della CPU per i token, vettori dell'immagine per il resto).
+/// `img(i)` dà il vettore della posizione i, se è un posto d'immagine.
+fn gpu_prompt_img<'a>(g: &Gpu, m: &Model, ids: &[u32], pos0: usize, img: &dyn Fn(usize) -> Option<&'a [f32]>, logits: &mut [f32]) -> Result<(), String> {
+    let nb = g.batch();
+    let d = m.cfg.n_embd;
+    let mut i = pos0;
+    let end_all = pos0 + ids.len();
+    while i < end_all {
+        let end = (i + nb).min(end_all);
+        let last = end == end_all;
+        let res = if (i..end).any(|p| img(p).is_some()) {
+            let mut v = alloc::vec![0.0f32; (end - i) * d];
+            for p in i..end {
+                let dst = &mut v[(p - i) * d..(p - i + 1) * d];
+                match img(p) {
+                    Some(e) => dst.copy_from_slice(e),
+                    None => m.tok_embd.dequant_row(ids[p - pos0] as usize, dst),
+                }
+            }
+            g.forward_batch_x(&v, i, last)?
+        } else {
+            g.forward_batch(&ids[i - pos0..end - pos0], i, last)?
+        };
+        if let Some(lg) = res {
+            logits.copy_from_slice(lg);
+        }
+        i = end;
+        net::poll();
+    }
+    Ok(())
+}
+
 /// `ids` sono i token dalla posizione `pos0` (quelli prima sono già nella cache KV).
 fn gpu_prompt(g: &Gpu, ids: &[u32], pos0: usize, logits: &mut [f32]) -> Result<(), String> {
     let nb = g.batch();
@@ -984,11 +1024,16 @@ pub fn chat(
         }
     };
     match &e.gpu {
-        // Sulla GPU NVIDIA la domanda va a blocchi di token (pesi letti una volta per blocco);
-        // con le immagini un token alla volta.
-        Some(g) if g.batch() > 0 && img_vec.is_empty() => {
+        // Sulla GPU NVIDIA la domanda va a blocchi di token (pesi letti una volta per blocco),
+        // anche con le immagini (vettori al posto dell'embedding).
+        Some(g) if g.batch() > 0 => {
             e.state.pos = ids.len();
-            if let Err(err) = gpu_prompt(g, &ids[start..], start, &mut e.state.logits) {
+            let r = if img_vec.is_empty() {
+                gpu_prompt(g, &ids[start..], start, &mut e.state.logits)
+            } else {
+                gpu_prompt_img(g, &e.model, &ids[start..], start, &img_of, &mut e.state.logits)
+            };
+            if let Err(err) = r {
                 crate::warn!("GPU: {}; si continua sulla CPU", err);
                 e.gpu = None;
                 return Err(format!("errore della GPU ({}): riprova, ora risponde la CPU", err));

@@ -645,7 +645,13 @@ macro_rules! programma {
 }
 
 /// Programmi del motore (tools/gpu-programmi-nvidia.sh).
-static PROGRAMMI: [(&str, Bins); 42] = [
+static PROGRAMMI: [(&str, Bins); 47] = [
+    // Domanda a blocchi con norme sul posto, cache a 8 bit (Muse-Glimmer e contesti lunghi).
+    programma!("rms_scale_b"),
+    programma!("qk_rope_b_kv8"),
+    programma!("attn_part_b_h128_kv8"),
+    programma!("attn_part_b_h64_kv8"),
+    programma!("attn_part_b_kv8"),
     // Cache KV a 8 bit (contesti lunghi).
     programma!("attn_rope_h128_kv8"),
     programma!("attn_rope_h64_kv8"),
@@ -1025,7 +1031,7 @@ impl Drop for NvModel {
             b.vram.free();
         }
         if let Some(b) = &self.batch {
-            sys.extend([&b.ctl, &b.arena.params, &b.arena.qmds]);
+            sys.extend([&b.ctl, &b.arena.params, &b.arena.qmds, &b.xin]);
         }
         if let Some(gpu) = GPU.lock().as_mut() {
             for b in &sys {
@@ -1081,21 +1087,21 @@ fn layer_bytes(l: &allm_llm::model::Layer) -> Option<u64> {
 /// con il contesto più grande che entra, fino a quello voluto; altrimenti la GPU prende
 /// gli ultimi strati che ci stanno e l'uscita, la CPU l'embedding e i primi strati, con al
 /// massimo 8192 posizioni (più strati sulla GPU) salvo un contesto chiesto (`exact`).
-/// Posizioni dell'anello della cache degli strati a finestra (0 = niente anello).
+/// Posizioni dell'anello della cache degli strati a finestra (0 = niente anello): la finestra
+/// più un blocco della domanda a blocchi (i suoi NB token scrivono K e V prima
+/// dell'attenzione e non devono coprire le posizioni più vecchie della finestra dei primi),
+/// arrotondata a 256.
 fn ring_len(c: &allm_llm::model::Config) -> usize {
-    if c.swa > 0 { c.swa.next_multiple_of(256) } else { 0 }
+    if c.swa > 0 { (c.swa + NB).next_multiple_of(256) } else { 0 }
 }
 
-/// Il modello ha la domanda a blocchi sulla GPU NVIDIA (niente finestra, gate, norme dopo i
-/// blocchi, softcap, né formati senza programmi a piastrelle).
+/// Il modello ha la domanda a blocchi sulla GPU NVIDIA (tutti i formati hanno programmi a
+/// piastrelle).
 fn batch_capable(m: &Model) -> bool {
-    let c = &m.cfg;
-    let special = c.embd_norm || c.swa > 0 || c.rope_swa_only || c.logit_scale != 1.0 || c.softcap > 0.0
-        || m.layers.iter().any(|l| l.attn_gate.is_some() || l.attn_post_norm.is_some() || l.ffn_post_norm.is_some());
     let single = |t: &Tensor| matches!(t.ty, GgmlType::Q2K | GgmlType::Q3K | GgmlType::IQ4XS | GgmlType::Q5K);
     let any_single = single(&m.output)
-        || m.layers.iter().any(|l| [&l.wq, &l.wk, &l.wv, &l.wo, &l.w_gate, &l.w_up, &l.w_down].iter().any(|t| single(t)));
-    !special && !any_single
+        || m.layers.iter().any(|l| [&l.wq, &l.wk, &l.wv, &l.wo, &l.w_gate, &l.w_up, &l.w_down].into_iter().chain(l.attn_gate.as_ref()).any(single));
+    !any_single
 }
 
 /// Divisione scelta: primo strato sulla GPU, contesto, cache KV a 8 bit.
@@ -1138,9 +1144,8 @@ fn plan(m: &Model, ctx: usize, exact: bool, free: u64) -> Result<NvPlan, String>
             ((avail.saturating_sub(w + n_ring * ring * kvp) / per_pos) as usize).min(want) / 256 * 256
         };
         let ctx_full = fit(kv_pos);
-        // A 8 bit solo se a 16 il contesto voluto non entra, per i modelli senza domanda a
-        // blocchi (che con la cache a 8 bit non c'è) o se il contesto l'ha chiesto l'utente.
-        if ctx_full < want && (!batch || exact) && c.head_dim % 32 == 0 {
+        // A 8 bit solo se a 16 il contesto voluto non entra.
+        if ctx_full < want && c.head_dim % 32 == 0 {
             let ctx8 = fit(kv_pos8);
             if ctx8 > ctx_full && ctx8 >= want.min(4096) {
                 return Ok(NvPlan { first: 0, ctx: ctx8, kv8: true });
@@ -1257,9 +1262,19 @@ struct LayerG {
     kn: u64,
     /// Bias di Q, K, V (indirizzo fisico e lunghezza).
     bias: [Option<(u64, u32)>; 3],
-    /// Cache K e V dello strato (indirizzi virtuali).
+    /// Cache K e V dello strato (indirizzi virtuali) e scale della cache a 8 bit (0: f16).
     kc: u64,
     vc: u64,
+    ksc: u64,
+    vsc: u64,
+    /// Muse-Glimmer: gate sigmoide dell'attenzione, norme dopo attenzione e FFN (indirizzi
+    /// fisici, 0 = niente), anello e finestra della cache, RoPE sì/no.
+    gate: Option<Mat>,
+    post_attn: u64,
+    post_ffn: u64,
+    ring: u32,
+    win: u32,
+    rope_on: bool,
 }
 
 /// Lista dei lanci di un blocco di NB token (domanda a blocchi): i token di un blocco non
@@ -1272,9 +1287,14 @@ struct Batch {
     /// Controllo: posizione del primo token, primo posto usato, posizione dell'ultimo, 0,
     /// poi i token dei posti.
     ctl: Buf,
-    /// Posti dei QMD di attn_part_b (griglia secondo l'ultima posizione del blocco).
-    attn_slots: Vec<usize>,
+    /// Posti dei QMD di attn_part_b (griglia secondo l'ultima posizione del blocco) con la
+    /// finestra dello strato (0 = tutte le posizioni).
+    attn_slots: Vec<(usize, usize)>,
     vram: VramSet,
+    /// Ingresso da vettori (immagini): NB vettori nella RAM di sistema, copiati nella VRAM
+    /// al posto del lancio dell'embedding (il primo della lista).
+    xin: Buf,
+    x_vram: u64,
 }
 
 struct Built {
@@ -1568,6 +1588,14 @@ fn build_inner(
             bias: bias_at,
             kc: kcl,
             vc: vcl,
+            ksc: kscl,
+            vsc: vscl,
+            gate: wgate,
+            post_attn: attn_post.unwrap_or(0),
+            post_ffn: ffn_post.unwrap_or(0),
+            ring: ring_of(l) as u32,
+            win: if c.is_swa(l) { c.swa as u32 } else { 0 },
+            rope_on: c.has_rope(l),
         });
         if let Some(last) = cmds.last_mut() {
             last.1 = true;
@@ -1699,12 +1727,11 @@ fn build_inner(
         || m.layers.iter().any(|l| l.attn_gate.is_some() || l.attn_post_norm.is_some() || l.ffn_post_norm.is_some());
     // Q2_K, Q3_K, IQ4_XS: niente programmi a piastrelle.
     let single = output.kind.single_only() || layers_g.iter().any(|l| l.w.iter().any(|w| w.kind.single_only()));
+    let _ = special;
     let (batch, batch_note) = match (cpu_embed, tok) {
-        _ if kv8 => (None, String::from("non con la cache KV a 8 bit")),
-        _ if special => (None, String::from("non ancora per questa architettura (finestra, gate e norme dopo i blocchi)")),
         _ if single => (None, String::from("non ancora per i formati Q2_K, Q3_K, Q5_K e IQ4_XS")),
         (false, Some(tok)) => {
-            let ctx_b = BatchCtx { m, ctx, codes, layers: &layers_g, tok, output, out_norm, rope, logits_vram };
+            let ctx_b = BatchCtx { m, ctx, codes, layers: &layers_g, tok, output, out_norm, rope, logits_vram, ones, kv8 };
             match build_batch(&ctx_b, gpu) {
                 Ok(b) => (Some(b), String::new()),
                 Err(e) => (None, e),
@@ -1739,6 +1766,9 @@ struct BatchCtx<'a> {
     out_norm: u64,
     rope: u64,
     logits_vram: u64,
+    /// Pesi a 1 della norma dell'embedding (Muse-Glimmer), cache a 8 bit.
+    ones: Option<u64>,
+    kv8: bool,
 }
 
 /// Lista dei lanci della domanda a blocchi (buffer per NB token). In caso di errore
@@ -1770,6 +1800,7 @@ fn build_batch_inner(b: &BatchCtx, gpu: &mut Gpu, vram: &mut VramSet, sysl: &mut
         Ok((buf, va))
     };
     let (ctl, ctl_va) = sys(gpu, PAGE)?;
+    let (bxin, _) = sys(gpu, (nb * c.n_embd as u64 * 4).next_multiple_of(PAGE))?;
     let slots = 32 * c.n_layer + 64;
     let (params, params_va) = sys(gpu, (slots * PARAMS_SLOT) as u64)?;
     let (qmds, qmds_va) = sys(gpu, (slots * QMD_SLOT) as u64)?;
@@ -1791,13 +1822,14 @@ fn build_batch_inner(b: &BatchCtx, gpu: &mut Gpu, vram: &mut VramSet, sysl: &mut
     let part_ms = vram.take(nb * (c.n_head * nch * 2) as u64 * 4)?;
     let hb = vram.take(nb * c.n_ff as u64 * 4)?;
     let hb2 = vram.take(nb * c.n_ff as u64 * 4)?;
+    let gt = if b.layers.iter().any(|l| l.gate.is_some()) { vram.take(nb * q_dim as u64 * 4)? } else { 0 };
     let n_max = c.n_embd.max(q_dim).max(c.n_ff) as u64;
     let xq = vram.take(nb * n_max)?;
     let xd = vram.take(nb * n_max / 256 * 4)?;
     let xs = vram.take(nb * n_max / 16 * 4)?;
 
     let mut cmds: Vec<Launch> = Vec::new();
-    let mut attn_slots: Vec<usize> = Vec::new();
+    let mut attn_slots: Vec<(usize, usize)> = Vec::new();
     let call = |cmds: &mut Vec<Launch>, arena: &mut Arena, name: &str, args: Args, grid: [u32; 3], wait: bool| -> Result<(), String> {
         let i = PROGRAMMI.iter().position(|p| p.0 == name).ok_or_else(|| format!("programma {} mancante", name))?;
         cmds.push((arena.launch(&b.codes[i], &args.0, [grid[0].max(1), grid[1], grid[2]])?, wait, PROGRAMMI[i].0, grid[0] * grid[1]));
@@ -1838,6 +1870,10 @@ fn build_batch_inner(b: &BatchCtx, gpu: &mut Gpu, vram: &mut VramSet, sysl: &mut
         _ => unreachable!("formato senza programmi a blocchi"),
     };
     call(&mut cmds, &mut arena, embd.0, embd.1, [g256(c.n_embd), nbu, 1], true)?;
+    // Norma dell'embedding senza pesi (Muse-Glimmer).
+    if let Some(o) = b.ones {
+        call(&mut cmds, &mut arena, "rms_scale_b", Args::new().ptr(a(x)).ptr(a(o)).u(c.n_embd as u32).f(c.rms_eps).ptr(ctl_va), [1, nbu, 1], true)?;
+    }
     // Residuo a turno fra x e x2, come nella lista di un token.
     let mut cur = x;
     let mut add_rms = |w: u64, add: bool, quant: bool| {
@@ -1861,8 +1897,13 @@ fn build_batch_inner(b: &BatchCtx, gpu: &mut Gpu, vram: &mut VramSet, sysl: &mut
     let norm_grid = [(c.n_embd / 256) as u32, nbu, 1];
     for (l, lg) in b.layers.iter().enumerate() {
         let [wq, wk, wv, wo, wg, wu, wd] = lg.w;
-        call(&mut cmds, &mut arena, "add_rmsnorm_q8k_b", add_rms(lg.attn_norm, l > 0, kq(&[&wq, &wk, &wv])), norm_grid, true)?;
-        for (w, dst) in [(wq, q), (wk, k), (wv, v)] {
+        let kq_in = kq(&[&wq, &wk, &wv]) || lg.gate.as_ref().is_some_and(|w| kq(&[w]));
+        call(&mut cmds, &mut arena, "add_rmsnorm_q8k_b", add_rms(lg.attn_norm, l > 0, kq_in), norm_grid, true)?;
+        let mut proj: Vec<(Mat, u64)> = alloc::vec![(wq, q), (wk, k), (wv, v)];
+        if let Some(w) = lg.gate {
+            proj.push((w, gt));
+        }
+        for (w, dst) in proj {
             let (n, args, gr) = mm(&w, xb, dst);
             call(&mut cmds, &mut arena, n, args, gr, false)?;
         }
@@ -1875,54 +1916,57 @@ fn build_batch_inner(b: &BatchCtx, gpu: &mut Gpu, vram: &mut VramSet, sysl: &mut
             last.1 = true;
         }
         // Norma e RoPE di Q e K, K e V nella cache per tutti i token; poi l'attenzione.
-        call(
-            &mut cmds,
-            &mut arena,
-            "qk_rope_b",
-            Args::new()
-                .ptr(a(q))
-                .ptr(a(k))
-                .ptr(a(v))
-                .ptr(lg.qn)
-                .ptr(lg.kn)
-                .ptr(a(b.rope))
-                .ptr(lg.kc)
-                .ptr(lg.vc)
-                .ptr(ctl_va)
-                .u(c.n_head as u32)
-                .u(c.n_head_kv as u32)
-                .u(c.head_dim as u32)
-                .u((c.rope == Rope::Neox) as u32)
-                .u((lg.qn != 0) as u32)
-                .f(c.rms_eps),
-            [(c.n_head + c.n_head_kv) as u32, nbu, 1],
-            true,
-        )?;
-        let attn = match c.head_dim {
-            128 => "attn_part_b_h128",
-            64 => "attn_part_b_h64",
-            _ => "attn_part_b",
+        let mut rargs = Args::new()
+            .ptr(a(q))
+            .ptr(a(k))
+            .ptr(a(v))
+            .ptr(lg.qn)
+            .ptr(lg.kn)
+            .ptr(a(b.rope))
+            .ptr(lg.kc)
+            .ptr(lg.vc)
+            .ptr(ctl_va)
+            .u(c.n_head as u32)
+            .u(c.n_head_kv as u32)
+            .u(c.head_dim as u32)
+            .u((c.rope == Rope::Neox) as u32)
+            .u((lg.qn != 0) as u32)
+            .f(c.rms_eps)
+            .u(lg.rope_on as u32)
+            .u(lg.ring);
+        if b.kv8 {
+            rargs = rargs.ptr(lg.ksc).ptr(lg.vsc);
+        }
+        let rope_prog = if b.kv8 { "qk_rope_b_kv8" } else { "qk_rope_b" };
+        call(&mut cmds, &mut arena, rope_prog, rargs, [(c.n_head + c.n_head_kv) as u32, nbu, 1], true)?;
+        let attn = match (c.head_dim, b.kv8) {
+            (128, false) => "attn_part_b_h128",
+            (64, false) => "attn_part_b_h64",
+            (_, false) => "attn_part_b",
+            (128, true) => "attn_part_b_h128_kv8",
+            (64, true) => "attn_part_b_h64_kv8",
+            (_, true) => "attn_part_b_kv8",
         };
-        call(
-            &mut cmds,
-            &mut arena,
-            attn,
-            Args::new()
-                .ptr(a(q))
-                .ptr(lg.kc)
-                .ptr(lg.vc)
-                .ptr(a(part_o))
-                .ptr(a(part_ms))
-                .ptr(ctl_va)
-                .u(c.n_head as u32)
-                .u(c.n_head_kv as u32)
-                .u(c.head_dim as u32)
-                .u(nch as u32)
-                .f(1.0 / sqrt(c.head_dim as f32)),
-            [c.n_head as u32, nbu, 1],
-            true,
-        )?;
-        attn_slots.push(arena.used - 1);
+        let mut pargs = Args::new()
+            .ptr(a(q))
+            .ptr(lg.kc)
+            .ptr(lg.vc)
+            .ptr(a(part_o))
+            .ptr(a(part_ms))
+            .ptr(ctl_va)
+            .u(c.n_head as u32)
+            .u(c.n_head_kv as u32)
+            .u(c.head_dim as u32)
+            .u(nch as u32)
+            .f(1.0 / sqrt(c.head_dim as f32))
+            .u(lg.win)
+            .u(lg.ring);
+        if b.kv8 {
+            pargs = pargs.ptr(lg.ksc).ptr(lg.vsc);
+        }
+        call(&mut cmds, &mut arena, attn, pargs, [c.n_head as u32, nbu, 1], true)?;
+        attn_slots.push((arena.used - 1, lg.win as usize));
+        let (gate_va, gated) = if lg.gate.is_some() { (a(gt), 1u32) } else { (0, 0) };
         if kq(&[&wo]) {
             call(
                 &mut cmds,
@@ -1938,7 +1982,10 @@ fn build_batch_inner(b: &BatchCtx, gpu: &mut Gpu, vram: &mut VramSet, sysl: &mut
                     .ptr(a(xs))
                     .u(c.head_dim as u32)
                     .u(nch as u32)
-                    .u(q_dim as u32),
+                    .u(q_dim as u32)
+                    .ptr(gate_va)
+                    .u(gated)
+                    .u(lg.win),
                 [(q_dim / 256) as u32, nbu, 1],
                 true,
             )?;
@@ -1947,13 +1994,27 @@ fn build_batch_inner(b: &BatchCtx, gpu: &mut Gpu, vram: &mut VramSet, sysl: &mut
                 &mut cmds,
                 &mut arena,
                 "attn_combine_b",
-                Args::new().ptr(a(part_o)).ptr(a(part_ms)).ptr(a(att_out)).ptr(ctl_va).u(c.head_dim as u32).u(nch as u32).u(c.n_head as u32),
+                Args::new()
+                    .ptr(a(part_o))
+                    .ptr(a(part_ms))
+                    .ptr(a(att_out))
+                    .ptr(ctl_va)
+                    .u(c.head_dim as u32)
+                    .u(nch as u32)
+                    .u(c.n_head as u32)
+                    .ptr(gate_va)
+                    .u(gated)
+                    .u(lg.win),
                 [c.n_head as u32, nbu, 1],
                 true,
             )?;
         }
         let (n, args, gr) = mm(&wo, att_out, xb2);
         call(&mut cmds, &mut arena, n, args, gr, true)?;
+        if lg.post_attn != 0 {
+            let args = Args::new().ptr(a(xb2)).ptr(a(lg.post_attn)).u(c.n_embd as u32).f(c.post_norm_eps).ptr(ctl_va);
+            call(&mut cmds, &mut arena, "rms_scale_b", args, [1, nbu, 1], true)?;
+        }
         call(&mut cmds, &mut arena, "add_rmsnorm_q8k_b", add_rms(lg.ffn_norm, true, kq(&[&wg, &wu])), norm_grid, true)?;
         let (n, args, gr) = mm(&wg, xb, hb);
         call(&mut cmds, &mut arena, n, args, gr, false)?;
@@ -1973,6 +2034,10 @@ fn build_batch_inner(b: &BatchCtx, gpu: &mut Gpu, vram: &mut VramSet, sysl: &mut
         }
         let (n, args, gr) = mm(&wd, hb, xb2);
         call(&mut cmds, &mut arena, n, args, gr, true)?;
+        if lg.post_ffn != 0 {
+            let args = Args::new().ptr(a(xb2)).ptr(a(lg.post_ffn)).u(c.n_embd as u32).f(c.post_norm_eps).ptr(ctl_va);
+            call(&mut cmds, &mut arena, "rms_scale_b", args, [1, nbu, 1], true)?;
+        }
     }
     // Ultimo posto: somma residua, norma finale e logit, con i programmi di un token.
     let logits_from = cmds.len();
@@ -2018,8 +2083,14 @@ fn build_batch_inner(b: &BatchCtx, gpu: &mut Gpu, vram: &mut VramSet, sysl: &mut
         _ => unreachable!("formato senza programmi a blocchi"),
     };
     call(&mut cmds, &mut arena, n, args, [groups, 1, 1], true)?;
-    let _ = m;
-    Ok(Batch { cmds, logits_from, arena, ctl, attn_slots, vram: core::mem::replace(vram, VramSet(Vec::new())) })
+    // Scala e softcap dei logit (Muse-Glimmer).
+    if c.logit_scale != 1.0 || c.softcap > 0.0 {
+        let args = Args::new().ptr(a(b.logits_vram)).u(m.output.rows as u32).f(c.logit_scale).f(c.softcap);
+        call(&mut cmds, &mut arena, "logit_cap", args, [g256(m.output.rows), 1, 1], true)?;
+    }
+    Ok(Batch {
+        xin: bxin,
+        x_vram: a(x), cmds, logits_from, arena, ctl, attn_slots, vram: core::mem::replace(vram, VramSet(Vec::new())) })
 }
 
 /// Barriera usata fra i lanci dipendenti del modello (indice in `BARRIER_NAMES`),
@@ -2507,7 +2578,24 @@ impl NvModel {
     pub fn forward_batch(&self, tokens: &[u32], pos0: usize, logits: bool) -> Result<Option<&[f32]>, String> {
         let b = self.batch.as_ref().ok_or("domanda a blocchi non disponibile")?;
         self.set_batch(b, tokens, pos0)?;
-        self.run_batch(b, logits)
+        self.run_batch(b, logits, None)
+    }
+
+    /// Come `forward_batch`, con i vettori d'ingresso (n × n_embd: righe di embedding o
+    /// vettori d'immagine) al posto della ricerca dell'embedding.
+    pub fn forward_batch_x(&self, vecs: &[f32], pos0: usize, logits: bool) -> Result<Option<&[f32]>, String> {
+        let b = self.batch.as_ref().ok_or("domanda a blocchi non disponibile")?;
+        let n = vecs.len() / self.n_embd;
+        if n == 0 || n > NB || vecs.len() != n * self.n_embd {
+            return Err(String::from("vettori del blocco non validi"));
+        }
+        self.set_batch(b, &alloc::vec![0u32; n], pos0)?;
+        // Negli ultimi n posti del blocco.
+        let off = (NB - n) * self.n_embd;
+        let dst = unsafe { core::slice::from_raw_parts_mut(b.xin.pa as *mut f32, NB * self.n_embd) };
+        dst[off..].copy_from_slice(vecs);
+        crate::arch::cpu::clflush_range(b.xin.pa, (NB * self.n_embd * 4) as u64);
+        self.run_batch(b, logits, Some((off * 4) as u64))
     }
 
     /// Controllo del blocco (posizioni e token) e griglia dell'attenzione.
@@ -2529,8 +2617,10 @@ impl NvModel {
             b.ctl.w32(16 + 4 * slot, if slot >= first { tokens[slot - first] } else { 0 });
         }
         crate::arch::cpu::clflush_range(b.ctl.pa, (16 + 4 * NB) as u64);
-        let groups = (self.n_head * (last / 256 + 1)) as u32;
-        for &slot in &b.attn_slots {
+        for &(slot, win) in &b.attn_slots {
+            // Con la finestra i pezzi partono dal blocco da 256 del primo token visto.
+            let lo = if win > 0 && pos0 + 1 > win { pos0 + 1 - win } else { 0 };
+            let groups = (self.n_head * (last / 256 - lo / 256 + 1)) as u32;
             let off = slot * QMD_SLOT + canale::QMD_GRID_X[ada() as usize] * 4;
             b.arena.qmds.w32(off, groups);
             crate::arch::cpu::clflush_range(b.arena.qmds.pa + off as u64, 4);
@@ -2538,16 +2628,23 @@ impl NvModel {
         Ok(())
     }
 
-    fn run_batch(&self, b: &Batch, logits: bool) -> Result<Option<&[f32]>, String> {
+    /// `x_off`: vettori d'ingresso già nella RAM (byte dall'inizio del blocco): si copiano
+    /// nella VRAM e si salta il lancio dell'embedding.
+    fn run_batch(&self, b: &Batch, logits: bool, x_off: Option<u64>) -> Result<Option<&[f32]>, String> {
         {
             let mut g = RPC.lock();
             let rpc = g.as_mut().ok_or("GSP-RM non avviato")?;
             let mut gl = GPU.lock();
             let gpu = gl.as_mut().ok_or("canale di calcolo non pronto")?;
+            if let Some(off) = x_off {
+                let len = (NB * self.n_embd * 4) as u64 - off;
+                gpu.copy(rpc, VA_SYS + b.xin.pa + off, b.x_vram + off, len)?;
+            }
             let bw = barrier_words(BARRIER.load(core::sync::atomic::Ordering::Relaxed));
             let end = if logits { b.cmds.len() } else { b.logits_from };
+            let skip = if x_off.is_some() { 1 } else { 0 };
             let mut cmds: Vec<u32> = Vec::with_capacity(end * 8);
-            for (l, wait, _, _) in &b.cmds[..end] {
+            for (l, wait, _, _) in &b.cmds[skip..end] {
                 cmds.extend_from_slice(l);
                 if *wait {
                     cmds.extend_from_slice(&bw);
