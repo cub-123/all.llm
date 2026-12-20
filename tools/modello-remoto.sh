@@ -2,6 +2,7 @@
 # Manda un modello GGUF dal PC di sviluppo a un PC con all.llm (rete locale) e lo carica.
 #
 # Uso: tools/modello-remoto.sh http://IP build/modelli/modello.gguf
+#      SOLO_INVIO=1 tools/modello-remoto.sh http://IP build/modelli/mmproj-x.gguf (senza caricarlo)
 #
 # Il file viene servito da un server HTTP temporaneo sul PC di sviluppo; all.llm lo
 # scarica nell'archivio dell'SSD (o nella RAM, se non è installato), ne verifica lo SHA-256
@@ -32,6 +33,8 @@ if ! stato | grep -q "\"nome\":\"$name\""; then
     done
 fi
 kill $web 2>/dev/null || true
+# SOLO_INVIO=1: solo nell'archivio, senza caricarlo (per esempio un modulo visivo mmproj).
+[ "${SOLO_INVIO:-0}" = 1 ] && { echo "$name nell'archivio"; exit 0; }
 # Contesto facoltativo: CONTESTO=32768 tools/modello-remoto.sh ... (0 = automatico).
 ctx="${CONTESTO:-0}"
 modello() { python3 -c 'import json,sys; print(json.dumps(json.loads(sys.argv[1]).get("modello")))' "$1"; }

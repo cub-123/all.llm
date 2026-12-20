@@ -376,3 +376,42 @@ fn gguf_parts_and_shards() {
     assert!(g2.tensors[n..].iter().all(|t| t.shard == 1));
     assert_eq!(g2.tensor_data(&g2.tensors[n]), g.tensor_data(&g.tensors[0]));
 }
+
+#[test]
+fn immagini_png_jpeg() {
+    // Hash FNV-1a dei pixel RGB decodificati da PIL (libjpeg-turbo, zlib): stessi byte.
+    fn fnv(b: &[u8]) -> u64 {
+        let mut h = 0xcbf29ce484222325u64;
+        for &x in b {
+            h ^= x as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h
+    }
+    for (file, w, h, hash) in [
+        (&include_bytes!("prove/prova-prog.jpg")[..], 47, 31, 0x9caa581775c402adu64),
+        (&include_bytes!("prove/prova-adam7.png")[..], 45, 29, 0xafc45389e3237cf2),
+    ] {
+        let img = crate::immagine::decode(file).unwrap();
+        assert_eq!((img.w, img.h), (w, h));
+        assert_eq!(fnv(&img.data), hash);
+    }
+    let b = crate::immagine::base64("data:image/png;base64,aGVsbG8gbW9uZG8=").unwrap();
+    assert_eq!(b, b"hello mondo");
+}
+
+#[test]
+fn visione_dimensioni() {
+    use crate::visione::{muse_grid, smart_resize, smart_resize_hf};
+    // Muse-Glimmer (llama.cpp muse_glimmer_grid_size, 28 pixel, 1024 token).
+    for (w, h, ew, eh) in [(1024, 768, 1008, 756), (4000, 3000, 1008, 756), (768, 1024, 756, 1008), (1920, 1080, 1176, 672), (896, 896, 896, 896), (3000, 500, 2184, 364), (100, 100, 112, 112), (640, 488, 616, 476)] {
+        assert_eq!(muse_grid(w, h, 28, 1024), (ew, eh), "{}x{}", w, h);
+    }
+    // Strata (f32, vettori di prova di image-vectors/smart_resize.expected.txt).
+    for (w, h, min, max, ew, eh) in [(1920, 1080, 262144, 1048576, 1344, 768), (4000, 3000, 262144, 1048576, 1152, 864), (64, 48, 0, 0, 64, 64), (517, 389, 8192, 4194304, 512, 384)] {
+        assert_eq!(smart_resize(w, h, 32, min, max), (ew, eh));
+    }
+    // Processore HF di Qwen-VL / llama.cpp (f64, arrotondamento al pari).
+    assert_eq!(smart_resize_hf(640, 488, 32, 8192, 2116 * 1024), (640, 480));
+    assert_eq!(smart_resize_hf(1024, 768, 32, 8192, 1024 * 1024), (1024, 768));
+}

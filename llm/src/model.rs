@@ -335,7 +335,7 @@ pub fn exp(x: f32) -> f32 {
     p * f32::from_bits(((n + 127) as u32) << 23)
 }
 
-fn powf(base: f32, e: f32) -> f32 {
+pub(crate) fn powf(base: f32, e: f32) -> f32 {
     // base > 0: exp(e * ln(base)), con ln in doppia precisione per la RoPE.
     let x = e as f64 * ln_f64(base as f64);
     exp_f64(x) as f32
@@ -359,12 +359,19 @@ pub(crate) fn ln_f64(x: f64) -> f64 {
     2.0 * sum + k as f64 * core::f64::consts::LN_2
 }
 
-fn floor_f64(x: f64) -> f64 {
+pub(crate) fn floor_f64(x: f64) -> f64 {
     let t = x as i64 as f64;
     if t > x { t - 1.0 } else { t }
 }
 
-fn exp_f64(x: f64) -> f64 {
+pub(crate) fn exp_f64(x: f64) -> f64 {
+    // Fuori dall'intervallo degli esponenti di f64 (prima l'esponente si avvolgeva).
+    if x < -708.0 {
+        return 0.0;
+    }
+    if x > 709.0 {
+        return f64::INFINITY;
+    }
     let t = x * core::f64::consts::LOG2_E;
     let n = floor_f64(t);
     let f = (t - n) * core::f64::consts::LN_2;
@@ -377,7 +384,7 @@ fn exp_f64(x: f64) -> f64 {
     sum * f64::from_bits(((n as i64 + 1023) as u64) << 52)
 }
 
-fn sin_cos_f64(x: f64) -> (f64, f64) {
+pub(crate) fn sin_cos_f64(x: f64) -> (f64, f64) {
     // Riduzione a [-pi, pi], poi serie di Taylor.
     let two_pi = 2.0 * core::f64::consts::PI;
     let k = floor_f64(x / two_pi + 0.5);
@@ -437,10 +444,23 @@ fn rope(v: &mut [f32], n_heads: usize, head_dim: usize, pos: usize, theta: f32, 
     }
 }
 
+/// Ingresso di una posizione: un token del vocabolario o un vettore già nello spazio
+/// del modello (per esempio un pezzo d'immagine dal modulo visivo).
+#[derive(Clone, Copy)]
+pub enum Input<'a> {
+    Token(u32),
+    Embd(&'a [f32]),
+}
+
 impl Model<'_> {
     /// Elabora un token alla posizione `st.pos` e lascia i logit in `st.logits`.
     pub fn forward(&self, st: &mut State, token: u32, par: &dyn Parallel, simd: Simd) -> Result<(), String> {
-        self.forward_head(st, token, self.layers.len(), par, simd)?;
+        self.forward_in(st, Input::Token(token), par, simd)
+    }
+
+    /// Come `forward`, con un ingresso qualunque (token o vettore).
+    pub fn forward_in(&self, st: &mut State, input: Input, par: &dyn Parallel, simd: Simd) -> Result<(), String> {
+        self.forward_head_in(st, input, self.layers.len(), par, simd)?;
         let c = &self.cfg;
         rmsnorm_inplace(&mut st.x, &self.out_norm, c.rms_eps);
         quant::matvec(par, simd, &self.output, &st.x, &mut st.logits, &mut st.scratch);
@@ -452,6 +472,11 @@ impl Model<'_> {
     /// avanza): lo stato residuo resta in `st.x`. Per i motori misti, dove gli
     /// strati successivi e l'uscita li calcola la GPU.
     pub fn forward_head(&self, st: &mut State, token: u32, n: usize, par: &dyn Parallel, simd: Simd) -> Result<(), String> {
+        self.forward_head_in(st, Input::Token(token), n, par, simd)
+    }
+
+    /// Come `forward_head`, con un ingresso qualunque (token o vettore).
+    pub fn forward_head_in(&self, st: &mut State, input: Input, n: usize, par: &dyn Parallel, simd: Simd) -> Result<(), String> {
         let c = &self.cfg;
         if st.pos >= st.ctx {
             return Err(String::from("contesto pieno"));
@@ -459,13 +484,23 @@ impl Model<'_> {
         if n > st.kv_layers {
             return Err(format!("cache KV della CPU solo per {} strati su {}", st.kv_layers, n));
         }
-        if token as usize >= c.n_vocab {
-            return Err(String::from("token fuori dal vocabolario"));
-        }
         let pos = st.pos;
         let kv_dim = c.n_head_kv * c.head_dim;
         let q_dim = c.n_head * c.head_dim;
-        self.tok_embd.dequant_row(token as usize, &mut st.x);
+        match input {
+            Input::Token(token) => {
+                if token as usize >= c.n_vocab {
+                    return Err(String::from("token fuori dal vocabolario"));
+                }
+                self.tok_embd.dequant_row(token as usize, &mut st.x);
+            }
+            Input::Embd(e) => {
+                if e.len() != c.n_embd {
+                    return Err(format!("vettore d'ingresso di {} valori invece di {}", e.len(), c.n_embd));
+                }
+                st.x.copy_from_slice(e);
+            }
+        }
         if c.embd_norm {
             let ss = st.x.iter().map(|v| v * v).sum::<f32>() / c.n_embd as f32;
             let s = 1.0 / libm_sqrt(ss + c.rms_eps);

@@ -57,14 +57,27 @@ fn ctx_of(e: &Engine4) -> usize {
 /// Un token alla posizione `pos`: logit in `e.state.logits`. `prev` = ultimi due token
 /// (per la tabella a n-grammi, sulla GPU; la CPU li tiene nel suo stato).
 fn step(e: &mut Engine4, t: u32, pos: usize, prev: &mut [i64; 2], emb: &mut [f32]) -> Result<(), String> {
+    step_in(e, t, None, pos, prev, emb)
+}
+
+/// Come `step`; con `img` il vettore dell'immagine prende il posto della riga di embedding
+/// (il PLE vede ancora il token). Le posizioni RoPE vengono dalla tabella M-RoPE dello
+/// stato della CPU (`State4::set_positions`).
+fn step_in(e: &mut Engine4, t: u32, img: Option<&[f32]>, pos: usize, prev: &mut [i64; 2], emb: &mut [f32]) -> Result<(), String> {
     match &e.gpu {
         Some(g) => {
-            e.model.embed_row(t, emb);
+            match img {
+                Some(v) => emb[..v.len()].copy_from_slice(v),
+                None => e.model.embed_row(t, emb),
+            }
             let ple = e.model.ple_input(t, *prev)?;
-            let l = g.forward(emb, &ple, pos)?;
+            let blk = e.model.cfg.idx_block;
+            let (p3, pb3) = (e.state.pos_of(pos), e.state.pos_of(pos / blk * blk));
+            let u = |p: [usize; 3]| [p[0] as u32, p[1] as u32, p[2] as u32];
+            let l = g.forward(emb, &ple, pos, u(p3), u(pb3))?;
             e.state.logits.copy_from_slice(l);
         }
-        None => e.model.forward(&mut e.state, t, &SmpPar, simd())?,
+        None => e.model.forward_in(&mut e.state, t, img, &SmpPar, simd())?,
     }
     *prev = [t as i64, prev[0]];
     Ok(())
@@ -157,12 +170,15 @@ pub(super) fn load(files: &[http::MemFile], g: Gguf<'static>, mem: Option<super:
     let e = Engine4 { name, file: String::from(file_name), model, tok, state, ctx_req, gpu, _mem: mem };
     publish_info(&e, 0.0);
     *ENGINE4.lock() = Some(e);
+    let mut summary = summary;
+    summary.push_str(&super::vision::load_for("qwen4exp"));
     Ok(summary)
 }
 
 /// Risposta a una conversazione con Qwen4 (stessi parametri di `ai::chat`).
 pub(super) fn chat(
     messages: &[(String, String)],
+    images: &[Vec<u8>],
     max_tokens: usize,
     temperature: f32,
     top_p: f32,
@@ -172,13 +188,26 @@ pub(super) fn chat(
     let e = guard.as_mut().ok_or("nessun modello caricato")?;
     let msgs: Vec<(&str, &str)> = messages.iter().map(|(r, c)| (r.as_str(), c.as_str())).collect();
     let prompt = tokenizer::chat_prompt_messages("qwen4exp", &msgs);
-    let ids = e.tok.encode(&prompt, false);
+    // Con immagini: vettori del modulo visivo al posto dei token <|image_pad|> e posizioni
+    // M-RoPE (si impostano dopo `reset`).
+    let (ids, img_pos, img_vec, pos3) = if images.is_empty() {
+        (e.tok.encode(&prompt, false), Vec::new(), Vec::new(), None)
+    } else {
+        let (p, v) = super::vision::prompt(&e.tok, &prompt, false, "qwen4exp", images)?;
+        let next = p.next_pos();
+        (p.tokens, p.embd, v, p.pos3.map(|t| (t, next)))
+    };
+    let d = e.model.cfg.d;
+    let img_of = |i: usize| -> Option<&[f32]> { img_pos.get(i).copied().flatten().map(|(k, row)| &img_vec[k][row * d..(row + 1) * d]) };
     let ctx = ctx_of(e);
     if ids.len() + 1 >= ctx {
         return Err(format!("conversazione troppo lunga: {} token, contesto {}", ids.len(), ctx));
     }
     let max_tokens = max_tokens.min(ctx - ids.len() - 1);
     e.state.reset();
+    if let Some((t, next)) = pos3 {
+        e.state.set_positions(t, next);
+    }
     if let Some(g) = &e.gpu {
         g.reset()?;
     }
@@ -186,7 +215,7 @@ pub(super) fn chat(
     let mut emb = alloc::vec![0.0f32; e.model.cfg.d];
     let t_prompt = cpu::rdtsc();
     for (i, &t) in ids.iter().enumerate() {
-        step(e, t, i, &mut prev, &mut emb)?;
+        step_in(e, t, img_of(i), i, &mut prev, &mut emb)?;
         if i % 8 == 0 {
             net::poll();
         }
@@ -284,7 +313,7 @@ fn gpu_test_inner(e: &mut Engine4, g: &crate::nvidia::NvQwen4) -> Result<String,
         let t1 = cpu::rdtsc();
         e.model.embed_row(t, &mut emb);
         let ple = e.model.ple_input(t, prev)?;
-        let gl = g.forward(&emb, &ple, i)?;
+        let gl = g.forward(&emb, &ple, i, [i as u32; 3], [(i / 4 * 4) as u32; 3])?;
         gpu_us += cpu::elapsed_us(t1);
         cpu_us += cpu::elapsed_us(t0) - cpu::elapsed_us(t1);
         prev = [t as i64, prev[0]];
@@ -316,7 +345,7 @@ fn gpu_test_inner(e: &mut Engine4, g: &crate::nvidia::NvQwen4) -> Result<String,
         let tp = cpu::rdtsc();
         let ple = e.model.ple_input(t, prev)?;
         ple_us += cpu::elapsed_us(tp);
-        let gl = g.forward(&emb, &ple, i + k)?;
+        let gl = g.forward(&emb, &ple, i + k, [(i + k) as u32; 3], [((i + k) / 4 * 4) as u32; 3])?;
         prev = [t as i64, prev[0]];
         t = argmax(gl) as u32;
     }

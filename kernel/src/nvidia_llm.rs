@@ -986,6 +986,9 @@ pub struct NvModel {
     /// nella VRAM (indirizzo virtuale), da cui partono gli strati della GPU.
     xin: Option<Buf>,
     x_vram: u64,
+    /// Lanci iniziali della ricerca dell'embedding (saltati quando l'ingresso arriva da
+    /// `forward_x`, per esempio un vettore d'immagine).
+    embed_cmds: usize,
     pub ctx: usize,
     pub n_layer: usize,
     /// Strati da `first_layer` in poi sulla GPU; prima (ed embedding) sulla CPU.
@@ -1204,6 +1207,7 @@ pub fn load(m: &Model, ctx: usize, exact: bool) -> Result<NvModel, String> {
             arena: b.arena,
             xin: b.xin,
             x_vram: b.x_vram,
+            embed_cmds: b.embed_cmds,
             codes,
             vram_bytes: {
                 let total = vram.total() + b.batch.as_ref().map_or(0, |b| b.vram.total());
@@ -1278,6 +1282,7 @@ struct Built {
     logits_vram: u64,
     xin: Option<Buf>,
     x_vram: u64,
+    embed_cmds: usize,
     dispatches: usize,
     batch: Option<Batch>,
     /// Perché la domanda a blocchi non c'è (per il rapporto).
@@ -1393,7 +1398,8 @@ fn build_inner(
     let (ksc, vsc) = if kv8 { (vram.take(sc_tot)?, vram.take(sc_tot)?) } else { (0, 0) };
     // Modello diviso: lo stato residuo arriva dalla CPU attraverso questo buffer.
     let cpu_embed = first > 0;
-    let xin = if cpu_embed { Some(sys(gpu, (c.n_embd as u64 * 4).next_multiple_of(PAGE))?.0) } else { None };
+    // Ingresso dalla CPU: stato residuo (modello diviso) o vettore d'immagine.
+    let xin = Some(sys(gpu, (c.n_embd as u64 * 4).next_multiple_of(PAGE))?.0);
     let floats = |gpu: &mut Gpu, rpc: &mut Rpc, st: &mut Stager, vram: &mut VramSet, v: &[f32]| -> Result<u64, String> {
         let b: Vec<u8> = v.iter().flat_map(|f| f.to_le_bytes()).collect();
         let at = vram.take(b.len() as u64)?;
@@ -1459,6 +1465,7 @@ fn build_inner(
         }
     };
     // Embedding sulla GPU, se non lo fa la CPU (modello diviso).
+    let mut embed_cmds = 0;
     if let (false, Some(tok)) = (cpu_embed, tok) {
         let embd = match tok.kind {
             Kind::Q8 => ("embed_q8", Args::new().ptr(a(tok.qs)).ptr(a(tok.sc)).ptr(a(x)).ptr(ctl_va).u(c.n_embd as u32)),
@@ -1467,6 +1474,7 @@ fn build_inner(
             _ => return Err(format!("embedding {:?} sulla GPU NVIDIA non ancora supportato", tok.kind)),
         };
         call(&mut cmds, &mut arena, embd.0, embd.1, g256(c.n_embd))?;
+        embed_cmds = cmds.len();
         if let Some(o) = ones {
             call(&mut cmds, &mut arena, "rms_scale", Args::new().ptr(a(x)).ptr(a(o)).u(c.n_embd as u32).f(c.rms_eps), 1)?;
         }
@@ -1708,6 +1716,7 @@ fn build_inner(
         logits_vram: VA_VRAM + logits_vram,
         xin,
         x_vram: VA_VRAM + x,
+        embed_cmds,
         attn_slots,
         dispatches,
         batch,
@@ -2557,10 +2566,12 @@ impl NvModel {
         self.run(token, pos, false)
     }
 
-    /// Modello diviso: strati della GPU e uscita a partire dallo stato residuo `x`
-    /// calcolato dalla CPU (embedding e primi strati). Restituisce i logit.
+    /// Strati della GPU e uscita a partire da `x` nella RAM: lo stato residuo calcolato
+    /// dalla CPU (modello diviso: embedding e primi strati) oppure, con il modello tutto
+    /// sulla GPU, il vettore che prende il posto della riga di embedding (immagini).
+    /// Restituisce i logit.
     pub fn forward_x(&self, x: &[f32], pos: usize) -> Result<&[f32], String> {
-        let xin = self.xin.as_ref().ok_or("modello tutto sulla GPU")?;
+        let xin = self.xin.as_ref().ok_or("ingresso dalla CPU non preparato")?;
         if x.len() < self.n_embd {
             return Err(String::from("stato residuo troppo corto"));
         }
@@ -2587,7 +2598,8 @@ impl NvModel {
             }
             let b = barrier_words(BARRIER.load(core::sync::atomic::Ordering::Relaxed));
             let mut cmds: Vec<u32> = Vec::with_capacity(self.cmds.len() * 6);
-            for (l, wait, _, _) in &self.cmds {
+            let skip = if with_x { self.embed_cmds } else { 0 };
+            for (l, wait, _, _) in &self.cmds[skip..] {
                 cmds.extend_from_slice(l);
                 if *wait {
                     cmds.extend_from_slice(&b);

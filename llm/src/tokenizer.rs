@@ -373,6 +373,11 @@ impl Tokenizer {
 
     /// Token di fine: EOS, EOT o qualsiasi token di controllo (Qwen4: solo `<|im_end|>` e
     /// `<|endoftext|>`, perché `<think>`/`</think>` sono testo della risposta).
+    /// Id di un token speciale dal suo testo.
+    pub fn special_id(&self, text: &str) -> Option<u32> {
+        self.specials.iter().find(|(s, _)| s == text).map(|(_, id)| *id)
+    }
+
     pub fn is_end(&self, t: u32) -> bool {
         if self.qwen4 {
             return self.stops.contains(&t);

@@ -256,8 +256,13 @@ pub fn hf_files_json(body: &[u8], arch: &str) -> Result<String, String> {
             c.ok = false;
             c.reason = String::from("modello diviso con pezzi mancanti nel repository");
         } else if lower.contains("mmproj") {
-            c.ok = false;
-            c.reason = String::from("proiettore per immagini, non un modello di testo");
+            // Modulo visivo: con Muse-Glimmer e Qwen4 si carica da solo insieme al modello.
+            c.ok = matches!(arch, Some("muse-glimmer" | "qwen4exp"));
+            c.reason = String::from(if c.ok {
+                "modulo visivo (immagini): scaricalo insieme al modello, si carica da solo con lui"
+            } else {
+                "modulo visivo per immagini: non ancora supportato per questa architettura"
+            });
         } else if lower.contains("imatrix") {
             c.ok = false;
             c.reason = String::from("dati per la quantizzazione (imatrix), non un modello");

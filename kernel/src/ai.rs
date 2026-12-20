@@ -19,6 +19,9 @@ use spin::Mutex;
 mod qwen4;
 #[path = "ai_file.rs"]
 mod file;
+#[path = "ai_visione.rs"]
+mod vision;
+pub use vision::loaded_file as vision_file;
 pub use file::progress_json as load_progress_json;
 
 /// Le CPU del sistema come esecutore parallelo per il motore.
@@ -284,6 +287,7 @@ fn loaded_device() -> String {
 
 /// Toglie il modello caricato (di qualunque motore) e la sua memoria.
 fn unload_all() {
+    vision::unload();
     *ENGINE.lock() = None;
     qwen4::unload();
     *http::MODEL_INFO.lock() = None;
@@ -343,6 +347,8 @@ pub fn load(file_name: &str, ctx_req: usize) -> Result<String, String> {
     };
     let f = files[0].clone();
     let file_name = f.name.as_str();
+    // Il modulo visivo del modello precedente si toglie subito (si ricarica quello giusto).
+    vision::unload();
     // File sull'SSD: il modello in uso va tolto prima, la RAM serve a quello nuovo. I file
     // già in memoria ci restano finché non li si elimina.
     if files.iter().any(|f| f.addr == 0) {
@@ -421,29 +427,39 @@ pub fn load(file_name: &str, ctx_req: usize) -> Result<String, String> {
         e.gpu = Some(g);
         summary = format!("{}; calcolo: {}", summary, device(&e));
     }
+    let arch = e.model.cfg.arch.clone();
     publish_info(&e, 0.0);
     *ENGINE.lock() = Some(e);
+    summary.push_str(&vision::load_for(&arch));
     Ok(summary)
 }
 
 /// Un passo del modello con la GPU: se il modello è diviso, embedding e primi
 /// strati sulla CPU (la sua cache KV), poi gli altri strati e l'uscita sulla GPU.
+#[allow(clippy::too_many_arguments)]
 fn gpu_forward<'g>(
     model: &Model,
     st: &mut State,
     g: &'g Gpu,
     t: u32,
+    img: Option<&[f32]>,
     pos: usize,
     par: &dyn Parallel,
     simd: Simd,
 ) -> Result<&'g [f32], String> {
+    let input = img.map_or(allm_llm::model::Input::Token(t), allm_llm::model::Input::Embd);
     if g.cpu_embed() {
         st.pos = pos;
-        model.forward_head(st, t, g.first_layer(), par, simd)?;
+        model.forward_head_in(st, input, g.first_layer(), par, simd)?;
         g.forward_x(st.hidden(), pos)
     } else {
         st.pos = pos + 1;
-        g.forward(t, pos)
+        match (img, g) {
+            (None, _) => g.forward(t, pos),
+            // Vettore d'immagine al posto della riga di embedding.
+            (Some(v), Gpu::Nvidia(n)) => n.forward_x(v, pos),
+            (Some(_), _) => Err(String::from("immagini non ancora supportate sulla GPU AMD")),
+        }
     }
 }
 
@@ -513,7 +529,7 @@ pub fn gpu_long_test() -> Result<String, String> {
     }
     text.push_str("\n\nQual è il codice segreto scritto all'inizio? Rispondi solo con il numero.");
     let mut answer = String::new();
-    let r = chat(&[(String::from("user"), text)], 64, 0.0, 1.0, |t| {
+    let r = chat(&[(String::from("user"), text)], &[], 64, 0.0, 1.0, |t| {
         answer.push_str(t);
         true
     })?;
@@ -635,7 +651,7 @@ fn gpu_test_inner(e: &mut Engine) -> Result<String, String> {
         e.model.forward(&mut cs, tk, &par, simd)?;
         cpu_us += cpu::elapsed_us(t0);
         let t0 = cpu::rdtsc();
-        let lg = gpu_forward(&e.model, &mut e.state, g, tk, i, &par, simd)?;
+        let lg = gpu_forward(&e.model, &mut e.state, g, tk, None, i, &par, simd)?;
         gpu_us += cpu::elapsed_us(t0);
         if i + 1 == ids.len() {
             gpu_last = lg.to_vec();
@@ -701,7 +717,7 @@ fn gpu_test_inner(e: &mut Engine) -> Result<String, String> {
     let t0 = cpu::rdtsc();
     for i in 0..n {
         gpu_ids.push(next);
-        next = argmax(gpu_forward(&e.model, &mut e.state, g, next, start + i, &par, simd)?) as u32;
+        next = argmax(gpu_forward(&e.model, &mut e.state, g, next, None, start + i, &par, simd)?) as u32;
     }
     let gpu_tps = n as f64 / (cpu::elapsed_us(t0) as f64 / 1e6);
     let text = |v: &[u32]| String::from_utf8_lossy(&v.iter().flat_map(|&t| e.tok.token_bytes(t)).collect::<Vec<u8>>()).into_owned();
@@ -795,21 +811,32 @@ pub struct ChatResult {
 }
 
 /// Genera la risposta a una conversazione. `on_text` riceve il testo man mano.
+/// `images`: byte (PNG o JPEG) delle immagini, nell'ordine dei segnaposto
+/// `visione::MARK` nei messaggi.
 pub fn chat(
     messages: &[(String, String)],
+    images: &[Vec<u8>],
     max_tokens: usize,
     temperature: f32,
     top_p: f32,
     mut on_text: impl FnMut(&str) -> bool,
 ) -> Result<ChatResult, String> {
     if qwen4::loaded() {
-        return qwen4::chat(messages, max_tokens, temperature, top_p, &mut on_text);
+        return qwen4::chat(messages, images, max_tokens, temperature, top_p, &mut on_text);
     }
     let mut guard = ENGINE.lock();
     let e = guard.as_mut().ok_or("nessun modello caricato")?;
     let msgs: Vec<(&str, &str)> = messages.iter().map(|(r, c)| (r.as_str(), c.as_str())).collect();
     let prompt = tokenizer::chat_prompt_messages(&e.model.cfg.arch, &msgs);
-    let ids = e.tok.encode(&prompt, e.tok.add_bos);
+    // Con immagini: vettori del modulo visivo al posto dei segnaposto.
+    let (ids, img_pos, img_vec) = if images.is_empty() {
+        (e.tok.encode(&prompt, e.tok.add_bos), Vec::new(), Vec::new())
+    } else {
+        let (p, v) = vision::prompt(&e.tok, &prompt, e.tok.add_bos, &e.model.cfg.arch, images)?;
+        (p.tokens, p.embd, v)
+    };
+    let n_embd = e.model.cfg.n_embd;
+    let img_of = |i: usize| -> Option<&[f32]> { img_pos.get(i).copied().flatten().map(|(k, row)| &img_vec[k][row * n_embd..(row + 1) * n_embd]) };
     // Sulla GPU il contesto può essere più corto (cache KV nella VRAM).
     let ctx = e.gpu.as_ref().map_or(e.state.ctx, |g| g.ctx().min(e.state.ctx));
     if ids.len() + 1 >= ctx {
@@ -822,9 +849,9 @@ pub fn chat(
     let t_prompt = cpu::rdtsc();
     // Un passo del modello: sulla GPU se c'è (i logit restano nella RAM di sistema),
     // altrimenti sulla CPU. Un errore della GPU la toglie: si riprova sulla CPU.
-    let step = |e: &mut Engine, t: u32, pos: usize| -> Result<(), String> {
+    let step = |e: &mut Engine, t: u32, img: Option<&[f32]>, pos: usize| -> Result<(), String> {
         let res = match &e.gpu {
-            Some(g) => match gpu_forward(&e.model, &mut e.state, g, t, pos, &par, simd) {
+            Some(g) => match gpu_forward(&e.model, &mut e.state, g, t, img, pos, &par, simd) {
                 Ok(lg) => {
                     e.state.logits.copy_from_slice(lg);
                     Ok(true)
@@ -835,7 +862,7 @@ pub fn chat(
         };
         match res {
             Ok(true) => Ok(()),
-            Ok(false) => e.model.forward(&mut e.state, t, &par, simd),
+            Ok(false) => e.model.forward_in(&mut e.state, img.map_or(allm_llm::model::Input::Token(t), allm_llm::model::Input::Embd), &par, simd),
             Err(err) => {
                 crate::warn!("GPU: {}; si continua sulla CPU", err);
                 e.gpu = None;
@@ -844,8 +871,9 @@ pub fn chat(
         }
     };
     match &e.gpu {
-        // Sulla GPU NVIDIA la domanda va a blocchi di token (pesi letti una volta per blocco).
-        Some(g) if g.batch() > 0 => {
+        // Sulla GPU NVIDIA la domanda va a blocchi di token (pesi letti una volta per blocco);
+        // con le immagini un token alla volta.
+        Some(g) if g.batch() > 0 && img_vec.is_empty() => {
             e.state.pos = ids.len();
             if let Err(err) = gpu_prompt(g, &ids, &mut e.state.logits) {
                 crate::warn!("GPU: {}; si continua sulla CPU", err);
@@ -855,7 +883,7 @@ pub fn chat(
         }
         _ => {
             for (i, &t) in ids.iter().enumerate() {
-                step(e, t, i)?;
+                step(e, t, img_of(i), i)?;
                 if i % 16 == 0 {
                     net::poll();
                 }
@@ -895,7 +923,7 @@ pub fn chat(
             }
         }
         let pos = e.state.pos;
-        step(e, next, pos)?;
+        step(e, next, None, pos)?;
         net::poll();
     }
     let gen_us = cpu::elapsed_us(t0);
@@ -925,7 +953,7 @@ pub fn run_job(job: http::Action) {
                     // Prova: una domanda breve, con la risposta mostrata a schermo.
                     let q = "Qual è la capitale d'Italia? Rispondi in una frase.";
                     crate::kprint!("         Domanda di prova: {}\n         Risposta: ", q);
-                    match chat(&[(String::from("user"), String::from(q))], 64, 0.0, 1.0, |t| {
+                    match chat(&[(String::from("user"), String::from(q))], &[], 64, 0.0, 1.0, |t| {
                         crate::kprint!("{}", t);
                         true
                     }) {
@@ -980,19 +1008,58 @@ struct Request {
     /// Contesto chiesto (options.num_ctx di Ollama; 0 = quello del modello caricato).
     num_ctx: usize,
     messages: Vec<(String, String)>,
+    /// Immagini (byte PNG o JPEG) nell'ordine dei segnaposto `visione::MARK` nei messaggi.
+    images: Vec<Vec<u8>>,
     max_tokens: usize,
     temperature: f32,
     top_p: f32,
     stream: bool,
 }
 
-fn content_text(v: Option<&Json>) -> String {
-    match v {
-        Some(Json::Str(s)) => s.clone(),
-        // Formato a parti: [{"type":"text","text":"..."}]
-        Some(Json::Arr(parts)) => parts.iter().filter_map(|p| p.get("text").and_then(Json::as_str)).collect::<Vec<_>>().join(""),
-        _ => String::new(),
+/// Immagine di una richiesta: data URI (`data:image/png;base64,...`) o base64 semplice.
+fn image_bytes(src: &str) -> Result<Vec<u8>, String> {
+    if src.starts_with("http://") || src.starts_with("https://") {
+        return Err(String::from("immagini solo incorporate nella richiesta (data URI in base64), non da un indirizzo"));
     }
+    let b = allm_llm::immagine::base64(src)?;
+    if b.is_empty() {
+        return Err(String::from("immagine vuota"));
+    }
+    Ok(b)
+}
+
+/// Testo di un messaggio. Formato a parti di OpenAI: [{"type":"text","text":"..."},
+/// {"type":"image_url","image_url":{"url":"data:..."}}]; ogni immagine diventa un
+/// segnaposto nel testo e i suoi byte vanno in `images`.
+fn content_text(v: Option<&Json>, images: &mut Vec<Vec<u8>>) -> Result<String, String> {
+    Ok(match v {
+        Some(Json::Str(s)) => s.clone(),
+        Some(Json::Arr(parts)) => {
+            let mut out = String::new();
+            for p in parts {
+                if let Some(t) = p.get("text").and_then(Json::as_str) {
+                    out.push_str(t);
+                } else if let Some(iu) = p.get("image_url") {
+                    let url = iu.as_str().or_else(|| iu.get("url").and_then(Json::as_str)).unwrap_or("");
+                    images.push(image_bytes(url)?);
+                    out.push(allm_llm::visione::MARK);
+                }
+            }
+            out
+        }
+        _ => String::new(),
+    })
+}
+
+/// Immagini di Ollama (`images`: base64), messe prima del testo.
+fn ollama_images(v: Option<&Json>, text: String, images: &mut Vec<Vec<u8>>) -> Result<String, String> {
+    let mut out = String::new();
+    for im in v.and_then(Json::as_arr).unwrap_or(&[]) {
+        images.push(image_bytes(im.as_str().unwrap_or(""))?);
+        out.push(allm_llm::visione::MARK);
+    }
+    out.push_str(&text);
+    Ok(out)
 }
 
 fn parse_request(body: &[u8], api: http::Api) -> Result<Request, String> {
@@ -1002,15 +1069,19 @@ fn parse_request(body: &[u8], api: http::Api) -> Result<Request, String> {
     let opts = req.get("options");
     let opt = |k: &str| opts.and_then(|o| num(o, k));
     let mut messages: Vec<(String, String)> = Vec::new();
+    let mut images: Vec<Vec<u8>> = Vec::new();
     if api == http::Api::OllamaGenerate {
         if let Some(sys) = req.get("system").and_then(Json::as_str) {
             messages.push((String::from("system"), String::from(sys)));
         }
-        messages.push((String::from("user"), String::from(req.get("prompt").and_then(Json::as_str).unwrap_or(""))));
+        let prompt = String::from(req.get("prompt").and_then(Json::as_str).unwrap_or(""));
+        messages.push((String::from("user"), ollama_images(req.get("images"), prompt, &mut images)?));
     } else {
         for m in req.get("messages").and_then(Json::as_arr).unwrap_or(&[]) {
             let role = m.get("role").and_then(Json::as_str).unwrap_or("user");
-            messages.push((String::from(role), content_text(m.get("content"))));
+            let text = content_text(m.get("content"), &mut images)?;
+            let text = if api == http::Api::OpenAiChat { text } else { ollama_images(m.get("images"), text, &mut images)? };
+            messages.push((String::from(role), text));
         }
     }
     if messages.iter().all(|(_, c)| c.is_empty()) {
@@ -1021,6 +1092,7 @@ fn parse_request(body: &[u8], api: http::Api) -> Result<Request, String> {
         model: String::from(req.get("model").and_then(Json::as_str).unwrap_or("")),
         num_ctx: if ollama { opt("num_ctx").filter(|v| *v > 0.0).unwrap_or(0.0) as usize } else { 0 },
         messages,
+        images,
         max_tokens: if ollama {
             opt("num_predict").filter(|v| *v > 0.0).unwrap_or(1024.0) as usize
         } else {
@@ -1093,7 +1165,7 @@ fn serve_chat(conn: usize, epoch: u64, body: &[u8], api: http::Api) {
         if api == http::Api::OpenAiChat {
             net::stream_push(conn, epoch, openai_chunk("{\"role\":\"assistant\",\"content\":\"\"}", "null").as_bytes());
         }
-        let result = chat(&req.messages, req.max_tokens, req.temperature, req.top_p, |t| {
+        let result = chat(&req.messages, &req.images, req.max_tokens, req.temperature, req.top_p, |t| {
             crate::kprint!("{}", t);
             let piece = http::json_escape(t);
             let line = match api {
@@ -1154,7 +1226,7 @@ fn serve_chat(conn: usize, epoch: u64, body: &[u8], api: http::Api) {
     }
 
     // Risposta unica.
-    let r = match chat(&req.messages, req.max_tokens, req.temperature, req.top_p, |t| {
+    let r = match chat(&req.messages, &req.images, req.max_tokens, req.temperature, req.top_p, |t| {
         crate::kprint!("{}", t);
         true
     }) {

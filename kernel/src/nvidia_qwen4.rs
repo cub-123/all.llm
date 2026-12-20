@@ -679,7 +679,10 @@ impl NvQwen4 {
 
     /// Un token alla posizione `pos`: `emb` = riga di embedding, `ple` = ingresso del blocco
     /// PLE (d valori ciascuno). Restituisce i logit.
-    pub fn forward(&self, emb: &[f32], ple: &[f32], pos: usize) -> Result<&[f32], String> {
+    /// Un token: `emb` riga di embedding (o vettore dell'immagine), `ple` ingresso del PLE,
+    /// `pos` cella; `p3` posizioni RoPE (t, h, w) della cella e `pb3` della prima cella
+    /// del blocco dell'indicizzatore (per il testo puro tutte uguali all'indice di cella).
+    pub fn forward(&self, emb: &[f32], ple: &[f32], pos: usize, p3: [u32; 3], pb3: [u32; 3]) -> Result<&[f32], String> {
         if pos >= self.ctx {
             return Err(String::from("contesto pieno"));
         }
@@ -707,10 +710,10 @@ impl NvQwen4 {
             (budget / self.blk) as u32,
             (budget % self.blk) as u32,
         ];
-        for (i, v) in vals.iter().enumerate() {
+        for (i, v) in vals.iter().chain(p3.iter()).chain(pb3.iter()).enumerate() {
             self.ctl.w32(i * 4, *v);
         }
-        crate::arch::cpu::clflush_range(self.ctl.pa, 32);
+        crate::arch::cpu::clflush_range(self.ctl.pa, 64);
         let groups = (16 * cells.div_ceil(256)) as u32;
         for &slot in &self.attn_slots {
             let off = slot * QMD_SLOT + canale::QMD_GRID_X[ada() as usize] * 4;

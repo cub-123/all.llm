@@ -18,6 +18,73 @@ use std::io::Write;
 use std::time::Instant;
 
 fn main() {
+    // allm-cli --immagine file.{png,jpg} uscita.rgb: decodifica (prova del decodificatore).
+    {
+        let a: Vec<String> = std::env::args().collect();
+        // allm-cli --smart file: righe "w h a min max -> w' h'" (vettori di prova di Strata).
+        if a.len() == 3 && a[1] == "--smart" {
+            let (mut ok, mut no) = (0, 0);
+            for line in std::fs::read_to_string(&a[2]).expect("lettura").lines() {
+                let v: Vec<i64> = line.split(|c: char| !c.is_ascii_digit()).filter(|x| !x.is_empty()).map(|x| x.parse().unwrap()).collect();
+                if v.len() != 7 {
+                    continue;
+                }
+                let r = allm_llm::visione::smart_resize(v[0] as usize, v[1] as usize, v[2] as usize, v[3], v[4]);
+                if r == (v[5] as usize, v[6] as usize) { ok += 1 } else { no += 1; println!("diverso: {} -> {:?}", line, r) }
+            }
+            println!("smart resize: {} uguali, {} diversi", ok, no);
+            return;
+        }
+        // allm-cli --ridimensiona img.png L A uscita.rgb: bicubico di Pillow (prova).
+        if a.len() == 6 && a[1] == "--ridimensiona" {
+            let img = allm_llm::immagine::decode(&std::fs::read(&a[2]).expect("lettura")).expect("immagine");
+            let f = if std::env::var("ALLM_LANCZOS").is_ok_and(|x| x == "1") { allm_llm::visione::Filter::Lanczos } else { allm_llm::visione::Filter::Bicubic };
+            let r = allm_llm::visione::resize_pillow(&img, a[3].parse().unwrap(), a[4].parse().unwrap(), f);
+            std::fs::write(&a[5], &r.data).expect("scrittura");
+            return;
+        }
+        // allm-cli --visione mmproj.gguf img [token_massimi] [uscita.f32]: codifica un'immagine.
+        if a.len() >= 4 && a[1] == "--visione" {
+            let file = std::fs::read(&a[2]).expect("lettura del modulo visivo");
+            let g = Gguf::parse(&file).expect("GGUF non valido");
+            let mut v = allm_llm::visione::Vision::load(&g).expect("modulo visivo");
+            if std::env::var("ALLM_GELU_TANH").is_ok_and(|x| x == "1") {
+                v.merger_erf = false;
+            }
+            let img = allm_llm::immagine::decode(&std::fs::read(&a[3]).expect("lettura")).expect("immagine");
+            let maxt = a.get(4).map(|s| s.parse().unwrap()).unwrap_or(0);
+            let pic = v.prepare(&img, maxt).expect("preparazione");
+            println!("{:?} {}: immagine {}x{}, patch {}x{}, token {}x{} = {}", v.proj, v.name, img.w, img.h, pic.gw, pic.gh, pic.nx, pic.ny, pic.tokens());
+            let simd = if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") { Simd::Avx2 } else { Simd::Scalar };
+            let par = StdThreads(std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4));
+            let t0 = std::time::Instant::now();
+            let out = v.encode(&pic, &par, simd).expect("codifica");
+            let n = out.len() as f64;
+            let mean = out.iter().map(|&x| x as f64).sum::<f64>() / n;
+            let rms = (out.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>() / n).sqrt();
+            println!("codifica in {:.1} s: {} vettori da {}, media {:.5}, rms {:.5}, primi {:?}", t0.elapsed().as_secs_f64(), pic.tokens(), v.out_dim, mean, rms, &out[..4]);
+            if let Some(o) = a.get(5) {
+                let b: Vec<u8> = out.iter().flat_map(|x| x.to_le_bytes()).collect();
+                std::fs::write(o, b).expect("scrittura");
+            }
+            return;
+        }
+        if a.len() == 4 && a[1] == "--immagine" {
+            let b = std::fs::read(&a[2]).expect("lettura");
+            match allm_llm::immagine::decode(&b) {
+                Ok(img) => {
+                    std::fs::write(&a[3], &img.data).expect("scrittura");
+                    println!("{} {}", img.w, img.h);
+                }
+                Err(e) => {
+                    println!("errore: {}", e);
+                    std::process::exit(1);
+                }
+            }
+            return;
+        }
+    }
+
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {
         eprintln!("uso: {} modello.gguf \"domanda\" [token_max] [thread]", args[0]);
@@ -85,14 +152,38 @@ fn main() {
         "{} ({}): {} strati, {} dim, {} teste ({} KV), vocabolario {}, pesi {} MiB, {:?}",
         c.name, c.arch, c.n_layer, c.n_embd, c.n_head, c.n_head_kv, c.n_vocab, model.weight_bytes() >> 20, simd
     );
-    let prompt = chat_prompt(&c.arch, None, &args[2]);
-    let ids = tk.encode(&prompt, tk.add_bos);
-    println!("prompt_tokens {:?}", ids);
     let par = StdThreads(threads);
-    let mut st = State::new(c, 2048, threads);
+    // Con ALLM_MMPROJ e ALLM_IMMAGINE: l'immagine prima della domanda.
+    let (img_embd, prompt) = match (std::env::var("ALLM_MMPROJ"), std::env::var("ALLM_IMMAGINE")) {
+        (Ok(mp), Ok(im)) => {
+            let pf = std::fs::read(&mp).expect("lettura del modulo visivo");
+            let pg = Gguf::parse(&pf).expect("GGUF non valido");
+            let v = allm_llm::visione::Vision::load(&pg).expect("modulo visivo");
+            let img = allm_llm::immagine::decode(&std::fs::read(&im).expect("lettura")).expect("immagine");
+            let pic = v.prepare(&img, 0).expect("preparazione");
+            let t = Instant::now();
+            let e = v.encode(&pic, &par, simd).expect("codifica");
+            eprintln!("immagine {}x{} -> {} token ({}x{}) in {:.1} s", img.w, img.h, pic.tokens(), pic.nx, pic.ny, t.elapsed().as_secs_f64());
+            let q = format!("{}{}", allm_llm::visione::MARK, args[2]);
+            (Some((e, pic.nx, pic.ny, v.out_dim)), chat_prompt(&c.arch, None, &q))
+        }
+        _ => (None, chat_prompt(&c.arch, None, &args[2])),
+    };
+    let built = match &img_embd {
+        Some((_, nx, ny, _)) => allm_llm::visione::build_prompt(&tk, &prompt, tk.add_bos, &c.arch, &[(*nx, *ny)]).expect("prompt con immagine"),
+        None => allm_llm::visione::Prompt { tokens: tk.encode(&prompt, tk.add_bos), embd: Vec::new(), pos3: None },
+    };
+    let ids = built.tokens.clone();
+    println!("prompt_tokens {:?}", ids.iter().enumerate().filter(|(i, _)| built.embd.get(*i).is_none_or(|e| e.is_none())).map(|(_, t)| *t).collect::<Vec<_>>());
+    let mut st = State::new(c, 4096, threads);
     let t0 = Instant::now();
-    for &t in &ids {
-        model.forward(&mut st, t, &par, simd).unwrap();
+    for (i, &t) in ids.iter().enumerate() {
+        match (built.embd.get(i).copied().flatten(), &img_embd) {
+            (Some((_, row)), Some((e, _, _, d))) => {
+                model.forward_in(&mut st, allm_llm::model::Input::Embd(&e[row * d..(row + 1) * d]), &par, simd).unwrap()
+            }
+            _ => model.forward(&mut st, t, &par, simd).unwrap(),
+        }
     }
     let t_prompt = t0.elapsed();
     let mut sampler = Sampler::greedy();
@@ -222,18 +313,45 @@ fn qwen4(g: &Gguf, tk: &Tokenizer, question: &str, max_new: usize, threads: usiz
         }
         None => String::from(question),
     };
+    let par = StdThreads(threads);
+    // Con ALLM_MMPROJ e ALLM_IMMAGINE: l'immagine prima della domanda (M-RoPE).
+    let img = match (std::env::var("ALLM_MMPROJ"), std::env::var("ALLM_IMMAGINE")) {
+        (Ok(mp), Ok(im)) => {
+            let pf = std::fs::read(&mp).expect("lettura del modulo visivo");
+            let pg = Gguf::parse(&pf).expect("GGUF non valido");
+            let v = allm_llm::visione::Vision::load(&pg).expect("modulo visivo");
+            let image = allm_llm::immagine::decode(&std::fs::read(&im).expect("lettura")).expect("immagine");
+            let pic = v.prepare(&image, 0).expect("preparazione");
+            let t = Instant::now();
+            let e = v.encode(&pic, &par, simd).expect("codifica");
+            eprintln!("immagine {}x{} -> {} token ({}x{}) in {:.1} s", image.w, image.h, pic.tokens(), pic.nx, pic.ny, t.elapsed().as_secs_f64());
+            Some((e, pic.nx, pic.ny, v.out_dim))
+        }
+        _ => None,
+    };
+    let question = if img.is_some() { format!("{}{}", allm_llm::visione::MARK, question) } else { question };
     let prompt = chat_prompt(g.get_str("general.architecture").unwrap_or(""), None, &question);
-    let ids = tk.encode(&prompt, false);
+    let built = match &img {
+        Some((_, nx, ny, _)) => allm_llm::visione::build_prompt(tk, &prompt, false, "qwen4exp", &[(*nx, *ny)]).expect("prompt con immagine"),
+        None => allm_llm::visione::Prompt { tokens: tk.encode(&prompt, false), embd: Vec::new(), pos3: None },
+    };
+    let ids = built.tokens.clone();
     if ids.len() < 200 {
         println!("prompt_tokens {:?}", ids);
     } else {
         println!("prompt_tokens: {} (oltre {} posizioni l'attenzione QSA usa l'indicizzatore)", ids.len(), model.cfg.dense_limit());
     }
-    let par = StdThreads(threads);
     let mut st = State4::new(&model, (ids.len() + max_new + 256).max(2048), threads);
+    if let Some(p3) = &built.pos3 {
+        st.set_positions(p3.clone(), built.next_pos());
+    }
     let t0 = Instant::now();
-    for &t in &ids {
-        model.forward(&mut st, t, &par, simd).unwrap();
+    for (i, &t) in ids.iter().enumerate() {
+        let e = match (built.embd.get(i).copied().flatten(), &img) {
+            (Some((_, row)), Some((e, _, _, d))) => Some(&e[row * d..(row + 1) * d]),
+            _ => None,
+        };
+        model.forward_in(&mut st, t, e, &par, simd).unwrap();
     }
     let t_prompt = t0.elapsed();
     let mut sampler = Sampler::greedy();

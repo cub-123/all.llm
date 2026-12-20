@@ -357,7 +357,7 @@ impl Stack {
             "{{\"versione\":\"{}\",\"cpu\":\"{}\",\"cpu_logiche\":{},\"core_p\":{},\"core_e\":{},\"simd\":\"{}\",\
              \"ram_byte\":{},\"memoria_libera_byte\":{},\"memoria_blocco_max_byte\":{},\"gflops\":{:.0},\"banda_memoria_gbs\":{:.1},\
              \"rete\":\"{}\",\"collegamento\":\"{}\",\"ip\":\"{}\",\"gpu\":\"{}\",\"firmware\":\"{}\",\
-             \"attivo_da_s\":{},\"ora\":\"{}\",\"ora_da_rete\":{},\"download\":{},\"file\":{},\"archivio\":{},\"caricamento\":{},\"modello\":{},\"gpu_elenco\":{}}}",
+             \"attivo_da_s\":{},\"ora\":\"{}\",\"ora_da_rete\":{},\"download\":{},\"file\":{},\"archivio\":{},\"caricamento\":{},\"modello\":{},\"visione\":{},\"gpu_elenco\":{}}}",
             crate::VERSION,
             http::json_escape(&info.cpu),
             info.cpus,
@@ -382,6 +382,7 @@ impl Stack {
             crate::disco::archive_json(),
             crate::ai::load_progress_json(),
             http::MODEL_INFO.lock().clone().unwrap_or_else(|| String::from("null")),
+            crate::ai::vision_file().map_or(String::from("null"), |f| format!("\"{}\"", http::json_escape(&f))),
             crate::gpu::json(&info.gpu_list)
         )
     }

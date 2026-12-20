@@ -766,7 +766,8 @@ impl Server {
                         Reply::Later => c.waiting = true,
                     }
                     c.sent = 0;
-                } else if c.req.len() > 1024 * 1024 {
+                } else if c.req.len() > 32 << 20 {
+                    // 32 MiB: anche immagini in base64 nelle richieste delle API.
                     c.resp = response("413 Payload Too Large", "text/plain", b"Richiesta troppo grande");
                     c.sent = 0;
                 } else if !s.may_recv() && !c.req.is_empty() {

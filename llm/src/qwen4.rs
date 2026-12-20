@@ -200,11 +200,13 @@ fn rms_blocks(x: &[f32], w: &[f32], n: usize, eps: f32, out: &mut [f32]) {
     }
 }
 
-/// RoPE NEOX sulle prime `dims` dimensioni di `x` (coppie i, i + dims/2).
-fn rope_partial(x: &mut [f32], dims: usize, pos: usize, theta: f32) {
+/// RoPE NEOX sulle prime `dims` dimensioni di `x` (coppie i, i + dims/2). M-RoPE
+/// interlacciata delle immagini: la coppia i prende la posizione dell'asse i % 3 (t, h, w;
+/// per il testo i tre valori coincidono).
+fn rope_partial(x: &mut [f32], dims: usize, pos: [usize; 3], theta: f32) {
     let half = dims / 2;
     for i in 0..half {
-        let (c, s) = rope_cos_sin(theta, dims, pos, i);
+        let (c, s) = rope_cos_sin(theta, dims, pos[i % 3], i);
         let (a, b) = (x[i], x[i + half]);
         x[i] = a * c - b * s;
         x[i + half] = a * s + b * c;
@@ -415,11 +417,32 @@ pub struct State4 {
     ple_hist: Vec<f32>,
     /// Ultimi due token (per l'hash del PLE), il più recente prima; -1 = nessuno.
     prev: [i64; 2],
+    /// Posizioni M-RoPE (t, h, w) delle celle di un prompt con immagini; oltre la tabella
+    /// la cella c ha posizione c + `pos_delta` su tutti e tre gli assi.
+    pos3: Vec<[u32; 3]>,
+    pos_delta: i64,
     pub logits: Vec<f32>,
     scratch: Scratch,
 }
 
 impl State4 {
+    /// Posizioni M-RoPE del prompt (dalla cella 0) e posizione della cella che lo segue.
+    pub fn set_positions(&mut self, table: Vec<[u32; 3]>, next: u32) {
+        self.pos_delta = next as i64 - table.len() as i64;
+        self.pos3 = table;
+    }
+
+    /// Posizione (t, h, w) della cella `cell`.
+    pub fn pos_of(&self, cell: usize) -> [usize; 3] {
+        match self.pos3.get(cell) {
+            Some(p) => [p[0] as usize, p[1] as usize, p[2] as usize],
+            None => {
+                let p = (cell as i64 + self.pos_delta).max(0) as usize;
+                [p; 3]
+            }
+        }
+    }
+
     pub fn new(m: &Model4, ctx: usize, threads: usize) -> Self {
         let c = &m.cfg;
         let n_gdn = (0..c.n_layer).filter(|&l| !c.is_qsa(l)).count();
@@ -438,6 +461,8 @@ impl State4 {
             idx_tail: (0..n_qsa).map(|_| vec![0.0; c.idx_block * c.idx_dim]).collect(),
             ple_hist: vec![0.0; 9 * c.hc * c.d],
             prev: [-1, -1],
+            pos3: Vec::new(),
+            pos_delta: 0,
             logits: vec![0.0; c.n_vocab],
             scratch: Scratch::new((c.hc * c.d).max(conv_ch), threads.max(1)),
         }
@@ -446,6 +471,8 @@ impl State4 {
     /// Ricomincia da capo (stato ricorrente e storie a zero).
     pub fn reset(&mut self) {
         self.pos = 0;
+        self.pos3.clear();
+        self.pos_delta = 0;
         for s in self.gdn_state.iter_mut().chain(self.gdn_hist.iter_mut()) {
             s.fill(0.0);
         }
@@ -690,6 +717,7 @@ impl Model4<'_> {
         let c = &self.cfg;
         let (nh, nkv, hd) = (c.n_head, c.n_head_kv, c.head_dim);
         let pos = st.pos;
+        let p3 = st.pos_of(pos);
         let mut qg = vec![0.0; nh * 2 * hd];
         quant::matvec(par, simd, q, x, &mut qg, &mut st.scratch);
         let mut kk = vec![0.0; nkv * hd];
@@ -700,12 +728,12 @@ impl Model4<'_> {
         for h in 0..nh {
             let src = &qg[h * 2 * hd..h * 2 * hd + hd];
             rms_blocks(src, q_norm, hd, c.eps, &mut qh[h * hd..(h + 1) * hd]);
-            rope_partial(&mut qh[h * hd..(h + 1) * hd], c.rope_dims, pos, c.rope_theta);
+            rope_partial(&mut qh[h * hd..(h + 1) * hd], c.rope_dims, p3, c.rope_theta);
         }
         let mut kn = vec![0.0; nkv * hd];
         for g in 0..nkv {
             rms_blocks(&kk[g * hd..(g + 1) * hd], k_norm, hd, c.eps, &mut kn[g * hd..(g + 1) * hd]);
-            rope_partial(&mut kn[g * hd..(g + 1) * hd], c.rope_dims, pos, c.rope_theta);
+            rope_partial(&mut kn[g * hd..(g + 1) * hd], c.rope_dims, p3, c.rope_theta);
         }
         let base = pos * nkv * hd;
         for i in 0..nkv * hd {
@@ -720,7 +748,7 @@ impl Model4<'_> {
         let mut iqn = vec![0.0; ih * id];
         for h in 0..ih {
             rms_blocks(&iq[h * id..(h + 1) * id], idx_qn, id, c.eps, &mut iqn[h * id..(h + 1) * id]);
-            rope_partial(&mut iqn[h * id..(h + 1) * id], c.rope_dims, pos, c.rope_theta);
+            rope_partial(&mut iqn[h * id..(h + 1) * id], c.rope_dims, p3, c.rope_theta);
         }
         let mut raw = vec![0.0; id];
         quant::matvec(par, simd, idx_k, x, &mut raw, &mut st.scratch);
@@ -741,7 +769,9 @@ impl Model4<'_> {
             }
             let pk = &mut st.idx_pooled[qi][b * id..(b + 1) * id];
             rms_blocks(&mean, idx_kn, id, c.eps, pk);
-            rope_partial(pk, c.rope_dims, b * blk, c.rope_theta);
+            let pb = st.pos_of(b * blk);
+            let pk = &mut st.idx_pooled[qi][b * id..(b + 1) * id];
+            rope_partial(pk, c.rope_dims, pb, c.rope_theta);
         }
         let n_kv = pos + 1;
         let cells = self.select_cells(&st.idx_pooled[qi], &iqn, n_kv);
@@ -875,6 +905,12 @@ impl Model4<'_> {
 
     /// Un token alla posizione `st.pos` (che avanza); i logit restano in `st.logits`.
     pub fn forward(&self, st: &mut State4, token: u32, par: &dyn Parallel, simd: Simd) -> Result<(), String> {
+        self.forward_in(st, token, None, par, simd)
+    }
+
+    /// Come `forward`; con `embd` il vettore (per esempio un pezzo d'immagine) prende il
+    /// posto della riga dell'embedding, mentre il PLE vede ancora `token`.
+    pub fn forward_in(&self, st: &mut State4, token: u32, embd: Option<&[f32]>, par: &dyn Parallel, simd: Simd) -> Result<(), String> {
         let c = &self.cfg;
         if st.pos >= st.ctx {
             return Err(String::from("contesto pieno"));
@@ -883,7 +919,11 @@ impl Model4<'_> {
             return Err(String::from("token fuori dal vocabolario"));
         }
         let mut e = vec![0.0; c.d];
-        self.tok_embd.dequant_row(token as usize, &mut e);
+        match embd {
+            Some(v) if v.len() == c.d => e.copy_from_slice(v),
+            Some(v) => return Err(format!("vettore d'ingresso di {} valori invece di {}", v.len(), c.d)),
+            None => self.tok_embd.dequant_row(token as usize, &mut e),
+        }
         for s in 0..c.hc {
             st.r[s * c.d..(s + 1) * c.d].copy_from_slice(&e);
         }

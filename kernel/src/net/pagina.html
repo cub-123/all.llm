@@ -41,6 +41,8 @@
   td.r { text-align:right; white-space:nowrap; }
   #msgs { display:flex; flex-direction:column; gap:10px; max-height:55vh; min-height:120px; overflow-y:auto; padding:4px 2px 10px; }
   .msg { padding:10px 12px; border-radius:10px; white-space:pre-wrap; overflow-wrap:anywhere; max-width:85%; }
+  .msg img, #imgs img { display:block; max-width:240px; max-height:180px; border-radius:6px; margin-bottom:6px; }
+  #imgs { display:flex; gap:6px; flex-wrap:wrap; } #imgs img { cursor:pointer; margin:0; max-height:64px; }
   .me { align-self:flex-end; background:var(--me); }
   .ai { align-self:flex-start; background:var(--ai); }
   .meta { font-size:12px; color:var(--dim); margin-top:4px; }
@@ -55,8 +57,11 @@
     <div id="msgs"></div>
     <form id="chat">
       <textarea id="q" placeholder="Scrivi un messaggio (Invio per inviare, Maiusc+Invio per andare a capo)" rows="2"></textarea>
-      <div style="display:flex;flex-direction:column;gap:6px"><button id="send">Invia</button><button type="button" class="sec" id="new">Nuova</button></div>
+      <div style="display:flex;flex-direction:column;gap:6px"><button id="send">Invia</button><button type="button" class="sec" id="new">Nuova</button>
+        <button type="button" class="sec" id="addimg" title="Allega un'immagine (PNG o JPEG) per i modelli con il modulo visivo">Immagine</button>
+        <input type="file" id="imgfile" accept="image/png,image/jpeg" multiple hidden></div>
     </form>
+    <div id="imgs" title="Immagini allegate al prossimo messaggio (clic per toglierle)"></div>
   </section>
   <section class="wide"><h2><span>Modelli</span><span id="fit" class="dim" style="text-transform:none;letter-spacing:0"></span></h2>
     <div class="tabs"><button class="tab on" data-t="ol">Ollama</button><button class="tab" data-t="hf">Hugging Face</button><button class="tab" data-t="url">Indirizzo</button></div>
@@ -117,6 +122,8 @@ const durata = s => s < 1 ? 'meno di 1 s' : s < 60 ? Math.round(s) + ' s' : s < 
 const mib = b => b >= 1073741824 ? (b / 1073741824).toFixed(1).replace('.', ',') + ' GiB' : (b / 1048576).toFixed(0) + ' MiB';
 // Modello diviso in più file ("nome-00002-of-00003.gguf"): [pezzo, pezzi] oppure null.
 const parte = n => { const m = /-(\d{5})-of-(\d{5})\.gguf$/.exec(n); return m && +m[2] > 1 ? [+m[1], +m[2]] : null; };
+// Moduli visivi (mmproj): non si caricano da soli, li prende il modello di testo adatto.
+const mmproj = n => /^mmproj/i.test(n) && n.endsWith('.gguf');
 const esc = s => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 function dur(s) { const h = Math.floor(s/3600), m = Math.floor(s/60)%60; return (h ? h+' h ' : '') + m + ' min ' + (s%60) + ' s'; }
 let loaded = null, busy = false, history = [], stato = {};
@@ -164,11 +171,11 @@ async function aggiorna() {
     loaded = s.modello;
     const cl = s.caricamento;
     $('mod').textContent = cl ? 'caricamento di ' + cl.file + ' dall\'SSD: ' + Math.floor(100 * cl.letti / Math.max(cl.totale, 1)) + ' % di ' + gib(cl.totale) :
-      loaded ? loaded.nome + ' · contesto ' + loaded.contesto + (loaded.dispositivo ? ' · su ' + loaded.dispositivo : '') + (loaded.token_al_secondo ? ' · ' + loaded.token_al_secondo + ' token/s' : '') :
+      loaded ? loaded.nome + ' · contesto ' + loaded.contesto + (loaded.dispositivo ? ' · su ' + loaded.dispositivo : '') + (loaded.token_al_secondo ? ' · ' + loaded.token_al_secondo + ' token/s' : '') + (s.visione ? ' · legge le immagini' : '') :
       caricando ? 'caricamento di ' + caricando + '…' : 'nessun modello caricato: scaricalo e caricalo qui sotto';
     if (loaded || cl === null && caricando && Date.now() - caricandoDa > 15000) caricando = '';
     // Scelta del modello sopra la chat: si ricostruisce solo se l'elenco cambia.
-    const models = s.file.filter(f => f.nome.endsWith('.gguf') && !(parte(f.nome) && parte(f.nome)[0] > 1)).map(f => f.nome);
+    const models = s.file.filter(f => f.nome.endsWith('.gguf') && !mmproj(f.nome) && !(parte(f.nome) && parte(f.nome)[0] > 1)).map(f => f.nome);
     const key = models.join('\n') + '|' + (loaded ? loaded.file : '');
     if (key != mselKey && document.activeElement != $('msel')) {
       mselKey = key;
@@ -203,7 +210,8 @@ async function aggiorna() {
       if (pz && pz[0] > 1) return '<tr><td>' + esc(f.nome) + ' <span class="tag' + (f.ssd ? ' ok' : '') + '">' + (f.ssd ? 'SSD' : 'RAM') + '</span></td><td>' + mib(f.byte) +
         '</td><td><small>SHA-256 ' + f.sha256.slice(0, 16) + '…</small></td><td class="r"><small>pezzo ' + pz[0] + ' di ' + pz[1] + '</small></td></tr>';
       return '<tr><td>' + esc(f.nome) + ' <span class="tag' + (f.ssd ? ' ok' : '') + '">' + (f.ssd ? 'SSD' : 'RAM') + '</span></td><td>' + mib(f.byte) + '</td><td><small>SHA-256 ' + f.sha256.slice(0, 16) + '…</small></td><td class="r">' +
-        (f.nome.endsWith('.gguf') ? (active ? '<span class="ok">in uso</span> <button class="sec" onclick="carica(' + n + ')">Ricarica</button> ' : '<button class="sec" onclick="carica(' + n + ')">Carica</button> ') : '') +
+        (mmproj(f.nome) ? (s.visione == f.nome ? '<span class="ok">modulo visivo in uso</span> ' : '<small class="dim">modulo visivo</small> ') :
+         f.nome.endsWith('.gguf') ? (active ? '<span class="ok">in uso</span> <button class="sec" onclick="carica(' + n + ')">Ricarica</button> ' : '<button class="sec" onclick="carica(' + n + ')">Carica</button> ') : '') +
         '<button class="sec" onclick="elimina(' + n + ')">Elimina</button></td></tr>';
     }).join('') : '<tr><td class="dim">nessun file: scegline uno qui sopra</td></tr>';
   } catch (e) {}
@@ -324,12 +332,35 @@ function bubble(cls, text) {
   $('msgs').appendChild(d); $('msgs').scrollTop = $('msgs').scrollHeight; return d;
 }
 
+// Immagini allegate: ridotte nel browser (lato massimo 2048 px) e mandate come data URI
+// nel formato a parti di OpenAI.
+let pending = [];
+function showPending() {
+  $('imgs').innerHTML = '';
+  pending.forEach((u, i) => { const im = document.createElement('img'); im.src = u; im.onclick = () => { pending.splice(i, 1); showPending(); }; $('imgs').appendChild(im); });
+}
+$('addimg').onclick = () => $('imgfile').click();
+$('imgfile').onchange = async () => {
+  for (const f of $('imgfile').files) {
+    const url = await new Promise(ok => { const r = new FileReader(); r.onload = () => ok(r.result); r.readAsDataURL(f); });
+    const im = new Image(); await new Promise(ok => { im.onload = ok; im.onerror = ok; im.src = url; });
+    const k = Math.min(1, 2048 / Math.max(im.width || 1, im.height || 1));
+    if (k < 1 || f.size > 4e6) {
+      const c = document.createElement('canvas'); c.width = Math.round(im.width * k); c.height = Math.round(im.height * k);
+      c.getContext('2d').drawImage(im, 0, 0, c.width, c.height);
+      pending.push(c.toDataURL('image/jpeg', 0.92));
+    } else pending.push(url);
+  }
+  $('imgfile').value = ''; showPending();
+};
 async function invia() {
   const text = $('q').value.trim();
-  if (!text || busy) return;
+  if ((!text && !pending.length) || busy) return;
   busy = true; $('send').disabled = true; $('q').value = '';
-  history.push({role: 'user', content: text});
-  bubble('me', text);
+  const imgs = pending; pending = []; showPending();
+  history.push({role: 'user', content: imgs.length ? [...imgs.map(u => ({type: 'image_url', image_url: {url: u}})), {type: 'text', text}] : text});
+  const me = bubble('me', text);
+  imgs.forEach(u => { const im = document.createElement('img'); im.src = u; me.insertBefore(im, me.firstChild); });
   const out = bubble('ai', '…');
   const meta = document.createElement('div'); meta.className = 'meta';
   let reply = '', n = 0; const t0 = performance.now(); let first = 0;
@@ -364,7 +395,7 @@ async function invia() {
 
 $('chat').onsubmit = e => { e.preventDefault(); invia(); };
 $('q').onkeydown = e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); invia(); } };
-$('new').onclick = () => { history = []; $('msgs').innerHTML = ''; $('q').focus(); };
+$('new').onclick = () => { history = []; pending = []; showPending(); $('msgs').innerHTML = ''; $('q').focus(); };
 // Cambio di modello dal menu sopra la chat (la conversazione ricomincia).
 $('msel').onchange = () => {
   const m = $('msel').value;

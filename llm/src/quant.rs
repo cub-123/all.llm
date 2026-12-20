@@ -401,3 +401,101 @@ pub fn matvec(par: &dyn Parallel, simd: Simd, w: &Tensor, x: &[f32], y: &mut [f3
         });
     }
 }
+
+/// Y = X Wᵀ per `n` vettori: `x` è n × cols (un vettore dopo l'altro), `y` n × rows. Per
+/// i moduli visivi (migliaia di patch per immagine): ogni thread decodifica in f32 un
+/// gruppo di righe di W (al massimo `MM_ROWS`) e lo moltiplica per tutti i vettori a
+/// blocchi di `MM_TOK`, con un nucleo AVX2 da 4 righe × 4 vettori.
+pub fn matmul(par: &dyn Parallel, simd: Simd, w: &Tensor, x: &[f32], n: usize, y: &mut [f32]) {
+    const MM_ROWS: usize = 128;
+    const MM_TOK: usize = 32;
+    let (rows, cols) = (w.rows, w.cols);
+    assert!(x.len() >= n * cols && y.len() >= n * rows);
+    let chunks = rows.div_ceil(MM_ROWS);
+    let yp = SyncPtr(y.as_mut_ptr());
+    let next = core::sync::atomic::AtomicUsize::new(0);
+    par.run(&|_t| {
+        let yp = yp;
+        let mut wf = vec![0.0f32; MM_ROWS.min(rows) * cols];
+        loop {
+            let ch = next.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            if ch >= chunks {
+                break;
+            }
+            let (r0, r1) = (ch * MM_ROWS, ((ch + 1) * MM_ROWS).min(rows));
+            for r in r0..r1 {
+                w.dequant_row(r, &mut wf[(r - r0) * cols..(r - r0 + 1) * cols]);
+            }
+            let mut t0 = 0;
+            while t0 < n {
+                let t1 = (t0 + MM_TOK).min(n);
+                let mut r = r0;
+                while r < r1 {
+                    let rb = (r1 - r).min(4);
+                    let mut t = t0;
+                    while t < t1 {
+                        let tb = (t1 - t).min(4);
+                        let mut acc = [[0.0f32; 4]; 4];
+                        let wr = |i: usize| &wf[(r - r0 + i) * cols..(r - r0 + i + 1) * cols];
+                        let xr = |j: usize| &x[(t + j) * cols..(t + j + 1) * cols];
+                        if rb == 4 && tb == 4 && cols % 8 == 0 && simd == Simd::Avx2 {
+                            #[cfg(target_arch = "x86_64")]
+                            unsafe {
+                                mm_4x4_avx2([wr(0), wr(1), wr(2), wr(3)], [xr(0), xr(1), xr(2), xr(3)], &mut acc)
+                            };
+                        } else {
+                            for i in 0..rb {
+                                for j in 0..tb {
+                                    acc[i][j] = dot_f32(wr(i), xr(j));
+                                }
+                            }
+                        }
+                        for i in 0..rb {
+                            for j in 0..tb {
+                                unsafe { *yp.0.add((t + j) * rows + r + i) = acc[i][j] };
+                            }
+                        }
+                        t += tb;
+                    }
+                    r += rb;
+                }
+                t0 = t1;
+            }
+        }
+    });
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn mm_4x4_avx2(w: [&[f32]; 4], x: [&[f32]; 4], out: &mut [[f32; 4]; 4]) {
+    use core::arch::x86_64::*;
+    unsafe {
+        let cols = w[0].len();
+        let mut acc = [[_mm256_setzero_ps(); 4]; 4];
+        let mut k = 0;
+        while k < cols {
+            let wv = [
+                _mm256_loadu_ps(w[0].as_ptr().add(k)),
+                _mm256_loadu_ps(w[1].as_ptr().add(k)),
+                _mm256_loadu_ps(w[2].as_ptr().add(k)),
+                _mm256_loadu_ps(w[3].as_ptr().add(k)),
+            ];
+            for j in 0..4 {
+                let xv = _mm256_loadu_ps(x[j].as_ptr().add(k));
+                for i in 0..4 {
+                    acc[i][j] = _mm256_fmadd_ps(wv[i], xv, acc[i][j]);
+                }
+            }
+            k += 8;
+        }
+        for i in 0..4 {
+            for j in 0..4 {
+                let a = acc[i][j];
+                let s = _mm_add_ps(_mm256_extractf128_ps(a, 1), _mm256_castps256_ps128(a));
+                let s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+                let s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
+                out[i][j] = _mm_cvtss_f32(s);
+            }
+        }
+    }
+}

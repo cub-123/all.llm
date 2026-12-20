@@ -472,8 +472,10 @@ layout(push_constant) uniform P {
 shared float hv[HD];
 
 // RMSNorm su `n` valori (i thread oltre n danno 0) con il peso w, poi RoPE NEOX sulle
-// prime 64 dimensioni alla posizione `pos`. La chiamano tutti i thread del gruppo.
-float norm_rope(float val, uint n, float w, uint pos) {
+// prime 64 dimensioni alle posizioni `pos` (M-RoPE delle immagini: la coppia i prende
+// l'asse i % 3 = t, h, w; per il testo i tre valori coincidono). La chiamano tutti i
+// thread del gruppo.
+float norm_rope(float val, uint n, float w, uvec3 pos) {
     uint i = gl_LocalInvocationID.x;
     bool live = i < n;
     float s = group_sum(live ? val * val : 0.0);
@@ -485,8 +487,9 @@ float norm_rope(float val, uint n, float w, uint pos) {
         uint pair = i & 31u;
         bool first = i < 32u;
         uint jj = first ? i + 32u : i - 32u;
-        float c = p.rope.v[pos * 64u + 2u * pair];
-        float sn = p.rope.v[pos * 64u + 2u * pair + 1u];
+        uint pp = pos[pair % 3u];
+        float c = p.rope.v[pp * 64u + 2u * pair];
+        float sn = p.rope.v[pp * 64u + 2u * pair + 1u];
         float x0 = first ? hv[i] : hv[jj];
         float x1 = first ? hv[jj] : hv[i];
         r = first ? x0 * c - x1 * sn : x0 * sn + x1 * c;
@@ -499,19 +502,22 @@ void main() {
     uint g = gl_WorkGroupID.x;
     uint lid = gl_LocalInvocationID.x;
     uint pos = p.ctl.v[0];
+    // Posizioni RoPE della cella (ctl 8..10) e della prima cella del blocco (11..13).
+    uvec3 p3 = uvec3(p.ctl.v[8], p.ctl.v[9], p.ctl.v[10]);
+    uvec3 pb3 = uvec3(p.ctl.v[11], p.ctl.v[12], p.ctl.v[13]);
     if (g < NH) {
-        float r = norm_rope(p.qg.v[g * 2u * HD + lid], HD, p.qn.v[lid], pos);
+        float r = norm_rope(p.qg.v[g * 2u * HD + lid], HD, p.qn.v[lid], p3);
         p.qh.v[g * HD + lid] = r;
     } else if (g < NH + NKV) {
         uint h = g - NH;
-        float r = norm_rope(p.k.v[h * HD + lid], HD, p.kn.v[lid], pos);
+        float r = norm_rope(p.k.v[h * HD + lid], HD, p.kn.v[lid], p3);
         uint o = pos * NKV * HD + h * HD + lid;
         p.kc.v[o] = float16_t(r);
         p.vc.v[o] = float16_t(p.v.v[h * HD + lid]);
     } else if (g < NH + NKV + IH) {
         uint h = g - NH - NKV;
         float x = lid < ID ? p.iq.v[h * ID + lid] : 0.0;
-        float r = norm_rope(x, ID, lid < ID ? p.iqn.v[lid] : 0.0, pos);
+        float r = norm_rope(x, ID, lid < ID ? p.iqn.v[lid] : 0.0, p3);
         if (lid < ID) {
             p.iqh.v[h * ID + lid] = r;
         }
@@ -531,7 +537,7 @@ void main() {
                 m /= float(BLK);
             }
             uint b = pos / BLK;
-            float r = norm_rope(m, ID, lid < ID ? p.ikn.v[lid] : 0.0, b * BLK);
+            float r = norm_rope(m, ID, lid < ID ? p.ikn.v[lid] : 0.0, pb3);
             if (lid < ID) {
                 p.pooled.v[b * ID + lid] = r;
             }

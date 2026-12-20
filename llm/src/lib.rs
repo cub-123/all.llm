@@ -17,12 +17,14 @@
 extern crate alloc;
 
 pub mod gguf;
+pub mod immagine;
 pub mod kquant;
 pub mod model;
 pub mod quant;
 pub mod qwen4;
 pub mod sampler;
 pub mod tokenizer;
+pub mod visione;
 
 #[cfg(test)]
 mod tests;
