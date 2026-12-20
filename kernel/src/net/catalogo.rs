@@ -224,6 +224,15 @@ pub fn hf_files_json(body: &[u8], arch: &str) -> Result<String, String> {
         } else if lower.contains("mmproj") {
             c.ok = false;
             c.reason = String::from("proiettore per immagini, non un modello di testo");
+        } else if lower.contains("imatrix") {
+            c.ok = false;
+            c.reason = String::from("dati per la quantizzazione (imatrix), non un modello");
+        } else if lower.starts_with("mtp-") || path.to_ascii_lowercase().contains("mtp/") {
+            c.ok = false;
+            c.reason = String::from("solo lo strato MTP (decodifica speculativa), non un modello completo");
+        } else if lower.starts_with("dflash") {
+            c.ok = false;
+            c.reason = String::from("modello di bozza per la decodifica speculativa (DFlash), non da usare da solo");
         } else if ud_low && c.ok {
             c.ok = false;
             c.reason = String::from("build Unsloth Dynamic con alcuni tensori in formati IQ (IQ4_NL, IQ4_XS), non ancora supportati");
