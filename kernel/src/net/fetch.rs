@@ -62,9 +62,22 @@ pub fn url_encode(s: &str) -> String {
 pub enum Target {
     /// Risposta tenuta in memoria (al massimo `max` byte).
     Memory { max: usize },
-    /// File nella memoria per i modelli, registrato con `name` a fine download.
+    /// File registrato con `name` a fine download: i modelli (`.gguf`) vanno nell'archivio
+    /// dell'SSD se c'è, gli altri file (e i modelli senza SSD) nella memoria per i modelli.
     File { name: String, expected_sha256: Option<String> },
 }
+
+/// Scaricamento verso l'archivio dell'SSD: posizione del file nella partizione dati,
+/// buffer DMA, byte nel buffer, byte già scritti.
+struct DiskOut {
+    off: u64,
+    buf: u64,
+    fill: usize,
+    written: u64,
+}
+
+/// Buffer di scrittura sull'SSD (si scrive a pezzi da 4 MiB).
+const DISK_BUF: usize = 4 << 20;
 
 #[derive(PartialEq, Eq, Clone, Copy, Debug)]
 pub enum State {
@@ -99,6 +112,7 @@ pub struct Fetch {
     chunk_line: Vec<u8>,
     pub body: Vec<u8>,
     dest: u64,
+    disk: Option<DiskOut>,
     pub received: u64,
     sha: Sha256,
     pub sha_hex: String,
@@ -142,6 +156,7 @@ impl Fetch {
             chunk_line: Vec::new(),
             body: Vec::new(),
             dest: 0,
+            disk: None,
             received: 0,
             sha: Sha256::new(),
             sha_hex: String::new(),
@@ -179,8 +194,17 @@ impl Fetch {
             crate::phys::free(self.dest, self.total.unwrap_or(0));
             self.dest = 0;
         }
+        self.drop_disk();
         self.state = State::Failed;
         self.error = why;
+    }
+
+    /// Scaricamento sull'SSD non riuscito: lo spazio prenotato torna libero.
+    fn drop_disk(&mut self) {
+        if let Some(d) = self.disk.take() {
+            crate::disco::archive_cancel();
+            crate::phys::free(d.buf, DISK_BUF as u64);
+        }
     }
 
     /// Nuova richiesta verso `location` (redirect).
@@ -223,7 +247,23 @@ impl Fetch {
             Target::File { .. } => {
                 let total = self.total.unwrap_or(0);
                 let n = data.len().min((total - self.received) as usize);
-                unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), (self.dest + self.received) as *mut u8, n) };
+                match self.disk.as_mut() {
+                    Some(d) => {
+                        let mut src = &data[..n];
+                        while !src.is_empty() {
+                            let k = src.len().min(DISK_BUF - d.fill);
+                            unsafe { core::ptr::copy_nonoverlapping(src.as_ptr(), (d.buf + d.fill as u64) as *mut u8, k) };
+                            d.fill += k;
+                            src = &src[k..];
+                            if d.fill == DISK_BUF {
+                                crate::disco::archive_write(d.off + d.written, d.buf, DISK_BUF)?;
+                                d.written += DISK_BUF as u64;
+                                d.fill = 0;
+                            }
+                        }
+                    }
+                    None => unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), (self.dest + self.received) as *mut u8, n) },
+                }
                 self.sha.update(&data[..n]);
                 self.received += n as u64;
             }
@@ -310,9 +350,20 @@ impl Fetch {
                 return Err(format!("risposta del server: {}", first));
             }
             self.total = length;
-            if let Target::File { .. } = self.target {
+            if let Target::File { name, .. } = &self.target {
                 let len = length.ok_or_else(|| String::from("il server non indica la dimensione del file"))?;
                 let gib = |b: u64| format!("{:.1} GiB", b as f64 / (1u64 << 30) as f64).replace('.', ",");
+                // I modelli vanno nell'archivio dell'SSD, se c'è (restano dopo un riavvio).
+                if name.to_ascii_lowercase().ends_with(".gguf") && crate::disco::archive_ready() {
+                    let off = crate::disco::archive_reserve(len)?;
+                    let Some(buf) = crate::phys::alloc(DISK_BUF as u64, 4096, None) else {
+                        crate::disco::archive_cancel();
+                        return Err(String::from("memoria insufficiente per il buffer dell'SSD"));
+                    };
+                    self.disk = Some(DiskOut { off, buf, fill: 0, written: 0 });
+                    self.state = State::Body;
+                    return self.plain(sockets, &rest);
+                }
                 let dest = crate::phys::alloc(len, 2 << 20, None).ok_or_else(|| {
                     format!(
                         "memoria insufficiente: il file è di {}, il blocco libero più grande è di {}",
@@ -339,32 +390,53 @@ impl Fetch {
         self.close_socket(sockets);
         self.finished = Some(now);
         if let Target::File { name, expected_sha256 } = &self.target {
-            self.sha_hex = sha256::hex(&core::mem::take(&mut self.sha).finish());
+            let name = name.clone();
+            let sha = core::mem::take(&mut self.sha).finish();
+            self.sha_hex = sha256::hex(&sha);
+            let mut why = None;
             if let Some(exp) = expected_sha256 {
                 if !exp.is_empty() && !exp.eq_ignore_ascii_case(&self.sha_hex) {
-                    let why = format!("SHA-256 diverso da quello atteso ({} invece di {})", self.sha_hex, exp);
-                    crate::phys::free(self.dest, self.total.unwrap_or(0));
-                    self.dest = 0;
-                    self.state = State::Failed;
-                    self.error = why;
-                    return;
+                    why = Some(format!("SHA-256 diverso da quello atteso ({} invece di {})", self.sha_hex, exp));
                 }
             }
+            // Sull'SSD: l'ultimo pezzo (completato a un multiplo del blocco), poi la tabella.
             let total = self.total.unwrap_or(self.received);
+            if let (None, Some(d)) = (&why, self.disk.as_mut()) {
+                let bs = crate::disco::archive_block() as usize;
+                let padded = d.fill.div_ceil(bs) * bs;
+                unsafe { core::ptr::write_bytes((d.buf + d.fill as u64) as *mut u8, 0, padded - d.fill) };
+                let r = if padded > 0 { crate::disco::archive_write(d.off + d.written, d.buf, padded) } else { Ok(()) };
+                why = r.and_then(|_| crate::disco::archive_commit(&name, d.off, total, sha)).err().map(|e| format!("SSD: {}", e));
+            }
+            if let Some(why) = why {
+                if self.dest != 0 {
+                    crate::phys::free(self.dest, self.total.unwrap_or(0));
+                    self.dest = 0;
+                }
+                self.drop_disk();
+                self.state = State::Failed;
+                self.error = why;
+                return;
+            }
+            let disk = self.disk.take().map(|d| {
+                crate::phys::free(d.buf, DISK_BUF as u64);
+                d.off
+            });
             let secs = ((now - self.started).total_micros() as f64 / 1e6).max(1e-6);
             let verified = if expected_sha256.as_ref().is_some_and(|e| !e.is_empty()) { ", verificato" } else { "" };
             events.push(format!(
-                "  \x1b[92m[ ok ]\x1b[0m Scaricato {} ({} MiB in {:.1} s, {:.0} MB/s) - SHA-256 {}{}",
+                "  \x1b[92m[ ok ]\x1b[0m Scaricato {} ({} MiB in {:.1} s, {:.0} MB/s{}) - SHA-256 {}{}",
                 name,
                 total >> 20,
                 secs,
                 total as f64 / secs / 1e6,
+                if disk.is_some() { ", salvato sull'SSD" } else { "" },
                 self.sha_hex,
                 verified
             ));
             let mut files = FILES.lock();
-            files.retain(|f| &f.name != name);
-            files.push(MemFile { name: name.clone(), addr: self.dest, len: total, sha256: self.sha_hex.clone() });
+            files.retain(|f| f.name != name);
+            files.push(MemFile { name, addr: self.dest, len: total, sha256: self.sha_hex.clone(), disk });
         }
         self.state = State::Done;
     }

@@ -4,13 +4,23 @@
 #  2) avvio dal solo SSD (kernel di base);
 #  3) aggiornamento di prova firmato: avvio una volta dal posto B, poi riavvio automatico;
 #  4) di nuovo il kernel di base; 5) aggiornamento definitivo: avvio dal posto A;
-#  6) una firma sbagliata viene rifiutata; firmware della GPU salvati sull'SSD e ritrovati.
+#  6) una firma sbagliata viene rifiutata; firmware della GPU salvati sull'SSD e ritrovati;
+#  archivio dei modelli: un file .gguf scaricato va sull'SSD, resta dopo i riavvii, si
+#  elimina (con build/modelli/Qwen3-0.6B-Q8_0.gguf, se c'è, anche caricamento dall'SSD e chat).
+#
+# Per provare un modello grande: ALLM_SSD_MODELLO=build/modelli/x.gguf ALLM_SSD_GB=48
+# ALLM_SSD_MEM=32G ALLM_SSD_CPUS=16 (disco, RAM e processori della macchina virtuale).
 set -euo pipefail
 
 build=build
 efi="$build/allm.efi"
 here="$(cd "$(dirname "$0")" && pwd)"
 api="http://127.0.0.1:${ALLM_HTTP_PORT:-18080}"
+web_port="${ALLM_WEB_PORT:-18000}"
+piccolo="${ALLM_SSD_MODELLO:-$here/../build/modelli/Qwen3-0.6B-Q8_0.gguf}"
+piccolo_nome=$(basename "$piccolo")
+# Attese proporzionali al modello (almeno 2 minuti; 20 MB/s per scaricarlo e leggerlo).
+attesa=$(( $( [ -f "$piccolo" ] && stat -L -c %s "$piccolo" || echo 0) / 20000000 + 120 ))
 
 find_first() { for f in "$@"; do [ -f "$f" ] && { echo "$f"; return; }; done; }
 ovmf_code=$(find_first /usr/share/OVMF/OVMF_CODE_4M.fd /usr/share/OVMF/OVMF_CODE.fd /usr/share/edk2/x64/OVMF_CODE.4m.fd /usr/share/qemu/edk2-x86_64-code.fd)
@@ -21,7 +31,7 @@ key="$build/ssd-chiave"
 [ -f "$key" ] || head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$key"
 ALLM_INSTALLA=1 ALLM_CHIAVE="$key" "$here/mkimage.sh" "$efi" "$build/installa.img" >/dev/null
 rm -f "$build/ssd.img"
-truncate -s 4G "$build/ssd.img"
+truncate -s "${ALLM_SSD_GB:-4}G" "$build/ssd.img"
 cp "$ovmf_vars" "$build/ssd-vars.fd"
 
 qpid=""
@@ -32,7 +42,7 @@ boot() { # boot NOME [chiavetta]
         -device usb-storage,bus=xhci.0,drive=usbstick,bootindex=0)
     log="$build/ssd-$1.log"
     rm -f "$log" "$mon"
-    qemu-system-x86_64 -machine q35 -m 4G -smp 4 "${accel[@]}" \
+    qemu-system-x86_64 -machine q35 -m "${ALLM_SSD_MEM:-4G}" -smp "${ALLM_SSD_CPUS:-4}" "${accel[@]}" \
         -drive if=pflash,format=raw,readonly=on,file="$ovmf_code" \
         -drive if=pflash,format=raw,file="$build/ssd-vars.fd" \
         -device qemu-xhci,id=xhci "${stick[@]}" \
@@ -121,9 +131,35 @@ grep -q "Kernel avviato dal posto A (definitivo)" "$log" || fail "il kernel defi
 s=$(curl -sf --max-time 5 "$api/api/sistema") || fail "API /api/sistema"
 grep -q '"avviato_da":"A"' <<<"$s" || fail "stato del sistema inatteso: $s"
 wait_log "contatore dei tentativi del posto A azzerato" 90
+echo "OK kernel definitivo avviato dal posto A, avvio confermato"
+
+# 5b) Archivio dei modelli: i file .gguf scaricati vanno sull'SSD.
+arc="$build/ssd-archivio"
+rm -rf "$arc"; mkdir -p "$arc"
+head -c $((48 * 1024 * 1024 + 12345)) /dev/urandom > "$arc/prova-archivio.gguf"
+arc_sha=$(sha256sum "$arc/prova-archivio.gguf" | cut -d' ' -f1)
+modelli=(prova-archivio.gguf)
+if [ -f "$piccolo" ]; then ln -s "$(realpath "$piccolo")" "$arc/$piccolo_nome"; modelli+=("$piccolo_nome"); fi
+python3 -m http.server "$web_port" --bind 127.0.0.1 --directory "$arc" >/dev/null 2>&1 &
+web=$!
+for _ in $(seq 1 20); do curl -sf --max-time 1 -o /dev/null "http://127.0.0.1:$web_port/" && break; sleep 0.25; done
+stato_file() { # stato_file NOME -> "ssd sha" oppure vuoto
+    curl -sf --max-time 5 "$api/api/stato" | python3 -c "import json,sys
+for f in json.load(sys.stdin)['file']:
+    if f['nome']==sys.argv[1]: print(f['ssd'], f['sha256'])" "$1"
+}
+for m in "${modelli[@]}"; do
+    curl -sf --max-time 5 -X POST --data "http://10.0.2.2:$web_port/$m" "$api/api/scarica" >/dev/null || { kill $web; fail "download di $m rifiutato"; }
+    for _ in $(seq 1 $((attesa * 2))); do grep -q "Scaricato $m\|Download fallito" "$log" && break; sleep 0.5; done
+    grep -q "Scaricato $m .*salvato sull'SSD" "$log" || { kill $web; fail "$m non salvato sull'SSD"; }
+done
+kill $web 2>/dev/null || true
+got=$(stato_file prova-archivio.gguf)
+[ "$got" = "True $arc_sha" ] || fail "stato del file nell'archivio: '$got'"
+curl -sf --max-time 5 "$api/api/stato" | grep -q '"archivio":{"byte"' || fail "archivio assente da /api/stato"
 echo "quit" | socat - "UNIX-CONNECT:$mon" >/dev/null 2>&1 || true
 wait "$qpid" 2>/dev/null || true
-echo "OK kernel definitivo avviato dal posto A, avvio confermato"
+echo "OK archivio: ${#modelli[@]} file scaricati e scritti sull'SSD (SHA-256 verificato)"
 
 # 7) Eccezione su un PC installato: riavvio automatico (riavvio senza UEFI).
 echo prova > "$build/ssd-eccezione.tmp"
@@ -146,7 +182,32 @@ boot ripiego
 wait_log "Rete configurata via DHCP" 60
 grep -q "non ha completato l'avvio 3 volte" "$log" || fail "dopo 3 avvii falliti non è tornato il kernel di base"
 grep -q "Kernel di base dell'SSD" "$log" || fail "kernel di base non avviato"
+echo "OK kernel definitivo bloccato 3 volte: torna da solo il kernel di base"
+
+# 9) L'archivio è sopravvissuto ai riavvii; caricamento dall'SSD; eliminazione.
+grep -q "Archivio dei modelli sull'SSD: ${#modelli[@]} file" "$log" || fail "archivio non ritrovato dopo i riavvii"
+got=$(stato_file prova-archivio.gguf)
+[ "$got" = "True $arc_sha" ] || fail "file dell'archivio dopo i riavvii: '$got'"
+if [ -f "$piccolo" ]; then
+    curl -sf --max-time 5 -X POST --data "$piccolo_nome" "$api/api/carica" >/dev/null || fail "caricamento rifiutato"
+    wait_log "Prova di generazione|Modello non caricato" "$attesa"
+    grep -q "Letto dall'SSD" "$log" || fail "modello non letto dall'SSD"
+    grep -q "Prova di generazione:" "$log" || fail "modello dall'SSD non caricato"
+    r=$(curl -sf --max-time 300 -X POST -H 'Content-Type: application/json' \
+        -d '{"messages":[{"role":"user","content":"Qual è la capitale della Francia? Rispondi in una frase."}],"max_tokens":32,"temperature":0}' "$api/v1/chat/completions") || fail "chat con il modello dall'SSD"
+    grep -q "Parigi\|Paris" <<<"$r" || fail "risposta inattesa: $r"
+    echo "   risposta: $(python3 -c 'import json,sys; print(json.load(sys.stdin)["choices"][0]["message"]["content"])' <<<"$r" | tr '\n' ' ')"
+    echo "OK modello caricato dall'SSD: $(sed -n "s/.*Letto dall'SSD: //p" "$log" | head -1 | tr -d '\r')"
+fi
+curl -sf --max-time 5 -X POST --data prova-archivio.gguf "$api/api/elimina" >/dev/null || fail "eliminazione rifiutata"
+wait_log "File prova-archivio.gguf eliminato dall'SSD" 30
+[ -z "$(stato_file prova-archivio.gguf)" ] || fail "file eliminato ancora in elenco"
 echo "quit" | socat - "UNIX-CONNECT:$mon" >/dev/null 2>&1 || true
 wait "$qpid" 2>/dev/null || true
-echo "OK kernel definitivo bloccato 3 volte: torna da solo il kernel di base"
+boot archivio2
+wait_log "Rete configurata via DHCP" 60
+grep -q "Archivio dei modelli sull'SSD: $(( ${#modelli[@]} - 1 )) file" "$log" || fail "eliminazione non salvata sull'SSD"
+echo "quit" | socat - "UNIX-CONNECT:$mon" >/dev/null 2>&1 || true
+wait "$qpid" 2>/dev/null || true
+echo "OK archivio dopo i riavvii: file ritrovati, eliminazione salvata"
 echo "PROVA SSD SUPERATA"

@@ -27,13 +27,16 @@ pub fn json_escape(s: &str) -> String {
 // File in memoria (scaricati)
 // ---------------------------------------------------------------------------
 
+/// File scaricato: in memoria (`addr`) oppure nell'archivio dell'SSD (`disk`, posizione
+/// nella partizione dati; `addr` = 0). I modelli caricati dall'SSD hanno la loro memoria
+/// nel motore, non qui.
 #[derive(Clone)]
-#[allow(dead_code)] // `addr` servirà al caricamento dei modelli (fase 2)
 pub struct MemFile {
     pub name: String,
     pub addr: u64,
     pub len: u64,
     pub sha256: String,
+    pub disk: Option<u64>,
 }
 
 /// Un download (o la richiesta del manifest Ollama) è in corso.
@@ -41,11 +44,45 @@ pub static DOWNLOAD_BUSY: core::sync::atomic::AtomicBool = core::sync::atomic::A
 
 pub static FILES: Mutex<Vec<MemFile>> = Mutex::new(Vec::new());
 
+/// Modello diviso in più file (convenzione di llama.cpp: `nome-00001-of-00003.gguf`):
+/// (numero del pezzo, numero di pezzi).
+pub fn split_part(name: &str) -> Option<(usize, usize)> {
+    let stem = name.strip_suffix(".gguf")?;
+    let (head, n) = stem.rsplit_once("-of-")?;
+    let (_, k) = head.rsplit_once('-')?;
+    let ok = |s: &str| s.len() == 5 && s.bytes().all(|c| c.is_ascii_digit());
+    if !ok(k) || !ok(n) {
+        return None;
+    }
+    let (k, n) = (k.parse().ok()?, n.parse().ok()?);
+    (k >= 1 && k <= n && n > 1).then_some((k, n))
+}
+
+/// Nome del pezzo `k` dello stesso modello diviso.
+pub fn split_name(name: &str, k: usize) -> String {
+    let (n_at, _) = name.rsplit_once("-of-").unwrap_or((name, ""));
+    let k_at = n_at.rsplit_once('-').map_or(0, |(h, _)| h.len());
+    format!("{}-{:05}{}", &name[..k_at], k, &name[n_at.len()..])
+}
+
+/// File che si possono caricare come modello: i GGUF, dei modelli divisi solo il primo pezzo.
+pub fn is_model_file(name: &str) -> bool {
+    name.ends_with(".gguf") && split_part(name).is_none_or(|(k, _)| k == 1)
+}
+
 pub fn files_json() -> String {
     let files = FILES.lock();
     let items: Vec<String> = files
         .iter()
-        .map(|f| format!("{{\"nome\":\"{}\",\"byte\":{},\"sha256\":\"{}\"}}", json_escape(&f.name), f.len, f.sha256))
+        .map(|f| {
+            format!(
+                "{{\"nome\":\"{}\",\"byte\":{},\"sha256\":\"{}\",\"ssd\":{}}}",
+                json_escape(&f.name),
+                f.len,
+                f.sha256,
+                f.disk.is_some()
+            )
+        })
         .collect();
     format!("[{}]", items.join(","))
 }
@@ -76,6 +113,8 @@ pub enum CatalogKind {
 pub enum Action {
     /// Scarica un file nella memoria per i modelli.
     Download { url: String, name: String, sha256: Option<String> },
+    /// Scarica uno dopo l'altro i pezzi di un modello diviso: (URL, nome, SHA-256).
+    DownloadParts(Vec<(String, String, Option<String>)>),
     /// Scarica un modello dal registro Ollama (manifest, poi il GGUF).
     OllamaPull { name: String, tag: String },
     Catalog { conn: usize, epoch: u64, kind: CatalogKind },
@@ -208,6 +247,23 @@ fn download_action(body: &[u8]) -> Result<Action, String> {
                 return Err(String::from("servono repo e file"));
             }
             let sha = field("sha256");
+            // Modello diviso: "parti" = [{"file": ..., "sha256": ...}, ...] (anche il primo).
+            if let Some(parts) = j.get("parti").and_then(|v| v.as_arr()).filter(|p| p.len() > 1) {
+                let mut out = Vec::new();
+                for p in parts {
+                    let f = p.get("file").and_then(|v| v.as_str()).unwrap_or("");
+                    let h = p.get("sha256").and_then(|v| v.as_str()).unwrap_or("");
+                    if f.is_empty() || f.contains("..") {
+                        return Err(String::from("pezzo del modello non valido"));
+                    }
+                    out.push((
+                        format!("https://huggingface.co/{}/resolve/main/{}", repo, f),
+                        file_name(f),
+                        if h.is_empty() { None } else { Some(String::from(h)) },
+                    ));
+                }
+                return Ok(Action::DownloadParts(out));
+            }
             Ok(Action::Download {
                 url: format!("https://huggingface.co/{}/resolve/main/{}", repo, file),
                 name: file_name(&file),
@@ -346,7 +402,7 @@ fn ollama_tags() -> String {
     let now = crate::sysinfo::rfc3339(crate::sysinfo::unix_now());
     let items: Vec<String> = files
         .iter()
-        .filter(|f| f.name.ends_with(".gguf"))
+        .filter(|f| is_model_file(&f.name))
         .map(|f| {
             let id = json_escape(model_id(&f.name));
             format!(
@@ -403,16 +459,17 @@ fn handle(
         }
         ("POST", "/api/scarica") => match download_action(body) {
             Ok(a) => {
-                let name = match &a {
-                    Action::Download { name, .. } => name.clone(),
-                    Action::OllamaPull { name, tag } => super::catalogo::ollama_file_name(name, tag),
-                    _ => String::new(),
+                let names: Vec<String> = match &a {
+                    Action::Download { name, .. } => alloc::vec![name.clone()],
+                    Action::DownloadParts(parts) => parts.iter().map(|p| p.1.clone()).collect(),
+                    Action::OllamaPull { name, tag } => alloc::vec![super::catalogo::ollama_file_name(name, tag)],
+                    _ => Vec::new(),
                 };
                 if DOWNLOAD_BUSY.load(core::sync::atomic::Ordering::Relaxed) {
                     return Reply::Now(json_response("409 Conflict", "{\"ok\":false,\"errore\":\"c'è già un download in corso\"}"));
                 }
-                if FILES.lock().iter().any(|f| f.name == name) {
-                    let e = format!("{} è già in memoria: eliminalo prima di scaricarlo di nuovo", name);
+                if let Some(name) = names.iter().find(|n| FILES.lock().iter().any(|f| &f.name == *n)) {
+                    let e = format!("{} è già stato scaricato: eliminalo prima di scaricarlo di nuovo", name);
                     return Reply::Now(json_response("409 Conflict", &format!("{{\"ok\":false,\"errore\":\"{}\"}}", json_escape(&e))));
                 }
                 DOWNLOAD_BUSY.store(true, core::sync::atomic::Ordering::Relaxed);
@@ -561,7 +618,7 @@ fn handle(
             let data: Vec<String> = FILES
                 .lock()
                 .iter()
-                .filter(|f| f.name.ends_with(".gguf"))
+                .filter(|f| is_model_file(&f.name))
                 .map(|f| format!("{{\"id\":\"{}\",\"object\":\"model\",\"owned_by\":\"all.llm\"}}", json_escape(model_id(&f.name))))
                 .collect();
             json_response("200 OK", &format!("{{\"object\":\"list\",\"data\":[{}]}}", data.join(",")))

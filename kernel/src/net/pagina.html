@@ -21,6 +21,7 @@
   dt { color:var(--dim); } dd { margin:0; font-variant-numeric: tabular-nums; overflow-wrap:anywhere; }
   .big { font-size:24px; font-weight:600; }
   form { display:flex; gap:8px; }
+  select { padding:5px 8px; border-radius:6px; border:1px solid #8885; background:var(--card); color:inherit; font:inherit; max-width:100%; }
   input, textarea { flex:1; padding:8px 10px; border-radius:6px; border:1px solid #8885; background:transparent; color:inherit; font:inherit; }
   textarea { resize:vertical; min-height:44px; max-height:200px; }
   button { padding:8px 14px; border-radius:6px; border:0; background:var(--acc); color:#000; font-weight:600; cursor:pointer; }
@@ -50,7 +51,7 @@
   <button id="spegni" class="sec" style="margin-left:auto" title="Spegne il PC (ACPI)">Spegni il PC</button></header>
 <main>
   <section class="wide">
-    <h2><span>Chat</span><span id="mod" class="dim" style="text-transform:none;letter-spacing:0">nessun modello caricato</span></h2>
+    <h2><span>Chat</span><span style="text-transform:none;letter-spacing:0;display:flex;gap:8px;align-items:baseline;flex-wrap:wrap;justify-content:flex-end"><select id="msel" title="Modello da usare (tra quelli scaricati)" hidden></select><span id="mod" class="dim">nessun modello caricato</span></span></h2>
     <div id="msgs"></div>
     <form id="chat">
       <textarea id="q" placeholder="Scrivi un messaggio (Invio per inviare, Maiusc+Invio per andare a capo)" rows="2"></textarea>
@@ -75,7 +76,8 @@
       <p><small>Qualsiasi file GGUF raggiungibile in HTTP o HTTPS, anche da un PC della rete locale (<code>python3 -m http.server</code>).</small></p>
     </div>
     <div id="dlst" style="margin-top:12px"></div>
-    <h3>In memoria</h3>
+    <h3>Modelli scaricati</h3>
+    <p id="arch" class="dim" style="margin:4px 0 8px"></p>
     <p><label>Contesto al caricamento: <select id="ctx">
       <option value="0">automatico (il più grande che entra, fino a quello del modello)</option>
       <option value="4096">4096 token</option><option value="8192">8192 token</option>
@@ -111,13 +113,16 @@ const gib = b => (b / 1073741824).toFixed(1).replace('.', ',') + ' GiB';
 const mbs = b => (b / 1e6 >= 100 ? (b / 1e6).toFixed(0) : (b / 1e6).toFixed(1).replace('.', ',')) + ' MB/s';
 const durata = s => s < 1 ? 'meno di 1 s' : s < 60 ? Math.round(s) + ' s' : s < 3600 ? Math.floor(s / 60) + ' min ' + Math.round(s % 60) + ' s' : Math.floor(s / 3600) + ' h ' + Math.round((s % 3600) / 60) + ' min';
 const mib = b => b >= 1073741824 ? (b / 1073741824).toFixed(1).replace('.', ',') + ' GiB' : (b / 1048576).toFixed(0) + ' MiB';
+// Modello diviso in più file ("nome-00002-of-00003.gguf"): [pezzo, pezzi] oppure null.
+const parte = n => { const m = /-(\d{5})-of-(\d{5})\.gguf$/.exec(n); return m && +m[2] > 1 ? [+m[1], +m[2]] : null; };
 const esc = s => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 function dur(s) { const h = Math.floor(s/3600), m = Math.floor(s/60)%60; return (h ? h+' h ' : '') + m + ' min ' + (s%60) + ' s'; }
-let loaded = null, busy = false, history = [];
+let loaded = null, busy = false, history = [], stato = {};
 
 async function aggiorna() {
   try {
     const s = await (await fetch('/api/stato')).json();
+    stato = s;
     $('ver').textContent = s.versione; $('up').textContent = dur(s.attivo_da_s);
     $('cpu').textContent = s.cpu;
     $('core').textContent = s.cpu_logiche + ' logiche' + (s.core_p + s.core_e ? ' (' + s.core_p + ' P + ' + s.core_e + ' E)' : '') + ', ' + s.simd;
@@ -155,7 +160,24 @@ async function aggiorna() {
     const host = location.hostname;
     $('ep1').textContent = 'http://' + host + '/v1'; $('ep2').textContent = 'http://' + host + ':11434';
     loaded = s.modello;
-    $('mod').textContent = loaded ? loaded.nome + ' · contesto ' + loaded.contesto + (loaded.dispositivo ? ' · su ' + loaded.dispositivo : '') + (loaded.token_al_secondo ? ' · ' + loaded.token_al_secondo + ' token/s' : '') : 'nessun modello caricato: scaricalo e caricalo qui sotto';
+    const cl = s.caricamento;
+    $('mod').textContent = cl ? 'caricamento di ' + cl.file + ' dall\'SSD: ' + Math.floor(100 * cl.letti / Math.max(cl.totale, 1)) + ' % di ' + gib(cl.totale) :
+      loaded ? loaded.nome + ' · contesto ' + loaded.contesto + (loaded.dispositivo ? ' · su ' + loaded.dispositivo : '') + (loaded.token_al_secondo ? ' · ' + loaded.token_al_secondo + ' token/s' : '') :
+      caricando ? 'caricamento di ' + caricando + '…' : 'nessun modello caricato: scaricalo e caricalo qui sotto';
+    if (loaded || cl === null && caricando && Date.now() - caricandoDa > 15000) caricando = '';
+    // Scelta del modello sopra la chat: si ricostruisce solo se l'elenco cambia.
+    const models = s.file.filter(f => f.nome.endsWith('.gguf') && !(parte(f.nome) && parte(f.nome)[0] > 1)).map(f => f.nome);
+    const key = models.join('\n') + '|' + (loaded ? loaded.file : '');
+    if (key != mselKey && document.activeElement != $('msel')) {
+      mselKey = key;
+      $('msel').innerHTML = (loaded ? '' : '<option value="">scegli un modello…</option>') +
+        models.map(m => '<option' + (loaded && loaded.file == m ? ' selected' : '') + '>' + esc(m) + '</option>').join('');
+      $('msel').hidden = !models.length;
+    }
+    const a = s.archivio;
+    $('arch').innerHTML = a ? 'Archivio sull\'SSD (' + esc(a.disco) + '): ' + gib(a.byte - a.usati) + ' liberi su ' + gib(a.byte) +
+      ' &middot; i modelli scaricati restano dopo un riavvio; se ne carica uno alla volta nella RAM' :
+      'Nessun SSD con all.llm installato: i file scaricati restano nella RAM fino al riavvio';
     $('fit').textContent = 'memoria libera ' + gib(s.memoria_libera_byte) +
       (s.memoria_blocco_max_byte < 0.9 * s.memoria_libera_byte ? ' (blocco più grande ' + gib(s.memoria_blocco_max_byte) + ')' : '') + ' · banda ' + s.banda_memoria_gbs + ' GB/s';
     const d = s.download;
@@ -174,20 +196,28 @@ async function aggiorna() {
         (d.stato == 'in corso' ? '<progress max="100" value="' + pct + '"></progress>' : '');
     }
     $('files').innerHTML = s.file.length ? s.file.map(f => {
-      const active = loaded && loaded.file == f.nome, n = esc(JSON.stringify(f.nome));
-      return '<tr><td>' + esc(f.nome) + '</td><td>' + mib(f.byte) + '</td><td><small>SHA-256 ' + f.sha256.slice(0, 16) + '…</small></td><td class="r">' +
+      const active = loaded && loaded.file == f.nome, n = esc(JSON.stringify(f.nome)), pz = parte(f.nome);
+      // Pezzi successivi di un modello diviso: si caricano ed eliminano dal primo.
+      if (pz && pz[0] > 1) return '<tr><td>' + esc(f.nome) + ' <span class="tag' + (f.ssd ? ' ok' : '') + '">' + (f.ssd ? 'SSD' : 'RAM') + '</span></td><td>' + mib(f.byte) +
+        '</td><td><small>SHA-256 ' + f.sha256.slice(0, 16) + '…</small></td><td class="r"><small>pezzo ' + pz[0] + ' di ' + pz[1] + '</small></td></tr>';
+      return '<tr><td>' + esc(f.nome) + ' <span class="tag' + (f.ssd ? ' ok' : '') + '">' + (f.ssd ? 'SSD' : 'RAM') + '</span></td><td>' + mib(f.byte) + '</td><td><small>SHA-256 ' + f.sha256.slice(0, 16) + '…</small></td><td class="r">' +
         (f.nome.endsWith('.gguf') ? (active ? '<span class="ok">in uso</span> <button class="sec" onclick="carica(' + n + ')">Ricarica</button> ' : '<button class="sec" onclick="carica(' + n + ')">Carica</button> ') : '') +
         '<button class="sec" onclick="elimina(' + n + ')">Elimina</button></td></tr>';
     }).join('') : '<tr><td class="dim">nessun file: scegline uno qui sopra</td></tr>';
   } catch (e) {}
 }
 
+let caricando = '', caricandoDa = 0, mselKey = '';
 async function carica(nome) {
+  if (!nome) return;
+  caricando = nome; caricandoDa = Date.now();
   await fetch('/api/carica', {method:'POST', body: JSON.stringify({file: nome, contesto: +$('ctx').value})});
   $('mod').textContent = 'caricamento di ' + nome + '…';
+  mselKey = '';
 }
 async function elimina(nome) {
-  if (!confirm('Eliminare ' + nome + ' dalla memoria?' + (loaded && loaded.file == nome ? ' Il modello in uso verrà scaricato.' : ''))) return;
+  const f = (stato.file || []).find(x => x.nome == nome);
+  if (!confirm('Eliminare ' + nome + (parte(nome) ? ' (tutti i ' + parte(nome)[1] + ' pezzi)' : '') + (f && f.ssd ? ' dall\'SSD?' : ' dalla memoria?') + (loaded && loaded.file == nome ? ' Il modello in uso verrà scaricato.' : ''))) return;
   await fetch('/api/elimina', {method:'POST', body: nome}); setTimeout(aggiorna, 300);
 }
 async function scarica(req) {
@@ -238,14 +268,14 @@ async function fileHf(i) {
     const r = await fetch('/api/catalogo/hf/file?repo=' + encodeURIComponent(m.repo) + '&arch=' + encodeURIComponent(m.architettura)), j = await r.json();
     if (!r.ok) throw new Error(j.errore || r.statusText);
     window.hfFiles = window.hfFiles || {}; window.hfFiles[i] = j;
-    cell.innerHTML = j.length ? '<table>' + j.map((f, k) => '<tr><td>' + esc(f.file) + '<br>' + compatTag(f.compatibile, f.motivo) + '</td><td class="r">' + esc(f.quant) + '</td><td class="r">' + mib(f.byte) + '</td><td class="r">' +
+    cell.innerHTML = j.length ? '<table>' + j.map((f, k) => '<tr><td>' + esc(f.file) + (f.parti ? ' <small>(' + f.parti.length + ' file)</small>' : '') + '<br>' + compatTag(f.compatibile, f.motivo) + '</td><td class="r">' + esc(f.quant) + '</td><td class="r">' + mib(f.byte) + '</td><td class="r">' +
       '<button onclick="scaricaHf(' + i + ',' + k + ')"' + (f.compatibile ? '' : ' class="sec"') + '>Scarica</button></td></tr>').join('') + '</table>' : '<span class="dim">nessun file GGUF nella cartella principale</span>';
   } catch (e) { cell.innerHTML = '<span class="warn">Errore: ' + esc(e.message) + '</span>'; }
 }
 function scaricaHf(i, k) {
   const m = window.hfRepos[i], f = window.hfFiles[i][k];
   if (!f.compatibile && !confirm(f.file + ': ' + f.motivo + '. Scaricarlo comunque?')) return;
-  scarica({fonte: 'hf', repo: m.repo, file: f.file, sha256: f.sha256});
+  scarica({fonte: 'hf', repo: m.repo, file: f.file, sha256: f.sha256, parti: f.parti});
 }
 async function ollama() {
   try {
@@ -333,6 +363,13 @@ async function invia() {
 $('chat').onsubmit = e => { e.preventDefault(); invia(); };
 $('q').onkeydown = e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); invia(); } };
 $('new').onclick = () => { history = []; $('msgs').innerHTML = ''; $('q').focus(); };
+// Cambio di modello dal menu sopra la chat (la conversazione ricomincia).
+$('msel').onchange = () => {
+  const m = $('msel').value;
+  if (!m || (loaded && loaded.file == m)) return;
+  history = []; $('msgs').innerHTML = '';
+  carica(m); $('msel').blur();
+};
 $('dl').onsubmit = e => { e.preventDefault(); scarica({url: $('url').value.trim()}); };
 // Spegnimento del PC.
 $('spegni').onclick = async () => {

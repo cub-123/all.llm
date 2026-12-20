@@ -142,6 +142,9 @@ fn mem_file(name: &str) -> Result<&'static [u8], String> {
         .iter()
         .find(|f| f.name == name)
         .ok_or_else(|| format!("firmware {} non scaricato (POST /api/scarica)", name))?;
+    if f.addr == 0 {
+        return Err(format!("{} è sull'SSD, non in memoria", name));
+    }
     Ok(unsafe { core::slice::from_raw_parts(f.addr as *const u8, f.len as usize) })
 }
 
@@ -352,6 +355,7 @@ pub fn auto_start() {
                 addr: *addr,
                 len: *len as u64,
                 sha256: crate::sha256::hex(&h.finish()),
+                disk: None,
             });
         }
     }

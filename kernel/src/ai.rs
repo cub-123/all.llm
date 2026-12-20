@@ -17,6 +17,9 @@ use spin::Mutex;
 
 #[path = "ai_qwen4.rs"]
 mod qwen4;
+#[path = "ai_file.rs"]
+mod file;
+pub use file::progress_json as load_progress_json;
 
 /// Le CPU del sistema come esecutore parallelo per il motore.
 struct SmpPar;
@@ -40,6 +43,8 @@ struct Engine {
     gpu: Option<Gpu>,
     /// Contesto chiesto al caricamento (0 = il più grande che entra, fino a quello nativo).
     ctx_req: usize,
+    /// Memoria del file letto dall'SSD (ultimo campo: si libera dopo il modello).
+    _mem: Option<file::Resident>,
 }
 
 /// Copia del modello su una GPU (AMD o NVIDIA).
@@ -189,6 +194,21 @@ static ENGINE: Mutex<Option<Engine>> = Mutex::new(None);
 static AVX2: AtomicBool = AtomicBool::new(false);
 static REQUESTS: AtomicU64 = AtomicU64::new(0);
 
+/// Blocco di RAM più grande occupato dal modello letto dall'SSD: torna libero quando se ne
+/// carica un altro (per la compatibilità nel catalogo).
+pub fn resident_largest() -> u64 {
+    let a = ENGINE.try_lock().and_then(|e| e.as_ref().and_then(|e| e._mem.as_ref().map(|m| m.largest()))).unwrap_or(0);
+    a.max(qwen4::resident_largest())
+}
+
+/// Toglie il modello caricato (di qualunque motore) e la sua memoria.
+fn unload_all() {
+    *ENGINE.lock() = None;
+    qwen4::unload();
+    *http::MODEL_INFO.lock() = None;
+    *http::MODEL_NAME.lock() = None;
+}
+
 /// File del modello caricato (per scegliere il modello chiesto da un client).
 pub fn loaded_file() -> Option<String> {
     ENGINE.lock().as_ref().map(|e| e.file.clone()).or_else(|| qwen4::ENGINE4.lock().as_ref().map(|e| e.file.clone()))
@@ -226,15 +246,33 @@ fn publish_info(e: &Engine, tps: f64) {
 /// Carica un file GGUF già scaricato in memoria. `ctx_req`: contesto chiesto (0 = il
 /// più grande che entra nella memoria, fino a quello nativo del modello).
 pub fn load(file_name: &str, ctx_req: usize) -> Result<String, String> {
-    let f = http::FILES.lock().iter().find(|f| f.name == file_name).cloned().ok_or("file non trovato")?;
-    // Il file resta in memoria finché il modello è caricato.
-    let bytes: &'static [u8] = unsafe { core::slice::from_raw_parts(f.addr as *const u8, f.len as usize) };
-    let g = Gguf::parse(bytes).map_err(|e| e.0)?;
+    // Modello diviso in più file: si parte dal primo pezzo e servono tutti.
+    let files: Vec<http::MemFile> = {
+        let fl = http::FILES.lock();
+        let get = |n: &str| fl.iter().find(|f| f.name == n).cloned();
+        match http::split_part(file_name) {
+            Some((_, n)) => (1..=n)
+                .map(|k| {
+                    let name = http::split_name(file_name, k);
+                    get(&name).ok_or_else(|| format!("manca il pezzo {} di {} ({}): scaricalo prima", k, n, name))
+                })
+                .collect::<Result<_, _>>()?,
+            None => alloc::vec![get(file_name).ok_or("file non trovato")?],
+        }
+    };
+    let f = files[0].clone();
+    let file_name = f.name.as_str();
+    // File sull'SSD: il modello in uso va tolto prima, la RAM serve a quello nuovo. I file
+    // già in memoria ci restano finché non li si elimina.
+    if files.iter().any(|f| f.addr == 0) {
+        unload_all();
+    }
+    let (g, mem) = file::read_model(&files)?;
     // Qwen4 (qwen4exp) ha un motore suo (ai_qwen4.rs); un modello alla volta.
     if g.get_str("general.architecture") == Some("qwen4exp") {
         *ENGINE.lock() = None;
         qwen4::unload();
-        return qwen4::load(file_name, bytes, ctx_req);
+        return qwen4::load(&files, g, mem, ctx_req);
     }
     qwen4::unload();
     let model = Model::load(&g)?;
@@ -284,7 +322,7 @@ pub fn load(file_name: &str, ctx_req: usize) -> Result<String, String> {
         state.kv_bytes() >> 20,
         gpu_note
     );
-    let mut e = Engine { name, file: String::from(file_name), model, tok, state, gpu: None, ctx_req };
+    let mut e = Engine { name, file: String::from(file_name), model, tok, state, gpu: None, ctx_req, _mem: mem };
     if let Some(g) = gpu {
         summary = format!(
             "{}; sulla GPU {}: {} MiB nella VRAM{} in {} ms",
@@ -816,17 +854,30 @@ pub fn run_job(job: http::Action) {
         http::Action::Chat { conn, epoch, body, api } => serve_chat(conn, epoch, &body, api),
         http::Action::Delete(name) => {
             if loaded_file().as_deref() == Some(name.as_str()) {
-                *ENGINE.lock() = None;
-                qwen4::unload();
-                *http::MODEL_INFO.lock() = None;
-                *http::MODEL_NAME.lock() = None;
+                unload_all();
                 crate::kprintln!("         Modello {} scaricato dalla memoria", name);
             }
-            let mut files = http::FILES.lock();
-            if let Some(i) = files.iter().position(|f| f.name == name) {
-                let f = files.remove(i);
-                crate::phys::free(f.addr, f.len);
-                crate::kprintln!("         File {} eliminato: {} MiB liberati", name, f.len >> 20);
+            // Del primo pezzo di un modello diviso si eliminano tutti i pezzi.
+            let names: Vec<String> = match http::split_part(&name) {
+                Some((1, n)) => (1..=n).map(|k| http::split_name(&name, k)).collect(),
+                _ => alloc::vec![name.clone()],
+            };
+            for name in names {
+            let f = http::FILES.lock().iter().find(|f| f.name == name).cloned();
+            if let Some(f) = f {
+                let r = if f.disk.is_some() { crate::disco::archive_delete(&name) } else { Ok(()) };
+                match r {
+                    Ok(()) => {
+                        http::FILES.lock().retain(|x| x.name != name);
+                        if f.addr != 0 {
+                            crate::phys::free(f.addr, f.len);
+                        }
+                        let where_ = if f.disk.is_some() { "dall'SSD" } else { "dalla memoria" };
+                        crate::kprintln!("         File {} eliminato {}: {} MiB liberati", name, where_, f.len >> 20);
+                    }
+                    Err(e) => crate::warn!("File {} non eliminato: {}", name, e),
+                }
+            }
             }
         }
         other => crate::disco::run_job(other), // aggiornamenti del sistema installato

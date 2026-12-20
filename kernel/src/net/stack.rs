@@ -103,6 +103,8 @@ pub struct Stack {
     http: http::Server,
     /// Download del modello (uno alla volta).
     download: Option<Fetch>,
+    /// Pezzi successivi di un modello diviso, da scaricare dopo quello in corso.
+    parts: Vec<(String, String, Option<String>)>,
     /// Richieste brevi (catalogo, manifest).
     tasks: Vec<(Fetch, Purpose)>,
     /// Ora dalla rete.
@@ -157,6 +159,7 @@ impl Stack {
             dns,
             http,
             download: None,
+            parts: Vec::new(),
             tasks: Vec::new(),
             ntp,
             link_checked: Instant::from_millis(0),
@@ -246,6 +249,13 @@ impl Stack {
         for a in actions {
             match a {
                 Action::Download { url, name, sha256 } => self.start_download(&url, &name, sha256, "", t, events),
+                Action::DownloadParts(mut parts) => {
+                    if !parts.is_empty() {
+                        let (url, name, sha256) = parts.remove(0);
+                        self.parts = parts;
+                        self.start_download(&url, &name, sha256, "", t, events);
+                    }
+                }
                 Action::OllamaPull { name, tag } => {
                     let accept = "Accept: application/vnd.docker.distribution.manifest.v2+json\r\n";
                     match Fetch::new(&catalogo::ollama_manifest_url(&name, &tag), accept, Target::Memory { max: 1 << 20 }, t) {
@@ -300,14 +310,26 @@ impl Stack {
         if self.config.is_some() {
             self.ntp.poll(&mut self.iface, &mut self.sockets, dns, t, events);
         }
+        let mut next_part = false;
         if let Some(d) = self.download.as_mut() {
             let was_active = d.active();
             d.poll(&mut self.iface, &mut self.sockets, dns, &mut self.next_port, t, events);
             if was_active && d.state == super::fetch::State::Failed {
                 events.push(format!("  \x1b[93m[ !! ]\x1b[0m Download fallito ({}): {}", d.url, d.error));
+                if !self.parts.is_empty() {
+                    events.push(format!("  \x1b[93m[ !! ]\x1b[0m Modello diviso: {} pezzi non scaricati", self.parts.len()));
+                    self.parts.clear();
+                }
             }
+            next_part = was_active && d.state == super::fetch::State::Done && !self.parts.is_empty();
+        }
+        // Modello diviso: finito un pezzo, il successivo.
+        if next_part {
+            let (url, name, sha256) = self.parts.remove(0);
+            self.start_download(&url, &name, sha256, "", t, events);
         }
         let busy = self.download.as_ref().is_some_and(|d| d.active())
+            || !self.parts.is_empty()
             || self.tasks.iter().any(|(_, p)| matches!(p, Purpose::OllamaManifest { .. }));
         // Le richieste accettate dal server HTTP sono già state avviate qui sopra.
         if !busy {
@@ -335,7 +357,7 @@ impl Stack {
             "{{\"versione\":\"{}\",\"cpu\":\"{}\",\"cpu_logiche\":{},\"core_p\":{},\"core_e\":{},\"simd\":\"{}\",\
              \"ram_byte\":{},\"memoria_libera_byte\":{},\"memoria_blocco_max_byte\":{},\"gflops\":{:.0},\"banda_memoria_gbs\":{:.1},\
              \"rete\":\"{}\",\"collegamento\":\"{}\",\"ip\":\"{}\",\"gpu\":\"{}\",\"firmware\":\"{}\",\
-             \"attivo_da_s\":{},\"ora\":\"{}\",\"ora_da_rete\":{},\"download\":{},\"file\":{},\"modello\":{},\"gpu_elenco\":{}}}",
+             \"attivo_da_s\":{},\"ora\":\"{}\",\"ora_da_rete\":{},\"download\":{},\"file\":{},\"archivio\":{},\"caricamento\":{},\"modello\":{},\"gpu_elenco\":{}}}",
             crate::VERSION,
             http::json_escape(&info.cpu),
             info.cpus,
@@ -357,6 +379,8 @@ impl Stack {
             crate::sysinfo::TIME_FROM_NET.load(Ordering::Relaxed),
             dl,
             http::files_json(),
+            crate::disco::archive_json(),
+            crate::ai::load_progress_json(),
             http::MODEL_INFO.lock().clone().unwrap_or_else(|| String::from("null")),
             crate::gpu::json(&info.gpu_list)
         )
@@ -390,7 +414,7 @@ impl Stack {
         }
         let name = if name.is_empty() { String::from("modello.gguf") } else { String::from(name) };
         if http::FILES.lock().iter().any(|f| f.name == name) {
-            events.push(format!("  \x1b[93m[ !! ]\x1b[0m {} è già in memoria: eliminalo prima di scaricarlo di nuovo", name));
+            events.push(format!("  \x1b[93m[ !! ]\x1b[0m {} è già stato scaricato: eliminalo prima di scaricarlo di nuovo", name));
             return;
         }
         match Fetch::new(url, headers, Target::File { name: name.clone(), expected_sha256: sha256 }, t) {

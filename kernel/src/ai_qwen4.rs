@@ -16,6 +16,8 @@ pub(super) struct Engine4 {
     state: State4,
     /// Contesto chiesto al caricamento (0 = automatico).
     pub ctx_req: usize,
+    /// Memoria del file letto dall'SSD (ultimo campo: si libera dopo il modello).
+    _mem: Option<super::file::Resident>,
 }
 
 pub(super) static ENGINE4: Mutex<Option<Engine4>> = Mutex::new(None);
@@ -23,6 +25,11 @@ pub(super) static ENGINE4: Mutex<Option<Engine4>> = Mutex::new(None);
 /// Un modello Qwen4 è caricato.
 pub(super) fn loaded() -> bool {
     ENGINE4.lock().is_some()
+}
+
+/// Blocco di RAM più grande del modello letto dall'SSD (0 se non c'è).
+pub(super) fn resident_largest() -> u64 {
+    ENGINE4.try_lock().and_then(|e| e.as_ref().and_then(|e| e._mem.as_ref().map(|m| m.largest()))).unwrap_or(0)
 }
 
 /// Toglie il modello Qwen4 dalla memoria (prima di caricarne un altro).
@@ -49,12 +56,24 @@ fn publish_info(e: &Engine4, tps: f64) {
     http::MODEL_CTX.store(e.state.ctx, Ordering::Relaxed);
 }
 
-/// Carica Qwen4 dal file già in memoria. Contesto: quello chiesto (al massimo quello del
-/// modello) oppure, in automatico, al massimo 8192 posizioni (sulla CPU la domanda si
-/// elabora un token alla volta). Lo stato occupa poco: ~20 KiB per posizione più 60 MiB.
-pub(super) fn load(file_name: &str, bytes: &'static [u8], ctx_req: usize) -> Result<String, String> {
-    let g = Gguf::parse(bytes).map_err(|e| e.0)?;
-    let model = Model4::load(&g)?;
+/// Carica Qwen4 dal file letto (in memoria tutto o senza la tabella a n-grammi, che allora
+/// si legge per righe dall'SSD). Contesto: quello chiesto (al massimo quello del modello)
+/// oppure, in automatico, al massimo 8192 posizioni (sulla CPU la domanda si elabora un
+/// token alla volta). Lo stato occupa poco: ~20 KiB per posizione più 60 MiB.
+pub(super) fn load(files: &[http::MemFile], g: Gguf<'static>, mem: Option<super::file::Resident>, ctx_req: usize) -> Result<String, String> {
+    let file_name = files[0].name.as_str();
+    let mut model = Model4::load(&g)?;
+    let table_note = if model.table_in_memory() {
+        String::new()
+    } else {
+        // Posizione nell'archivio di ogni pezzo del modello (la tabella può stare in uno qualsiasi).
+        let offs: Vec<Option<u64>> = files.iter().map(|f| f.disk).collect();
+        model.set_reader(alloc::boxed::Box::new(move |shard, at, rb, out| {
+            let off = offs.get(shard).copied().flatten().ok_or("pezzo del modello non sull'SSD")?;
+            crate::disco::archive_read_rows(off, at, rb, out)
+        }));
+        format!(", tabella a n-grammi ({} MiB) letta dall'SSD", model.table_bytes() >> 20)
+    };
     let tok = Tokenizer::load(&g)?;
     let c = &model.cfg;
     let native = c.ctx_train.clamp(512, 131_072);
@@ -62,7 +81,7 @@ pub(super) fn load(file_name: &str, bytes: &'static [u8], ctx_req: usize) -> Res
     let state = State4::new(&model, ctx, smp::online());
     let name = if c.name.is_empty() { String::from(file_name) } else { c.name.clone() };
     let summary = format!(
-        "{} (qwen4exp): {} strati ({} con attenzione piena), dimensione {}, {} esperti ({} attivi), vocabolario {}, pesi per token circa {} MiB, contesto {} (nativo {}{}), stato {} MiB; calcolo: CPU",
+        "{} (qwen4exp): {} strati ({} con attenzione piena), dimensione {}, {} esperti ({} attivi), vocabolario {}, pesi per token circa {} MiB, contesto {} (nativo {}{}), stato {} MiB{}; calcolo: CPU",
         name,
         c.n_layer,
         (0..c.n_layer).filter(|&l| c.is_qsa(l)).count(),
@@ -74,9 +93,10 @@ pub(super) fn load(file_name: &str, bytes: &'static [u8], ctx_req: usize) -> Res
         ctx,
         native,
         if ctx_req > 0 { format!(", chiesto {}", ctx_req) } else { String::new() },
-        state.state_bytes() >> 20
+        state.state_bytes() >> 20,
+        table_note
     );
-    let e = Engine4 { name, file: String::from(file_name), model, tok, state, ctx_req };
+    let e = Engine4 { name, file: String::from(file_name), model, tok, state, ctx_req, _mem: mem };
     publish_info(&e, 0.0);
     *ENGINE4.lock() = Some(e);
     Ok(summary)

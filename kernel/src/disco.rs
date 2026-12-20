@@ -4,7 +4,8 @@
 //! 1. partizione EFI (FAT32): copia di quella della chiavetta, con il kernel di base;
 //! 2. "all.llm sistema" (128 MiB, grezza): intestazione + due posti per il kernel,
 //!    A (definitivo) e B (prova), scritti dalla rete con gli aggiornamenti;
-//! 3. "all.llm dati": il resto del disco (archivio dei modelli, in futuro).
+//! 3. "all.llm dati": il resto del disco, archivio dei modelli scaricati (vedi
+//!    "Archivio dei modelli" più sotto).
 //!
 //! All'avvio il kernel di base (dalla partizione EFI) controlla la partizione
 //! sistema: se c'è un kernel di prova da avviare una volta sola lo avvia,
@@ -789,6 +790,8 @@ struct SysDisk {
     first: u64,
     blocks: u64,
     header: SysHeader,
+    /// Partizione dati con l'archivio dei modelli.
+    data: Option<DataPart>,
 }
 
 static SYSTEM: Mutex<Option<SysDisk>> = Mutex::new(None);
@@ -874,7 +877,12 @@ pub fn init_disks(pci: &crate::pci::Pci, devs: &[crate::pci::PciDevice]) {
         if KEY.lock().is_some() {
             crate::ok!("Aggiornamenti dalla rete abilitati (firma con la chiave installata)");
         }
-        *SYSTEM.lock() = Some(SysDisk { nvme: n, first: sys.first, blocks: sys.last - sys.first + 1, header });
+        let data = parts.as_ref().and_then(|p| p.iter().find(|p| p.type_guid == DATA_TYPE)).cloned().and_then(|d| {
+            let dp = DataPart::open(&mut n, d.first, (d.last - d.first + 1) * bs)?;
+            dp.publish();
+            Some(dp)
+        });
+        *SYSTEM.lock() = Some(SysDisk { nvme: n, first: sys.first, blocks: sys.last - sys.first + 1, header, data });
         match load_firmware() {
             Ok(f) if !f.is_empty() => crate::ok!(
                 "Firmware salvati sull'SSD: {} ({} KiB, SHA-256 verificati)",
@@ -1051,6 +1059,317 @@ pub fn forget_firmware() -> Result<(), String> {
         sd.nvme.write(sd.first + FW_OFFSET / bs as u64, &zero)?;
         sd.nvme.flush()
     })
+}
+
+// ---------------------------------------------------------------------------
+// Archivio dei modelli nella partizione dati
+// ---------------------------------------------------------------------------
+// All'inizio della partizione due copie della tabella dei file (64 KiB l'una): vale la
+// copia integra (CRC32) con il numero di sequenza più alto e ogni modifica scrive l'altra,
+// così un'interruzione durante la scrittura lascia valida la tabella precedente. I file
+// stanno da 1 MiB in poi, ognuno contiguo e allineato a 1 MiB; un file entra nella tabella
+// solo a scaricamento finito e verificato.
+//
+// Tabella: "ALLMDAT1", CRC32 dei byte 12.., sequenza (u64), numero di file (u32), poi da
+// 64 voci da 256 byte: nome (160 byte), posizione e lunghezza in byte (u64), SHA-256,
+// ora dello scaricamento (u64).
+
+const ARC_MAGIC: &[u8; 8] = b"ALLMDAT1";
+const ARC_TABLE: usize = 64 << 10;
+const ARC_HEAD: usize = 64;
+const ARC_ENTRY: usize = 256;
+const ARC_NAME: usize = 160;
+const ARC_MAX: usize = (ARC_TABLE - ARC_HEAD) / ARC_ENTRY;
+const ARC_START: u64 = 1 << 20;
+const ARC_ALIGN: u64 = 1 << 20;
+/// Pagine DMA per le letture di righe (tabella a n-grammi di Qwen4): una per riga.
+const ROW_PAGES: usize = 64;
+
+#[derive(Clone)]
+pub struct ArcFile {
+    pub name: String,
+    /// Posizione del file nella partizione dati e lunghezza (byte).
+    pub off: u64,
+    pub len: u64,
+    pub sha256: [u8; 32],
+    pub unix: u64,
+}
+
+struct DataPart {
+    /// Primo blocco e dimensione della partizione (byte).
+    first: u64,
+    bytes: u64,
+    seq: u64,
+    files: Vec<ArcFile>,
+    /// Spazio prenotato da uno scaricamento in corso.
+    reserved: Option<(u64, u64)>,
+    /// Pagine DMA per le letture di righe.
+    rows: u64,
+}
+
+fn arc_parse(b: &[u8]) -> Option<(u64, Vec<ArcFile>)> {
+    if b.len() < ARC_TABLE || &b[0..8] != ARC_MAGIC || crc32(&b[12..ARC_TABLE]) != le32(&b[8..12]) {
+        return None;
+    }
+    let seq = le64(&b[12..20]);
+    let n = le32(&b[20..24]) as usize;
+    if n > ARC_MAX {
+        return None;
+    }
+    let mut files = Vec::with_capacity(n);
+    for i in 0..n {
+        let e = &b[ARC_HEAD + i * ARC_ENTRY..ARC_HEAD + (i + 1) * ARC_ENTRY];
+        let nl = e[..ARC_NAME].iter().position(|&c| c == 0).unwrap_or(ARC_NAME);
+        files.push(ArcFile {
+            name: String::from_utf8_lossy(&e[..nl]).into_owned(),
+            off: le64(&e[160..168]),
+            len: le64(&e[168..176]),
+            sha256: e[176..208].try_into().unwrap(),
+            unix: le64(&e[208..216]),
+        });
+    }
+    Some((seq, files))
+}
+
+fn arc_bytes(seq: u64, files: &[ArcFile]) -> Vec<u8> {
+    let mut b = vec![0u8; ARC_TABLE];
+    b[0..8].copy_from_slice(ARC_MAGIC);
+    b[12..20].copy_from_slice(&seq.to_le_bytes());
+    b[20..24].copy_from_slice(&(files.len() as u32).to_le_bytes());
+    for (i, f) in files.iter().enumerate() {
+        let e = &mut b[ARC_HEAD + i * ARC_ENTRY..ARC_HEAD + (i + 1) * ARC_ENTRY];
+        let name = f.name.as_bytes();
+        e[..name.len().min(ARC_NAME)].copy_from_slice(&name[..name.len().min(ARC_NAME)]);
+        e[160..168].copy_from_slice(&f.off.to_le_bytes());
+        e[168..176].copy_from_slice(&f.len.to_le_bytes());
+        e[176..208].copy_from_slice(&f.sha256);
+        e[208..216].copy_from_slice(&f.unix.to_le_bytes());
+    }
+    let crc = crc32(&b[12..]);
+    b[8..12].copy_from_slice(&crc.to_le_bytes());
+    b
+}
+
+impl DataPart {
+    /// Legge la tabella (vuota se la partizione non è ancora mai stata usata).
+    fn open(n: &mut Nvme, first: u64, bytes: u64) -> Option<DataPart> {
+        let bs = n.lba_size as usize;
+        if bytes < ARC_START * 2 {
+            return None;
+        }
+        let mut best: Option<(u64, Vec<ArcFile>)> = None;
+        for copy in 0..2 {
+            let mut b = vec![0u8; ARC_TABLE];
+            if n.read(first + (copy * ARC_TABLE / bs) as u64, &mut b).is_err() {
+                continue;
+            }
+            if let Some((seq, files)) = arc_parse(&b) {
+                if best.as_ref().is_none_or(|(s, _)| seq > *s) {
+                    best = Some((seq, files));
+                }
+            }
+        }
+        let rows = crate::phys::alloc_zeroed((ROW_PAGES * 4096) as u64, 4096, None)?;
+        let (seq, files) = best.unwrap_or((0, Vec::new()));
+        let dp = DataPart { first, bytes, seq, files, reserved: None, rows };
+        crate::ok!(
+            "Archivio dei modelli sull'SSD: {} file, {} usati su {}",
+            dp.files.len(),
+            human(dp.used()),
+            human(dp.bytes - ARC_START)
+        );
+        for f in &dp.files {
+            crate::info!("  {} ({})", f.name, human(f.len));
+        }
+        Some(dp)
+    }
+
+    fn used(&self) -> u64 {
+        self.files.iter().map(|f| f.len.div_ceil(ARC_ALIGN) * ARC_ALIGN).sum()
+    }
+
+    /// Elenco dei file in `http::FILES` (sull'SSD, non in memoria).
+    fn publish(&self) {
+        let mut fl = crate::net::http::FILES.lock();
+        for f in &self.files {
+            fl.retain(|x| x.name != f.name);
+            fl.push(crate::net::http::MemFile {
+                name: f.name.clone(),
+                addr: 0,
+                len: f.len,
+                sha256: sha256::hex(&f.sha256),
+                disk: Some(f.off),
+            });
+        }
+    }
+
+    /// Primo spazio libero da `len` byte (allineato a 1 MiB).
+    fn find_space(&self, len: u64) -> Option<u64> {
+        let mut used: Vec<(u64, u64)> = self.files.iter().map(|f| (f.off, f.len)).collect();
+        used.extend(self.reserved);
+        used.sort_unstable();
+        let mut at = ARC_START;
+        for (o, l) in used {
+            if o >= at && o - at >= len {
+                return Some(at);
+            }
+            at = at.max((o + l).div_ceil(ARC_ALIGN) * ARC_ALIGN);
+        }
+        (self.bytes >= at && self.bytes - at >= len).then_some(at)
+    }
+
+    /// Scrive la tabella nella copia non in uso.
+    fn save(&mut self, n: &mut Nvme) -> Result<(), String> {
+        let bs = n.lba_size as usize;
+        let seq = self.seq + 1;
+        let b = arc_bytes(seq, &self.files);
+        n.write(self.first + ((seq % 2) as usize * ARC_TABLE / bs) as u64, &b)?;
+        n.flush()?;
+        self.seq = seq;
+        Ok(())
+    }
+}
+
+fn with_data<R>(f: impl FnOnce(&mut Nvme, &mut DataPart) -> Result<R, String>) -> Result<R, String> {
+    with_system(|sd| {
+        let dp = sd.data.as_mut().ok_or_else(|| String::from("nessuna partizione dati sull'SSD"))?;
+        f(&mut sd.nvme, dp)
+    })
+}
+
+/// C'è l'archivio dei modelli sull'SSD.
+pub fn archive_ready() -> bool {
+    SYSTEM.lock().as_ref().is_some_and(|sd| sd.data.is_some())
+}
+
+/// Blocco dell'SSD (byte): le scritture vanno fatte a multipli.
+pub fn archive_block() -> u64 {
+    SYSTEM.lock().as_ref().map_or(512, |sd| sd.nvme.lba_size)
+}
+
+/// Spazio per un file da `len` byte: restituisce la sua posizione nella partizione.
+pub fn archive_reserve(len: u64) -> Result<u64, String> {
+    with_data(|_, dp| {
+        if dp.files.len() >= ARC_MAX {
+            return Err(format!("l'archivio dell'SSD contiene già {} file", ARC_MAX));
+        }
+        let at = dp.find_space(len).ok_or_else(|| {
+            format!("spazio insufficiente sull'SSD: il file è di {}, liberi {}", human(len), human(dp.bytes - ARC_START - dp.used()))
+        })?;
+        dp.reserved = Some((at, len));
+        Ok(at)
+    })
+}
+
+/// Rinuncia allo spazio prenotato (scaricamento fallito).
+pub fn archive_cancel() {
+    let _ = with_data(|_, dp| {
+        dp.reserved = None;
+        Ok(())
+    });
+}
+
+/// Scrive `bytes` byte (multiplo del blocco) dalla memoria fisica `phys` alla posizione
+/// `at` della partizione dati.
+pub fn archive_write(at: u64, phys: u64, bytes: usize) -> Result<(), String> {
+    with_data(|n, dp| {
+        let bs = n.lba_size;
+        if at % bs != 0 || at + bytes as u64 > dp.bytes {
+            return Err(String::from("scrittura fuori dalla partizione dati"));
+        }
+        n.write_phys(&[crate::drivers::nvme::Io { lba: dp.first + at / bs, phys, bytes }])
+    })
+}
+
+/// File scritto e verificato: entra nella tabella (al posto di uno con lo stesso nome).
+pub fn archive_commit(name: &str, off: u64, len: u64, sha: [u8; 32]) -> Result<(), String> {
+    with_data(|n, dp| {
+        n.flush()?;
+        dp.reserved = None;
+        dp.files.retain(|f| f.name != name);
+        let name = String::from(&name[..name.floor_char_boundary(ARC_NAME)]);
+        dp.files.push(ArcFile { name, off, len, sha256: sha, unix: crate::sysinfo::unix_now() });
+        dp.save(n)
+    })
+}
+
+/// Toglie un file dall'archivio (lo spazio torna libero).
+pub fn archive_delete(name: &str) -> Result<(), String> {
+    with_data(|n, dp| {
+        let before = dp.files.len();
+        dp.files.retain(|f| f.name != name);
+        if dp.files.len() == before {
+            return Err(format!("{} non è nell'archivio dell'SSD", name));
+        }
+        dp.save(n)
+    })
+}
+
+/// Legge `bytes` byte del file che comincia alla posizione `off` della partizione, dal suo
+/// byte `pos` (multiplo del blocco), nella memoria fisica `phys`. `bytes` viene arrotondato
+/// al blocco: la memoria deve avere spazio.
+pub fn archive_read(off: u64, pos: u64, phys: u64, bytes: u64) -> Result<(), String> {
+    with_data(|n, dp| {
+        let bs = n.lba_size;
+        let len = bytes.div_ceil(bs) * bs;
+        if pos % bs != 0 || off + pos + len > dp.bytes {
+            return Err(String::from("lettura fuori dalla partizione dati"));
+        }
+        n.read_phys(&[crate::drivers::nvme::Io { lba: dp.first + (off + pos) / bs, phys, bytes: len as usize }])
+    })
+}
+
+/// Righe sparse di un file: `rb` byte da ognuna delle posizioni `at` (nel file che comincia
+/// a `off`), una dopo l'altra in `out`. Tutte le letture in volo insieme.
+pub fn archive_read_rows(off: u64, at: &[u64], rb: usize, out: &mut [u8]) -> Result<(), String> {
+    with_data(|n, dp| {
+        let bs = n.lba_size;
+        if rb + bs as usize > 4096 {
+            return Err(String::from("righe troppo lunghe"));
+        }
+        for (ci, chunk) in at.chunks(ROW_PAGES).enumerate() {
+            let mut ios = Vec::with_capacity(chunk.len());
+            for (i, &a) in chunk.iter().enumerate() {
+                let abs = off + a;
+                let skip = abs % bs;
+                let blocks = (skip + rb as u64).div_ceil(bs);
+                if abs + rb as u64 > dp.bytes {
+                    return Err(String::from("riga fuori dalla partizione dati"));
+                }
+                ios.push(crate::drivers::nvme::Io { lba: dp.first + abs / bs, phys: dp.rows + (i as u64) * 4096, bytes: (blocks * bs) as usize });
+            }
+            n.read_phys(&ios)?;
+            for (i, &a) in chunk.iter().enumerate() {
+                let skip = ((off + a) % bs) as usize;
+                let src = unsafe { core::slice::from_raw_parts((dp.rows + (i as u64) * 4096) as *const u8, skip + rb) };
+                let k = ci * ROW_PAGES + i;
+                out[k * rb..(k + 1) * rb].copy_from_slice(&src[skip..]);
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Byte liberi nell'archivio dell'SSD (None se non c'è).
+pub fn archive_free() -> Option<u64> {
+    let g = SYSTEM.try_lock()?;
+    let dp = g.as_ref()?.data.as_ref()?;
+    Some(dp.bytes - ARC_START - dp.used())
+}
+
+/// Stato dell'archivio per la pagina: byte totali, usati e numero di file (null se non c'è).
+pub fn archive_json() -> String {
+    let Some(g) = SYSTEM.try_lock() else { return String::from("null") };
+    match g.as_ref().and_then(|sd| sd.data.as_ref()) {
+        Some(dp) => format!(
+            "{{\"byte\":{},\"usati\":{},\"file\":{},\"disco\":\"{}\"}}",
+            dp.bytes - ARC_START,
+            dp.used(),
+            dp.files.len(),
+            crate::net::http::json_escape(&g.as_ref().unwrap().nvme.model)
+        ),
+        None => String::from("null"),
+    }
 }
 
 /// Avvio riuscito (rete attiva da un po'): azzera il contatore dei tentativi.

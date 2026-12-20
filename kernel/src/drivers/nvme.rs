@@ -1,8 +1,9 @@
 //! Driver NVMe minimo, a polling (dopo ExitBootServices).
 //!
-//! Una coda di amministrazione e una coda di I/O, senza interrupt. Basta per
-//! leggere la tabella delle partizioni e scrivere i kernel aggiornati nella
-//! partizione sistema; i trasferimenti passano da un buffer DMA da 128 KiB.
+//! Una coda di amministrazione e una coda di I/O, senza interrupt. I trasferimenti
+//! piccoli (tabella delle partizioni, kernel aggiornati) passano da un buffer DMA
+//! da 128 KiB; quelli grandi (modelli) vanno direttamente da/verso la memoria
+//! fisica con più comandi in volo (`read_phys`/`write_phys`).
 
 use super::mmio::{Mmio, wait_until};
 use crate::pci::{Pci, PciDevice};
@@ -20,6 +21,19 @@ const ACQ: u32 = 0x30;
 
 const QSIZE: u16 = 64;
 const BOUNCE: usize = 128 * 1024;
+/// Comandi in volo nei trasferimenti diretti (una pagina di PRP per comando).
+const INFLIGHT: usize = 32;
+/// Massimo di un comando diretto: una pagina di PRP descrive 512 pagine.
+const DIRECT_MAX: usize = 2 << 20;
+
+/// Trasferimento diretto: `bytes` byte dal blocco `lba` alla memoria fisica `phys`
+/// (o viceversa). `phys` deve essere allineato a 4 byte; `bytes` multiplo del blocco.
+#[derive(Clone, Copy, Debug)]
+pub struct Io {
+    pub lba: u64,
+    pub phys: u64,
+    pub bytes: usize,
+}
 
 const OPC_FLUSH: u8 = 0x00;
 const OPC_WRITE: u8 = 0x01;
@@ -47,7 +61,11 @@ pub struct Nvme {
     cid: u16,
     bounce: u64,
     prp_list: *mut u64,
+    /// Pagine di PRP dei trasferimenti diretti (INFLIGHT pagine contigue).
+    prp_direct: u64,
     max_transfer: usize,
+    /// Massimo di un comando diretto (MDTS del controller, al massimo DIRECT_MAX).
+    max_direct: usize,
     pub lba_size: u64,
     pub blocks: u64,
     pub model: String,
@@ -125,6 +143,7 @@ impl Nvme {
         }
         let bounce = dma_alloc(BOUNCE)?;
         let prp_list = dma_alloc(4096)? as *mut u64;
+        let prp_direct = dma_alloc(4096 * INFLIGHT)?;
         let mut n = Nvme {
             regs: r,
             timeout_us: timeout_us.max(5_000_000),
@@ -133,7 +152,9 @@ impl Nvme {
             cid: 0,
             bounce,
             prp_list,
+            prp_direct,
             max_transfer: BOUNCE,
+            max_direct: DIRECT_MAX,
             lba_size: 512,
             blocks: 0,
             model: String::new(),
@@ -148,6 +169,7 @@ impl Nvme {
         if mdts != 0 {
             let mpsmin = 4096usize << ((cap >> 48) & 0xf);
             n.max_transfer = n.max_transfer.min(mpsmin << mdts);
+            n.max_direct = n.max_direct.min(mpsmin << mdts);
         }
         // Namespace 1: dimensione e blocco.
         n.admin_cmd(ADM_IDENTIFY, 1, bounce, [0, 0, 0, 0, 0, 0])?;
@@ -258,6 +280,97 @@ impl Nvme {
             unsafe { core::ptr::copy_nonoverlapping(buf[off..].as_ptr(), self.bounce as *mut u8, n) };
             self.rw(true, lba + off as u64 / self.lba_size, n)?;
             off += n;
+        }
+        Ok(())
+    }
+
+    /// Legge direttamente nella memoria fisica (più comandi in volo).
+    pub fn read_phys(&mut self, ios: &[Io]) -> Result<(), String> {
+        self.direct(false, ios)
+    }
+
+    /// Scrive direttamente dalla memoria fisica (più comandi in volo).
+    pub fn write_phys(&mut self, ios: &[Io]) -> Result<(), String> {
+        self.direct(true, ios)
+    }
+
+    fn direct(&mut self, write: bool, ios: &[Io]) -> Result<(), String> {
+        let bs = self.lba_size as usize;
+        // Comandi da al massimo `max_direct` byte (meno una pagina se l'indirizzo non è allineato).
+        let mut cmds: alloc::vec::Vec<Io> = alloc::vec::Vec::new();
+        for io in ios {
+            if io.phys % 4 != 0 || io.bytes % bs != 0 {
+                return Err(format!("trasferimento non allineato ({:#x}, {} byte)", io.phys, io.bytes));
+            }
+            self.check(io.lba, io.bytes)?;
+            let step = if io.phys % 4096 == 0 { self.max_direct } else { self.max_direct - 4096 };
+            let mut off = 0;
+            while off < io.bytes {
+                let n = (io.bytes - off).min(step);
+                cmds.push(Io { lba: io.lba + (off / bs) as u64, phys: io.phys + off as u64, bytes: n });
+                off += n;
+            }
+        }
+        let opc = if write { OPC_WRITE } else { OPC_READ };
+        let per = INFLIGHT.min(self.io.size as usize - 1);
+        for group in cmds.chunks(per) {
+            for (k, c) in group.iter().enumerate() {
+                let first = 4096 - (c.phys % 4096) as usize;
+                let pages = 1 + (c.bytes.saturating_sub(first)).div_ceil(4096);
+                let base = c.phys & !4095;
+                let prp2 = match pages {
+                    1 => 0,
+                    2 => base + 4096,
+                    _ => {
+                        let list = (self.prp_direct + (k as u64) * 4096) as *mut u64;
+                        for i in 1..pages {
+                            unsafe { write_volatile(list.add(i - 1), base + (i as u64) * 4096) };
+                        }
+                        list as u64
+                    }
+                };
+                self.cid = self.cid.wrapping_add(1);
+                let mut cmd = [0u32; 16];
+                cmd[0] = opc as u32 | ((self.cid as u32) << 16);
+                cmd[1] = 1;
+                cmd[6] = c.phys as u32;
+                cmd[7] = (c.phys >> 32) as u32;
+                cmd[8] = prp2 as u32;
+                cmd[9] = (prp2 >> 32) as u32;
+                cmd[10] = c.lba as u32;
+                cmd[11] = (c.lba >> 32) as u32;
+                cmd[12] = (c.bytes / bs) as u32 - 1;
+                let q = &mut self.io;
+                unsafe { write_volatile(q.sq.add(q.tail as usize), cmd) };
+                q.tail = (q.tail + 1) % q.size;
+            }
+            fence(Ordering::SeqCst);
+            self.regs.w32(self.io.sq_db, self.io.tail as u32);
+            // Le risposte arrivano nell'ordine in cui il controller finisce: basta contarle.
+            let mut failed = None;
+            for _ in 0..group.len() {
+                let q = &mut self.io;
+                let entry = unsafe { q.cq.add(q.head as usize) };
+                let phase = q.phase;
+                let done = wait_until(self.timeout_us, || unsafe { (read_volatile(&raw const (*entry)[3]) >> 16) & 1 == phase });
+                if !done {
+                    return Err(format!("comando {:#04x} senza risposta", opc));
+                }
+                fence(Ordering::Acquire);
+                let e = unsafe { read_volatile(entry) };
+                q.head = (q.head + 1) % q.size;
+                if q.head == 0 {
+                    q.phase ^= 1;
+                }
+                self.regs.w32(q.cq_db, q.head as u32);
+                let status = (e[3] >> 17) & 0x7fff;
+                if status != 0 && failed.is_none() {
+                    failed = Some(status);
+                }
+            }
+            if let Some(st) = failed {
+                return Err(format!("comando {:#04x} fallito (stato {:#x})", opc, st));
+            }
         }
         Ok(())
     }

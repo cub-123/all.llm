@@ -16,16 +16,42 @@ pub fn arch_supported(arch: &str) -> bool {
 pub fn quant_from_name(name: &str) -> Option<&'static str> {
     let up = name.to_ascii_uppercase();
     // Dal più specifico al più generico (BF16 prima di F16, Q4_K_M prima di Q4_K).
-    const ALL: [&str; 37] = [
+    const ALL: [&str; 47] = [
         "IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ2_M", "IQ3_XXS", "IQ3_XS", "IQ3_S", "IQ3_M", "IQ4_XS", "IQ4_NL",
-        "Q2_K_S", "Q2_K", "Q3_K_S", "Q3_K_M", "Q3_K_L", "Q4_K_S", "Q4_K_M", "Q4_K_L", "Q4_K_XL", "Q5_K_S", "Q5_K_M",
-        "Q5_K_L", "Q6_K", "Q8_0", "Q4_0", "Q4_1", "Q5_0", "Q5_1", "MXFP4", "NVFP4", "BF16", "F16", "F32", "Q4_K", "Q5_K",
+        "Q2_K_XL", "Q2_K_L", "Q2_K_S", "Q2_K", "Q3_K_XL", "Q3_K_S", "Q3_K_M", "Q3_K_L", "Q4_K_XL", "Q4_K_S", "Q4_K_M",
+        "Q4_K_L", "Q5_K_XL", "Q5_K_S", "Q5_K_M", "Q5_K_L", "Q6_K_XL", "Q6_K_L", "Q6_K_S", "Q6_K", "Q8_K_XL", "Q8_0", "Q4_0",
+        "Q4_1", "Q5_0", "Q5_1", "MXFP4", "NVFP4", "BF16", "F16", "F32", "Q4_K", "Q5_K", "Q3_K", "Q2_0",
     ];
     ALL.iter().find(|q| up.contains(*q)).copied()
 }
 
 pub fn quant_supported(q: &str) -> bool {
-    matches!(q, "Q4_K_S" | "Q4_K_M" | "Q4_K" | "Q5_K_S" | "Q5_K_M" | "Q5_K" | "Q6_K" | "Q8_0" | "BF16" | "F16" | "F32")
+    matches!(
+        q,
+        "Q4_K_S" | "Q4_K_M" | "Q4_K_L" | "Q4_K" | "Q5_K_S" | "Q5_K_M" | "Q5_K_L" | "Q5_K_XL" | "Q5_K" | "Q6_K" | "Q6_K_S"
+            | "Q6_K_L" | "Q6_K_XL" | "Q8_0" | "Q8_K_XL" | "Q4_0" | "Q4_1" | "Q5_0" | "Q5_1" | "BF16" | "F16" | "F32"
+    )
+}
+
+/// Byte della tabella a n-grammi di Qwen4 (`per_layer_token_embd`, 128 × 160 003 584) nei tipi
+/// usati dalle build pubblicate: Q4_0/IQ4_NL, Q4_1, Q5_0, Q5_1, Q8_0, BF16.
+const QWEN4_TABLES: [u64; 6] = [11_520_258_048, 12_800_286_720, 14_080_315_392, 15_360_344_064, 21_760_487_424, 40_960_917_504];
+
+/// Stima della tabella di Qwen4: un pezzo che contiene solo la tabella (unsloth, ISTA) dà il
+/// valore esatto; altrimenti dal formato del nome (scelte di bartowski e lmstudio: Q5_0 per
+/// le Q4_K, Q5_1 per le Q5_K, Q8_0 per Q6_K e Q8_0); nel dubbio la più piccola.
+fn qwen4_table(quant: Option<&str>, parts: &[u64]) -> u64 {
+    if let Some(&t) = parts.iter().find_map(|&p| QWEN4_TABLES.iter().find(|&&t| p >= t && p - t < (64 << 20))) {
+        return t;
+    }
+    match quant.unwrap_or("") {
+        "Q4_1" => QWEN4_TABLES[1],
+        q if q.starts_with("Q4_K") => QWEN4_TABLES[2],
+        q if q.starts_with("Q5_K") => QWEN4_TABLES[3],
+        q if q.starts_with("Q6_K") || q == "Q8_0" => QWEN4_TABLES[4],
+        "BF16" | "F16" => QWEN4_TABLES[5],
+        _ => QWEN4_TABLES[0],
+    }
 }
 
 pub struct Compat {
@@ -35,10 +61,22 @@ pub struct Compat {
 
 /// Il modello (file di `size` byte) può girare su questa macchina?
 pub fn compat(arch: Option<&str>, quant: Option<&str>, size: u64) -> Compat {
+    compat_parts(arch, quant, &[size])
+}
+
+/// Come `compat`, per un modello in uno o più file (le dimensioni dei pezzi).
+pub fn compat_parts(arch: Option<&str>, quant: Option<&str>, parts: &[u64]) -> Compat {
+    let size: u64 = parts.iter().sum();
     let info = crate::sysinfo::get();
-    let (_, largest) = crate::phys::stats();
-    // Il file + cache KV (contesto 8192) + margine.
-    let need = size + size / 10 + (1u64 << 30);
+    // Con l'archivio sull'SSD il modello in uso si toglie prima di leggere il nuovo: torna
+    // libera anche la sua memoria.
+    let ssd_free = crate::disco::archive_free();
+    let largest = crate::phys::stats().1.max(if ssd_free.is_some() { crate::ai::resident_largest() } else { 0 });
+    // Qwen4 con l'archivio sull'SSD: la tabella a n-grammi resta sul disco (si legge per righe).
+    let table = if arch == Some("qwen4exp") && ssd_free.is_some() { qwen4_table(quant, parts) } else { 0 };
+    // In RAM: il file (senza la tabella che resta sull'SSD) + cache KV (contesto 8192) + margine;
+    // lo stato di Qwen4 è piccolo.
+    let need = if arch == Some("qwen4exp") { size - table.min(size) + (1u64 << 30) } else { size + size / 10 + (1u64 << 30) };
     // GiB con la virgola decimale, come nella pagina.
     let gib = |b: u64| format!("{:.1} GiB", b as f64 / (1u64 << 30) as f64).replace('.', ",");
     // Byte letti per token: tutto il file per i modelli densi; Qwen4-35B-A3B (a esperti, con la
@@ -56,7 +94,12 @@ pub fn compat(arch: Option<&str>, quant: Option<&str>, size: u64) -> Compat {
         _ => {}
     }
     if need > largest {
-        reasons.push(format!("servono circa {}, disponibili {} in un blocco unico", gib(need), gib(largest)));
+        reasons.push(format!("servono circa {} di RAM, disponibili {} in un blocco unico", gib(need), gib(largest)));
+    }
+    if let Some(free) = ssd_free {
+        if size > free {
+            reasons.push(format!("spazio insufficiente sull'SSD: servono {}, liberi {}", gib(size), gib(free)));
+        }
     }
     let ok = reasons.is_empty();
     // Sulla GPU AMD: formati Q8_0, Q4_K (con Q6_K) e almeno 512 posizioni di cache KV.
@@ -80,6 +123,8 @@ pub fn compat(arch: Option<&str>, quant: Option<&str>, size: u64) -> Compat {
             format!("compatibile, circa {:.0} token/s sulla GPU AMD ({:.0} su CPU)", g, tps)
         } else if let Some((false, g)) = gpu {
             format!("compatibile, circa {:.0} token/s con GPU AMD e CPU insieme ({:.0} su sola CPU)", g, tps)
+        } else if table > 0 {
+            format!("compatibile, circa {:.0} token/s su CPU; la tabella a n-grammi ({}) resta sull'SSD", tps, gib(table))
         } else {
             format!("compatibile, circa {:.0} token/s su CPU", tps)
         }
@@ -129,13 +174,15 @@ pub fn hf_search_json(body: &[u8]) -> Result<String, String> {
 }
 
 pub fn hf_files_url(repo: &str) -> String {
-    format!("https://huggingface.co/api/models/{}/tree/main", repo)
+    // Anche le sottocartelle (unsloth tiene ogni build in una cartella).
+    format!("https://huggingface.co/api/models/{}/tree/main?recursive=true", repo)
 }
 
 pub fn hf_files_json(body: &[u8], arch: &str) -> Result<String, String> {
     let j = json::parse(core::str::from_utf8(body).map_err(|_| "risposta non UTF-8")?)?;
     let arch = if arch.is_empty() { None } else { Some(arch) };
-    let mut items: Vec<(bool, u64, String)> = Vec::new();
+    // (percorso, byte, sha256) dei file GGUF.
+    let mut files: Vec<(String, u64, String)> = Vec::new();
     for f in j.as_arr().unwrap_or(&[]) {
         let path = f.get("path").and_then(Json::as_str).unwrap_or("");
         if !path.to_ascii_lowercase().ends_with(".gguf") || f.get("type").and_then(Json::as_str) != Some("file") {
@@ -143,27 +190,65 @@ pub fn hf_files_json(body: &[u8], arch: &str) -> Result<String, String> {
         }
         let size = f.get("size").and_then(Json::as_f64).unwrap_or(0.0) as u64;
         let sha = f.get("lfs").and_then(|l| l.get("oid")).and_then(Json::as_str).unwrap_or("");
-        let q = quant_from_name(path);
-        let mut c = compat(arch, q, size);
-        let lower = path.to_ascii_lowercase();
-        if lower.contains("-of-0") {
+        files.push((String::from(path), size, String::from(sha)));
+    }
+    let base = |p: &str| String::from(p.rsplit('/').next().unwrap_or(p));
+    let mut items: Vec<(bool, u64, String)> = Vec::new();
+    for (path, size, sha) in &files {
+        let name = base(path);
+        // Modello diviso: una voce sola (dal primo pezzo) con tutti i pezzi.
+        let mut parts: Vec<(String, u64, String)> = Vec::new();
+        let mut missing = false;
+        if let Some((k, n)) = super::http::split_part(&name) {
+            if k != 1 {
+                continue;
+            }
+            let dir = &path[..path.len() - name.len()];
+            for i in 1..=n {
+                let want = format!("{}{}", dir, super::http::split_name(&name, i));
+                match files.iter().find(|f| f.0 == want) {
+                    Some(f) => parts.push(f.clone()),
+                    None => missing = true,
+                }
+            }
+        }
+        let sizes: Vec<u64> = if parts.is_empty() { alloc::vec![*size] } else { parts.iter().map(|p| p.1).collect() };
+        let total: u64 = sizes.iter().sum();
+        let q = quant_from_name(&name);
+        let mut c = compat_parts(arch, q, &sizes);
+        let lower = name.to_ascii_lowercase();
+        let ud_low = (lower.contains("ud-q") || lower.contains("ud-iq")) && q.is_some_and(|q| q.starts_with("Q2") || q.starts_with("Q3") || q.starts_with("Q4_K"));
+        if missing {
             c.ok = false;
-            c.reason = String::from("modello diviso in più file: non ancora supportato");
+            c.reason = String::from("modello diviso con pezzi mancanti nel repository");
         } else if lower.contains("mmproj") {
             c.ok = false;
             c.reason = String::from("proiettore per immagini, non un modello di testo");
+        } else if ud_low && c.ok {
+            c.ok = false;
+            c.reason = String::from("build Unsloth Dynamic con alcuni tensori in formati IQ (IQ4_NL, IQ4_XS), non ancora supportati");
         }
+        let parti = if parts.len() > 1 {
+            let list: Vec<String> = parts
+                .iter()
+                .map(|p| format!("{{\"file\":\"{}\",\"byte\":{},\"sha256\":\"{}\"}}", json_escape(&p.0), p.1, json_escape(&p.2)))
+                .collect();
+            format!(",\"parti\":[{}]", list.join(","))
+        } else {
+            String::new()
+        };
         items.push((
             c.ok,
-            size,
+            total,
             format!(
-                "{{\"file\":\"{}\",\"byte\":{},\"sha256\":\"{}\",\"quant\":\"{}\",\"compatibile\":{},\"motivo\":\"{}\"}}",
+                "{{\"file\":\"{}\",\"byte\":{},\"sha256\":\"{}\",\"quant\":\"{}\",\"compatibile\":{},\"motivo\":\"{}\"{}}}",
                 json_escape(path),
-                size,
+                total,
                 json_escape(sha),
                 q.unwrap_or("?"),
                 c.ok,
-                json_escape(&c.reason)
+                json_escape(&c.reason),
+                parti
             ),
         ));
     }

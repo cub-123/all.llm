@@ -4,7 +4,8 @@
 # Uso: tools/modello-remoto.sh http://IP build/modelli/modello.gguf
 #
 # Il file viene servito da un server HTTP temporaneo sul PC di sviluppo; all.llm lo
-# scarica nella sua memoria, ne verifica lo SHA-256 e lo carica (anche sulla GPU, se pronta).
+# scarica nell'archivio dell'SSD (o nella RAM, se non è installato), ne verifica lo SHA-256
+# e lo carica (anche sulla GPU, se pronta). Se il file c'è già, lo carica soltanto.
 set -euo pipefail
 api="${1:?uso: modello-remoto.sh http://IP percorso/modello.gguf}"
 file="${2:?indica il file .gguf}"
@@ -22,7 +23,8 @@ if ! stato | grep -q "\"nome\":\"$name\""; then
     body=$(python3 -c 'import json,sys; print(json.dumps({"url":sys.argv[1],"sha256":sys.argv[2],"nome":sys.argv[3]}))' "http://$bind:$port/$name" "$sha" "$name")
     curl -s --max-time 10 -X POST -d "$body" "$api/api/scarica" >/dev/null
     echo "Download di $name ($(($(stat -c %s "$file") >> 20)) MiB)..."
-    for _ in $(seq 1 600); do
+    # Attesa proporzionale al file (almeno 10 minuti, poi 20 MB/s).
+    for _ in $(seq 1 $(( $(stat -L -c %s "$file") / 20000000 + 600 ))); do
         s=$(stato)
         grep -q "\"nome\":\"$name\"" <<<"$s" && break
         grep -q '"stato":"fallito"' <<<"$s" && { echo "Download fallito: $s" >&2; exit 1; }
