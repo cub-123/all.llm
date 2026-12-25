@@ -45,6 +45,8 @@
     <tr><td>client <code>ollama</code></td><td>chat da terminale (<code>ollama run</code>), elenco dei modelli</td><td>no: mostra solo il testo</td></tr>
     <tr><td>curl, librerie OpenAI</td><td>richieste dirette alle API</td><td>solo quello che scrivi tu nel programma</td></tr>
   </table>
+  <p><b>IP-RETE-LOCALE</b>, nei comandi e negli indirizzi di questo manuale, è l'indirizzo di all.llm nella tua rete locale: lo trovi
+    sullo schermo del PC di all.llm (barra in basso) o nella barra degli indirizzi del browser con cui hai aperto questa pagina.</p>
   <p>Servono quattro cose, una volta per PC: un account su all.llm, il certificato dell'autorità di all.llm, la chiave giusta per ogni
     programma e la configurazione del programma.</p>
 </section>
@@ -198,11 +200,12 @@
 </section>
 </main>
 <script>
-// Indirizzo: quello con cui è stata aperta la pagina. Modelli e impronta li inserisce all.llm.
-const H = location.hostname, MODELLI = __MODELLI__;
+// Nei testi e nei comandi l'indirizzo resta generico (IP-RETE-LOCALE); i link cliccabili portano a quello con cui
+// è stata aperta la pagina. Modelli e impronta li inserisce all.llm.
+const H = 'IP-RETE-LOCALE', MODELLI = __MODELLI__;
 const esc = s => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 document.querySelectorAll('.h').forEach(e => e.textContent = H);
-document.querySelectorAll('.hu').forEach(e => e.href = 'https://' + H + '/');
+document.querySelectorAll('.hu').forEach(e => e.href = 'https://' + location.hostname + '/');
 document.querySelectorAll('.fp2').forEach(e => e.textContent = document.getElementById('fp').textContent);
 const loaded = MODELLI.find(m => m.contesto > 0);
 const first = loaded || MODELLI[0];
