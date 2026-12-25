@@ -102,7 +102,7 @@ pub fn set_pci(pci: Pci) {
 }
 
 /// Passi del driver che si possono chiedere dalla rete (POST /api/nvidia/passo).
-pub const STEP_NAMES: &[&str] = &["firmware", "avvio-stato", "fwsec", "frts", "gsp", "info", "copia", "copia-vram", "calcolo", "memoria", "matvec", "formati", "visione", "barriere", "pstato", "potenza", "modello", "modello-profilo", "modello-energia", "modello-lungo", "misto-0", "misto-1", "flash-0", "flash-1", "salva", "dimentica", "barriera-0", "barriera-1", "barriera-2", "barriera-3", "barriera-4"];
+pub const STEP_NAMES: &[&str] = &["firmware", "avvio-stato", "fwsec", "frts", "gsp", "info", "copia", "copia-vram", "calcolo", "memoria", "matvec", "formati", "visione", "barriere", "pstato", "potenza", "modello", "modello-profilo", "modello-energia", "modello-lungo", "misto-0", "misto-1", "flash-0", "flash-1", "salva", "dimentica", "prova-riavvio-gpu", "barriera-0", "barriera-1", "barriera-2", "barriera-3", "barriera-4"];
 
 /// Passo che si può chiedere dalla rete: quelli di `STEP_NAMES`, "strati-N" e "flash-N".
 pub fn is_step(name: &str) -> bool {
@@ -132,6 +132,9 @@ pub fn step(name: &str) -> bool {
         "potenza" => gsp::power_test(),
         n if n.starts_with("strati-") => gsp::set_max_layers(n[7..].parse().unwrap_or(0)),
         "salva" => save_firmware(),
+        // Al prossimo avvio: GSP-RM avviato, poi il recupero come dopo un avvio non riuscito.
+        "prova-riavvio-gpu" => crate::disco::archive_store(RECOVERY_TEST, b"1")
+            .map(|()| String::from("al prossimo avvio la GPU farà la prova del recupero (riavvio del PC, una volta sola)")),
         "dimentica" => forget_firmware(),
         "misto-0" | "misto-1" => {
             crate::ai::NO_MIX.store(name == "misto-0", core::sync::atomic::Ordering::Relaxed);
@@ -460,14 +463,7 @@ pub fn auto_start() {
                 return;
             }
         }
-        let t0 = crate::arch::cpu::rdtsc();
-        for s in ["firmware", "gsp", "info", "calcolo"] {
-            if !step(s) {
-                crate::warn!("GPU NVIDIA non pronta: passo {} non riuscito, l'inferenza usa la CPU", s);
-                return;
-            }
-        }
-        crate::ok!("GPU NVIDIA pronta in {:.1} s", crate::arch::cpu::elapsed_us(t0) as f64 / 1e6);
+        start_gpu();
         return;
     }
     if !chip.is_empty() && chip != found {
@@ -496,14 +492,68 @@ pub fn auto_start() {
         "Firmware GSP dal volume di avvio: {} MiB",
         files.iter().map(|(_, _, l)| *l).sum::<usize>() >> 20
     );
+    start_gpu();
+}
+
+/// Riavvio del PC già fatto per la GPU (nell'archivio dell'SSD: niente cicli di riavvii).
+const GUARD_REBOOT: &str = "impostazioni/riavvio-gpu";
+/// Prova del recupero al prossimo avvio (passo "prova-riavvio-gpu").
+const RECOVERY_TEST: &str = "impostazioni/prova-recupero-gpu";
+
+/// Passi dell'avvio automatico della GPU. Dopo certi riavvii a caldo la scheda conserva stato
+/// del sistema precedente e GSP-RM non si avvia (25/12/2026: INIT_DONE con errore 0xffff, e un
+/// altro riavvio andava bene): in quel caso un riavvio del PC, una volta sola (segno
+/// nell'archivio dell'SSD, tolto al primo avvio riuscito). Il reset della sola scheda
+/// (Secondary Bus Reset) è stato provato: GSP-RM riparte, ma poi non risponde a PROMOTE_CTX.
+fn start_gpu() {
     let t0 = crate::arch::cpu::rdtsc();
-    for s in ["firmware", "gsp", "info", "calcolo"] {
+    if !step("firmware") {
+        crate::warn!("GPU NVIDIA non pronta: passo firmware non riuscito, l'inferenza usa la CPU");
+        return;
+    }
+    let test = crate::disco::archive_get(RECOVERY_TEST).is_some();
+    if test {
+        let _ = crate::disco::archive_delete(RECOVERY_TEST);
+    }
+    let mut ok = step("gsp");
+    if ok && test {
+        crate::info!("Prova del recupero: GSP-RM avviato, ora si fa come dopo un avvio non riuscito");
+        ok = false;
+    }
+    if !ok {
+        reboot_once(); // torna solo se il riavvio è già stato fatto o non si può fare (senza SSD)
+        crate::warn!("GPU NVIDIA non pronta: avvio di GSP-RM non riuscito, l'inferenza usa la CPU (spegni e riaccendi il PC)");
+        return;
+    }
+    for s in ["info", "calcolo"] {
         if !step(s) {
             crate::warn!("GPU NVIDIA non pronta: passo {} non riuscito, l'inferenza usa la CPU", s);
             return;
         }
     }
-    crate::ok!("GPU NVIDIA pronta in {:.1} s", crate::arch::cpu::elapsed_us(t0) as f64 / 1e6);
+    let rebooted = crate::disco::archive_get(GUARD_REBOOT).is_some();
+    if rebooted {
+        let _ = crate::disco::archive_delete(GUARD_REBOOT);
+    }
+    crate::ok!(
+        "GPU NVIDIA pronta in {:.1} s{}",
+        crate::arch::cpu::elapsed_us(t0) as f64 / 1e6,
+        if rebooted { " (dopo il riavvio automatico per la GPU)" } else { "" }
+    );
+}
+
+/// Ultimo tentativo: un riavvio del PC, se non è già stato fatto (segno nell'archivio dell'SSD).
+fn reboot_once() {
+    if !crate::disco::has_system() || crate::disco::archive_get(GUARD_REBOOT).is_some() {
+        return;
+    }
+    if let Err(e) = crate::disco::archive_store(GUARD_REBOOT, b"1") {
+        crate::warn!("GPU NVIDIA: segno del riavvio non salvato ({}): niente riavvio automatico", e);
+        return;
+    }
+    crate::warn!("GPU NVIDIA non pronta: riavvio del PC per riprovare (una volta sola)");
+    crate::console::with_net(|n| n.drain(300_000));
+    crate::power::reboot();
 }
 
 pub fn has_gpu() -> bool {
