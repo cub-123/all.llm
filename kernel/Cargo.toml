@@ -17,7 +17,7 @@ getrandom = { version = "0.4", default-features = false }
 linked_list_allocator = "0.10.6"
 rustls = { version = "0.23", default-features = false }
 rustls-rustcrypto = { version = "0.1.0-pre.0", default-features = false, features = ["alloc", "tls12", "zeroize"] }
-smoltcp = { version = "0.14", default-features = false, features = ["alloc", "medium-ethernet", "proto-ipv4", "proto-dhcpv4", "socket-tcp", "socket-udp", "socket-dhcpv4", "socket-dns", "proto-dns"] }
+smoltcp = { version = "0.14", default-features = false, features = ["alloc", "medium-ethernet", "proto-ipv4", "proto-dhcpv4", "socket-tcp", "socket-udp", "socket-dhcpv4", "socket-dns", "proto-dns", "auto-icmp-echo-reply"] }
 spin = { version = "0.12.3", default-features = false, features = ["spin_mutex", "once"] }
 webpki-roots = "1"
 
