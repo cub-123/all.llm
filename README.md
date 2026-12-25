@@ -124,6 +124,11 @@ Da quel momento:
 - gli utenti usano chat e modelli; scaricamenti, eliminazioni, GPU, sistema e account
   degli altri sono dell'amministratore.
 
+Il **manuale** per configurare un altro PC (certificato, client ollama, OpenCode, con i
+comandi per Windows, Linux e macOS) lo serve all.llm stesso: `http://<indirizzo>/manuale`
+(link anche nel pannello Account e nel modulo di accesso), con l'indirizzo, l'impronta del
+certificato e una configurazione di OpenCode pronta con i modelli scaricati.
+
 **Certificato dell'autorità** (`http://<indirizzo>/ca.crt`, una volta per PC; l'impronta
 SHA-256 deve coincidere con quella nel registro di all.llm):
 

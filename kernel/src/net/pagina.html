@@ -72,11 +72,13 @@
       <form id="lf" style="flex-wrap:wrap"><input id="lu" placeholder="Nome utente" autocomplete="username" required>
         <input id="lp" type="password" placeholder="Password" autocomplete="current-password" required><button>Entra</button></form>
       <p id="lmsg" class="warn"></p>
+      <p><small>Per usare all.llm da un altro PC (certificato, client ollama, OpenCode): <a href="/manuale" target="_blank">manuale di configurazione</a>.</small></p>
     </div>
     <div id="g-setup" hidden>
       <h2><span>Configura l'accesso</span><button class="sec" id="g-later">Più tardi</button></h2>
       <ol>
-        <li>Installa su questo PC il certificato dell'autorità di all.llm: <a href="/ca.crt">allm-ca.crt</a> (o <a href="/ca.pem">allm-ca.pem</a>).
+        <li>Installa su questo PC il certificato dell'autorità di all.llm: <a href="/ca.crt">allm-ca.crt</a> (o <a href="/ca.pem">allm-ca.pem</a>;
+          comandi per ogni sistema nel <a href="/manuale#p2" target="_blank">manuale</a>).
           Impronta SHA-256, da confrontare con quella nel registro di all.llm:<br><code id="fp"></code></li>
         <li>Apri la pagina in HTTPS: <a id="hlink"></a> <span id="hok" class="ok" hidden>(fatto)</span></li>
         <li>Crea l'amministratore con il codice che compare sullo schermo del PC di all.llm (anche nella barra in basso).</li>
@@ -93,7 +95,7 @@
   <section id="acct" class="wide" hidden>
     <h2><span>Account <span id="a-who" style="text-transform:none"></span></span><button class="sec" id="a-close">Chiudi</button></h2>
     <p><small>Per usare all.llm da un altro PC (certificato, client ollama, OpenCode):
-      <a href="https://claude.ai/artifact/4jYHSmqhMnktrwBZFy2pdJ" target="_blank" rel="noopener noreferrer">manuale di configurazione</a>.</small></p>
+      <a href="/manuale" target="_blank">manuale di configurazione</a>.</small></p>
     <h3>Profilo</h3>
     <form id="a-prf" style="flex-wrap:wrap"><input id="a-fn" placeholder="Nome" autocomplete="given-name">
       <input id="a-ln" placeholder="Cognome" autocomplete="family-name"><button>Salva</button></form>

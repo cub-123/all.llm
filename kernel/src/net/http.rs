@@ -192,6 +192,31 @@ pub struct Server {
 }
 
 const PAGE: &str = include_str!("pagina.html");
+/// Manuale per configurare un altro PC (certificato, client ollama, OpenCode).
+const MANUAL: &str = include_str!("manuale.html");
+
+/// Manuale con l'impronta dell'autorità e i modelli scaricati (contesto di quello caricato).
+fn manual_page() -> Vec<u8> {
+    let loaded = MODEL_FILE.try_lock().and_then(|f| f.clone());
+    let ctx = MODEL_CTX.load(core::sync::atomic::Ordering::Relaxed);
+    let models: Vec<String> = FILES
+        .try_lock()
+        .map(|files| {
+            files
+                .iter()
+                .filter(|f| is_model_file(&f.name) && !f.name.to_ascii_lowercase().starts_with("mmproj"))
+                .filter(|f| split_part(&f.name).is_none_or(|(k, _)| k == 1))
+                .map(|f| {
+                    let c = if loaded.as_deref() == Some(f.name.as_str()) { ctx } else { 0 };
+                    format!("{{\"id\":\"{}\",\"contesto\":{}}}", json_escape(model_id(&f.name)), c)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let fp = super::certificati::fingerprint().unwrap_or_else(|| String::from("non ancora pronta"));
+    let page = MANUAL.replace("__IMPRONTA__", &fp).replace("__MODELLI__", &format!("[{}]", models.join(",")));
+    response("200 OK", "text/html; charset=utf-8", page.as_bytes())
+}
 
 /// Intestazioni comuni: CORS aperto (le API sono pensate per la rete locale).
 const COMMON: &str = "Connection: close\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\n";
@@ -436,6 +461,8 @@ fn need(method: &str, path: &str) -> Need {
         ("OPTIONS", _)
         | ("GET", "/ca.crt")
         | ("GET", "/ca.pem")
+        // Il manuale serve anche a chi deve ancora installare il certificato.
+        | ("GET", "/manuale")
         | ("GET", "/api/version")
         | ("GET", "/api/sistema")
         | ("POST", "/api/sistema/aggiorna")
@@ -601,6 +628,7 @@ fn handle(
             .into_bytes()
         }
         ("GET", "/") | ("GET", "/index.html") => response("200 OK", "text/html; charset=utf-8", PAGE.as_bytes()),
+        ("GET", "/manuale") => manual_page(),
         // Accesso e account.
         ("GET", "/api/accesso") => out(crate::accessi::status(ctx.who.as_ref(), ctx.secure)),
         ("POST", "/api/accesso") => out(crate::accessi::login(body)),

@@ -93,6 +93,10 @@ def main():
     expect("API in chiaro", code, 403)
     code, _, _ = curl(f"{H}/ca.pem")
     expect("certificato in chiaro", code, 200)
+    code, body, _ = curl(f"{H}/manuale")
+    expect("manuale in chiaro", code, 200)
+    if "__IMPRONTA__" in body or "__MODELLI__" in body or not re.search(r"([0-9A-F]{2}:){31}[0-9A-F]{2}", body):
+        fail("manuale senza l'impronta dell'autorità o con i segnaposto non sostituiti")
     code, body, _ = curl(f"{H}/ca.crt")
     expect("certificato .crt in chiaro", code, 200)
     if "-----BEGIN CERTIFICATE-----" not in body:
