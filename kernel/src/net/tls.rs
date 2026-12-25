@@ -9,10 +9,11 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use rustls::client::UnbufferedClientConnection;
+use rustls::client::{ClientConnectionData, UnbufferedClientConnection};
 use rustls::pki_types::{ServerName, UnixTime};
-use rustls::unbuffered::{ConnectionState, EncodeError, EncryptError};
-use rustls::{ClientConfig, RootCertStore};
+use rustls::server::{ServerConnectionData, UnbufferedServerConnection};
+use rustls::unbuffered::{ConnectionState, EncodeError, EncryptError, UnbufferedStatus};
+use rustls::{ClientConfig, RootCertStore, ServerConfig};
 use spin::Once;
 
 // --- Numeri casuali hardware per la crittografia ---
@@ -74,7 +75,7 @@ unsafe extern "Rust" fn __getrandom_v03_custom(dest: *mut u8, len: usize) -> Res
 // --- Configurazione ---
 
 #[derive(Debug)]
-struct Clock;
+pub struct Clock;
 
 impl rustls::time_provider::TimeProvider for Clock {
     fn current_time(&self) -> Option<UnixTime> {
@@ -108,10 +109,30 @@ fn config() -> Result<Arc<ClientConfig>, String> {
         .clone())
 }
 
-// --- Sessione ---
+// --- Sessione (client o server) ---
 
-pub struct Tls {
-    conn: UnbufferedClientConnection,
+/// Lato della connessione: i due tipi di rustls hanno la stessa macchina a stati.
+pub trait Side {
+    type Data;
+    fn records<'c, 'i>(&'c mut self, buf: &'i mut [u8]) -> UnbufferedStatus<'c, 'i, Self::Data>;
+}
+
+impl Side for UnbufferedClientConnection {
+    type Data = ClientConnectionData;
+    fn records<'c, 'i>(&'c mut self, buf: &'i mut [u8]) -> UnbufferedStatus<'c, 'i, ClientConnectionData> {
+        self.process_tls_records(buf)
+    }
+}
+
+impl Side for UnbufferedServerConnection {
+    type Data = ServerConnectionData;
+    fn records<'c, 'i>(&'c mut self, buf: &'i mut [u8]) -> UnbufferedStatus<'c, 'i, ServerConnectionData> {
+        self.process_tls_records(buf)
+    }
+}
+
+pub struct Session<C: Side> {
+    conn: C,
     /// Byte TLS arrivati dalla rete e non ancora elaborati.
     incoming: Vec<u8>,
     /// Byte TLS da spedire.
@@ -123,13 +144,19 @@ pub struct Tls {
     pub ready: bool,
     pub closed: bool,
     pub error: Option<String>,
+    /// Chiusura chiesta: dopo gli ultimi dati si manda l'avviso close_notify.
+    close: bool,
+    pub close_sent: bool,
 }
 
-impl Tls {
-    pub fn new(host: &str) -> Result<Tls, String> {
-        let name = ServerName::try_from(String::from(host)).map_err(|_| format!("nome di server non valido: {}", host))?;
-        let conn = UnbufferedClientConnection::new(config()?, name).map_err(|e| format!("TLS: {:?}", e))?;
-        Ok(Tls {
+/// Client HTTPS (scaricamenti, catalogo).
+pub type Tls = Session<UnbufferedClientConnection>;
+/// Server HTTPS (pagina e API di all.llm).
+pub type TlsServer = Session<UnbufferedServerConnection>;
+
+impl<C: Side> Session<C> {
+    fn with(conn: C) -> Self {
+        Session {
             conn,
             incoming: Vec::new(),
             outgoing: Vec::new(),
@@ -138,7 +165,9 @@ impl Tls {
             ready: false,
             closed: false,
             error: None,
-        })
+            close: false,
+            close_sent: false,
+        }
     }
 
     pub fn feed(&mut self, data: &[u8]) {
@@ -149,17 +178,27 @@ impl Tls {
         self.app_out.extend_from_slice(data);
     }
 
+    /// Chiude la sessione dopo i dati già scritti (avviso close_notify).
+    pub fn shutdown(&mut self) {
+        self.close = true;
+    }
+
+    /// Dati in chiaro non ancora cifrati.
+    pub fn pending(&self) -> usize {
+        self.app_out.len()
+    }
+
     pub fn take_outgoing(&mut self) -> Vec<u8> {
         core::mem::take(&mut self.outgoing)
     }
 
     /// Fa avanzare la sessione con i dati disponibili.
     pub fn process(&mut self) {
-        let Tls { conn, incoming, outgoing, app_out, plain_in, ready, closed, error } = self;
+        let Session { conn, incoming, outgoing, app_out, plain_in, ready, closed, error, close, close_sent } = self;
         // I byte già elaborati si tolgono dal buffer una volta sola, alla fine.
         let mut done_bytes = 0;
         while error.is_none() {
-            let status = conn.process_tls_records(&mut incoming[done_bytes..]);
+            let status = conn.records(&mut incoming[done_bytes..]);
             let mut discard = status.discard;
             let mut again = false;
             match status.state {
@@ -197,6 +236,23 @@ impl Tls {
                             *error = Some(e);
                         }
                     }
+                    if *close && !*close_sent && app_out.is_empty() {
+                        let mut buf = vec![0u8; 64];
+                        loop {
+                            match w.queue_close_notify(&mut buf) {
+                                Ok(n) => {
+                                    outgoing.extend_from_slice(&buf[..n]);
+                                    break;
+                                }
+                                Err(EncryptError::InsufficientSize(e)) => buf.resize(e.required_size, 0),
+                                Err(e) => {
+                                    *error = Some(format!("TLS: {:?}", e));
+                                    break;
+                                }
+                            }
+                        }
+                        *close_sent = true;
+                    }
                 }
                 Ok(ConnectionState::ReadTraffic(mut r)) => {
                     while let Some(rec) = r.next_record() {
@@ -225,6 +281,21 @@ impl Tls {
     }
 }
 
+impl Tls {
+    pub fn new(host: &str) -> Result<Tls, String> {
+        let name = ServerName::try_from(String::from(host)).map_err(|_| format!("nome di server non valido: {}", host))?;
+        let conn = UnbufferedClientConnection::new(config()?, name).map_err(|e| format!("TLS: {:?}", e))?;
+        Ok(Session::with(conn))
+    }
+}
+
+impl TlsServer {
+    pub fn server(config: Arc<ServerConfig>) -> Result<TlsServer, String> {
+        let conn = UnbufferedServerConnection::new(config).map_err(|e| format!("TLS: {:?}", e))?;
+        Ok(Session::with(conn))
+    }
+}
+
 /// Errore TLS in italiano, con il suggerimento giusto per i casi comuni.
 fn describe(e: &rustls::Error) -> String {
     use rustls::CertificateError as C;
@@ -245,8 +316,8 @@ fn describe(e: &rustls::Error) -> String {
     }
 }
 
-fn encrypt(
-    w: &mut rustls::unbuffered::WriteTraffic<'_, rustls::client::ClientConnectionData>,
+fn encrypt<D>(
+    w: &mut rustls::unbuffered::WriteTraffic<'_, D>,
     app_out: &mut Vec<u8>,
     outgoing: &mut Vec<u8>,
 ) -> Result<(), String> {

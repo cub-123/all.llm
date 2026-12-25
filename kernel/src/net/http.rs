@@ -158,7 +158,17 @@ struct Conn {
     /// il generatore non chiama `stream_end`.
     streaming: bool,
     stream_done: bool,
+    /// Connessione cifrata (riconosciuta dal primo byte: 0x16 = inizio dell'handshake TLS).
+    tls: Option<alloc::boxed::Box<super::tls::TlsServer>>,
+    /// Primo byte già visto (in chiaro o TLS deciso).
+    started: bool,
+    /// Byte TLS da spedire e quanti già spediti.
+    raw_out: Vec<u8>,
+    raw_sent: usize,
 }
+
+/// Ultimo errore TLS di un client (per `/api/stato`; solo `try_lock`).
+pub static TLS_LAST_ERROR: Mutex<String> = Mutex::new(String::new());
 
 /// Risposta immediata o rimandata (la produrrà il ciclo principale).
 enum Reply {
@@ -448,6 +458,29 @@ fn handle(
             .into_bytes()
         }
         ("GET", "/") | ("GET", "/index.html") => response("200 OK", "text/html; charset=utf-8", PAGE.as_bytes()),
+        // Certificato dell'autorità di all.llm, da installare sui PC che usano l'HTTPS.
+        ("GET", "/ca.crt") | ("GET", "/ca.pem") => {
+            let (body, ctype, name) = if path == "/ca.crt" {
+                (super::certificati::ca_der(), "application/x-x509-ca-cert", "allm-ca.crt")
+            } else {
+                (super::certificati::ca_pem().map(String::into_bytes), "application/x-pem-file", "allm-ca.pem")
+            };
+            match body {
+                Some(b) => {
+                    let mut r = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Disposition: attachment; filename=\"{}\"\r\nContent-Length: {}\r\n{}\r\n",
+                        ctype,
+                        name,
+                        b.len(),
+                        COMMON
+                    )
+                    .into_bytes();
+                    r.extend_from_slice(&b);
+                    r
+                }
+                None => response("503 Service Unavailable", "text/plain; charset=utf-8", "Certificato non ancora pronto".as_bytes()),
+            }
+        }
         ("GET", "/api/stato") => response("200 OK", "application/json", status.as_bytes()),
         ("POST", "/api/carica") => {
             let name = body_text_or_field(body, "file");
@@ -722,6 +755,10 @@ impl Server {
                     waiting: false,
                     streaming: false,
                     stream_done: false,
+                    tls: None,
+                    started: false,
+                    raw_out: Vec::new(),
+                    raw_sent: 0,
                 });
             }
         }
@@ -782,7 +819,7 @@ impl Server {
         for (idx, c) in self.conns.iter_mut().enumerate() {
             let s = sockets.get_mut::<tcp::Socket>(c.handle);
             if !s.is_open() {
-                if !c.req.is_empty() || c.waiting || !c.resp.is_empty() {
+                if !c.req.is_empty() || c.waiting || !c.resp.is_empty() || c.started {
                     c.epoch += 1;
                 }
                 c.req.clear();
@@ -791,19 +828,53 @@ impl Server {
                 c.waiting = false;
                 c.streaming = false;
                 c.stream_done = false;
+                c.tls = None;
+                c.started = false;
+                c.raw_out.clear();
+                c.raw_sent = 0;
                 let _ = s.listen(c.port);
                 continue;
             }
-            if c.waiting {
-                continue;
-            }
-            if c.resp.is_empty() {
-                if s.can_recv() {
-                    let _ = s.recv(|b| {
-                        c.req.extend_from_slice(b);
-                        (b.len(), ())
-                    });
+            // Byte in arrivo: con il TLS sempre (handshake, avvisi), in chiaro fino alla risposta.
+            let idle = !c.waiting && c.resp.is_empty();
+            if (c.tls.is_some() || idle) && s.can_recv() {
+                let mut fresh = Vec::new();
+                let _ = s.recv(|b| {
+                    fresh.extend_from_slice(b);
+                    (b.len(), ())
+                });
+                if !fresh.is_empty() && !c.started {
+                    c.started = true;
+                    if fresh[0] == 0x16 && c.port != 80 {
+                        match super::certificati::server_config().map(super::tls::TlsServer::server) {
+                            Some(Ok(t)) => c.tls = Some(alloc::boxed::Box::new(t)),
+                            _ => {
+                                s.abort();
+                                continue;
+                            }
+                        }
+                    }
                 }
+                match c.tls.as_mut() {
+                    Some(t) => t.feed(&fresh),
+                    None => c.req.extend_from_slice(&fresh),
+                }
+            }
+            if let Some(t) = c.tls.as_mut() {
+                t.process();
+                if let Some(e) = &t.error {
+                    if let Some(mut l) = TLS_LAST_ERROR.try_lock() {
+                        *l = e.clone();
+                    }
+                    s.abort();
+                    continue;
+                }
+                let plain = core::mem::take(&mut t.plain_in);
+                if idle {
+                    c.req.extend_from_slice(&plain);
+                }
+            }
+            if idle {
                 if let Some((m, p, q, body)) = parse(&c.req) {
                     // Sulla porta di Ollama "/" risponde come Ollama.
                     let p = if c.port == 11434 && p == "/" { String::from("/ollama") } else { p };
@@ -821,18 +892,52 @@ impl Server {
                     // 32 MiB: anche immagini in base64 nelle richieste delle API.
                     c.resp = response("413 Payload Too Large", "text/plain", b"Richiesta troppo grande");
                     c.sent = 0;
-                } else if !s.may_recv() && !c.req.is_empty() {
+                } else if !s.may_recv() && (!c.req.is_empty() || c.tls.as_ref().is_some_and(|t| t.closed)) {
                     s.abort();
                     continue;
                 }
             }
-            if !c.resp.is_empty() && c.sent < c.resp.len() && s.can_send() {
-                if let Ok(n) = s.send_slice(&c.resp[c.sent..]) {
-                    c.sent += n;
+            let done = !c.resp.is_empty() && c.sent == c.resp.len() && (!c.streaming || c.stream_done);
+            match c.tls.as_mut() {
+                None => {
+                    if !c.resp.is_empty() && c.sent < c.resp.len() && s.can_send() {
+                        if let Ok(n) = s.send_slice(&c.resp[c.sent..]) {
+                            c.sent += n;
+                        }
+                    }
+                    if done && s.may_send() {
+                        s.close();
+                    }
                 }
-            }
-            if !c.resp.is_empty() && c.sent == c.resp.len() && (!c.streaming || c.stream_done) && s.may_send() {
-                s.close();
+                Some(t) => {
+                    // La risposta si cifra a pezzi, con al più 256 KiB in attesa di spedizione.
+                    if c.sent < c.resp.len() && c.raw_out.len() - c.raw_sent < 256 << 10 {
+                        let end = (c.sent + (64 << 10)).min(c.resp.len());
+                        t.write(&c.resp[c.sent..end]);
+                        c.sent = end;
+                    }
+                    let done = !c.resp.is_empty() && c.sent == c.resp.len() && (!c.streaming || c.stream_done);
+                    if done && t.pending() == 0 {
+                        t.shutdown();
+                    }
+                    t.process();
+                    c.raw_out.extend_from_slice(&t.take_outgoing());
+                    if c.raw_sent < c.raw_out.len() && s.can_send() {
+                        if let Ok(n) = s.send_slice(&c.raw_out[c.raw_sent..]) {
+                            c.raw_sent += n;
+                        }
+                    }
+                    if c.raw_sent == c.raw_out.len() {
+                        c.raw_out.clear();
+                        c.raw_sent = 0;
+                    } else if c.raw_sent > 256 << 10 {
+                        c.raw_out.drain(..c.raw_sent);
+                        c.raw_sent = 0;
+                    }
+                    if done && t.close_sent && c.raw_out.is_empty() && s.may_send() {
+                        s.close();
+                    }
+                }
             }
         }
     }

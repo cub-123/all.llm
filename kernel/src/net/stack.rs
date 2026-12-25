@@ -150,8 +150,9 @@ impl Stack {
         let dhcp = sockets.add(dhcpv4::Socket::new());
         let dns = sockets.add(dns::Socket::new(&[], Vec::new()));
         let ntp = Ntp::new(&mut sockets);
-        // Porta 80: pagina web e API OpenAI; 11434: la porta abituale di Ollama.
-        let http = http::Server::new(&mut sockets, &[(80, 8), (11434, 4)]);
+        // Porta 80: pagina web e API OpenAI; 443: le stesse in HTTPS; 11434: la porta abituale
+        // di Ollama (HTTP o HTTPS, riconosciuto dal primo byte).
+        let http = http::Server::new(&mut sockets, &[(80, 8), (443, 8), (11434, 4)]);
         Stack {
             iface,
             sockets,
@@ -357,7 +358,7 @@ impl Stack {
             "{{\"versione\":\"{}\",\"cpu\":\"{}\",\"cpu_logiche\":{},\"core_p\":{},\"core_e\":{},\"simd\":\"{}\",\
              \"ram_byte\":{},\"memoria_libera_byte\":{},\"memoria_blocco_max_byte\":{},\"gflops\":{:.0},\"banda_memoria_gbs\":{:.1},\
              \"rete\":\"{}\",\"collegamento\":\"{}\",\"ip\":\"{}\",\"gpu\":\"{}\",\"firmware\":\"{}\",\
-             \"attivo_da_s\":{},\"ora\":\"{}\",\"ora_da_rete\":{},\"download\":{},\"file\":{},\"archivio\":{},\"caricamento\":{},\"modello\":{},\"visione\":{},\"gpu_elenco\":{}}}",
+             \"attivo_da_s\":{},\"ora\":\"{}\",\"ora_da_rete\":{},\"https\":{},\"download\":{},\"file\":{},\"archivio\":{},\"caricamento\":{},\"modello\":{},\"visione\":{},\"gpu_elenco\":{}}}",
             crate::VERSION,
             http::json_escape(&info.cpu),
             info.cpus,
@@ -377,6 +378,14 @@ impl Stack {
             crate::sysinfo::uptime_s(),
             crate::sysinfo::rfc3339(crate::sysinfo::unix_now()),
             crate::sysinfo::TIME_FROM_NET.load(Ordering::Relaxed),
+            match super::certificati::fingerprint() {
+                Some(f) => format!(
+                    "{{\"impronta\":\"{}\",\"ultimo_errore\":\"{}\"}}",
+                    f,
+                    http::json_escape(&http::TLS_LAST_ERROR.try_lock().map(|e| e.clone()).unwrap_or_default())
+                ),
+                None => String::from("null"),
+            },
             dl,
             http::files_json(),
             crate::disco::archive_json(),

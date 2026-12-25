@@ -48,6 +48,13 @@ Legenda: ✅ fatto · 🔨 in corso · ⏳ da fare
 - ✅ Spegnimento ACPI (S5: registri PM1 della FADT, SLP_TYP da `_S5_` del DSDT)
   dal pulsante della pagina web (`POST /api/spegni`), provato in `make test`;
   riavvio via ACPI, 0xCF9, 8042.
+- ✅ HTTPS (TLS 1.2/1.3 con rustls senza buffer, lato server): autorità di certificazione
+  di all.llm (ECDSA P-256, salvata sull'SSD) e certificato del server con l'IP rifatto a
+  ogni avvio; porte 443 e 11434 (TLS riconosciuto dal primo byte). Verificato con curl,
+  OpenSSL e Python in modalità rigorosa e con il client ollama (vecchio PC: 4 ms di handshake).
+- 🔨 Accesso sicuro: account (amministratore e utenti), sessioni, chiavi API per utente,
+  chiavi Ollama (firma ed25519 del client ollama con `OLLAMA_AUTH=1`), porta 80 che rimanda
+  all'HTTPS.
 - ✅ Prova della RAM dalla rete (`POST /api/prova/memoria`): schemi pseudocasuali e
   di indirizzo su tutta la memoria libera con tutte le CPU, temperatura della CPU;
   vecchio PC (Z390, 48 GB a 3000 MT/s): 46,5 GiB provati.

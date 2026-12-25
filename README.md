@@ -90,7 +90,15 @@ All'avvio all.llm:
 12. offre le API **compatibili OpenAI** (`http://<indirizzo>/v1`) e **Ollama**
     (`http://<indirizzo>:11434`), con risposte anche a flusso: funzionano i
     programmi che già parlano con questi servizi (Open WebUI, plugin per editor, ...).
-    I modelli girano sulla GPU AMD quando c'è, altrimenti sulla CPU.
+    I modelli girano sulla GPU AMD quando c'è, altrimenti sulla CPU;
+13. pubblica le stesse cose anche in **HTTPS** (porta 443, e 11434 per Ollama): all.llm
+    è l'autorità di certificazione di sé stesso (chiave ECDSA P-256 creata al primo
+    avvio e salvata sull'SSD) e a ogni avvio rilascia il certificato del server con il
+    suo indirizzo IP. Sui PC che lo usano si installa una volta il certificato
+    dell'autorità, da `http://<indirizzo>/ca.crt` (o `/ca.pem`); l'impronta SHA-256 da
+    confrontare è nel registro e in `/api/stato`. Con curl:
+    `curl --cacert allm-ca.pem https://<indirizzo>/api/stato`; con il client ollama su
+    Linux: `SSL_CERT_FILE=allm-ca.pem OLLAMA_HOST=https://<indirizzo>:11434 ollama list`.
 
 ### Modelli e API, dal PC di sviluppo
 

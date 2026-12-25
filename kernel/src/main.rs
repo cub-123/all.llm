@@ -760,6 +760,7 @@ extern "sysv64" fn after_exit_boot_services() -> ! {
             }
             amdgpu::tick();
             nvidia::tick();
+            net::certificati::tick();
             let mut right = format!("attivo da {:02}:{:02}:{:02}", s / 3600, (s / 60) % 60, s % 60);
             if let Some(at) = reboot_at {
                 if s >= at || PROVA_FINITA.load(core::sync::atomic::Ordering::Relaxed) {

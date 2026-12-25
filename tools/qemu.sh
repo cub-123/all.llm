@@ -47,7 +47,7 @@ args=(
     -device usb-storage,bus=xhci.0,drive=usbstick,bootindex=0
     -drive if=none,id=nvme0,format=raw,file="$build/nvme.img"
     -device nvme,serial=allm-test,drive=nvme0
-    -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${ALLM_HTTP_PORT:-18080}-:80,hostfwd=tcp:127.0.0.1:${ALLM_OLLAMA_PORT:-18434}-:11434" -device e1000e,netdev=net0
+    -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${ALLM_HTTP_PORT:-18080}-:80,hostfwd=tcp:127.0.0.1:${ALLM_OLLAMA_PORT:-18434}-:11434,hostfwd=tcp:127.0.0.1:${ALLM_HTTPS_PORT:-18443}-:443" -device e1000e,netdev=net0
     -netdev user,id=net1 -device virtio-net-pci,netdev=net1
     -device isa-debug-exit,iobase=0xf4,iosize=0x04
 )
@@ -104,6 +104,22 @@ net_checks() {
     done
     grep -q "^finita: .* 0 errori" <<<"$mt" || { net_result="prova della memoria: $mt"; return; }
     memtest_note="${mt#finita: }"
+    # HTTPS di all.llm: certificato dell'autorità scaricato in HTTP, poi catena e indirizzo IP
+    # verificati da curl (--connect-to: si raggiunge la macchina virtuale col suo IP nel nome).
+    local ip https_port="${ALLM_HTTPS_PORT:-18443}" ollama_port="${ALLM_OLLAMA_PORT:-18434}"
+    ip=$(sed -n 's/.*Rete configurata via DHCP: indirizzo IP \([0-9.]*\).*/\1/p' "$log" | tr -d '\r' | head -1)
+    for _ in $(seq 1 60); do grep -q "HTTPS attivo" "$log" && break; sleep 0.5; done
+    grep -q "HTTPS attivo" "$log" || { net_result="HTTPS non attivato"; return; }
+    curl -sf --max-time 5 -o "$build/ca.pem" "$api/ca.pem" || { net_result="certificato dell'autorità non scaricabile"; return; }
+    local tls=(--cacert "$build/ca.pem" --connect-to "$ip:443:127.0.0.1:$https_port" --connect-to "$ip:11434:127.0.0.1:$ollama_port")
+    curl -sf --max-time 10 "${tls[@]}" "https://$ip/api/stato" > "$build/stato-https.json" \
+        || { net_result="HTTPS: /api/stato non raggiungibile ($(curl -s --max-time 10 "${tls[@]}" "https://$ip/api/stato" 2>&1 | tail -1))"; return; }
+    curl -sf --max-time 10 "${tls[@]}" -o "$build/pagina-https.html" "https://$ip/" || { net_result="HTTPS: pagina non raggiungibile"; return; }
+    curl -sf --max-time 10 -o "$build/pagina-http.html" "$api/" || { net_result="pagina in HTTP non raggiungibile"; return; }
+    cmp -s "$build/pagina-https.html" "$build/pagina-http.html" || { net_result="HTTPS: pagina diversa da quella in HTTP"; return; }
+    page=$(curl -sf --max-time 10 "${tls[@]}" "https://$ip:11434/api/tags") || { net_result="HTTPS: porta Ollama non raggiungibile"; return; }
+    grep -q '"models"' <<<"$page" || { net_result="HTTPS: Ollama /api/tags non valido"; return; }
+    https_all="HTTPS verificato con l'autorità di all.llm ($(stat -c %s "$build/pagina-https.html") byte di pagina, porte 443 e 11434)"
     # HTTPS (TLS, DNS, certificati): ricerca nel catalogo di Hugging Face.
     # Si prova solo se il PC che lancia la prova raggiunge Internet.
     if curl -sf --max-time 10 -o /dev/null https://huggingface.co/api/models?limit=1; then
@@ -215,6 +231,7 @@ test)
     [ "$result" = ok ] || { echo "PROVA FALLITA (avvio): $result" >&2; exit 1; }
     [ "$net_result" = ok ] || { echo "PROVA FALLITA (rete): $net_result" >&2; exit 1; }
     echo "OK rete: DHCP, pagina web, API e download di 64 MiB con SHA-256 corretto${https_note:-}"
+    echo "OK ${https_all:-}"
     echo "OK prova della memoria con la rete attiva: ${memtest_note:-}"
     # Il registro di avvio deve essere stato scritto sulla chiavetta.
     if ! mcopy -n -i "$img@@1M" ::/allm/boot-log.txt "$build/boot-log.txt" 2>/dev/null; then

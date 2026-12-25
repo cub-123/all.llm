@@ -5,6 +5,7 @@ pub mod frame;
 pub mod http;
 pub mod ntp;
 pub mod catalogo;
+pub mod certificati;
 pub mod fetch;
 pub mod stack;
 pub mod tls;
