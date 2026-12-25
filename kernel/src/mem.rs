@@ -22,18 +22,69 @@ unsafe impl GlobalAlloc for KernelAlloc {
                 return p as *mut u8;
             }
         }
-        unsafe { HEAP.alloc(l) }
+        match small_class(&l) {
+            Some(c) => unsafe { small_alloc(c) },
+            None => unsafe { HEAP.alloc(l) },
+        }
     }
 
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
         let start = HEAP_START.load(Ordering::Relaxed);
         let a = p as u64;
         if a >= start && a < start + HEAP_SIZE as u64 {
-            unsafe { HEAP.dealloc(p, l) }
+            match small_class(&l) {
+                Some(c) => unsafe { small_free(c, p) },
+                None => unsafe { HEAP.dealloc(p, l) },
+            }
         } else {
             crate::phys::free(a, l.size() as u64);
         }
     }
+}
+
+// Allocazioni piccole (fino a 2 KiB): una lista libera per ogni classe di dimensione
+// (potenze di 2 da 16 byte), riempita a lastre da 64 KiB prese dall'heap. Allocare e
+// liberare costa sempre poco: linked_list_allocator scorre la lista dei buchi a ogni
+// operazione, e liberare le ~400 000 stringhe del tokenizer di Muse-Glimmer (vocabolario
+// e merge, in ordine sparso) richiedeva 26 s con la rete ferma. Le lastre restano alla
+// loro classe (si riusano al prossimo modello).
+const SMALL_CLASSES: usize = 8;
+const SMALL_MAX: usize = 16 << (SMALL_CLASSES - 1);
+const SLAB: usize = 64 * 1024;
+static SMALL: spin::Mutex<[usize; SMALL_CLASSES]> = spin::Mutex::new([0; SMALL_CLASSES]);
+
+/// Classe di un'allocazione piccola: dimensione (almeno l'allineamento) arrotondata alla
+/// potenza di 2. Gli oggetti di una lastra (allineata a 4 KiB) stanno a multipli della
+/// loro dimensione, quindi l'allineamento è rispettato.
+fn small_class(l: &Layout) -> Option<usize> {
+    let s = l.size().max(l.align()).max(16);
+    (s <= SMALL_MAX).then(|| s.next_power_of_two().trailing_zeros() as usize - 4)
+}
+
+unsafe fn small_alloc(c: usize) -> *mut u8 {
+    let mut free = SMALL.lock();
+    if free[c] == 0 {
+        let p = unsafe { HEAP.alloc(Layout::from_size_align_unchecked(SLAB, 4096)) };
+        if p.is_null() {
+            return p;
+        }
+        let size = 16 << c;
+        let n = SLAB / size;
+        for i in 0..n {
+            let next = if i + 1 < n { p as usize + (i + 1) * size } else { 0 };
+            unsafe { *((p as usize + i * size) as *mut usize) = next };
+        }
+        free[c] = p as usize;
+    }
+    let p = free[c] as *mut u8;
+    free[c] = unsafe { *(p as *const usize) };
+    p
+}
+
+unsafe fn small_free(c: usize, p: *mut u8) {
+    let mut free = SMALL.lock();
+    unsafe { *(p as *mut usize) = free[c] };
+    free[c] = p as usize;
 }
 
 #[global_allocator]

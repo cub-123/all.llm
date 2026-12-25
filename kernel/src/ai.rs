@@ -1193,8 +1193,16 @@ pub fn run_job(job: http::Action) {
             // lo si ricarica: l'ultimo usato dall'archivio dell'SSD, altrimenti dalla memoria.
             let file = if all { loaded_file() } else { None };
             if let Some(f) = &file {
+                // Prima si consegna la risposta alla richiesta (poi la rete si serve solo
+                // fra un blocco e l'altro della prova).
+                net::poll();
+                let t0 = crate::arch::cpu::rdtsc();
                 unload_all();
-                crate::kprintln!("         Modello {} tolto dalla memoria per la prova", f);
+                crate::kprintln!(
+                    "         Modello {} tolto dalla memoria per la prova in {} ms",
+                    f,
+                    crate::arch::cpu::elapsed_us(t0) / 1000
+                );
             }
             crate::prova_memoria::run(secs);
             if let Some(f) = file {
