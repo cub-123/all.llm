@@ -28,6 +28,7 @@ mod paging;
 mod pci;
 mod phys;
 mod power;
+mod prova_memoria;
 mod sha256;
 mod smbios;
 mod simd;

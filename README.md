@@ -104,6 +104,16 @@ curl http://<ip-allm>/v1/chat/completions -d '{"messages":[{"role":"user","conte
 curl http://<ip-allm>:11434/api/chat -d '{"model":"Qwen3-0.6B-Q8_0","messages":[{"role":"user","content":"Ciao!"}]}'
 ```
 
+Prova della RAM (per esempio dopo aver attivato XMP nel BIOS): scrive e rilegge
+schemi su tutta la memoria libera con tutte le CPU, mentre la rete resta servita;
+con `"tutta":true` toglie prima il modello e alla fine lo ricarica. L'esito è
+anche nel registro, con la temperatura della CPU (Intel).
+
+```sh
+curl -X POST -d '{"secondi":900,"tutta":true}' http://<ip-allm>/api/prova/memoria
+curl http://<ip-allm>/api/prova/memoria     # in corso / finita: GiB, passaggi, errori, temperatura
+```
+
 I modelli scaricati restano nella RAM: dopo un riavvio vanno scaricati di nuovo
 (l'archivio su disco è una delle prossime tappe).
 

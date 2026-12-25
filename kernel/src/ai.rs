@@ -1188,6 +1188,23 @@ pub fn run_job(job: http::Action) {
             }
             }
         }
+        http::Action::MemTest { secs, all } => {
+            // Con "tutta" si toglie il modello (la sua memoria entra nella prova) e alla fine
+            // lo si ricarica: l'ultimo usato dall'archivio dell'SSD, altrimenti dalla memoria.
+            let file = if all { loaded_file() } else { None };
+            if let Some(f) = &file {
+                unload_all();
+                crate::kprintln!("         Modello {} tolto dalla memoria per la prova", f);
+            }
+            crate::prova_memoria::run(secs);
+            if let Some(f) = file {
+                if crate::disco::archive_get(LAST_MODEL).is_some() {
+                    autoload();
+                } else {
+                    net::push_job(http::Action::Load(f, 0));
+                }
+            }
+        }
         other => crate::disco::run_job(other), // aggiornamenti del sistema installato
     }
 }

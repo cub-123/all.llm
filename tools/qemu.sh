@@ -90,6 +90,20 @@ net_checks() {
         net_result="download: stato '$stato', SHA-256 '$got' invece di '$want'"
         return
     fi
+    # Prova della RAM (8 s): la rete deve rispondere anche mentre gira, poi 0 errori.
+    local mt
+    mt=$(curl -s --max-time 5 -X POST --data '{"secondi":8}' "$api/api/prova/memoria")
+    grep -q '"ok":true' <<<"$mt" || { net_result="prova della memoria rifiutata: $mt"; return; }
+    sleep 3
+    mt=$(curl -sf --max-time 5 "$api/api/prova/memoria") || { net_result="rete ferma durante la prova della memoria"; return; }
+    grep -q "in corso" <<<"$mt" || { net_result="prova della memoria non in corso dopo 3 s: $mt"; return; }
+    for _ in $(seq 1 60); do
+        mt=$(curl -sf --max-time 5 "$api/api/prova/memoria" || true)
+        grep -q "^finita" <<<"$mt" && break
+        sleep 0.5
+    done
+    grep -q "^finita: .* 0 errori" <<<"$mt" || { net_result="prova della memoria: $mt"; return; }
+    memtest_note="${mt#finita: }"
     # HTTPS (TLS, DNS, certificati): ricerca nel catalogo di Hugging Face.
     # Si prova solo se il PC che lancia la prova raggiunge Internet.
     if curl -sf --max-time 10 -o /dev/null https://huggingface.co/api/models?limit=1; then
@@ -201,6 +215,7 @@ test)
     [ "$result" = ok ] || { echo "PROVA FALLITA (avvio): $result" >&2; exit 1; }
     [ "$net_result" = ok ] || { echo "PROVA FALLITA (rete): $net_result" >&2; exit 1; }
     echo "OK rete: DHCP, pagina web, API e download di 64 MiB con SHA-256 corretto${https_note:-}"
+    echo "OK prova della memoria con la rete attiva: ${memtest_note:-}"
     # Il registro di avvio deve essere stato scritto sulla chiavetta.
     if ! mcopy -n -i "$img@@1M" ::/allm/boot-log.txt "$build/boot-log.txt" 2>/dev/null; then
         echo "PROVA FALLITA: boot-log.txt non trovato sulla chiavetta" >&2

@@ -48,6 +48,9 @@ Legenda: ✅ fatto · 🔨 in corso · ⏳ da fare
 - ✅ Spegnimento ACPI (S5: registri PM1 della FADT, SLP_TYP da `_S5_` del DSDT)
   dal pulsante della pagina web (`POST /api/spegni`), provato in `make test`;
   riavvio via ACPI, 0xCF9, 8042.
+- ✅ Prova della RAM dalla rete (`POST /api/prova/memoria`): schemi pseudocasuali e
+  di indirizzo su tutta la memoria libera con tutte le CPU, temperatura della CPU;
+  vecchio PC (Z390, 48 GB a 3000 MT/s): 46,5 GiB provati.
 
 ## Fase 2 — Inferenza su CPU 🔨
 

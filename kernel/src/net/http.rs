@@ -139,6 +139,9 @@ pub enum Action {
     Load(String, usize),
     /// Richiesta di generazione: la risposta arriva più tardi su `conn`.
     Chat { conn: usize, epoch: u64, body: Vec<u8>, api: Api },
+    /// Prova della RAM per `secs` secondi; con `all` toglie prima il modello caricato
+    /// (più memoria da provare) e lo ricarica alla fine.
+    MemTest { secs: u64, all: bool },
 }
 
 struct Conn {
@@ -566,6 +569,29 @@ fn handle(
             } else {
                 json_response("501 Not Implemented", "{\"ok\":false,\"errore\":\"spegnimento ACPI non disponibile su questo PC\"}")
             }
+        }
+        // Prova della RAM: {"secondi":N,"tutta":true|false} (tutta = toglie prima il modello).
+        ("POST", "/api/prova/memoria") => {
+            use core::sync::atomic::Ordering;
+            let j = crate::json::parse(core::str::from_utf8(body).unwrap_or("")).ok();
+            let secs = j.as_ref().and_then(|j| j.get("secondi")).and_then(|v| v.as_f64()).unwrap_or(600.0) as u64;
+            let all = j.as_ref().and_then(|j| j.get("tutta")).and_then(|v| v.as_bool()).unwrap_or(false);
+            if !(5..=4 * 3600).contains(&secs) {
+                json_response("400 Bad Request", "{\"ok\":false,\"errore\":\"secondi: da 5 a 14400\"}")
+            } else if crate::prova_memoria::ATTIVA.swap(true, Ordering::AcqRel) {
+                json_response("409 Conflict", "{\"ok\":false,\"errore\":\"prova della memoria già in corso\"}")
+            } else {
+                if let Some(mut st) = crate::prova_memoria::STATO.try_lock() {
+                    *st = String::from("in coda");
+                }
+                actions.push(Action::MemTest { secs, all });
+                json_response("202 Accepted", "{\"ok\":true}")
+            }
+        }
+        ("GET", "/api/prova/memoria") => {
+            let st = crate::prova_memoria::STATO.try_lock().map(|s| s.clone()).unwrap_or_else(|| String::from("occupato"));
+            let st = if st.is_empty() { String::from("mai eseguita") } else { st };
+            response("200 OK", "text/plain; charset=utf-8", format!("{}\n", st).as_bytes())
         }
         ("POST", "/api/prova/fine") => {
             // Solo in modalità prova (il PC si riavvierebbe comunque da solo): riavvio subito.

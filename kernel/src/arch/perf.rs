@@ -20,6 +20,8 @@ const IA32_PM_ENABLE: u32 = 0x770;
 const IA32_HWP_CAPABILITIES: u32 = 0x771;
 const IA32_HWP_REQUEST: u32 = 0x774;
 const AMD_PSTATE_CTL: u32 = 0xc001_0062;
+const MSR_TEMPERATURE_TARGET: u32 = 0x1a2;
+const IA32_PACKAGE_THERM_STATUS: u32 = 0x1b1;
 
 fn vendor_intel() -> bool {
     let r = __cpuid_count(0, 0);
@@ -55,6 +57,18 @@ pub fn effective_mhz(us: u64) -> Option<u32> {
         return None;
     }
     Some((tsc_hz() as u128 * da as u128 / dm as u128 / 1_000_000) as u32)
+}
+
+/// Temperatura del pacchetto della CPU in °C (sensore digitale delle CPU Intel, PTM):
+/// TjMax di MSR_TEMPERATURE_TARGET meno la distanza letta in IA32_PACKAGE_THERM_STATUS.
+pub fn package_temp() -> Option<u32> {
+    let r = __cpuid_count(1, 0);
+    if r.ecx & (1 << 31) != 0 || !vendor_intel() || (r.eax >> 8) & 0xf != 6 || leaf6().0 & (1 << 6) == 0 {
+        return None;
+    }
+    let tjmax = ((rdmsr(MSR_TEMPERATURE_TARGET) >> 16) & 0xff) as u32;
+    let below = ((rdmsr(IA32_PACKAGE_THERM_STATUS) >> 16) & 0x7f) as u32;
+    (tjmax > below).then(|| tjmax - below)
 }
 
 /// Chiede le prestazioni massime alla CPU su cui gira. Restituisce una descrizione.
