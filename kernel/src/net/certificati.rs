@@ -226,7 +226,7 @@ pub fn fingerprint() -> Option<String> {
 }
 
 /// Certificato dell'autorità in DER.
-pub fn ca_der() -> Option<Vec<u8>> {
+fn ca_der() -> Option<Vec<u8>> {
     Some(CA.try_lock()?.as_ref()?.der.clone())
 }
 

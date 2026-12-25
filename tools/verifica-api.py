@@ -77,9 +77,10 @@ def main():
     check(bool(testo), f"OpenAI risposta unica ({time.time() - t0:.1f} s): {testo!r}")
 
     # 2) OpenAI a flusso (SSE).
-    pezzi, fine = [], False
+    pezzi, fine, usi, solo_uso = [], False, [], False
     with post(a.openai + "/v1/chat/completions",
-              {"model": model, "messages": msgs, "temperature": 0, "max_tokens": 40, "stream": True}) as r:
+              {"model": model, "messages": msgs, "temperature": 0, "max_tokens": 40, "stream": True,
+               "stream_options": {"include_usage": True}}) as r:
         check(r.headers.get("Content-Type", "").startswith("text/event-stream"), "OpenAI a flusso: Content-Type SSE")
         for riga in r:
             riga = riga.decode().strip()
@@ -89,10 +90,18 @@ def main():
             if dati == "[DONE]":
                 fine = True
                 continue
-            c = json.loads(dati)["choices"][0]["delta"].get("content")
+            j = json.loads(dati)
+            if j.get("usage"):
+                usi.append(j["usage"])
+            if not j["choices"]:
+                solo_uso = True
+                continue
+            c = j["choices"][0]["delta"].get("content")
             if c:
                 pezzi.append(c)
     check(fine and len(pezzi) >= 3, f"OpenAI a flusso: {len(pezzi)} pezzi e [DONE]")
+    check(solo_uso and usi and usi[-1].get("prompt_tokens", 0) > 0 and usi[-1].get("completion_tokens", 0) > 0,
+          f"OpenAI a flusso: token nell'ultimo pezzo (stream_options.include_usage): {usi[-1] if usi else 'mancanti'}")
     check("".join(pezzi) == testo, "OpenAI a flusso: stesso testo della risposta unica")
 
     # 3) Ollama /api/chat (a flusso per impostazione predefinita, NDJSON).

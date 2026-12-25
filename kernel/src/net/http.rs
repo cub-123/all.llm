@@ -614,11 +614,10 @@ fn handle(
         (m, p) if p == "/api/utenti" || p.starts_with("/api/utenti/") => out(crate::accessi::admin(m, p, body)),
         // Certificato dell'autorità di all.llm, da installare sui PC che usano l'HTTPS.
         ("GET", "/ca.crt") | ("GET", "/ca.pem") => {
-            let (body, ctype, name) = if path == "/ca.crt" {
-                (super::certificati::ca_der(), "application/x-x509-ca-cert", "allm-ca.crt")
-            } else {
-                (super::certificati::ca_pem().map(String::into_bytes), "application/x-pem-file", "allm-ca.pem")
-            };
+            // Tutti e due in PEM: update-ca-certificates (Ubuntu) ignora in silenzio i file DER,
+            // mentre Windows, macOS e i browser accettano anche il PEM.
+            let (ctype, name) = if path == "/ca.crt" { ("application/x-x509-ca-cert", "allm-ca.crt") } else { ("application/x-pem-file", "allm-ca.pem") };
+            let body = super::certificati::ca_pem().map(String::into_bytes);
             match body {
                 Some(b) => {
                     let mut r = format!(

@@ -93,6 +93,10 @@ def main():
     expect("API in chiaro", code, 403)
     code, _, _ = curl(f"{H}/ca.pem")
     expect("certificato in chiaro", code, 200)
+    code, body, _ = curl(f"{H}/ca.crt")
+    expect("certificato .crt in chiaro", code, 200)
+    if "-----BEGIN CERTIFICATE-----" not in body:
+        fail("/ca.crt non è in PEM (update-ca-certificates di Ubuntu ignora i file DER)")
     code, _, _ = curl(f"{S}/api/stato")
     expect("stato senza accesso", code, 401)
     code, _, _ = curl(f"{S}/v1/models")

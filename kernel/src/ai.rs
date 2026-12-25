@@ -1233,6 +1233,8 @@ struct Request {
     temperature: f32,
     top_p: f32,
     stream: bool,
+    /// OpenAI `stream_options.include_usage`: pezzo finale con i token (choices vuoto).
+    include_usage: bool,
 }
 
 /// Immagine di una richiesta: data URI (`data:image/png;base64,...`) o base64 semplice.
@@ -1365,6 +1367,7 @@ fn parse_request(body: &[u8], api: http::Api) -> Result<Request, String> {
         top_p: if ollama { opt("top_p") } else { num(&req, "top_p") }.unwrap_or(0.95) as f32,
         // Ollama manda a flusso se non indicato diversamente, OpenAI no.
         stream: req.get("stream").and_then(Json::as_bool).unwrap_or(ollama),
+        include_usage: req.get("stream_options").and_then(|o| o.get("include_usage")).and_then(Json::as_bool).unwrap_or(false),
     })
 }
 
@@ -1592,7 +1595,24 @@ fn serve_chat(conn: usize, epoch: u64, body: &[u8], api: http::Api) {
                     "tool_calls" => "tool_calls",
                     _ => "stop",
                 };
-                s.push_str(&openai_chunk("{}", &format!("\"{}\"", fin)));
+                // I token vanno sempre nell'ultimo pezzo (come altri server compatibili: i client
+                // come OpenCode li usano per sapere quanto contesto resta) e, se chiesto con
+                // stream_options.include_usage, anche nel pezzo finale separato di OpenAI.
+                let usage = format!(
+                    "{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{}}}}}",
+                    r.prompt_tokens,
+                    r.completion_tokens,
+                    r.prompt_tokens + r.completion_tokens,
+                    r.reused
+                );
+                let last = openai_chunk("{}", &format!("\"{}\"", fin));
+                s.push_str(&format!("{},\"usage\":{}}}\n\n", last.trim_end().trim_end_matches('}'), usage));
+                if req.include_usage {
+                    s.push_str(&format!(
+                        "data: {{\"id\":\"chatcmpl-allm-{}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{}\",\"choices\":[],\"usage\":{}}}\n\n",
+                        id, created, model_j, usage
+                    ));
+                }
                 s.push_str("data: [DONE]\n\n");
                 s
             }

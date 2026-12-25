@@ -130,14 +130,17 @@ SHA-256 deve coincidere con quella nel registro di all.llm):
 | Sistema | Comando |
 |---|---|
 | Windows (PowerShell) | `Import-Certificate -FilePath .\allm-ca.crt -CertStoreLocation Cert:\CurrentUser\Root` (o doppio clic sul file → Installa certificato → Autorità di certificazione radice attendibili) |
-| Ubuntu/Debian | `sudo cp allm-ca.pem /usr/local/share/ca-certificates/allm-ca.crt && sudo update-ca-certificates` |
-| Fedora | `sudo cp allm-ca.pem /etc/pki/ca-trust/source/anchors/ && sudo update-ca-trust` |
+| Ubuntu/Debian | `sudo cp allm-ca.crt /usr/local/share/ca-certificates/ && sudo update-ca-certificates` (il file deve essere PEM: lo sono sia `/ca.crt` sia `/ca.pem`) |
+| Fedora | `sudo cp allm-ca.crt /etc/pki/ca-trust/source/anchors/ && sudo update-ca-trust` |
 | macOS | `sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain allm-ca.crt` |
 
 Il client ollama (Go), curl e i browser su Windows e macOS usano l'archivio del
-sistema. Python (`requests`, `httpx`, la libreria openai) e Node.js (OpenCode, Continue)
-hanno il proprio: `SSL_CERT_FILE=/percorso/allm-ca.pem` (Python) e
-`NODE_EXTRA_CA_CERTS=/percorso/allm-ca.pem` (Node). Firefox e Chrome su Linux: importare il
+sistema. Python (`requests`, `httpx`, la libreria openai) e Node.js/Bun (Continue,
+OpenCode) hanno il proprio: `SSL_CERT_FILE=/percorso/allm-ca.pem` (Python; attenzione: per
+OpenSSL questa variabile *sostituisce* i certificati del sistema, quindi va impostata solo
+per il programma) e `NODE_EXTRA_CA_CERTS=/percorso/allm-ca.pem` (Node e Bun, si aggiunge ai
+loro). OpenCode 2 lo imposta per il suo servizio con
+`opencode service set env NODE_EXTRA_CA_CERTS /percorso/allm-ca.pem` e `opencode service restart`. Firefox e Chrome su Linux: importare il
 file tra le autorità nelle impostazioni dei certificati.
 
 **Chiavi API** (pannello Account → Chiavi API):
@@ -151,6 +154,33 @@ export OPENAI_BASE_URL=https://<indirizzo>/v1 OPENAI_API_KEY=allm-…
 
 La stessa chiave vale sulla porta Ollama per i programmi che mandano l'intestazione
 `Authorization` (`https://<indirizzo>:11434`).
+
+**OpenCode 2** (provato con la 2.6.7, anche con le chiamate agli strumenti): la chiave in un
+file leggibile solo dall'utente (per esempio `~/.config/all.llm/opencode-chiave`), il
+certificato per il servizio di OpenCode come sopra, e in `~/.config/opencode/opencode.json`:
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "providers": {
+    "allm": {
+      "name": "all.llm",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": { "baseURL": "https://<indirizzo>/v1", "apiKey": "{file:~/.config/all.llm/opencode-chiave}" },
+      "models": {
+        "Muse-Glimmer-1.5-30B-INT4-Q4_K": { "name": "Muse Glimmer 1.5 30B", "limit": { "context": 32768, "output": 8192 } }
+      }
+    }
+  },
+  "model": "allm/Muse-Glimmer-1.5-30B-INT4-Q4_K"
+}
+```
+
+I nomi dei modelli sono quelli dei file senza `.gguf`; `limit.context` non deve superare il
+contesto con cui all.llm ha caricato il modello (`ollama ps` o la pagina): le istruzioni di
+OpenCode occupano già circa 10 000 token. all.llm manda i token usati alla fine delle
+risposte a flusso (anche con `stream_options.include_usage`), così OpenCode sa quando
+riassumere la conversazione.
 
 **Client ollama da terminale**: si registra nel pannello Account (Chiavi Ollama) il
 contenuto di `~/.ollama/id_ed25519.pub` (Windows: `%USERPROFILE%\.ollama\id_ed25519.pub`;
