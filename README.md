@@ -96,11 +96,86 @@ All'avvio all.llm:
     avvio e salvata sull'SSD) e a ogni avvio rilascia il certificato del server con il
     suo indirizzo IP. Sui PC che lo usano si installa una volta il certificato
     dell'autorità, da `http://<indirizzo>/ca.crt` (o `/ca.pem`); l'impronta SHA-256 da
-    confrontare è nel registro e in `/api/stato`. Con curl:
-    `curl --cacert allm-ca.pem https://<indirizzo>/api/stato`; con il client ollama su
-    Linux: `SSL_CERT_FILE=allm-ca.pem OLLAMA_HOST=https://<indirizzo>:11434 ollama list`.
+    confrontare è nel registro e in `/api/stato`;
+14. protegge l'accesso con **account** (amministratore e utenti), **chiavi API per
+    utente** e **chiavi Ollama** (vedi «Accesso sicuro» qui sotto).
+
+### Accesso sicuro (HTTPS, account e chiavi API)
+
+Finché non c'è un amministratore, all.llm resta aperto a tutta la rete (la pagina lo
+segnala). Per configurare l'accesso:
+
+1. si installa sul proprio PC il certificato dell'autorità di all.llm (vedi sotto);
+2. si apre `https://<indirizzo>/#configura` e si crea l'amministratore con il **codice
+   che compare sullo schermo del PC di all.llm** (e nella sua barra di stato: non passa
+   mai dalla rete, né dalla console di rete né dal registro; cambia dopo 5 tentativi
+   sbagliati).
+
+Da quel momento:
+
+- tutto passa in **HTTPS**: in chiaro la pagina rimanda all'HTTPS e le API rispondono
+  con un errore (restano in chiaro solo il certificato, `/ca.crt` e `/ca.pem`, e le
+  richieste firmate con la chiave degli aggiornamenti);
+- la pagina chiede nome e password (PBKDF2-HMAC-SHA256, sessione in un cookie
+  `Secure`/`HttpOnly`/`SameSite=Strict`, 7 giorni); l'amministratore crea gli utenti dal
+  pannello **Account**, e ogni utente crea lì le sue **chiavi API** (`allm-…`, mostrate
+  una volta sola, conservate solo come SHA-256) e registra le sue **chiavi Ollama**;
+- gli utenti usano chat e modelli; scaricamenti, eliminazioni, GPU, sistema e account
+  degli altri sono dell'amministratore.
+
+**Certificato dell'autorità** (`http://<indirizzo>/ca.crt`, una volta per PC; l'impronta
+SHA-256 deve coincidere con quella nel registro di all.llm):
+
+| Sistema | Comando |
+|---|---|
+| Windows (PowerShell) | `Import-Certificate -FilePath .\allm-ca.crt -CertStoreLocation Cert:\CurrentUser\Root` (o doppio clic sul file → Installa certificato → Autorità di certificazione radice attendibili) |
+| Ubuntu/Debian | `sudo cp allm-ca.pem /usr/local/share/ca-certificates/allm-ca.crt && sudo update-ca-certificates` |
+| Fedora | `sudo cp allm-ca.pem /etc/pki/ca-trust/source/anchors/ && sudo update-ca-trust` |
+| macOS | `sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain allm-ca.crt` |
+
+Il client ollama (Go), curl e i browser su Windows e macOS usano l'archivio del
+sistema. Python (`requests`, `httpx`, la libreria openai) e Node.js (OpenCode, Continue)
+hanno il proprio: `SSL_CERT_FILE=/percorso/allm-ca.pem` (Python) e
+`NODE_EXTRA_CA_CERTS=/percorso/allm-ca.pem` (Node). Firefox e Chrome su Linux: importare il
+file tra le autorità nelle impostazioni dei certificati.
+
+**Chiavi API** (pannello Account → Chiavi API):
+
+```sh
+curl https://<indirizzo>/v1/chat/completions -H "Authorization: Bearer allm-…" \
+  -H "Content-Type: application/json" -d '{"messages":[{"role":"user","content":"Ciao!"}]}'
+# programmi compatibili OpenAI (Aider, OpenCode, Continue, librerie openai)
+export OPENAI_BASE_URL=https://<indirizzo>/v1 OPENAI_API_KEY=allm-…
+```
+
+La stessa chiave vale sulla porta Ollama per i programmi che mandano l'intestazione
+`Authorization` (`https://<indirizzo>:11434`).
+
+**Client ollama da terminale**: si registra nel pannello Account (Chiavi Ollama) il
+contenuto di `~/.ollama/id_ed25519.pub` (Windows: `%USERPROFILE%\.ollama\id_ed25519.pub`;
+se manca: `ssh-keygen -t ed25519 -N "" -f ~/.ollama/id_ed25519`), poi:
+
+```sh
+export OLLAMA_AUTH=1 OLLAMA_HOST=https://<indirizzo>:11434      # Windows: setx OLLAMA_AUTH 1 e setx OLLAMA_HOST ...
+ollama list
+ollama run <modello>
+```
+
+Con `OLLAMA_AUTH=1` il client firma ogni richiesta con la sua chiave ed25519; all.llm
+verifica la firma (valida 10 minuti) con la chiave registrata.
+
+**Strumenti del PC di sviluppo**: `tools/accesso-strumenti.sh http://<indirizzo>` ottiene
+in HTTPS una chiave dell'amministratore con una richiesta firmata con la chiave degli
+aggiornamenti e la salva in `~/.config/all.llm/strumenti/<indirizzo>/` (mai su GitHub);
+da lì `gpu-nvidia.sh`, `gpu-amd.sh`, `modello-remoto.sh` e `acpi-tabelle.sh` la usano da
+soli. Serve anche se l'amministratore dimentica la password: con quella chiave si
+reimposta (`POST /api/utenti/modifica` con `{"nome":…,"password":…}`).
 
 ### Modelli e API, dal PC di sviluppo
+
+Gli esempi sono per un all.llm senza accesso configurato; con l'accesso si usa
+`https://` e si aggiunge `-H "Authorization: Bearer allm-…"` (chiave di un amministratore
+per scaricare ed eliminare modelli).
 
 ```sh
 # da Hugging Face (con verifica SHA-256), dal registro Ollama o da un PC della rete locale

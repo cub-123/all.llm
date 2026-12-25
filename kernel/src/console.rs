@@ -112,6 +112,19 @@ pub fn history() -> Option<String> {
     CONSOLE.lock().capture.clone()
 }
 
+/// Testo solo per chi è davanti al PC: schermo e seriale, non la console di rete né il
+/// registro (per esempio il codice per configurare l'accesso).
+pub fn local_only(s: &str) {
+    let mut c = CONSOLE.lock();
+    if let Some(se) = c.serial.as_mut() {
+        se.write_str(s);
+    }
+    if let Some(fb) = c.fb.as_mut() {
+        fb.write_str(s);
+        fb.flush();
+    }
+}
+
 pub fn with_fb<R>(f: impl FnOnce(&mut FbConsole) -> R) -> Option<R> {
     let mut c = CONSOLE.lock();
     let r = c.fb.as_mut().map(f);

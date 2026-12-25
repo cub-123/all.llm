@@ -197,7 +197,12 @@ const PAGE: &str = include_str!("pagina.html");
 const COMMON: &str = "Connection: close\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\n";
 
 fn response(code: &str, ctype: &str, body: &[u8]) -> Vec<u8> {
-    let mut r = format!("HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n{}\r\n", code, ctype, body.len(), COMMON)
+    response_h(code, ctype, "", body)
+}
+
+/// Risposta con intestazioni in più (ognuna terminata da \r\n).
+fn response_h(code: &str, ctype: &str, extra: &str, body: &[u8]) -> Vec<u8> {
+    let mut r = format!("HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n{}{}\r\n", code, ctype, body.len(), extra, COMMON)
         .into_bytes();
     r.extend_from_slice(body);
     r
@@ -368,8 +373,19 @@ fn system_update(body: &[u8]) -> Result<Action, String> {
     Ok(Action::SystemUpdate { url, sha256: sha, slot, prova, version })
 }
 
-/// Richiesta completa? Restituisce (metodo, percorso, query, corpo).
-fn parse(req: &[u8]) -> Option<(String, String, String, Vec<u8>)> {
+/// Richiesta HTTP completa.
+struct Req {
+    method: String,
+    path: String,
+    query: String,
+    body: Vec<u8>,
+    auth: String,
+    cookie: String,
+    host: String,
+}
+
+/// Richiesta completa? (metodo, percorso, query, corpo e le intestazioni che servono).
+fn parse(req: &[u8]) -> Option<Req> {
     let end = find(req, b"\r\n\r\n")?;
     let head = core::str::from_utf8(&req[..end]).ok()?;
     let mut lines = head.split("\r\n");
@@ -379,10 +395,18 @@ fn parse(req: &[u8]) -> Option<(String, String, String, Vec<u8>)> {
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     let (path, query) = (String::from(path), String::from(query));
     let mut len = 0usize;
+    let (mut auth, mut cookie, mut host) = (String::new(), String::new(), String::new());
     for l in lines {
         if let Some((k, v)) = l.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("content-length") {
+            let k = k.trim();
+            if k.eq_ignore_ascii_case("content-length") {
                 len = v.trim().parse().unwrap_or(0);
+            } else if k.eq_ignore_ascii_case("authorization") {
+                auth = String::from(v.trim());
+            } else if k.eq_ignore_ascii_case("cookie") {
+                cookie = String::from(v.trim());
+            } else if k.eq_ignore_ascii_case("host") {
+                host = String::from(v.trim());
             }
         }
     }
@@ -390,7 +414,123 @@ fn parse(req: &[u8]) -> Option<(String, String, String, Vec<u8>)> {
     if req.len() < body_start + len {
         return None; // corpo non ancora arrivato tutto
     }
-    Some((method, path, query, req[body_start..body_start + len].to_vec()))
+    Some(Req { method, path, query, body: req[body_start..body_start + len].to_vec(), auth, cookie, host })
+}
+
+/// Chi può fare una richiesta.
+#[derive(PartialEq, Clone, Copy)]
+enum Need {
+    /// Senza accesso, anche in chiaro: certificato, richieste firmate con la chiave degli
+    /// aggiornamenti (che restano possibili anche se l'HTTPS non andasse).
+    Plain,
+    /// Senza accesso, ma (con l'accesso configurato) solo in HTTPS: pagina, login.
+    Public,
+    /// Un utente qualsiasi: chat, modelli, il proprio account.
+    User,
+    /// L'amministratore: scaricamenti, sistema, GPU, account degli altri.
+    Admin,
+}
+
+fn need(method: &str, path: &str) -> Need {
+    match (method, path) {
+        ("OPTIONS", _)
+        | ("GET", "/ca.crt")
+        | ("GET", "/ca.pem")
+        | ("GET", "/api/version")
+        | ("GET", "/api/sistema")
+        | ("POST", "/api/sistema/aggiorna")
+        | ("POST", "/api/sistema/riavvia")
+        | ("POST", "/api/gpu/firmware")
+        | ("POST", "/api/gpu/passo")
+        | ("POST", "/api/accesso/chiave-firmata") => Need::Plain,
+        ("GET", "/") | ("GET", "/index.html") | ("GET", "/api/accesso") | ("POST", "/api/accesso") | ("POST", "/api/accesso/configura") | ("POST", "/api/esci") => {
+            Need::Public
+        }
+        ("GET", "/api/stato")
+        | ("GET", "/api/tags")
+        | ("GET", "/api/ps")
+        | ("POST", "/api/show")
+        | ("POST", "/api/chat")
+        | ("POST", "/api/generate")
+        | ("GET", "/v1/models")
+        | ("POST", "/v1/chat/completions")
+        | ("POST", "/api/carica") => Need::User,
+        (_, p) if p == "/api/utente" || p.starts_with("/api/utente/") => Need::User,
+        _ => Need::Admin,
+    }
+}
+
+/// Errore di accesso nel formato che il client si aspetta (OpenAI per /v1, Ollama altrimenti).
+fn auth_error(code: &str, path: &str, msg: &str) -> Vec<u8> {
+    let m = json_escape(msg);
+    let body = if path.starts_with("/v1/") {
+        format!("{{\"error\":{{\"message\":\"{}\",\"type\":\"invalid_request_error\",\"code\":\"invalid_api_key\"}}}}", m)
+    } else {
+        format!("{{\"error\":\"{}\",\"ok\":false,\"errore\":\"{}\"}}", m, m)
+    };
+    let extra = if code.starts_with("401") { "WWW-Authenticate: Bearer realm=\"all.llm\"\r\n" } else { "" };
+    response_h(code, "application/json", extra, body.as_bytes())
+}
+
+/// Controllo dell'accesso, poi la richiesta.
+fn serve(r: &Req, path: &str, secure: bool, status: &str, conn: (usize, u64), actions: &mut Vec<Action>) -> Reply {
+    use crate::accessi::{self, Ident};
+    let m = r.method.as_str();
+    let n = need(m, path);
+    let configured = accessi::configured();
+    if n != Need::Plain && !secure && (configured || path == "/api/accesso/configura") {
+        // In chiaro: la pagina rimanda all'HTTPS, il resto si rifiuta (le credenziali non
+        // devono passare in chiaro nella rete).
+        if m == "GET" && (path == "/" || path == "/index.html") {
+            let host = r.host.split(':').next().filter(|h| !h.is_empty()).map(String::from).unwrap_or_else(|| {
+                super::ipv4().map(|ip| format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3])).unwrap_or_default()
+            });
+            return Reply::Now(
+                format!("HTTP/1.1 301 Moved Permanently\r\nLocation: https://{}/\r\nContent-Length: 0\r\n{}\r\n", host, COMMON).into_bytes(),
+            );
+        }
+        return Reply::Now(auth_error(
+            "403 Forbidden",
+            path,
+            "all.llm accetta solo connessioni HTTPS: usa https:// (il certificato dell'autorità è in http://<indirizzo>/ca.crt)",
+        ));
+    }
+    let who = match accessi::identify(m, path, &r.query, &r.auth, &r.cookie) {
+        Ident::Who(w) => Some(w),
+        Ident::Busy => return Reply::Now(auth_error("503 Service Unavailable", path, "occupato, riprova")),
+        Ident::Bad(e) if matches!(n, Need::User | Need::Admin) => return Reply::Now(auth_error("401 Unauthorized", path, e)),
+        _ => None,
+    };
+    match (n, &who) {
+        (Need::User | Need::Admin, None) => {
+            return Reply::Now(auth_error(
+                "401 Unauthorized",
+                path,
+                if path.starts_with("/v1/") {
+                    "accesso richiesto: usa una chiave API di all.llm (Authorization: Bearer allm-...), creata nel tuo account sulla pagina"
+                } else {
+                    "accesso richiesto: con il client ollama imposta OLLAMA_AUTH=1 e registra ~/.ollama/id_ed25519.pub nel tuo account \
+                     sulla pagina di all.llm; gli altri programmi usano una chiave API (Authorization: Bearer allm-...)"
+                },
+            ));
+        }
+        (Need::Admin, Some(w)) if !w.admin => {
+            return Reply::Now(auth_error("403 Forbidden", path, "serve un account da amministratore"));
+        }
+        _ => {}
+    }
+    handle(m, path, &r.query, &r.body, status, conn, actions, &Ctx { who, secure, cookie: &r.cookie })
+}
+
+/// Contesto della richiesta per il gestore.
+struct Ctx<'a> {
+    who: Option<crate::accessi::Who>,
+    secure: bool,
+    cookie: &'a str,
+}
+
+fn out(o: crate::accessi::Out) -> Vec<u8> {
+    response_h(o.code, "application/json", &o.headers, o.body.as_bytes())
 }
 
 fn body_text_or_field(body: &[u8], field: &str) -> String {
@@ -434,6 +574,7 @@ fn ollama_tags() -> String {
     format!("{{\"models\":[{}]}}", items.join(","))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle(
     method: &str,
     path: &str,
@@ -442,6 +583,7 @@ fn handle(
     status: &str,
     conn: (usize, u64),
     actions: &mut Vec<Action>,
+    ctx: &Ctx,
 ) -> Reply {
     let later = |actions: &mut Vec<Action>, api: Api| {
         actions.push(Action::Chat { conn: conn.0, epoch: conn.1, body: body.to_vec(), api });
@@ -458,6 +600,17 @@ fn handle(
             .into_bytes()
         }
         ("GET", "/") | ("GET", "/index.html") => response("200 OK", "text/html; charset=utf-8", PAGE.as_bytes()),
+        // Accesso e account.
+        ("GET", "/api/accesso") => out(crate::accessi::status(ctx.who.as_ref(), ctx.secure)),
+        ("POST", "/api/accesso") => out(crate::accessi::login(body)),
+        ("POST", "/api/accesso/configura") => out(crate::accessi::setup(body)),
+        ("POST", "/api/esci") => out(crate::accessi::logout(ctx.cookie)),
+        ("POST", "/api/accesso/chiave-firmata") => out(crate::accessi::signed_key(body)),
+        (m, p) if p == "/api/utente" || p.starts_with("/api/utente/") => match &ctx.who {
+            Some(w) => out(crate::accessi::account(w, m, p, body)),
+            None => auth_error("401 Unauthorized", p, "accesso richiesto"),
+        },
+        (m, p) if p == "/api/utenti" || p.starts_with("/api/utenti/") => out(crate::accessi::admin(m, p, body)),
         // Certificato dell'autorità di all.llm, da installare sui PC che usano l'HTTPS.
         ("GET", "/ca.crt") | ("GET", "/ca.pem") => {
             let (body, ctype, name) = if path == "/ca.crt" {
@@ -875,13 +1028,13 @@ impl Server {
                 }
             }
             if idle {
-                if let Some((m, p, q, body)) = parse(&c.req) {
+                if let Some(req) = parse(&c.req) {
                     // Sulla porta di Ollama "/" risponde come Ollama.
-                    let p = if c.port == 11434 && p == "/" { String::from("/ollama") } else { p };
+                    let p = if c.port == 11434 && req.path == "/" { "/ollama" } else { req.path.as_str() };
                     let r = if p == "/ollama" {
                         Reply::Now(response("200 OK", "text/plain; charset=utf-8", b"Ollama is running"))
                     } else {
-                        handle(&m, &p, &q, &body, status, (idx, c.epoch), actions)
+                        serve(&req, p, c.tls.is_some(), status, (idx, c.epoch), actions)
                     };
                     match r {
                         Reply::Now(r) => c.resp = r,

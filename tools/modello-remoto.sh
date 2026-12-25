@@ -14,15 +14,18 @@ port="${ALLM_SERVE_PORT:-18001}"
 name=$(basename "$file")
 host_ip="${api#http://}"; host_ip="${host_ip%%[:/]*}"
 bind=$(ip -4 route get "$host_ip" | sed -n 's/.* src \([0-9.]*\).*/\1/p')
+source "$(dirname "$0")/accesso.sh"
+allm_setup "$api"
+api="$ALLM_API"
 sha=$(sha256sum "$file" | cut -d' ' -f1)
 python3 -m http.server "$port" --bind "$bind" --directory "$(dirname "$file")" >/dev/null 2>&1 &
 web=$!
 trap 'kill $web 2>/dev/null || true' EXIT
 sleep 1
-stato() { curl -s --max-time 5 "$api/api/stato" || true; }
+stato() { acurl -s --max-time 5 "$api/api/stato" || true; }
 if ! stato | grep -q "\"nome\":\"$name\""; then
     body=$(python3 -c 'import json,sys; print(json.dumps({"url":sys.argv[1],"sha256":sys.argv[2],"nome":sys.argv[3]}))' "http://$bind:$port/$name" "$sha" "$name")
-    curl -s --max-time 10 -X POST -d "$body" "$api/api/scarica" >/dev/null
+    acurl -s --max-time 10 -X POST -d "$body" "$api/api/scarica" >/dev/null
     echo "Download di $name ($(($(stat -c %s "$file") >> 20)) MiB)..."
     # Attesa proporzionale al file (almeno 10 minuti, poi 20 MB/s).
     for _ in $(seq 1 $(( $(stat -L -c %s "$file") / 20000000 + 600 ))); do
@@ -40,7 +43,7 @@ ctx="${CONTESTO:-0}"
 modello() { python3 -c 'import json,sys; print(json.dumps(json.loads(sys.argv[1]).get("modello")))' "$1"; }
 prima=$(modello "$(stato)")
 if [ "$ctx" = 0 ]; then body="$name"; else body="{\"file\":\"$name\",\"contesto\":$ctx}"; fi
-curl -s --max-time 10 -X POST --data "$body" "$api/api/carica" >/dev/null
+acurl -s --max-time 10 -X POST --data "$body" "$api/api/carica" >/dev/null
 for _ in $(seq 1 600); do
     s=$(stato)
     if grep -q "\"file\":\"$name\"" <<<"$s" && [ "$(modello "$s")" != "$prima" ]; then break; fi

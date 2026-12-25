@@ -52,9 +52,12 @@ Legenda: ✅ fatto · 🔨 in corso · ⏳ da fare
   di all.llm (ECDSA P-256, salvata sull'SSD) e certificato del server con l'IP rifatto a
   ogni avvio; porte 443 e 11434 (TLS riconosciuto dal primo byte). Verificato con curl,
   OpenSSL e Python in modalità rigorosa e con il client ollama (vecchio PC: 4 ms di handshake).
-- 🔨 Accesso sicuro: account (amministratore e utenti), sessioni, chiavi API per utente,
-  chiavi Ollama (firma ed25519 del client ollama con `OLLAMA_AUTH=1`), porta 80 che rimanda
-  all'HTTPS.
+- ✅ Accesso sicuro: account (amministratore e utenti, PBKDF2-HMAC-SHA256), primo
+  amministratore con un codice mostrato solo sullo schermo del PC, sessioni della pagina,
+  chiavi API per utente, chiavi Ollama (firma ed25519 del client ollama con
+  `OLLAMA_AUTH=1`), porta 80 che rimanda all'HTTPS, permessi utente/amministratore;
+  chiave degli strumenti firmata con la chiave degli aggiornamenti. Provato in `make test`
+  (anche le firme ed25519) e con il vero client ollama.
 - ✅ Prova della RAM dalla rete (`POST /api/prova/memoria`): schemi pseudocasuali e
   di indirizzo su tutta la memoria libera con tutte le CPU, temperatura della CPU;
   vecchio PC (Z390, 48 GB a 3000 MT/s): 46,5 GiB provati.

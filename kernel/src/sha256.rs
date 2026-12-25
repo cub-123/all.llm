@@ -146,10 +146,58 @@ pub fn hmac(key: &[u8], msg: &[u8]) -> [u8; 32] {
     h.finish()
 }
 
+/// PBKDF2-HMAC-SHA256 (RFC 8018) con 32 byte di uscita: password degli account. Gli stati
+/// interno ed esterno dell'HMAC si calcolano una volta: due blocchi SHA-256 per iterazione.
+pub fn pbkdf2(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
+    let mut k = [0u8; 64];
+    if password.len() > 64 {
+        let mut h = Sha256::new();
+        h.update(password);
+        k[..32].copy_from_slice(&h.finish());
+    } else {
+        k[..password.len()].copy_from_slice(password);
+    }
+    let (mut inner, mut outer) = (Sha256::new(), Sha256::new());
+    let (mut ipad, mut opad) = ([0x36u8; 64], [0x5cu8; 64]);
+    for i in 0..64 {
+        ipad[i] ^= k[i];
+        opad[i] ^= k[i];
+    }
+    inner.update(&ipad);
+    outer.update(&opad);
+    let mac = |msg: &[&[u8]]| {
+        let mut h = inner.clone();
+        for m in msg {
+            h.update(m);
+        }
+        let d = h.finish();
+        let mut h = outer.clone();
+        h.update(&d);
+        h.finish()
+    };
+    let mut u = mac(&[salt, &1u32.to_be_bytes()]);
+    let mut out = u;
+    for _ in 1..iterations {
+        u = mac(&[&u]);
+        for (o, x) in out.iter_mut().zip(u.iter()) {
+            *o ^= x;
+        }
+    }
+    out
+}
+
 pub fn self_test() -> Option<alloc::string::String> {
     let mac = hex(&hmac(b"Jefe", b"what do ya want for nothing?"));
     if mac != "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843" {
         return Some(alloc::format!("HMAC-SHA256 errato: {}", mac));
+    }
+    // Vettori di PBKDF2-HMAC-SHA256 ("password", "salt", 1 e 4096 iterazioni).
+    let p1 = hex(&pbkdf2(b"password", b"salt", 1));
+    let p4096 = hex(&pbkdf2(b"password", b"salt", 4096));
+    if p1 != "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b"
+        || p4096 != "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a"
+    {
+        return Some(alloc::format!("PBKDF2 errato: {} {}", p1, p4096));
     }
     let empty = hex(&Sha256::new().finish());
     let mut h = Sha256::new();

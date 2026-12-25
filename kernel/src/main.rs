@@ -10,6 +10,7 @@ extern crate alloc;
 
 #[macro_use]
 mod console;
+mod accessi;
 mod acpi;
 mod amdgpu;
 mod nvidia;
@@ -684,6 +685,8 @@ extern "sysv64" fn after_exit_boot_services() -> ! {
         section!("Dischi");
         disco::init_disks(&pci::Pci::new(&boot.ecam), &boot.nvme_devs);
     }
+    // Account e chiavi (dall'SSD); senza amministratore, codice di configurazione sullo schermo.
+    accessi::init();
     if nvidia::has_gpu() {
         section!("GPU NVIDIA");
         nvidia::explore(&pci::Pci::new(&boot.ecam));
@@ -761,6 +764,8 @@ extern "sysv64" fn after_exit_boot_services() -> ! {
             amdgpu::tick();
             nvidia::tick();
             net::certificati::tick();
+            accessi::tick();
+            accessi::show_pending_code();
             let mut right = format!("attivo da {:02}:{:02}:{:02}", s / 3600, (s / 60) % 60, s % 60);
             if let Some(at) = reboot_at {
                 if s >= at || PROVA_FINITA.load(core::sync::atomic::Ordering::Relaxed) {
@@ -772,6 +777,9 @@ extern "sysv64" fn after_exit_boot_services() -> ! {
             }
             if let Some(ip) = net::ipv4() {
                 right = format!("{}.{}.{}.{} | {}", ip[0], ip[1], ip[2], ip[3], right);
+            }
+            if let Some(code) = accessi::status_text() {
+                right = format!("{} | {}", code, right);
             }
             console::with_fb(|fb| fb.set_status(&boot.status_left, &right));
         }

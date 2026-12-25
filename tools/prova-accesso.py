@@ -1,0 +1,177 @@
+#!/usr/bin/env python3
+"""Prova dell'accesso sicuro di all.llm su una macchina appena avviata e senza account
+(make test in QEMU): configurazione con il codice dello schermo, accesso, chiavi API,
+utente senza permessi da amministratore, chiave Ollama (firma ed25519 come il client
+ollama con OLLAMA_AUTH=1), uscita.
+
+Le richieste passano da curl (--connect-to: il certificato del server ha l'IP della
+macchina, la si raggiunge dalle porte inoltrate). Le firme ed25519 le fa openssl.
+
+Uso: prova-accesso.py --log serial.log --ip 10.0.2.15 --http 127.0.0.1:18080 \\
+       --https 127.0.0.1:18443 --ollama 127.0.0.1:18434 --ca ca.pem --dir cartella
+"""
+import argparse
+import base64
+import json
+import os
+import re
+import struct
+import subprocess
+import sys
+import time
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    for a in ("--log", "--ip", "--http", "--https", "--ollama", "--ca", "--dir"):
+        ap.add_argument(a, required=True)
+    a = ap.parse_args()
+    os.makedirs(a.dir, exist_ok=True)
+    ip = a.ip
+
+    def curl(url, method="GET", data=None, headers=(), jar=None, save_jar=None):
+        cmd = ["curl", "-s", "--max-time", "20", "--cacert", a.ca,
+               "--connect-to", f"{ip}:443:{a.https}", "--connect-to", f"{ip}:11434:{a.ollama}",
+               "--connect-to", f"{ip}:80:{a.http}", "-X", method, "-w", "\n%{http_code}"]
+        for h in headers:
+            cmd += ["-H", h]
+        if data is not None:
+            cmd += ["-H", "Content-Type: application/json", "--data-binary", json.dumps(data)]
+        if jar:
+            cmd += ["-b", jar]
+        if save_jar:
+            cmd += ["-c", save_jar]
+        out = subprocess.run(cmd + [url], capture_output=True, text=True).stdout
+        body, _, code = out.rpartition("\n")
+        try:
+            j = json.loads(body) if body.strip().startswith(("{", "[")) else None
+        except ValueError:
+            j = None
+        return int(code or 0), body, j
+
+    def fail(msg):
+        print(f"PROVA FALLITA (accesso): {msg}", file=sys.stderr)
+        sys.exit(1)
+
+    def expect(what, got, want):
+        if got != want:
+            fail(f"{what}: risposta {got} invece di {want}")
+
+    H, S = f"http://{ip}", f"https://{ip}"
+    code, _, j = curl(f"{S}/api/accesso")
+    expect("stato dell'accesso", code, 200)
+    if j.get("configurato"):
+        fail("la macchina risulta già configurata")
+
+    # Codice sullo schermo (seriale): non deve finire nella console di rete né nel registro.
+    log = open(a.log, encoding="utf-8", errors="replace").read()
+    m = re.search(r"il codice \x1b\[1;97m(\d{4}-\d{4})", log)
+    if not m:
+        fail("codice di configurazione non trovato sulla seriale")
+    codice = m.group(1)
+    code, registro, _ = curl(f"{H}/api/registro")
+    if codice in registro:
+        fail("il codice di configurazione è nel registro")
+    # La console di rete si ricava dopo la prova (dalla cattura): qemu.sh cerca lì questo codice.
+    open(os.path.join(a.dir, "codice.txt"), "w").write(codice)
+
+    admin = {"nome": "admin", "password": "password-di-prova"}
+    code, _, _ = curl(f"{H}/api/accesso/configura", "POST", dict(admin, codice=codice))
+    expect("configurazione in chiaro (va rifiutata)", code, 403)
+    code, _, _ = curl(f"{S}/api/accesso/configura", "POST", dict(admin, codice="0000-0000" if codice != "0000-0000" else "1111-1111"))
+    expect("configurazione con un codice sbagliato", code, 403)
+    jar = os.path.join(a.dir, "admin.txt")
+    code, body, j = curl(f"{S}/api/accesso/configura", "POST", dict(admin, codice=codice), save_jar=jar)
+    expect(f"configurazione ({body})", code, 200)
+
+    # Da qui serve l'accesso: in chiaro la pagina rimanda all'HTTPS, il resto si rifiuta.
+    code, _, _ = curl(f"{H}/")
+    expect("pagina in chiaro (rinvio all'HTTPS)", code, 301)
+    code, _, _ = curl(f"{H}/api/stato")
+    expect("API in chiaro", code, 403)
+    code, _, _ = curl(f"{H}/ca.pem")
+    expect("certificato in chiaro", code, 200)
+    code, _, _ = curl(f"{S}/api/stato")
+    expect("stato senza accesso", code, 401)
+    code, _, _ = curl(f"{S}/v1/models")
+    expect("modelli senza chiave", code, 401)
+    code, _, j = curl(f"{S}/api/accesso", jar=jar)
+    expect("stato con la sessione", code, 200)
+    if not (j.get("utente") or {}).get("admin"):
+        fail(f"sessione dell'amministratore non riconosciuta: {j}")
+    code, _, _ = curl(f"{S}/api/stato", jar=jar)
+    expect("stato con la sessione", code, 200)
+    code, _, _ = curl(f"{S}/api/accesso", "POST", {"nome": "admin", "password": "sbagliata"})
+    expect("password sbagliata", code, 401)
+
+    # Chiave API.
+    code, _, j = curl(f"{S}/api/utente/chiavi", "POST", {"nome": "prova"}, jar=jar)
+    expect("creazione della chiave API", code, 200)
+    key = j["chiave"]
+    auth = f"Authorization: Bearer {key}"
+    code, _, _ = curl(f"{S}/v1/models", headers=[auth])
+    expect("modelli con la chiave API", code, 200)
+    code, _, _ = curl(f"{S}:11434/api/tags", headers=[auth])
+    expect("porta Ollama con la chiave API", code, 200)
+    code, _, j = curl(f"{S}/v1/models", headers=["Authorization: Bearer allm-" + "0" * 48])
+    expect("chiave API sconosciuta", code, 401)
+    if "error" not in (j or {}) or not isinstance(j["error"], dict):
+        fail(f"errore non nel formato OpenAI: {j}")
+
+    # Utente senza permessi da amministratore.
+    code, _, _ = curl(f"{S}/api/utenti", "POST", {"nome": "mario", "password": "password-di-mario", "admin": False}, jar=jar)
+    expect("creazione di un utente", code, 200)
+    jar2 = os.path.join(a.dir, "mario.txt")
+    code, _, _ = curl(f"{S}/api/accesso", "POST", {"nome": "mario", "password": "password-di-mario"}, save_jar=jar2)
+    expect("accesso dell'utente", code, 200)
+    code, _, _ = curl(f"{S}/api/stato", jar=jar2)
+    expect("stato per l'utente", code, 200)
+    code, _, _ = curl(f"{S}/api/registro", jar=jar2)
+    expect("registro per l'utente (solo amministratore)", code, 403)
+    code, _, _ = curl(f"{S}/api/utenti", jar=jar2)
+    expect("elenco degli utenti per l'utente", code, 403)
+
+    # Chiave Ollama: firma ed25519 di "METODO,PERCORSO?ts=N" come il client ollama.
+    pem = os.path.join(a.dir, "ollama.pem")
+    subprocess.run(["openssl", "genpkey", "-algorithm", "ed25519", "-out", pem], check=True, capture_output=True)
+    der = subprocess.run(["openssl", "pkey", "-in", pem, "-pubout", "-outform", "DER"], check=True, capture_output=True).stdout
+    raw = der[-32:]
+    blob = base64.b64encode(struct.pack(">I", 11) + b"ssh-ed25519" + struct.pack(">I", 32) + raw).decode()
+    code, body, _ = curl(f"{S}/api/utente/ollama", "POST", {"chiave": f"ssh-ed25519 {blob} prova@pc"}, jar=jar2)
+    expect(f"registrazione della chiave Ollama ({body})", code, 200)
+
+    def signed(method, path, ts, tamper=False):
+        msg = os.path.join(a.dir, "msg.bin")
+        open(msg, "wb").write(f"{method},{path}?ts={ts}".encode())
+        sig = subprocess.run(["openssl", "pkeyutl", "-sign", "-inkey", pem, "-rawin", "-in", msg], check=True, capture_output=True).stdout
+        if tamper:
+            sig = bytes([sig[0] ^ 1]) + sig[1:]
+        return f"Authorization: {blob}:{base64.b64encode(sig).decode()}"
+
+    ts = str(int(time.time()))
+    code, _, _ = curl(f"{S}:11434/api/tags?ts={ts}", headers=[signed("GET", "/api/tags", ts)])
+    expect("porta Ollama con la firma ed25519", code, 200)
+    code, _, _ = curl(f"{S}:11434/api/tags?ts={ts}", headers=[signed("GET", "/api/tags", ts, tamper=True)])
+    expect("firma ed25519 alterata", code, 401)
+    code, _, _ = curl(f"{S}:11434/api/ps?ts={ts}", headers=[signed("GET", "/api/tags", ts)])
+    expect("firma ed25519 di un altro percorso", code, 401)
+
+    # Utente disattivato: la sua chiave non vale più. Poi l'uscita chiude la sessione.
+    code, _, _ = curl(f"{S}/api/utenti/modifica", "POST", {"nome": "mario", "attivo": False}, jar=jar)
+    expect("disattivazione dell'utente", code, 200)
+    code, _, _ = curl(f"{S}:11434/api/tags?ts={ts}", headers=[signed("GET", "/api/tags", ts)])
+    expect("chiave Ollama di un utente disattivato", code, 401)
+    code, _, _ = curl(f"{S}/api/utenti/modifica", "POST", {"nome": "admin", "admin": False}, jar=jar)
+    expect("togliere l'ultimo amministratore (va rifiutato)", code, 409)
+    code, _, _ = curl(f"{S}/api/esci", "POST", jar=jar)
+    expect("uscita", code, 200)
+    code, _, _ = curl(f"{S}/api/stato", jar=jar)
+    expect("stato dopo l'uscita", code, 401)
+    code, _, _ = curl(f"{S}/v1/models", headers=[auth])
+    expect("chiave API dopo l'uscita della sessione", code, 200)
+    print("OK accesso: configurazione con il codice dello schermo (solo HTTPS), sessioni, chiave API, "
+          "permessi dell'utente, chiave Ollama ed25519, rinvio all'HTTPS e rifiuto in chiaro")
+
+
+if __name__ == "__main__":
+    main()

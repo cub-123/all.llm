@@ -130,6 +130,11 @@ net_checks() {
     else
         https_note=" (HTTPS non provato: Internet non raggiungibile)"
     fi
+    # Accesso sicuro (per ultimo: da qui la macchina chiede l'accesso).
+    rm -rf "$build/accesso"
+    access_note=$(python3 "$(dirname "$0")/prova-accesso.py" --log "$log" --ip "$ip" --http "127.0.0.1:$http_port" \
+        --https "127.0.0.1:$https_port" --ollama "127.0.0.1:$ollama_port" --ca "$build/ca.pem" --dir "$build/accesso" 2>&1) \
+        || { net_result="${access_note#PROVA FALLITA (accesso): }"; return; }
     net_result=ok
 }
 
@@ -232,6 +237,7 @@ test)
     [ "$net_result" = ok ] || { echo "PROVA FALLITA (rete): $net_result" >&2; exit 1; }
     echo "OK rete: DHCP, pagina web, API e download di 64 MiB con SHA-256 corretto${https_note:-}"
     echo "OK ${https_all:-}"
+    echo "${access_note:-}"
     echo "OK prova della memoria con la rete attiva: ${memtest_note:-}"
     # Il registro di avvio deve essere stato scritto sulla chiavetta.
     if ! mcopy -n -i "$img@@1M" ::/allm/boot-log.txt "$build/boot-log.txt" 2>/dev/null; then
@@ -252,6 +258,11 @@ test)
             exit 1
         }
     done
+    # Il codice per configurare l'accesso resta sullo schermo: mai nella console di rete.
+    if [ -s "$build/accesso/codice.txt" ] && grep -qF "$(cat "$build/accesso/codice.txt")" "$build/console-rete.txt"; then
+        echo "PROVA FALLITA: il codice di configurazione dell'accesso è nella console di rete" >&2
+        exit 1
+    fi
     echo "OK console di rete: $(wc -l < "$build/console-rete.txt") righe ricevute via UDP, anche dopo l'uscita dal firmware"
 
     # 2) Gestore delle eccezioni: con il file segnale il kernel esegue ud2 dopo l'avvio.

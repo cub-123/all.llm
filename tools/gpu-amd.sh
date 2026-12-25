@@ -35,18 +35,21 @@ set -euo pipefail
 
 api="${1:?uso: gpu-amd.sh http://IP firmware|smc|carica|stato}"
 cmd="${2:?indica firmware, smc, carica o stato}"
+source "$(dirname "$0")/accesso.sh"
+allm_setup "$api"
+api="$ALLM_API"
 key_file="${ALLM_CHIAVE:-$HOME/.config/all.llm/chiave-aggiornamenti}"
 port="${ALLM_SERVE_PORT:-18000}"
 src="${ALLM_FIRMWARE_DIR:-/lib/firmware/amdgpu}"
 files=(polaris10_k_smc.bin polaris10_smc_sk.bin polaris10_rlc.bin polaris10_ce_2.bin polaris10_pfp_2.bin
        polaris10_me_2.bin polaris10_mec_2.bin polaris10_sdma.bin polaris10_sdma1.bin polaris10_mc.bin)
 
-nonce() { curl -sf --max-time 5 "$api/api/sistema" | python3 -c "import json,sys; print(json.load(sys.stdin)['nonce'])"; }
+nonce() { acurl -sf --max-time 5 "$api/api/sistema" | python3 -c "import json,sys; print(json.load(sys.stdin)['nonce'])"; }
 firma() {
     python3 -c 'import hmac,hashlib,sys; print(hmac.new(bytes.fromhex(open(sys.argv[1]).read().strip()), sys.argv[2].encode(), hashlib.sha256).hexdigest())' \
         "$key_file" "$1"
 }
-rapporto() { curl -sf --max-time 5 "$api/api/gpu"; }
+rapporto() { acurl -sf --max-time 5 "$api/api/gpu"; }
 
 case "$cmd" in
 stato)
@@ -71,7 +74,7 @@ firmware)
     for i in "${!files[@]}"; do list="${list:+$list,}${files[$i]}:${shas[$i]}"; done
     f=$(firma "gpu-firmware|$url|$list|$(nonce)")
     body=$(python3 -c 'import json,sys; n=sys.argv[3].split(","); print(json.dumps({"url":sys.argv[1],"firma":sys.argv[2],"file":[x.split(":")[0] for x in n],"sha256":[x.split(":")[1] for x in n]}))' "$url" "$f" "$list")
-    r=$(curl -s --max-time 10 -X POST -d "$body" "$api/api/gpu/firmware")
+    r=$(acurl -s --max-time 10 -X POST -d "$body" "$api/api/gpu/firmware")
     grep -q '"ok":true' <<<"$r" || { echo "Rifiutato: $r" >&2; exit 1; }
     for _ in $(seq 1 60); do
         got=$(rapporto | sed -n 's/^firmware: //p')
@@ -85,7 +88,7 @@ smc|carica|calcolo|tabelle|misura|clock|clock-memoria|ventola|carico|sistema|fla
     before=$(rapporto | grep -c "^passo " || true)
     f=$(firma "gpu-passo|$cmd|$(nonce)")
     # La risposta arriva quando il ciclo principale riparte, cioè anche a passo finito.
-    r=$(curl -s --max-time 120 -X POST -d "{\"passo\":\"$cmd\",\"firma\":\"$f\"}" "$api/api/gpu/passo")
+    r=$(acurl -s --max-time 120 -X POST -d "{\"passo\":\"$cmd\",\"firma\":\"$f\"}" "$api/api/gpu/passo")
     grep -q '"ok":true' <<<"$r" || { echo "Rifiutato: $r" >&2; exit 1; }
     attese=40; case "$cmd" in carico|modello|modello-bias|vram|post) attese=360 ;; esac
     for _ in $(seq 1 "$attese"); do
@@ -96,7 +99,7 @@ smc|carica|calcolo|tabelle|misura|clock|clock-memoria|ventola|carico|sistema|fla
     grep "^passo " <<<"$out" | tail -1
     if [ "$cmd" = registri ]; then
         mkdir -p build/remoto
-        curl -sf --max-time 10 "$api/api/gpu/registri" > build/remoto/amd-registri.txt
+        acurl -sf --max-time 10 "$api/api/gpu/registri" > build/remoto/amd-registri.txt
         echo "Registri salvati in build/remoto/amd-registri.txt ($(wc -l < build/remoto/amd-registri.txt) righe)"
     fi
     ;;

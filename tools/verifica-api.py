@@ -5,9 +5,13 @@ La stessa domanda, con scelta greedy (temperatura 0), deve dare lo stesso
 testo in tutti i formati.
 
 Uso: tools/verifica-api.py --openai http://IP --ollama http://IP:11434 [--modello NOME]
+     con l'accesso configurato: --openai https://IP --ollama https://IP:11434 \
+       --ca allm-ca.pem --chiave allm-... (o ALLM_CHIAVE_API)
 """
 import argparse
 import json
+import os
+import ssl
 import sys
 import time
 import urllib.request
@@ -30,7 +34,15 @@ def main():
     ap.add_argument("--openai", required=True)
     ap.add_argument("--ollama", required=True)
     ap.add_argument("--modello", default="")
+    ap.add_argument("--chiave", default=os.environ.get("ALLM_CHIAVE_API", ""), help="chiave API (Authorization: Bearer)")
+    ap.add_argument("--ca", default="", help="certificato dell'autorità di all.llm (PEM)")
     a = ap.parse_args()
+    # Chiave e certificato valgono per tutte le richieste.
+    handlers = [urllib.request.HTTPSHandler(context=ssl.create_default_context(cafile=a.ca))] if a.ca else []
+    opener = urllib.request.build_opener(*handlers)
+    if a.chiave:
+        opener.addheaders = [("Authorization", "Bearer " + a.chiave)]
+    urllib.request.install_opener(opener)
     errori = []
 
     def check(cond, msg):

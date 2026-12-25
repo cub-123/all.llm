@@ -4,9 +4,12 @@
 #   tools/acpi-tabelle.sh http://IP
 set -euo pipefail
 api="${1:?uso: tools/acpi-tabelle.sh http://IP}"
+source "$(dirname "$0")/accesso.sh"
+allm_setup "$api"
+api="$ALLM_API"
 out="build/remoto/acpi"
 mkdir -p "$out"
-curl -sf --max-time 10 "$api/api/acpi" > "$out/elenco.txt"
+acurl -sf --max-time 10 "$api/api/acpi" > "$out/elenco.txt"
 declare -A seen
 while read -r i sig addr len; do
     # MSDM (licenza di Windows): all.llm non la esporta.
@@ -15,6 +18,6 @@ while read -r i sig addr len; do
     seen[$sig]=$((n + 1))
     name="$sig"
     [ "$n" -gt 0 ] && name="$sig$((n + 1))"
-    curl -sf --max-time 10 "$api/api/acpi/tabella?i=$i" -o "$out/$name.dat"
+    acurl -sf --max-time 10 "$api/api/acpi/tabella?i=$i" -o "$out/$name.dat"
     echo "$name: $len byte (a $addr)"
 done < "$out/elenco.txt"

@@ -46,12 +46,70 @@
   .me { align-self:flex-end; background:var(--me); }
   .ai { align-self:flex-start; background:var(--ai); }
   .meta { font-size:12px; color:var(--dim); margin-top:4px; }
+  body.locked main > section:not(#gate) { display:none; }
+  body:not(.admin) .admin-only { display:none !important; }
+  #banner { border-color:var(--warn); }
+  .key { font-family:monospace; font-size:14px; padding:8px 10px; background:#8882; border-radius:6px; word-break:break-all; user-select:all; margin:6px 0; }
+  pre { white-space:pre-wrap; overflow-wrap:anywhere; font-size:12px; background:#8881; padding:8px; border-radius:6px; margin:6px 0; }
+  ol { margin:6px 0; padding-left:20px; } ol li { margin:4px 0; }
+  label { display:inline-flex; align-items:center; gap:6px; }
 </style>
 </head>
 <body>
 <header><h1>all<span>.llm</span></h1><p>Sistema operativo AI senza sistema operativo &middot; versione <span id="ver">-</span> &middot; attivo da <span id="up">-</span></p>
-  <button id="spegni" class="sec" style="margin-left:auto" title="Spegne il PC (ACPI)">Spegni il PC</button></header>
+  <span style="margin-left:auto;display:flex;gap:8px;align-items:baseline;flex-wrap:wrap"><span id="who" class="dim"></span>
+  <button id="account" class="sec" hidden>Account</button><button id="logout" class="sec" hidden>Esci</button>
+  <button id="spegni" class="sec admin-only" title="Spegne il PC (ACPI)">Spegni il PC</button></span></header>
 <main>
+  <section id="banner" class="wide" hidden>
+    <b class="warn">Accesso non configurato</b>: chiunque nella rete può usare all.llm e cambiarne le impostazioni.
+    <button id="cfg" style="margin-left:8px">Configura l'accesso</button>
+  </section>
+  <section id="gate" class="wide" hidden>
+    <div id="g-login" hidden>
+      <h2><span>Accesso</span></h2>
+      <form id="lf" style="flex-wrap:wrap"><input id="lu" placeholder="Nome" autocomplete="username" required>
+        <input id="lp" type="password" placeholder="Password" autocomplete="current-password" required><button>Entra</button></form>
+      <p id="lmsg" class="warn"></p>
+    </div>
+    <div id="g-setup" hidden>
+      <h2><span>Configura l'accesso</span><button class="sec" id="g-later">Più tardi</button></h2>
+      <ol>
+        <li>Installa su questo PC il certificato dell'autorità di all.llm: <a href="/ca.crt">allm-ca.crt</a> (o <a href="/ca.pem">allm-ca.pem</a>).
+          Impronta SHA-256, da confrontare con quella nel registro di all.llm:<br><code id="fp"></code></li>
+        <li>Apri la pagina in HTTPS: <a id="hlink"></a> <span id="hok" class="ok" hidden>(fatto)</span></li>
+        <li>Crea l'amministratore con il codice che compare sullo schermo del PC di all.llm (anche nella barra in basso).</li>
+      </ol>
+      <form id="sf" style="flex-wrap:wrap"><input id="sc" placeholder="Codice (1234-5678)" autocomplete="off" required>
+        <input id="su" placeholder="Nome dell'amministratore" autocomplete="username" required>
+        <input id="sp1" type="password" placeholder="Password (almeno 8 caratteri)" autocomplete="new-password" required>
+        <input id="sp2" type="password" placeholder="Ripeti la password" autocomplete="new-password" required><button>Crea</button></form>
+      <p id="smsg" class="warn"></p>
+    </div>
+  </section>
+  <section id="acct" class="wide" hidden>
+    <h2><span>Account <span id="a-who" style="text-transform:none"></span></span><button class="sec" id="a-close">Chiudi</button></h2>
+    <h3>Chiavi API</h3>
+    <p><small>Per i programmi sul tuo PC (API OpenAI e Ollama): intestazione <code>Authorization: Bearer &lt;chiave&gt;</code>.
+      La chiave intera si vede una volta sola, appena creata: copiala subito.</small></p>
+    <table id="a-keys"></table>
+    <form id="a-kf" style="margin-top:6px"><input id="a-kn" placeholder="Nome della chiave (per esempio: portatile, Aider)"><button>Crea una chiave</button></form>
+    <div id="a-new" hidden></div>
+    <h3>Chiavi Ollama (client ollama da terminale)</h3>
+    <p><small>Incolla il contenuto di <code>~/.ollama/id_ed25519.pub</code> (Windows: <code>%USERPROFILE%\.ollama\id_ed25519.pub</code>; se manca,
+      la crea <code>ollama serve</code> al primo avvio). Poi sul tuo PC: <code>OLLAMA_AUTH=1</code> e <code>OLLAMA_HOST=https://<span class="hn"></span>:11434</code>.</small></p>
+    <table id="a-ol"></table>
+    <form id="a-of" style="margin-top:6px"><textarea id="a-ok" rows="2" placeholder="ssh-ed25519 AAAA… (contenuto di id_ed25519.pub)"></textarea><button>Aggiungi</button></form>
+    <h3>Password</h3>
+    <form id="a-pf" style="flex-wrap:wrap"><input type="password" id="a-p0" placeholder="Password attuale" autocomplete="current-password">
+      <input type="password" id="a-p1" placeholder="Nuova password (almeno 8 caratteri)" autocomplete="new-password">
+      <input type="password" id="a-p2" placeholder="Ripeti la nuova password" autocomplete="new-password"><button>Cambia</button></form>
+    <div class="admin-only"><h3>Utenti</h3><table id="a-users"></table>
+      <form id="a-uf" style="flex-wrap:wrap;margin-top:6px"><input id="a-un" placeholder="Nome" autocomplete="off">
+        <input id="a-up" type="password" placeholder="Password (almeno 8 caratteri)" autocomplete="new-password">
+        <label><input type="checkbox" id="a-ua" style="flex:none"> amministratore</label><button>Crea l'utente</button></form></div>
+    <p id="a-msg"></p>
+  </section>
   <section class="wide">
     <h2><span>Chat</span><span style="text-transform:none;letter-spacing:0;display:flex;gap:8px;align-items:baseline;flex-wrap:wrap;justify-content:flex-end"><select id="msel" title="Modello da usare (tra quelli scaricati)" hidden></select><span id="mod" class="dim">nessun modello caricato</span></span></h2>
     <div id="msgs"></div>
@@ -64,23 +122,23 @@
     <div id="imgs" title="Immagini allegate al prossimo messaggio (clic per toglierle)"></div>
   </section>
   <section class="wide"><h2><span>Modelli</span><span id="fit" class="dim" style="text-transform:none;letter-spacing:0"></span></h2>
-    <div class="tabs"><button class="tab on" data-t="ol">Ollama</button><button class="tab" data-t="hf">Hugging Face</button><button class="tab" data-t="url">Indirizzo</button></div>
-    <div id="t-hf" hidden>
+    <div class="tabs admin-only"><button class="tab on" data-t="ol">Ollama</button><button class="tab" data-t="hf">Hugging Face</button><button class="tab" data-t="url">Indirizzo</button></div>
+    <div id="t-hf" class="admin-only" hidden>
       <form id="hfs"><input id="hfq" value="qwen3" placeholder="Cerca su Hugging Face (per esempio qwen3, llama 3.2, Qwen/Qwen3-8B-GGUF)"><button>Cerca</button></form>
       <label style="display:block;margin-top:6px"><small><input type="checkbox" id="hfall" style="flex:none;padding:0"> mostra anche i modelli con architettura non supportata</small></label>
       <table id="hfr" class="list"></table>
     </div>
-    <div id="t-ol">
+    <div id="t-ol" class="admin-only">
       <form id="olf"><input id="oln" placeholder="Cerca nel registro Ollama: nome o nome:tag (per esempio qwen3 o qwen3:4b)"><button>Cerca</button></form>
       <div id="olr"></div>
       <div class="dim" style="margin-top:10px">Modelli consigliati</div>
       <table id="oll" class="list"></table>
     </div>
-    <div id="t-url" hidden>
+    <div id="t-url" class="admin-only" hidden>
       <form id="dl"><input id="url" placeholder="https://…/modello.gguf oppure http://indirizzo:porta/modello.gguf" required><button>Scarica</button></form>
       <p><small>Qualsiasi file GGUF raggiungibile in HTTP o HTTPS, anche da un PC della rete locale (<code>python3 -m http.server</code>).</small></p>
     </div>
-    <div id="dlst" style="margin-top:12px"></div>
+    <div id="dlst" class="admin-only" style="margin-top:12px"></div>
     <h3>Modelli scaricati</h3>
     <p id="arch" class="dim" style="margin:4px 0 8px"></p>
     <p><label>Contesto al caricamento: <select id="ctx">
@@ -129,6 +187,7 @@ function dur(s) { const h = Math.floor(s/3600), m = Math.floor(s/60)%60; return 
 let loaded = null, busy = false, history = [], stato = {};
 
 async function aggiorna() {
+  if (document.body.classList.contains('locked')) return;
   try {
     const s = await (await fetch('/api/stato')).json();
     stato = s;
@@ -166,8 +225,8 @@ async function aggiorna() {
       const sens = p.length ? '<div>' + p.join(' &middot; ') + '</div>' : '';
       return '<div class="gpu"><b>' + esc(x.nome) + '</b><small>' + esc(x.famiglia) + ' &middot; PCI ' + x.pci + '</small>' + mem + sens + '<small>' + esc(x.stato) + '</small></div>';
     }).join('') : 'nessuna GPU';
-    const host = location.hostname;
-    $('ep1').textContent = 'http://' + host + '/v1'; $('ep2').textContent = 'http://' + host + ':11434';
+    const host = location.hostname, pr = acc.configurato ? 'https://' : location.protocol + '//';
+    $('ep1').textContent = pr + host + '/v1'; $('ep2').textContent = pr + host + ':11434';
     loaded = s.modello;
     const cl = s.caricamento;
     $('mod').textContent = cl ? 'caricamento di ' + cl.file + ' dall\'SSD: ' + Math.floor(100 * cl.letti / Math.max(cl.totale, 1)) + ' % di ' + gib(cl.totale) :
@@ -212,7 +271,7 @@ async function aggiorna() {
       return '<tr><td>' + esc(f.nome) + ' <span class="tag' + (f.ssd ? ' ok' : '') + '">' + (f.ssd ? 'SSD' : 'RAM') + '</span></td><td>' + mib(f.byte) + '</td><td><small>SHA-256 ' + f.sha256.slice(0, 16) + '…</small></td><td class="r">' +
         (mmproj(f.nome) ? (s.visione == f.nome ? '<span class="ok">modulo visivo in uso</span> ' : '<small class="dim">modulo visivo</small> ') :
          f.nome.endsWith('.gguf') ? (active ? '<span class="ok">in uso</span> <button class="sec" onclick="carica(' + n + ')">Ricarica</button> ' : '<button class="sec" onclick="carica(' + n + ')">Carica</button> ') : '') +
-        '<button class="sec" onclick="elimina(' + n + ')">Elimina</button></td></tr>';
+        (isAdmin() ? '<button class="sec" onclick="elimina(' + n + ')">Elimina</button>' : '') + '</td></tr>';
     }).join('') : '<tr><td class="dim">nessun file: scegline uno qui sopra</td></tr>';
   } catch (e) {}
 }
@@ -327,6 +386,130 @@ function scaricaOlTrovato(k) {
   scarica({fonte: 'ollama', modello: j.modello, tag: v.tag});
 }
 
+// --- Accesso e account ---
+let acc = {configurato: false, utente: null}, setupOpen = false;
+const isAdmin = () => !acc.configurato || !!(acc.utente && acc.utente.admin);
+const _fetch = window.fetch.bind(window);
+// Una risposta 401 vuol dire sessione scaduta: si torna al modulo di accesso.
+window.fetch = async (u, o) => { const r = await _fetch(u, o); if (r.status === 401 && acc.configurato) accesso(); return r; };
+const post = (u, b) => _fetch(u, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(b)});
+const quando = t => t ? new Date(t * 1000).toLocaleString('it-IT', {dateStyle: 'short', timeStyle: 'short'}) : 'mai (dall\'avvio)';
+async function accesso() {
+  try { acc = await (await _fetch('/api/accesso')).json(); } catch (e) { return; }
+  const locked = acc.configurato && !acc.utente;
+  document.body.classList.toggle('admin', isAdmin());
+  document.body.classList.toggle('locked', locked);
+  $('banner').hidden = acc.configurato;
+  $('g-login').hidden = !locked;
+  $('g-setup').hidden = acc.configurato || !setupOpen;
+  $('gate').hidden = $('g-login').hidden && $('g-setup').hidden;
+  $('who').textContent = acc.utente ? acc.utente.nome + (acc.utente.admin ? ' (amministratore)' : '') : '';
+  $('account').hidden = $('logout').hidden = !acc.utente;
+  $('fp').textContent = acc.impronta || 'certificato non ancora pronto';
+  const https = 'https://' + location.hostname + '/';
+  $('hlink').href = https; $('hlink').textContent = https; $('hok').hidden = location.protocol !== 'https:';
+  $('sf').hidden = location.protocol !== 'https:';
+  document.querySelectorAll('.hn').forEach(x => x.textContent = location.hostname);
+  if (locked) { $('acct').hidden = true; $('lu').focus(); }
+}
+$('cfg').onclick = () => { setupOpen = true; accesso(); };
+$('g-later').onclick = () => { setupOpen = false; accesso(); };
+$('lf').onsubmit = async e => {
+  e.preventDefault();
+  const r = await post('/api/accesso', {nome: $('lu').value.trim(), password: $('lp').value});
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) { $('lmsg').textContent = j.errore || r.statusText; return; }
+  $('lp').value = ''; $('lmsg').textContent = '';
+  await accesso(); aggiorna(); if (isAdmin()) ollama();
+};
+$('sf').onsubmit = async e => {
+  e.preventDefault();
+  if ($('sp1').value !== $('sp2').value) { $('smsg').textContent = 'Le due password non coincidono'; return; }
+  const r = await post('/api/accesso/configura', {codice: $('sc').value.trim(), nome: $('su').value.trim(), password: $('sp1').value});
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) { $('smsg').textContent = j.errore || r.statusText; return; }
+  $('sp1').value = $('sp2').value = $('sc').value = ''; $('smsg').textContent = ''; setupOpen = false;
+  await accesso(); apriAccount();
+};
+$('logout').onclick = async () => { await _fetch('/api/esci', {method: 'POST'}); $('acct').hidden = true; await accesso(); };
+$('account').onclick = () => $('acct').hidden ? apriAccount() : ($('acct').hidden = true);
+$('a-close').onclick = () => $('acct').hidden = true;
+function msg(t, ok) { $('a-msg').className = ok ? 'ok' : 'warn'; $('a-msg').textContent = t; }
+async function apriAccount() {
+  $('acct').hidden = false; $('a-new').hidden = true; msg('');
+  const r = await _fetch('/api/utente'); if (!r.ok) return;
+  const j = await r.json();
+  $('a-who').textContent = j.utente.nome + (j.utente.admin ? ' · amministratore' : '');
+  $('a-keys').innerHTML = j.chiavi.length ? '<tr><td class="dim">Nome</td><td class="dim">Chiave</td><td class="dim">Creata</td><td class="dim">Ultimo uso</td><td></td></tr>' +
+    j.chiavi.map(k => '<tr><td>' + esc(k.nome) + '</td><td><code>' + esc(k.prefisso) + '…</code></td><td>' + quando(k.creata) + '</td><td>' + quando(k.usata) +
+      '</td><td class="r"><button class="sec" onclick="revoca(\'chiavi\',\'' + k.id + '\')">Revoca</button></td></tr>').join('') : '<tr><td class="dim">nessuna chiave</td></tr>';
+  $('a-ol').innerHTML = j.ollama.length ? j.ollama.map(k => '<tr><td>' + esc(k.nome) + '</td><td><code>' + esc(k.chiave) + '</code></td><td>' + quando(k.creata) + '</td><td>' + quando(k.usata) +
+      '</td><td class="r"><button class="sec" onclick="revoca(\'ollama\',\'' + k.id + '\')">Elimina</button></td></tr>').join('') : '<tr><td class="dim">nessuna chiave Ollama</td></tr>';
+  if (j.utente.admin) utenti();
+}
+async function revoca(tipo, id) {
+  if (!confirm(tipo == 'chiavi' ? 'Revocare la chiave? I programmi che la usano smetteranno di funzionare.' : 'Eliminare la chiave Ollama?')) return;
+  const r = await post('/api/utente/' + tipo + '/elimina', {id}); const j = await r.json().catch(() => ({}));
+  if (!r.ok) return msg(j.errore || r.statusText);
+  apriAccount();
+}
+$('a-kf').onsubmit = async e => {
+  e.preventDefault();
+  const r = await post('/api/utente/chiavi', {nome: $('a-kn').value.trim()}); const j = await r.json().catch(() => ({}));
+  if (!r.ok) return msg(j.errore || r.statusText);
+  $('a-kn').value = ''; await apriAccount();
+  const h = location.hostname, k = j.chiave;
+  $('a-new').innerHTML = '<p class="ok">Chiave creata: copiala adesso, poi non sarà più visibile.</p><div class="key" id="a-key">' + esc(k) + '</div>' +
+    '<button class="sec" onclick="navigator.clipboard.writeText(\'' + k + '\').then(() => msg(\'Chiave copiata\', 1))">Copia</button>' +
+    '<p><small>Esempi (il certificato dell\'autorità di all.llm va installato sul PC, o indicato a curl con <code>--cacert allm-ca.pem</code>):</small></p>' +
+    '<pre>curl https://' + h + '/v1/chat/completions -H "Authorization: Bearer ' + k + '" \\\n  -H "Content-Type: application/json" -d \'{"messages":[{"role":"user","content":"Ciao!"}]}\'</pre>' +
+    '<pre># programmi compatibili OpenAI (Aider, OpenCode, Continue, librerie openai)\nOPENAI_BASE_URL=https://' + h + '/v1\nOPENAI_API_KEY=' + k + '</pre>';
+  $('a-new').hidden = false;
+};
+$('a-of').onsubmit = async e => {
+  e.preventDefault();
+  const t = $('a-ok').value.trim();
+  const r = await post('/api/utente/ollama', {chiave: t, nome: t.split(/\s+/)[2] || ''}); const j = await r.json().catch(() => ({}));
+  if (!r.ok) return msg(j.errore || r.statusText);
+  $('a-ok').value = ''; await apriAccount(); msg('Chiave Ollama aggiunta', 1);
+};
+$('a-pf').onsubmit = async e => {
+  e.preventDefault();
+  if ($('a-p1').value !== $('a-p2').value) return msg('Le due password non coincidono');
+  const r = await post('/api/utente/password', {attuale: $('a-p0').value, nuova: $('a-p1').value}); const j = await r.json().catch(() => ({}));
+  if (!r.ok) return msg(j.errore || r.statusText);
+  $('a-p0').value = $('a-p1').value = $('a-p2').value = ''; msg('Password cambiata', 1);
+};
+async function utenti() {
+  const r = await _fetch('/api/utenti'); if (!r.ok) return;
+  const j = await r.json();
+  $('a-users').innerHTML = j.utenti.map(u => { const n = esc(JSON.stringify(u.nome));
+    return '<tr><td><b>' + esc(u.nome) + '</b> ' + (u.admin ? '<span class="tag ok">amministratore</span>' : '<span class="tag">utente</span>') + (u.attivo ? '' : ' <span class="tag warn">disattivato</span>') +
+      ' <small>' + u.chiavi + ' chiavi API, ' + u.ollama + ' chiavi Ollama</small></td><td class="r">' +
+      '<button class="sec" onclick=\'modifica(' + n + ', {attivo: ' + !u.attivo + '})\'>' + (u.attivo ? 'Disattiva' : 'Attiva') + '</button> ' +
+      '<button class="sec" onclick=\'modifica(' + n + ', {admin: ' + !u.admin + '})\'>' + (u.admin ? 'Rendi utente' : 'Rendi amministratore') + '</button> ' +
+      '<button class="sec" onclick=\'nuovaPassword(' + n + ')\'>Nuova password</button> ' +
+      '<button class="sec" onclick=\'eliminaUtente(' + n + ')\'>Elimina</button></td></tr>'; }).join('');
+}
+async function modifica(nome, campi) {
+  const r = await post('/api/utenti/modifica', Object.assign({nome}, campi)); const j = await r.json().catch(() => ({}));
+  if (!r.ok) return msg(j.errore || r.statusText);
+  msg('Fatto', 1); utenti(); accesso();
+}
+function nuovaPassword(nome) { const p = prompt('Nuova password per ' + nome + ' (almeno 8 caratteri):'); if (p) modifica(nome, {password: p}); }
+async function eliminaUtente(nome) {
+  if (!confirm('Eliminare l\'account ' + nome + ' con tutte le sue chiavi?')) return;
+  const r = await post('/api/utenti/elimina', {nome}); const j = await r.json().catch(() => ({}));
+  if (!r.ok) return msg(j.errore || r.statusText);
+  utenti();
+}
+$('a-uf').onsubmit = async e => {
+  e.preventDefault();
+  const r = await post('/api/utenti', {nome: $('a-un').value.trim(), password: $('a-up').value, admin: $('a-ua').checked}); const j = await r.json().catch(() => ({}));
+  if (!r.ok) return msg(j.errore || r.statusText);
+  $('a-un').value = $('a-up').value = ''; $('a-ua').checked = false; msg('Utente creato', 1); utenti();
+};
+
 function bubble(cls, text) {
   const d = document.createElement('div'); d.className = 'msg ' + cls; d.textContent = text;
   $('msgs').appendChild(d); $('msgs').scrollTop = $('msgs').scrollHeight; return d;
@@ -416,7 +599,13 @@ $('spegni').onclick = async () => {
       '<p>Lo spegnimento è stato chiesto. Per riaccendere il PC usa il pulsante di accensione.</p></section></main>';
   } catch (e) { alert('Errore: ' + e.message); }
 };
-aggiorna(); const timer = setInterval(aggiorna, 1500); ollama();
+const timer = setInterval(aggiorna, 1500);
+accesso().then(() => {
+  aggiorna(); if (isAdmin()) ollama();
+  // Collegamenti diretti: #configura (procedura dell'accesso), #account (chiavi e password).
+  if (location.hash == '#configura' && !acc.configurato) { setupOpen = true; accesso(); }
+  if (location.hash == '#account' && acc.utente) apriAccount();
+});
 // Indirizzo della pagina con #hf=ricerca: apre subito la ricerca su Hugging Face.
 if (location.hash.startsWith('#hf=')) { scheda('hf'); $('hfq').value = decodeURIComponent(location.hash.slice(4)); cercaHf(); }
 // #ol=nome[:tag]: ricerca nel registro Ollama.
