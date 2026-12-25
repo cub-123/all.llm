@@ -8,6 +8,7 @@
   :root { color-scheme: light dark; --bg:#101216; --card:#181b21; --fg:#d7dbe0; --dim:#8a919b; --acc:#6ce4ec; --ok:#7ee08a; --warn:#ffd86b; --me:#1f3b5c; --ai:#22262e; }
   @media (prefers-color-scheme: light) { :root { --bg:#f4f5f7; --card:#fff; --fg:#1d2127; --dim:#5d646e; --acc:#0b7d86; --ok:#1d7f35; --warn:#9a6a00; --me:#d8ebff; --ai:#eef0f3; } }
   * { box-sizing: border-box; }
+  [hidden] { display:none !important; }
   body { margin:0; font: 15px/1.45 system-ui, sans-serif; background:var(--bg); color:var(--fg); }
   header { padding:16px 24px; border-bottom:1px solid #8882; display:flex; align-items:baseline; gap:14px; flex-wrap:wrap; }
   h1 { margin:0; font-size:22px; } h1 span { color:var(--acc); }
@@ -68,7 +69,7 @@
   <section id="gate" class="wide" hidden>
     <div id="g-login" hidden>
       <h2><span>Accesso</span></h2>
-      <form id="lf" style="flex-wrap:wrap"><input id="lu" placeholder="Nome" autocomplete="username" required>
+      <form id="lf" style="flex-wrap:wrap"><input id="lu" placeholder="Nome utente" autocomplete="username" required>
         <input id="lp" type="password" placeholder="Password" autocomplete="current-password" required><button>Entra</button></form>
       <p id="lmsg" class="warn"></p>
     </div>
@@ -81,7 +82,9 @@
         <li>Crea l'amministratore con il codice che compare sullo schermo del PC di all.llm (anche nella barra in basso).</li>
       </ol>
       <form id="sf" style="flex-wrap:wrap"><input id="sc" placeholder="Codice (1234-5678)" autocomplete="off" required>
-        <input id="su" placeholder="Nome dell'amministratore" autocomplete="username" required>
+        <input id="sn" placeholder="Nome" autocomplete="given-name" required>
+        <input id="sg" placeholder="Cognome" autocomplete="family-name" required>
+        <input id="su" placeholder="Nome utente (per esempio mrossi)" autocomplete="username" required>
         <input id="sp1" type="password" placeholder="Password (almeno 8 caratteri)" autocomplete="new-password" required>
         <input id="sp2" type="password" placeholder="Ripeti la password" autocomplete="new-password" required><button>Crea</button></form>
       <p id="smsg" class="warn"></p>
@@ -89,6 +92,9 @@
   </section>
   <section id="acct" class="wide" hidden>
     <h2><span>Account <span id="a-who" style="text-transform:none"></span></span><button class="sec" id="a-close">Chiudi</button></h2>
+    <h3>Profilo</h3>
+    <form id="a-prf" style="flex-wrap:wrap"><input id="a-fn" placeholder="Nome" autocomplete="given-name">
+      <input id="a-ln" placeholder="Cognome" autocomplete="family-name"><button>Salva</button></form>
     <h3>Chiavi API</h3>
     <p><small>Per i programmi sul tuo PC (API OpenAI e Ollama): intestazione <code>Authorization: Bearer &lt;chiave&gt;</code>.
       La chiave intera si vede una volta sola, appena creata: copiala subito.</small></p>
@@ -105,9 +111,13 @@
       <input type="password" id="a-p1" placeholder="Nuova password (almeno 8 caratteri)" autocomplete="new-password">
       <input type="password" id="a-p2" placeholder="Ripeti la nuova password" autocomplete="new-password"><button>Cambia</button></form>
     <div class="admin-only"><h3>Utenti</h3><table id="a-users"></table>
-      <form id="a-uf" style="flex-wrap:wrap;margin-top:6px"><input id="a-un" placeholder="Nome" autocomplete="off">
+      <h3 id="a-uh">Nuovo utente</h3>
+      <form id="a-uf" style="flex-wrap:wrap"><input id="a-ufn" placeholder="Nome" autocomplete="off" required>
+        <input id="a-uln" placeholder="Cognome" autocomplete="off" required>
+        <input id="a-un" placeholder="Nome utente (per esempio mrossi)" autocomplete="off" required>
         <input id="a-up" type="password" placeholder="Password (almeno 8 caratteri)" autocomplete="new-password">
-        <label><input type="checkbox" id="a-ua" style="flex:none"> amministratore</label><button>Crea l'utente</button></form></div>
+        <label><input type="checkbox" id="a-ua" style="flex:none"> amministratore</label><button id="a-ub">Crea l'utente</button>
+        <button type="button" class="sec" id="a-uc" hidden>Annulla</button></form></div>
     <p id="a-msg"></p>
   </section>
   <section class="wide">
@@ -389,6 +399,8 @@ function scaricaOlTrovato(k) {
 // --- Accesso e account ---
 let acc = {configurato: false, utente: null}, setupOpen = false;
 const isAdmin = () => !acc.configurato || !!(acc.utente && acc.utente.admin);
+// "Nome Cognome (utente)", o solo il nome utente se nome e cognome mancano (account della prima versione).
+const chi = u => (u.nome || u.cognome ? (u.nome + ' ' + u.cognome).trim() + ' (' + u.utente + ')' : u.utente);
 const _fetch = window.fetch.bind(window);
 // Una risposta 401 vuol dire sessione scaduta: si torna al modulo di accesso.
 window.fetch = async (u, o) => { const r = await _fetch(u, o); if (r.status === 401 && acc.configurato) accesso(); return r; };
@@ -403,7 +415,7 @@ async function accesso() {
   $('g-login').hidden = !locked;
   $('g-setup').hidden = acc.configurato || !setupOpen;
   $('gate').hidden = $('g-login').hidden && $('g-setup').hidden;
-  $('who').textContent = acc.utente ? acc.utente.nome + (acc.utente.admin ? ' (amministratore)' : '') : '';
+  $('who').textContent = acc.utente ? chi(acc.utente) + (acc.utente.admin ? ' · amministratore' : '') : '';
   $('account').hidden = $('logout').hidden = !acc.utente;
   $('fp').textContent = acc.impronta || 'certificato non ancora pronto';
   const https = 'https://' + location.hostname + '/';
@@ -416,7 +428,7 @@ $('cfg').onclick = () => { setupOpen = true; accesso(); };
 $('g-later').onclick = () => { setupOpen = false; accesso(); };
 $('lf').onsubmit = async e => {
   e.preventDefault();
-  const r = await post('/api/accesso', {nome: $('lu').value.trim(), password: $('lp').value});
+  const r = await post('/api/accesso', {utente: $('lu').value.trim(), password: $('lp').value});
   const j = await r.json().catch(() => ({}));
   if (!r.ok) { $('lmsg').textContent = j.errore || r.statusText; return; }
   $('lp').value = ''; $('lmsg').textContent = '';
@@ -425,7 +437,8 @@ $('lf').onsubmit = async e => {
 $('sf').onsubmit = async e => {
   e.preventDefault();
   if ($('sp1').value !== $('sp2').value) { $('smsg').textContent = 'Le due password non coincidono'; return; }
-  const r = await post('/api/accesso/configura', {codice: $('sc').value.trim(), nome: $('su').value.trim(), password: $('sp1').value});
+  const r = await post('/api/accesso/configura', {codice: $('sc').value.trim(), nome: $('sn').value.trim(), cognome: $('sg').value.trim(),
+    utente: $('su').value.trim(), password: $('sp1').value});
   const j = await r.json().catch(() => ({}));
   if (!r.ok) { $('smsg').textContent = j.errore || r.statusText; return; }
   $('sp1').value = $('sp2').value = $('sc').value = ''; $('smsg').textContent = ''; setupOpen = false;
@@ -439,7 +452,9 @@ async function apriAccount() {
   $('acct').hidden = false; $('a-new').hidden = true; msg('');
   const r = await _fetch('/api/utente'); if (!r.ok) return;
   const j = await r.json();
-  $('a-who').textContent = j.utente.nome + (j.utente.admin ? ' · amministratore' : '');
+  $('a-who').textContent = chi(j.utente) + (j.utente.admin ? ' · amministratore' : '');
+  $('a-fn').value = j.utente.nome; $('a-ln').value = j.utente.cognome;
+  if (!j.utente.nome || !j.utente.cognome) msg('Completa il profilo con nome e cognome');
   $('a-keys').innerHTML = j.chiavi.length ? '<tr><td class="dim">Nome</td><td class="dim">Chiave</td><td class="dim">Creata</td><td class="dim">Ultimo uso</td><td></td></tr>' +
     j.chiavi.map(k => '<tr><td>' + esc(k.nome) + '</td><td><code>' + esc(k.prefisso) + '…</code></td><td>' + quando(k.creata) + '</td><td>' + quando(k.usata) +
       '</td><td class="r"><button class="sec" onclick="revoca(\'chiavi\',\'' + k.id + '\')">Revoca</button></td></tr>').join('') : '<tr><td class="dim">nessuna chiave</td></tr>';
@@ -473,6 +488,12 @@ $('a-of').onsubmit = async e => {
   if (!r.ok) return msg(j.errore || r.statusText);
   $('a-ok').value = ''; await apriAccount(); msg('Chiave Ollama aggiunta', 1);
 };
+$('a-prf').onsubmit = async e => {
+  e.preventDefault();
+  const r = await post('/api/utente/profilo', {nome: $('a-fn').value.trim(), cognome: $('a-ln').value.trim()}); const j = await r.json().catch(() => ({}));
+  if (!r.ok) return msg(j.errore || r.statusText);
+  await accesso(); await apriAccount(); msg('Profilo salvato', 1);
+};
 $('a-pf').onsubmit = async e => {
   e.preventDefault();
   if ($('a-p1').value !== $('a-p2').value) return msg('Le due password non coincidono');
@@ -483,31 +504,47 @@ $('a-pf').onsubmit = async e => {
 async function utenti() {
   const r = await _fetch('/api/utenti'); if (!r.ok) return;
   const j = await r.json();
-  $('a-users').innerHTML = j.utenti.map(u => { const n = esc(JSON.stringify(u.nome));
-    return '<tr><td><b>' + esc(u.nome) + '</b> ' + (u.admin ? '<span class="tag ok">amministratore</span>' : '<span class="tag">utente</span>') + (u.attivo ? '' : ' <span class="tag warn">disattivato</span>') +
+  window.utentiElenco = j.utenti;
+  $('a-users').innerHTML = j.utenti.map((u, i) => { const n = esc(JSON.stringify(u.utente));
+    return '<tr><td><b>' + esc(chi(u)) + '</b> ' + (u.admin ? '<span class="tag ok">amministratore</span>' : '<span class="tag">utente</span>') + (u.attivo ? '' : ' <span class="tag warn">disattivato</span>') +
       ' <small>' + u.chiavi + ' chiavi API, ' + u.ollama + ' chiavi Ollama</small></td><td class="r">' +
       '<button class="sec" onclick=\'modifica(' + n + ', {attivo: ' + !u.attivo + '})\'>' + (u.attivo ? 'Disattiva' : 'Attiva') + '</button> ' +
       '<button class="sec" onclick=\'modifica(' + n + ', {admin: ' + !u.admin + '})\'>' + (u.admin ? 'Rendi utente' : 'Rendi amministratore') + '</button> ' +
-      '<button class="sec" onclick=\'nuovaPassword(' + n + ')\'>Nuova password</button> ' +
+      '<button class="sec" onclick="modificaUtente(' + i + ')">Modifica</button> ' +
       '<button class="sec" onclick=\'eliminaUtente(' + n + ')\'>Elimina</button></td></tr>'; }).join('');
 }
-async function modifica(nome, campi) {
-  const r = await post('/api/utenti/modifica', Object.assign({nome}, campi)); const j = await r.json().catch(() => ({}));
+async function modifica(utente, campi) {
+  const r = await post('/api/utenti/modifica', Object.assign({utente}, campi)); const j = await r.json().catch(() => ({}));
   if (!r.ok) return msg(j.errore || r.statusText);
   msg('Fatto', 1); utenti(); accesso();
 }
-function nuovaPassword(nome) { const p = prompt('Nuova password per ' + nome + ' (almeno 8 caratteri):'); if (p) modifica(nome, {password: p}); }
-async function eliminaUtente(nome) {
-  if (!confirm('Eliminare l\'account ' + nome + ' con tutte le sue chiavi?')) return;
-  const r = await post('/api/utenti/elimina', {nome}); const j = await r.json().catch(() => ({}));
+// "Modifica": i dati dell'utente vanno nel modulo qui sotto (password vuota = invariata).
+let modificando = null;
+function moduloUtente(u) {
+  modificando = u ? u.utente : null;
+  $('a-uh').textContent = u ? 'Modifica di ' + chi(u) : 'Nuovo utente';
+  $('a-ufn').value = u ? u.nome : ''; $('a-uln').value = u ? u.cognome : ''; $('a-un').value = u ? u.utente : ''; $('a-up').value = '';
+  $('a-un').readOnly = !!u; $('a-ua').checked = !!(u && u.admin); $('a-ua').parentNode.hidden = !!u;
+  $('a-up').placeholder = u ? 'Nuova password (vuota: invariata)' : 'Password (almeno 8 caratteri)';
+  $('a-ub').textContent = u ? 'Salva' : 'Crea l\'utente'; $('a-uc').hidden = !u;
+  if (u) $('a-ufn').focus();
+}
+function modificaUtente(i) { moduloUtente(window.utentiElenco[i]); }
+$('a-uc').onclick = () => moduloUtente(null);
+async function eliminaUtente(utente) {
+  if (!confirm('Eliminare l\'account ' + utente + ' con tutte le sue chiavi?')) return;
+  const r = await post('/api/utenti/elimina', {utente}); const j = await r.json().catch(() => ({}));
   if (!r.ok) return msg(j.errore || r.statusText);
   utenti();
 }
 $('a-uf').onsubmit = async e => {
   e.preventDefault();
-  const r = await post('/api/utenti', {nome: $('a-un').value.trim(), password: $('a-up').value, admin: $('a-ua').checked}); const j = await r.json().catch(() => ({}));
+  const dati = {nome: $('a-ufn').value.trim(), cognome: $('a-uln').value.trim(), utente: $('a-un').value.trim()};
+  if ($('a-up').value) dati.password = $('a-up').value;
+  if (!modificando) dati.admin = $('a-ua').checked;
+  const r = await post(modificando ? '/api/utenti/modifica' : '/api/utenti', dati); const j = await r.json().catch(() => ({}));
   if (!r.ok) return msg(j.errore || r.statusText);
-  $('a-un').value = $('a-up').value = ''; $('a-ua').checked = false; msg('Utente creato', 1); utenti();
+  msg(modificando ? 'Utente modificato' : 'Utente creato', 1); moduloUtente(null); utenti(); accesso();
 };
 
 function bubble(cls, text) {

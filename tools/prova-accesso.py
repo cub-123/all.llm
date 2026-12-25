@@ -75,11 +75,13 @@ def main():
     # La console di rete si ricava dopo la prova (dalla cattura): qemu.sh cerca lì questo codice.
     open(os.path.join(a.dir, "codice.txt"), "w").write(codice)
 
-    admin = {"nome": "admin", "password": "password-di-prova"}
+    admin = {"nome": "Ada", "cognome": "Lovelace", "utente": "admin", "password": "password-di-prova"}
     code, _, _ = curl(f"{H}/api/accesso/configura", "POST", dict(admin, codice=codice))
     expect("configurazione in chiaro (va rifiutata)", code, 403)
     code, _, _ = curl(f"{S}/api/accesso/configura", "POST", dict(admin, codice="0000-0000" if codice != "0000-0000" else "1111-1111"))
     expect("configurazione con un codice sbagliato", code, 403)
+    code, _, _ = curl(f"{S}/api/accesso/configura", "POST", {"codice": codice, "utente": "admin", "password": "password-di-prova"})
+    expect("configurazione senza nome e cognome (va rifiutata)", code, 400)
     jar = os.path.join(a.dir, "admin.txt")
     code, body, j = curl(f"{S}/api/accesso/configura", "POST", dict(admin, codice=codice), save_jar=jar)
     expect(f"configurazione ({body})", code, 200)
@@ -101,11 +103,12 @@ def main():
         fail(f"401 della porta Ollama senza il campo status letto dal client ollama: {j}")
     code, _, j = curl(f"{S}/api/accesso", jar=jar)
     expect("stato con la sessione", code, 200)
-    if not (j.get("utente") or {}).get("admin"):
+    u = j.get("utente") or {}
+    if not u.get("admin") or (u.get("utente"), u.get("nome"), u.get("cognome")) != ("admin", "Ada", "Lovelace"):
         fail(f"sessione dell'amministratore non riconosciuta: {j}")
     code, _, _ = curl(f"{S}/api/stato", jar=jar)
     expect("stato con la sessione", code, 200)
-    code, _, _ = curl(f"{S}/api/accesso", "POST", {"nome": "admin", "password": "sbagliata"})
+    code, _, _ = curl(f"{S}/api/accesso", "POST", {"utente": "admin", "password": "sbagliata"})
     expect("password sbagliata", code, 401)
 
     # Chiave API.
@@ -123,10 +126,17 @@ def main():
         fail(f"errore non nel formato OpenAI: {j}")
 
     # Utente senza permessi da amministratore.
-    code, _, _ = curl(f"{S}/api/utenti", "POST", {"nome": "mario", "password": "password-di-mario", "admin": False}, jar=jar)
+    code, _, _ = curl(f"{S}/api/utenti", "POST", {"nome": "Mario", "utente": "mario", "password": "password-di-mario"}, jar=jar)
+    expect("creazione di un utente senza cognome (va rifiutata)", code, 400)
+    code, _, _ = curl(f"{S}/api/utenti", "POST", {"nome": "Mario", "cognome": "D'Alessandro", "utente": "mario",
+                                                    "password": "password-di-mario", "admin": False}, jar=jar)
     expect("creazione di un utente", code, 200)
+    code, _, j = curl(f"{S}/api/utenti", jar=jar)
+    m = [u for u in (j or {}).get("utenti", []) if u.get("utente") == "mario"]
+    if not m or (m[0]["nome"], m[0]["cognome"], m[0]["admin"]) != ("Mario", "D'Alessandro", False):
+        fail(f"utente creato con dati sbagliati: {j}")
     jar2 = os.path.join(a.dir, "mario.txt")
-    code, _, _ = curl(f"{S}/api/accesso", "POST", {"nome": "mario", "password": "password-di-mario"}, save_jar=jar2)
+    code, _, _ = curl(f"{S}/api/accesso", "POST", {"utente": "mario", "password": "password-di-mario"}, save_jar=jar2)
     expect("accesso dell'utente", code, 200)
     code, _, _ = curl(f"{S}/api/stato", jar=jar2)
     expect("stato per l'utente", code, 200)
@@ -134,6 +144,11 @@ def main():
     expect("registro per l'utente (solo amministratore)", code, 403)
     code, _, _ = curl(f"{S}/api/utenti", jar=jar2)
     expect("elenco degli utenti per l'utente", code, 403)
+    code, _, _ = curl(f"{S}/api/utente/profilo", "POST", {"nome": "Mario Luigi", "cognome": "D'Alessandro"}, jar=jar2)
+    expect("profilo dell'utente", code, 200)
+    code, _, j = curl(f"{S}/api/utente", jar=jar2)
+    if (j or {}).get("utente", {}).get("nome") != "Mario Luigi":
+        fail(f"profilo non salvato: {j}")
 
     # Chiave Ollama: firma ed25519 di "METODO,PERCORSO?ts=N" come il client ollama.
     pem = os.path.join(a.dir, "ollama.pem")
@@ -161,11 +176,11 @@ def main():
     expect("firma ed25519 di un altro percorso", code, 401)
 
     # Utente disattivato: la sua chiave non vale più. Poi l'uscita chiude la sessione.
-    code, _, _ = curl(f"{S}/api/utenti/modifica", "POST", {"nome": "mario", "attivo": False}, jar=jar)
+    code, _, _ = curl(f"{S}/api/utenti/modifica", "POST", {"utente": "mario", "attivo": False}, jar=jar)
     expect("disattivazione dell'utente", code, 200)
     code, _, _ = curl(f"{S}:11434/api/tags?ts={ts}", headers=[signed("GET", "/api/tags", ts)])
     expect("chiave Ollama di un utente disattivato", code, 401)
-    code, _, _ = curl(f"{S}/api/utenti/modifica", "POST", {"nome": "admin", "admin": False}, jar=jar)
+    code, _, _ = curl(f"{S}/api/utenti/modifica", "POST", {"utente": "admin", "admin": False}, jar=jar)
     expect("togliere l'ultimo amministratore (va rifiutato)", code, 409)
     code, _, _ = curl(f"{S}/api/esci", "POST", jar=jar)
     expect("uscita", code, 200)
@@ -173,7 +188,7 @@ def main():
     expect("stato dopo l'uscita", code, 401)
     code, _, _ = curl(f"{S}/v1/models", headers=[auth])
     expect("chiave API dopo l'uscita della sessione", code, 200)
-    print("OK accesso: configurazione con il codice dello schermo (solo HTTPS), sessioni, chiave API, "
+    print("OK accesso: configurazione con il codice dello schermo (solo HTTPS, nome, cognome, nome utente), sessioni, chiave API, "
           "permessi dell'utente, chiave Ollama ed25519, rinvio all'HTTPS e rifiuto in chiaro")
 
 

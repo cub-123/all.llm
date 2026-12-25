@@ -51,7 +51,11 @@ pub struct OllamaKey {
 }
 
 pub struct User {
+    /// Nome utente (per l'accesso).
     name: String,
+    /// Nome e cognome della persona.
+    first: String,
+    last: String,
     admin: bool,
     active: bool,
     salt: [u8; 16],
@@ -134,6 +138,25 @@ fn same(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
+/// Nome o cognome di una persona: lettere (anche accentate), spazi, apostrofi, trattini, punti.
+fn valid_person(n: &str) -> bool {
+    let n = n.trim();
+    !n.is_empty() && n.chars().count() <= 64 && n.chars().any(char::is_alphabetic) && n.chars().all(|c| c.is_alphabetic() || " '’-.".contains(c))
+}
+
+/// Dati di un account nuovo o modificato: nome, cognome, nome utente.
+fn check_person(first: &str, last: &str, user: &str) -> Result<(), &'static str> {
+    if !valid_person(first) {
+        Err("serve il nome: lettere, spazi, apostrofi e trattini, al massimo 64")
+    } else if !valid_person(last) {
+        Err("serve il cognome: lettere, spazi, apostrofi e trattini, al massimo 64")
+    } else if !valid_name(user) {
+        Err("nome utente non valido: lettere senza accenti, cifre, punto, trattino e trattino basso, al massimo 32")
+    } else {
+        Ok(())
+    }
+}
+
 fn valid_name(n: &str) -> bool {
     !n.is_empty() && n.len() <= 32 && n.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
 }
@@ -184,8 +207,10 @@ fn to_json(users: &[User]) -> String {
                 .map(|k| format!("{{\"id\":\"{}\",\"nome\":\"{}\",\"chiave\":\"{}\",\"creata\":{}}}", k.id, json_escape(&k.name), k.blob, k.created))
                 .collect();
             format!(
-                "{{\"nome\":\"{}\",\"admin\":{},\"attivo\":{},\"sale\":\"{}\",\"hash\":\"{}\",\"iter\":{},\"chiavi\":[{}],\"ollama\":[{}]}}",
+                "{{\"utente\":\"{}\",\"nome\":\"{}\",\"cognome\":\"{}\",\"admin\":{},\"attivo\":{},\"sale\":\"{}\",\"hash\":\"{}\",\"iter\":{},\"chiavi\":[{}],\"ollama\":[{}]}}",
                 u.name,
+                json_escape(&u.first),
+                json_escape(&u.last),
                 u.admin,
                 u.active,
                 sha256::hex(&u.salt),
@@ -196,7 +221,7 @@ fn to_json(users: &[User]) -> String {
             )
         })
         .collect();
-    format!("{{\"versione\":1,\"utenti\":[{}]}}", items.join(","))
+    format!("{{\"versione\":2,\"utenti\":[{}]}}", items.join(","))
 }
 
 fn from_json(text: &str) -> Result<Vec<User>, String> {
@@ -221,8 +246,12 @@ fn from_json(text: &str) -> Result<Vec<User>, String> {
             let (blob, pk) = parse_ollama_key(&s(k, "chiave"))?;
             ollama.push(OllamaKey { id: s(k, "id"), name: s(k, "nome"), blob, pk, created: n(k, "creata"), used: 0 });
         }
+        // Versione 1 (fino al 25/12/2026): "nome" era il nome utente, senza nome e cognome.
+        let v1 = u.get("utente").is_none();
         out.push(User {
-            name: s(u, "nome"),
+            name: if v1 { s(u, "nome") } else { s(u, "utente") },
+            first: if v1 { String::new() } else { s(u, "nome") },
+            last: if v1 { String::new() } else { s(u, "cognome") },
             admin: u.get("admin").and_then(|v| v.as_bool()).unwrap_or(false),
             active: u.get("attivo").and_then(|v| v.as_bool()).unwrap_or(true),
             salt: unhex(&s(u, "sale")).ok_or("sale non valido")?,
@@ -431,13 +460,22 @@ fn set_cookie(tok: &str, max_age: u64) -> String {
 }
 
 fn user_json(u: &User) -> String {
-    format!("{{\"nome\":\"{}\",\"admin\":{},\"attivo\":{}}}", u.name, u.admin, u.active)
+    format!(
+        "{{\"utente\":\"{}\",\"nome\":\"{}\",\"cognome\":\"{}\",\"admin\":{},\"attivo\":{}}}",
+        u.name,
+        json_escape(&u.first),
+        json_escape(&u.last),
+        u.admin,
+        u.active
+    )
 }
 
-fn new_user(name: &str, password: &str, admin: bool) -> User {
+fn new_user(name: &str, first: &str, last: &str, password: &str, admin: bool) -> User {
     let salt = random::<16>();
     User {
         name: String::from(name),
+        first: String::from(first.trim()),
+        last: String::from(last.trim()),
         admin,
         active: true,
         salt,
@@ -477,7 +515,10 @@ fn note_fail(name: &str) {
 /// Stato dell'accesso per la pagina (`GET /api/accesso`).
 pub fn status(who: Option<&Who>, secure: bool) -> Out {
     let user = match who {
-        Some(w) if w.how != How::Open => format!("{{\"nome\":\"{}\",\"admin\":{}}}", json_escape(&w.name), w.admin),
+        Some(w) if w.how != How::Open => match USERS.try_lock() {
+            Some(users) => users.iter().find(|u| u.name == w.name).map(user_json).unwrap_or_else(|| String::from("null")),
+            None => return busy(),
+        },
         _ => String::from("null"),
     };
     ok(format!(
@@ -492,7 +533,9 @@ pub fn status(who: Option<&Who>, secure: bool) -> Out {
 /// `POST /api/accesso`: nome e password → cookie di sessione.
 pub fn login(body: &[u8]) -> Out {
     let j = crate::json::parse(core::str::from_utf8(body).unwrap_or("")).ok();
-    let (name, password) = (field(&j, "nome"), field(&j, "password"));
+    // "nome" per compatibilità con i client della prima versione.
+    let name = Some(field(&j, "utente")).filter(|u| !u.is_empty()).unwrap_or_else(|| field(&j, "nome"));
+    let password = field(&j, "password");
     match throttled(&name) {
         None => return busy(),
         Some(true) => return err("429 Too Many Requests", "troppi tentativi sbagliati: riprova fra qualche minuto"),
@@ -507,15 +550,11 @@ pub fn login(body: &[u8]) -> Out {
     let h = sha256::pbkdf2(password.as_bytes(), &salt, iter);
     if found.is_none() || !same(&h, &hash) {
         note_fail(&name);
-        return err("401 Unauthorized", "nome o password sbagliati");
+        return err("401 Unauthorized", "nome utente o password sbagliati");
     }
     let Some(tok) = new_session(&name) else { return busy() };
-    let admin = USERS.try_lock().and_then(|u| u.iter().find(|u| u.name == name).map(|u| u.admin)).unwrap_or(false);
-    Out {
-        code: "200 OK",
-        body: format!("{{\"ok\":true,\"utente\":{{\"nome\":\"{}\",\"admin\":{}}}}}", name, admin),
-        headers: set_cookie(&tok, SESSION_S),
-    }
+    let user = USERS.try_lock().and_then(|u| u.iter().find(|u| u.name == name).map(user_json)).unwrap_or_else(|| String::from("null"));
+    Out { code: "200 OK", body: format!("{{\"ok\":true,\"utente\":{}}}", user), headers: set_cookie(&tok, SESSION_S) }
 }
 
 /// `POST /api/esci`: chiude la sessione.
@@ -535,7 +574,8 @@ pub fn setup(body: &[u8]) -> Out {
         return err("409 Conflict", "l'accesso è già configurato");
     }
     let j = crate::json::parse(core::str::from_utf8(body).unwrap_or("")).ok();
-    let (code, name, password) = (field(&j, "codice"), field(&j, "nome"), field(&j, "password"));
+    let (code, name, password) = (field(&j, "codice"), field(&j, "utente"), field(&j, "password"));
+    let (first, last) = (field(&j, "nome"), field(&j, "cognome"));
     {
         let Some(mut st) = SETUP.try_lock() else { return busy() };
         let Some((want, fails)) = st.as_mut() else { return err("409 Conflict", "nessun codice attivo") };
@@ -552,13 +592,10 @@ pub fn setup(body: &[u8]) -> Out {
             return err("403 Forbidden", "codice sbagliato: è quello sullo schermo del PC");
         }
     }
-    if !valid_name(&name) {
-        return err("400 Bad Request", "nome non valido: lettere, cifre, punto, trattino e trattino basso, al massimo 32");
-    }
-    if let Err(e) = check_password(&password) {
+    if let Err(e) = check_person(&first, &last, &name).and_then(|()| check_password(&password)) {
         return err("400 Bad Request", e);
     }
-    let u = new_user(&name, &password, true);
+    let u = new_user(&name, &first, &last, &password, true);
     {
         let Some(mut users) = USERS.try_lock() else { return busy() };
         users.retain(|x| x.name != name);
@@ -567,11 +604,8 @@ pub fn setup(body: &[u8]) -> Out {
     }
     DIRTY.store(true, Ordering::Release);
     let Some(tok) = new_session(&name) else { return busy() };
-    Out {
-        code: "200 OK",
-        body: format!("{{\"ok\":true,\"utente\":{{\"nome\":\"{}\",\"admin\":true}}}}", name),
-        headers: set_cookie(&tok, SESSION_S),
-    }
+    let user = USERS.try_lock().and_then(|u| u.iter().find(|u| u.name == name).map(user_json)).unwrap_or_else(|| String::from("null"));
+    Out { code: "200 OK", body: format!("{{\"ok\":true,\"utente\":{}}}", user), headers: set_cookie(&tok, SESSION_S) }
 }
 
 /// Codice nuovo (dopo i tentativi sbagliati) da mostrare sullo schermo.
@@ -650,7 +684,7 @@ pub fn account(who: &Who, method: &str, path: &str, body: &[u8]) -> Out {
             note_fail(&who.name);
             return err("403 Forbidden", "password attuale sbagliata");
         }
-        let nu = new_user(&who.name, &new, false);
+        let nu = new_user(&who.name, "", "", &new, false);
         let Some(mut users) = USERS.try_lock() else { return busy() };
         if let Some(u) = users.iter_mut().find(|u| u.name == who.name) {
             (u.salt, u.hash, u.iter) = (nu.salt, nu.hash, nu.iter);
@@ -662,6 +696,16 @@ pub fn account(who: &Who, method: &str, path: &str, body: &[u8]) -> Out {
     let Some(u) = users.iter_mut().find(|u| u.name == who.name) else { return err("404 Not Found", "account non trovato") };
     let r = match (method, path) {
         ("GET", "/api/utente") => ok(keys_json(u)),
+        ("POST", "/api/utente/profilo") => {
+            let (first, last) = (field(&j, "nome"), field(&j, "cognome"));
+            if let Err(e) = check_person(&first, &last, &u.name.clone()) {
+                return err("400 Bad Request", e);
+            }
+            u.first = String::from(first.trim());
+            u.last = String::from(last.trim());
+            DIRTY.store(true, Ordering::Release);
+            ok(String::from("{\"ok\":true}"))
+        }
         ("POST", "/api/utente/chiavi") => {
             let name = field(&j, "nome");
             if !label_ok(&name) {
@@ -719,29 +763,31 @@ pub fn account(who: &Who, method: &str, path: &str, body: &[u8]) -> Out {
 /// Richieste dell'amministratore sugli account (`/api/utenti...`).
 pub fn admin(method: &str, path: &str, body: &[u8]) -> Out {
     let j = crate::json::parse(core::str::from_utf8(body).unwrap_or("")).ok();
-    let name = field(&j, "nome");
+    let name = field(&j, "utente");
+    let (first, last) = (field(&j, "nome"), field(&j, "cognome"));
     let flag = |k: &str| j.as_ref().and_then(|j| j.get(k)).and_then(|v| v.as_bool());
     match (method, path) {
         ("GET", "/api/utenti") => {
             let Some(users) = USERS.try_lock() else { return busy() };
             let v: Vec<String> = users
                 .iter()
-                .map(|u| format!("{{\"nome\":\"{}\",\"admin\":{},\"attivo\":{},\"chiavi\":{},\"ollama\":{}}}", u.name, u.admin, u.active, u.keys.len(), u.ollama.len()))
+                .map(|u| {
+                    let mut j = user_json(u);
+                    j.pop();
+                    format!("{},\"chiavi\":{},\"ollama\":{}}}", j, u.keys.len(), u.ollama.len())
+                })
                 .collect();
             ok(format!("{{\"utenti\":[{}]}}", v.join(",")))
         }
         ("POST", "/api/utenti") => {
             let password = field(&j, "password");
-            if !valid_name(&name) {
-                return err("400 Bad Request", "nome non valido: lettere, cifre, punto, trattino e trattino basso, al massimo 32");
-            }
-            if let Err(e) = check_password(&password) {
+            if let Err(e) = check_person(&first, &last, &name).and_then(|()| check_password(&password)) {
                 return err("400 Bad Request", e);
             }
             if USERS.try_lock().is_some_and(|u| u.iter().any(|u| u.name == name)) {
-                return err("409 Conflict", "esiste già un account con questo nome");
+                return err("409 Conflict", "esiste già un account con questo nome utente");
             }
-            let u = new_user(&name, &password, flag("admin").unwrap_or(false));
+            let u = new_user(&name, &first, &last, &password, flag("admin").unwrap_or(false));
             let Some(mut users) = USERS.try_lock() else { return busy() };
             users.push(u);
             update_configured(&users);
@@ -755,7 +801,14 @@ pub fn admin(method: &str, path: &str, body: &[u8]) -> Out {
                     return err("400 Bad Request", e);
                 }
             }
-            let nu = (!password.is_empty()).then(|| new_user(&name, &password, false));
+            // Nome e cognome si cambiano insieme (tutti e due presenti).
+            let person = !first.is_empty() || !last.is_empty();
+            if person {
+                if let Err(e) = check_person(&first, &last, &name) {
+                    return err("400 Bad Request", e);
+                }
+            }
+            let nu = (!password.is_empty()).then(|| new_user(&name, "", "", &password, false));
             let Some(mut users) = USERS.try_lock() else { return busy() };
             let admins_after = |users: &[User], admin: bool, active: bool| {
                 users.iter().filter(|u| if u.name == name { admin && active } else { u.admin && u.active }).count()
@@ -772,6 +825,10 @@ pub fn admin(method: &str, path: &str, body: &[u8]) -> Out {
                 u.active = active;
                 if let Some(nu) = nu {
                     (u.salt, u.hash, u.iter) = (nu.salt, nu.hash, nu.iter);
+                }
+                if person {
+                    u.first = String::from(first.trim());
+                    u.last = String::from(last.trim());
                 }
             }
             update_configured(&users);

@@ -106,7 +106,8 @@ Finché non c'è un amministratore, all.llm resta aperto a tutta la rete (la pag
 segnala). Per configurare l'accesso:
 
 1. si installa sul proprio PC il certificato dell'autorità di all.llm (vedi sotto);
-2. si apre `https://<indirizzo>/#configura` e si crea l'amministratore con il **codice
+2. si apre `https://<indirizzo>/#configura` e si crea l'amministratore (nome, cognome,
+   nome utente e password) con il **codice
    che compare sullo schermo del PC di all.llm** (e nella sua barra di stato: non passa
    mai dalla rete, né dalla console di rete né dal registro; cambia dopo 5 tentativi
    sbagliati).
@@ -116,9 +117,9 @@ Da quel momento:
 - tutto passa in **HTTPS**: in chiaro la pagina rimanda all'HTTPS e le API rispondono
   con un errore (restano in chiaro solo il certificato, `/ca.crt` e `/ca.pem`, e le
   richieste firmate con la chiave degli aggiornamenti);
-- la pagina chiede nome e password (PBKDF2-HMAC-SHA256, sessione in un cookie
+- la pagina chiede nome utente e password (PBKDF2-HMAC-SHA256, sessione in un cookie
   `Secure`/`HttpOnly`/`SameSite=Strict`, 7 giorni); l'amministratore crea gli utenti dal
-  pannello **Account**, e ogni utente crea lì le sue **chiavi API** (`allm-…`, mostrate
+  pannello **Account** (nome, cognome, nome utente e password), e ogni utente crea lì le sue **chiavi API** (`allm-…`, mostrate
   una volta sola, conservate solo come SHA-256) e registra le sue **chiavi Ollama**;
 - gli utenti usano chat e modelli; scaricamenti, eliminazioni, GPU, sistema e account
   degli altri sono dell'amministratore.
@@ -169,7 +170,7 @@ in HTTPS una chiave dell'amministratore con una richiesta firmata con la chiave 
 aggiornamenti e la salva in `~/.config/all.llm/strumenti/<indirizzo>/` (mai su GitHub);
 da lì `gpu-nvidia.sh`, `gpu-amd.sh`, `modello-remoto.sh` e `acpi-tabelle.sh` la usano da
 soli. Serve anche se l'amministratore dimentica la password: con quella chiave si
-reimposta (`POST /api/utenti/modifica` con `{"nome":…,"password":…}`).
+reimposta (`POST /api/utenti/modifica` con `{"utente":…,"password":…}`).
 
 ### Modelli e API, dal PC di sviluppo
 
