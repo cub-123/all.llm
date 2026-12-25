@@ -466,7 +466,8 @@ fn auth_error(code: &str, path: &str, msg: &str) -> Vec<u8> {
     let body = if path.starts_with("/v1/") {
         format!("{{\"error\":{{\"message\":\"{}\",\"type\":\"invalid_request_error\",\"code\":\"invalid_api_key\"}}}}", m)
     } else {
-        format!("{{\"error\":\"{}\",\"ok\":false,\"errore\":\"{}\"}}", m, m)
+        // Il client ollama per i 401 legge "status" (altrimenti scrive un messaggio generico).
+        format!("{{\"error\":\"{}\",\"status\":\"{}\",\"ok\":false,\"errore\":\"{}\"}}", m, m, m)
     };
     let extra = if code.starts_with("401") { "WWW-Authenticate: Bearer realm=\"all.llm\"\r\n" } else { "" };
     response_h(code, "application/json", extra, body.as_bytes())

@@ -95,6 +95,10 @@ def main():
     expect("stato senza accesso", code, 401)
     code, _, _ = curl(f"{S}/v1/models")
     expect("modelli senza chiave", code, 401)
+    code, _, j = curl(f"{S}:11434/api/tags")
+    expect("porta Ollama senza chiave", code, 401)
+    if "OLLAMA_AUTH" not in (j or {}).get("status", ""):
+        fail(f"401 della porta Ollama senza il campo status letto dal client ollama: {j}")
     code, _, j = curl(f"{S}/api/accesso", jar=jar)
     expect("stato con la sessione", code, 200)
     if not (j.get("utente") or {}).get("admin"):
