@@ -29,6 +29,7 @@ mod pci;
 mod phys;
 mod power;
 mod sha256;
+mod smbios;
 mod simd;
 mod sysinfo;
 
@@ -97,6 +98,18 @@ pub extern "efiapi" fn efi_main(image: efi::Handle, st: *mut efi::SystemTable) -
     section!("Firmware");
     let (umaj, umin) = efi::uefi_revision();
     ok!("UEFI {}.{} - {} (rev. {:#x})", umaj, umin / 10, efi::firmware_vendor(), efi::firmware_revision());
+    // Scheda madre, BIOS e moduli di memoria dalle tabelle SMBIOS.
+    let smb = smbios::read();
+    match &smb {
+        Some(s) => ok!(
+            "Scheda madre: {} - BIOS {} (SMBIOS {}.{})",
+            if s.board.trim().is_empty() { "sconosciuta" } else { s.board.trim() },
+            s.bios,
+            s.version.0,
+            s.version.1
+        ),
+        None => info!("Tabelle SMBIOS non trovate: scheda madre e moduli di memoria sconosciuti"),
+    }
     if let Some(t) = efi::get_time() {
         info!("Data e ora: {:02}/{:02}/{} {:02}:{:02}:{:02}", t.day, t.month, t.year, t.hour, t.minute, t.second);
         let days = sysinfo::days_from_civil(t.year as i64, t.month as u32, t.day as u32);
@@ -183,6 +196,27 @@ pub extern "efiapi" fn efi_main(image: efi::Handle, st: *mut efi::SystemTable) -
         mem::human(ms.acpi)
     );
     info!("{} regioni nella mappa UEFI (dettaglio nel file di registro)", ms.regions);
+    if let Some(s) = &smb {
+        let used: Vec<&smbios::Dimm> = s.dimms.iter().filter(|d| d.size_mb > 0).collect();
+        let total: u64 = used.iter().map(|d| d.size_mb).sum();
+        info!("Moduli di memoria: {} in {} slot, {} GiB in tutto", used.len(), s.dimms.len(), total / 1024);
+        for d in &s.dimms {
+            let name = if d.bank.is_empty() { d.locator.clone() } else { format!("{} ({})", d.locator, d.bank) };
+            if d.size_mb == 0 {
+                info!("  {}: vuoto", name);
+            } else {
+                let mut l = format!("  {}: {} GiB {}", name, d.size_mb / 1024, d.kind);
+                if d.speed > 0 || d.configured > 0 {
+                    l.push_str(&format!(" - massimo {} MT/s, in uso {} MT/s", d.speed, d.configured));
+                }
+                let who = format!("{} {}", d.maker, d.part);
+                if !who.trim().is_empty() {
+                    l.push_str(&format!(" - {}", who.trim()));
+                }
+                info!("{}", l.trim_end());
+            }
+        }
+    }
     log_memory_map_to_file(&map);
 
     // --- ACPI ---
@@ -655,9 +689,11 @@ extern "sysv64" fn after_exit_boot_services() -> ! {
         nvidia::set_pci(pci::Pci::new(&boot.ecam));
         nvidia::auto_start();
     }
+    // Accesso PCI del driver AMD anche senza schede AMD: serve alla fotografia dello spazio
+    // di configurazione di tutti i dispositivi (GET /api/pci/config, solo letture).
+    amdgpu::set_pci(pci::Pci::new(&boot.ecam));
     if amdgpu::has_gpu() {
         section!("GPU AMD");
-        amdgpu::set_pci(pci::Pci::new(&boot.ecam));
         amdgpu::explore(boot.fb_range);
         if disco::has_system() {
             amdgpu::auto_start();
