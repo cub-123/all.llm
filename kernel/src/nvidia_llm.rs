@@ -104,6 +104,10 @@ const NT: usize = 8;
 /// gruppo dell'attenzione fa più pezzi e i parziali restano 256 (con Muse-Glimmer 136 MB
 /// invece di 2,2 GB a un milione di posizioni).
 const BATCH_SLOTS: usize = 256;
+/// Passo "posti-N" (prove): al prossimo caricamento al massimo N posti (0 = BATCH_SLOTS).
+/// Con pochi posti anche una domanda corta fa più pezzi per gruppo: il passo `modello`
+/// confronta allora l'unione dei pezzi con il calcolo un token alla volta.
+pub static SLOTS_TEST: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 /// Byte di parametri (cbuf 0) e di QMD per lancio.
 const PARAMS_SLOT: usize = 256;
@@ -1860,7 +1864,11 @@ fn build_batch_inner(b: &BatchCtx, gpu: &mut Gpu, vram: &mut VramSet, sysl: &mut
     let q_dim = c.n_head * c.head_dim;
     let kv_dim = c.n_head_kv * c.head_dim;
     // Posti dei parziali dell'attenzione (BATCH_SLOTS al massimo, anche a un milione di posizioni).
-    let nch = (b.ctx / 256).min(BATCH_SLOTS);
+    let lim = match SLOTS_TEST.load(core::sync::atomic::Ordering::Relaxed) {
+        0 => BATCH_SLOTS,
+        k => k.min(BATCH_SLOTS),
+    };
+    let nch = (b.ctx / 256).min(lim);
     let x = vram.take(nb * c.n_embd as u64 * 4)?;
     let x2 = vram.take(nb * c.n_embd as u64 * 4)?;
     let xb = vram.take(nb * c.n_embd.max(q_dim) as u64 * 4)?;

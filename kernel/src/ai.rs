@@ -727,6 +727,20 @@ pub fn gpu_test_bias() -> Result<String, String> {
 
 fn gpu_test_inner(e: &mut Engine) -> Result<String, String> {
     let mut notes = Vec::new();
+    // Avanzamento sulla console con le temperature: se il PC si ferma (il 26/12/2026 il
+    // portatile si è spento durante la prova) si sa in quale fase.
+    let t_start = cpu::rdtsc();
+    let fase = |nome: &str| {
+        let cpu_t = crate::arch::perf::package_temp().map(|t| format!("{} °C", t)).unwrap_or_else(|| String::from("?"));
+        crate::kprintln!(
+            "         prova del modello, {:.1} s: {} (CPU {}; GPU NVIDIA {})",
+            cpu::elapsed_us(t_start) as f64 / 1e6,
+            nome,
+            cpu_t,
+            crate::nvidia::sensors_short()
+        );
+    };
+    fase("inizio, domanda un token alla volta su CPU e GPU");
     if e.gpu.is_none() {
         let g = load_gpu(&e.model, e.state.ctx, true).unwrap_or_else(|| Err(String::from("nessuna GPU pronta")))?;
         notes.push(format!(
@@ -786,6 +800,7 @@ fn gpu_test_inner(e: &mut Engine) -> Result<String, String> {
     ));
     // Domanda a blocchi: stessi logit dell'ultimo token dei token uno alla volta (riscrive
     // K e V della domanda nella cache: la generazione che segue parte da lì).
+    fase("domanda a blocchi");
     if g.batch() > 0 {
         let mut lb = alloc::vec![0f32; e.state.logits.len()];
         let t0 = cpu::rdtsc();
@@ -807,6 +822,7 @@ fn gpu_test_inner(e: &mut Engine) -> Result<String, String> {
         notes.push(format!("domanda un token alla volta: {}", g.batch_note()));
     }
     // Generazione greedy: prima la CPU, poi la GPU (dalla stessa cache della domanda).
+    fase("generazione greedy");
     let n = 32;
     let start = ids.len();
     let mut cpu_ids = Vec::new();
@@ -842,6 +858,7 @@ fn gpu_test_inner(e: &mut Engine) -> Result<String, String> {
     // Domanda lunga (i token della domanda ripetuti): uno alla volta e a blocchi.
     let long = 512usize.min(g.ctx().saturating_sub(1));
     if g.batch() > 0 && long > g.batch() && !g.cpu_embed() {
+        fase("domanda lunga un token alla volta");
         let toks: Vec<u32> = (0..long).map(|i| ids[i % ids.len()]).collect();
         let t0 = cpu::rdtsc();
         let mut one = Vec::new();
@@ -853,6 +870,7 @@ fn gpu_test_inner(e: &mut Engine) -> Result<String, String> {
         }
         let one_us = cpu::elapsed_us(t0);
         let mut lb = alloc::vec![0f32; e.state.logits.len()];
+        fase("domanda lunga a blocchi");
         let t0 = cpu::rdtsc();
         gpu_prompt(g, &toks, 0, &mut lb)?;
         let b_us = cpu::elapsed_us(t0);
@@ -883,6 +901,7 @@ fn gpu_test_inner(e: &mut Engine) -> Result<String, String> {
                 gpu_prompt(g, &toks[..*len], 0, &mut lb)?;
                 pre.push(format!("{}: {:.2}", len, dmax(&lb, cl)));
             }
+            fase("fine del confronto per posizione");
             notes.push(format!(
                 "confronto con la CPU, differenza massima dei logit uno alla volta per posizione [{}]; a blocchi alla fine {:.2}, sui prefissi [{}]",
                 checks.join(", "),

@@ -75,6 +75,11 @@ pub(super) fn ada_frts() -> Result<String, String> {
     fwsec::run_frts(bar0, &f, l.frts_offset)
 }
 
+/// Consumo, stato P, frequenze e temperatura in breve.
+pub(super) fn power_short() -> String {
+    potenza::sensors_short()
+}
+
 /// Ogni secondo dal ciclo principale: limite di potenza di riposo dopo un po' senza lavori.
 pub(super) fn power_tick() {
     potenza::tick()
@@ -174,6 +179,20 @@ pub(super) fn set_max_layers(n: usize) -> Result<String, String> {
         String::from("strati sulla GPU scelti in base alla VRAM (dal prossimo caricamento)")
     } else {
         format!("al massimo {} {} sulla GPU (dal prossimo caricamento)", n, if n == 1 { "strato" } else { "strati" })
+    })
+}
+
+/// Passo "posti-N": posti dei parziali dell'attenzione della domanda a blocchi (per le prove).
+pub(super) fn set_batch_slots(n: usize) -> Result<String, String> {
+    llm::SLOTS_TEST.store(n, core::sync::atomic::Ordering::Relaxed);
+    Ok(if n == 0 {
+        String::from("posti dei parziali della domanda a blocchi come di base (dal prossimo caricamento)")
+    } else {
+        format!(
+            "al massimo {} {} per i parziali della domanda a blocchi: più pezzi per gruppo (dal prossimo caricamento)",
+            n,
+            if n == 1 { "posto" } else { "posti" }
+        )
     })
 }
 

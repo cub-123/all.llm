@@ -105,10 +105,16 @@ pub fn set_pci(pci: Pci) {
 pub const STEP_NAMES: &[&str] = &["firmware", "avvio-stato", "fwsec", "frts", "gsp", "info", "copia", "copia-vram", "calcolo", "memoria", "matvec", "formati", "visione", "barriere", "pstato", "potenza", "modello", "modello-profilo", "modello-energia", "modello-lungo", "misto-0", "misto-1", "flash-0", "flash-1", "salva", "dimentica", "prova-riavvio-gpu", "barriera-0", "barriera-1", "barriera-2", "barriera-3", "barriera-4"];
 
 /// Passo che si può chiedere dalla rete: quelli di `STEP_NAMES`, "strati-N" e "flash-N".
+/// Consumo, stato P, frequenze e temperatura della GPU NVIDIA in breve (per le prove).
+pub fn sensors_short() -> String {
+    gsp::power_short()
+}
+
 pub fn is_step(name: &str) -> bool {
     STEP_NAMES.contains(&name)
         || name.strip_prefix("strati-").is_some_and(|n| n.parse::<usize>().is_ok())
         || name.strip_prefix("flash-").is_some_and(|n| n.parse::<usize>().is_ok())
+        || name.strip_prefix("posti-").is_some_and(|n| n.parse::<usize>().is_ok())
 }
 
 /// Esegue un passo del driver e ne registra l'esito (true se riuscito).
@@ -131,6 +137,7 @@ pub fn step(name: &str) -> bool {
         "pstato" => gsp::pstate_test(),
         "potenza" => gsp::power_test(),
         n if n.starts_with("strati-") => gsp::set_max_layers(n[7..].parse().unwrap_or(0)),
+        n if n.starts_with("posti-") => gsp::set_batch_slots(n[6..].parse().unwrap_or(0)),
         "salva" => save_firmware(),
         // Al prossimo avvio: GSP-RM avviato, poi il recupero come dopo un avvio non riuscito.
         "prova-riavvio-gpu" => crate::disco::archive_store(RECOVERY_TEST, b"1")
