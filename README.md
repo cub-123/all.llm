@@ -192,6 +192,25 @@ elaborata (`cached_tokens` nelle risposte), anche quando OpenCode riscrive in mo
 risposta precedente o chiede in mezzo il titolo della sessione: solo i token nuovi si
 elaborano.
 
+**Codex CLI** (provato con la 0.180.0, API Responses `POST /v1/responses`, anche a flusso,
+con chiamate agli strumenti e ragionamento): in `~/.codex/config.toml`
+
+```toml
+model = "Muse-Glimmer-1.5-30B-INT4-Q4_K"
+model_provider = "allm"
+model_context_window = 817408
+
+[model_providers.allm]
+name = "all.llm"
+base_url = "https://IP-RETE-LOCALE/v1"
+env_key = "ALLM_API_KEY"
+wire_api = "responses"
+```
+
+poi `ALLM_API_KEY=allm-... codex` (o `codex exec "..." < /dev/null` senza interfaccia). Il
+certificato dell'autorità di all.llm deve essere fra quelli del sistema. `previous_response_id`
+non c'è: Codex manda sempre tutta la conversazione e all.llm riusa la parte già elaborata.
+
 **Client ollama da terminale**: si registra nel pannello Account (Chiavi Ollama) il
 contenuto di `~/.ollama/id_ed25519.pub` (Windows: `%USERPROFILE%\.ollama\id_ed25519.pub`;
 se manca: `ssh-keygen -t ed25519 -N "" -f ~/.ollama/id_ed25519`), poi:

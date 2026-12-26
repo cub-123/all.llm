@@ -162,8 +162,12 @@
     <li><b>Lavora in un repository git</b>: prima di chiedere modifiche fai un commit; con <code>git diff</code> vedi cosa ha cambiato il modello e con
       <code>git checkout -- .</code> lo annulli.</li>
     <li><b>Tempi</b>: le istruzioni di OpenCode occupano circa 10 000 token, quindi il primo messaggio di una sessione richiede 25-30 secondi; i passaggi
-      successivi riusano la parte già elaborata e sono rapidi. Con Muse, se OpenCode riscrive diversamente la risposta precedente, all.llm rielabora
-      tutto: su conversazioni molto lunghe può richiedere minuti (circa 370 token al secondo).</li>
+      successivi riusano la parte già elaborata e sono rapidi, anche quando OpenCode riscrive diversamente la risposta precedente o chiede in
+      mezzo il titolo della sessione.</li>
+    <li><b>Codex CLI</b> (provato con la 0.180.0) usa l'API Responses: in <code>~/.codex/config.toml</code> metti
+      <code>model_provider = "allm"</code>, <code>model = "</code>nome del modello<code>"</code> e una sezione <code>[model_providers.allm]</code> con
+      <code>base_url = "https://<span class="h">-</span>/v1"</code>, <code>env_key = "ALLM_API_KEY"</code>, <code>wire_api = "responses"</code>; poi
+      avvia <code>codex</code> con la chiave API nella variabile <code>ALLM_API_KEY</code>. Il certificato del passo 2 deve essere fra quelli del sistema.</li>
     <li><b>Il client <code>ollama</code> non scrive sul PC</b>: <code>ollama run</code> mostra solo il testo; anche le API restituiscono testo, che usi tu.</li>
   </ul>
 </section>

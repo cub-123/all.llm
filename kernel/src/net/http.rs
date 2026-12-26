@@ -97,6 +97,8 @@ pub fn files_json() -> String {
 pub enum Api {
     /// POST /v1/chat/completions
     OpenAiChat,
+    /// POST /v1/responses (API Responses di OpenAI: Codex CLI)
+    OpenAiResponses,
     /// POST /api/chat (Ollama)
     OllamaChat,
     /// POST /api/generate (Ollama)
@@ -481,6 +483,7 @@ fn need(method: &str, path: &str) -> Need {
         | ("POST", "/api/generate")
         | ("GET", "/v1/models")
         | ("POST", "/v1/chat/completions")
+        | ("POST", "/v1/responses")
         | ("POST", "/api/carica") => Need::User,
         (_, p) if p == "/api/utente" || p.starts_with("/api/utente/") => Need::User,
         _ => Need::Admin,
@@ -870,6 +873,7 @@ fn handle(
             json_response("200 OK", &format!("{{\"object\":\"list\",\"data\":[{}]}}", data.join(",")))
         }
         ("POST", "/v1/chat/completions") => return later(actions, Api::OpenAiChat),
+        ("POST", "/v1/responses") => return later(actions, Api::OpenAiResponses),
         // --- Ollama ---
         ("GET", "/api/version") => json_response("200 OK", "{\"version\":\"0.9.0\"}"),
         ("GET", "/api/tags") => json_response("200 OK", &ollama_tags()),

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Verifica le API di all.llm (OpenAI e Ollama), con risposta unica e a flusso.
+"""Verifica le API di all.llm (OpenAI Chat Completions e Responses, Ollama), con risposta
+unica e a flusso.
 
 La stessa domanda, con scelta greedy (temperatura 0), deve dare lo stesso
 testo in tutti i formati.
@@ -121,6 +122,37 @@ def main():
               {"model": model, "prompt": DOMANDA, "stream": False, "options": {"temperature": 0, "num_predict": 40}}) as r:
         g = json.load(r)
     check(g.get("done") is True and g.get("response") == testo, f"Ollama /api/generate: {g.get('response')!r}")
+
+    # 5) OpenAI Responses (Codex CLI), risposta unica e a flusso (eventi response.*).
+    with post(a.openai + "/v1/responses", {"model": model, "input": DOMANDA, "temperature": 0, "max_output_tokens": 40}) as r:
+        d = json.load(r)
+    testo_r = "".join(c.get("text", "") for it in d.get("output", []) if it.get("type") == "message" for c in it.get("content", []))
+    check(d.get("object") == "response" and d.get("status") == "completed" and testo_r == testo,
+          f"OpenAI Responses risposta unica: {testo_r!r}")
+    eventi, pezzi_r, fatto, evento = [], [], None, ""
+    with post(a.openai + "/v1/responses",
+              {"model": model, "input": [{"role": "user", "content": [{"type": "input_text", "text": DOMANDA}]}],
+               "temperature": 0, "max_output_tokens": 40, "stream": True}) as r:
+        for riga in r:
+            riga = riga.decode().strip()
+            if riga.startswith("event: "):
+                evento = riga[7:]
+            elif riga.startswith("data: "):
+                j = json.loads(riga[6:])
+                eventi.append(j["type"])
+                if j["type"] != evento:
+                    errori.append(f"evento {evento} con tipo {j['type']}")
+                if j["type"] == "response.output_text.delta":
+                    pezzi_r.append(j["delta"])
+                elif j["type"] == "response.output_item.done" and j["item"]["type"] == "message":
+                    fatto = j["item"]["content"][0]["text"]
+                elif j["type"] == "response.completed":
+                    uso_r = j["response"].get("usage", {})
+    check(eventi[:2] == ["response.created", "response.in_progress"] and eventi[-1] == "response.completed"
+          and [j for j in eventi if j == "response.output_text.delta"] and eventi == sorted(eventi, key=lambda e: 0) ,
+          f"OpenAI Responses a flusso: {len(eventi)} eventi, da created a completed")
+    check("".join(pezzi_r) == testo and fatto == testo, "OpenAI Responses a flusso: stesso testo")
+    check(uso_r.get("input_tokens", 0) > 0 and uso_r.get("output_tokens", 0) > 0, f"OpenAI Responses a flusso: token {uso_r}")
 
     if errori:
         print(f"VERIFICA API FALLITA: {len(errori)} errori")

@@ -1452,9 +1452,157 @@ fn ollama_images(v: Option<&Json>, text: String, images: &mut Vec<Vec<u8>>) -> R
     Ok(out)
 }
 
+/// Testo di un messaggio dell'API Responses: stringa o parti (input_text, output_text,
+/// input_image con data URI).
+fn responses_content(v: Option<&Json>, images: &mut Vec<Vec<u8>>) -> Result<String, String> {
+    Ok(match v {
+        Some(Json::Str(s)) => s.clone(),
+        Some(Json::Arr(parts)) => {
+            let mut out = String::new();
+            for p in parts {
+                match p.get("type").and_then(Json::as_str).unwrap_or("") {
+                    "input_image" => {
+                        let url = p.get("image_url").and_then(|u| u.as_str().or_else(|| u.get("url").and_then(Json::as_str))).unwrap_or("");
+                        images.push(image_bytes(url)?);
+                        out.push(allm_llm::visione::MARK);
+                    }
+                    _ => {
+                        if let Some(t) = p.get("text").and_then(Json::as_str) {
+                            out.push_str(t);
+                        }
+                    }
+                }
+            }
+            out
+        }
+        _ => String::new(),
+    })
+}
+
+/// Richiesta dell'API Responses (Codex CLI): `instructions` e messaggi "developer" come
+/// messaggio di sistema, `input` (testo o elementi: messaggi, function_call,
+/// function_call_output; il ragionamento dei turni precedenti non si rimanda al modello),
+/// strumenti "function" in forma piatta convertiti nel formato di Chat Completions.
+fn parse_responses(req: &Json) -> Result<Request, String> {
+    if req.get("previous_response_id").and_then(Json::as_str).is_some_and(|s| !s.is_empty()) {
+        return Err(String::from("previous_response_id non supportato: mandare tutta la conversazione (store: false)"));
+    }
+    let num = |k: &str| req.get(k).and_then(Json::as_f64);
+    let mut messages: Vec<Msg> = Vec::new();
+    let mut images: Vec<Vec<u8>> = Vec::new();
+    // Messaggi di sistema di seguito uniti in uno (i modelli di conversazione ne vogliono uno).
+    let push_text = |messages: &mut Vec<Msg>, role: &str, text: &str| match messages.last_mut() {
+        Some(m) if role == "system" && m.role == "system" && m.calls.is_empty() => {
+            m.content.push_str("\n\n");
+            m.content.push_str(text);
+        }
+        _ => messages.push(Msg::new(role, text)),
+    };
+    if let Some(ins) = req.get("instructions").and_then(Json::as_str).filter(|s| !s.is_empty()) {
+        push_text(&mut messages, "system", ins);
+    }
+    match req.get("input") {
+        Some(Json::Str(s)) => push_text(&mut messages, "user", s),
+        Some(Json::Arr(items)) => {
+            for it in items {
+                match it.get("type").and_then(Json::as_str).unwrap_or("message") {
+                    "message" => {
+                        let role = match it.get("role").and_then(Json::as_str).unwrap_or("user") {
+                            "developer" => "system",
+                            r => r,
+                        };
+                        let text = responses_content(it.get("content"), &mut images)?;
+                        push_text(&mut messages, role, &text);
+                    }
+                    "function_call" => {
+                        let args = match it.get("arguments") {
+                            Some(Json::Str(a)) => json::parse(a).unwrap_or(Json::Str(a.clone())),
+                            Some(a) => a.clone(),
+                            None => Json::Obj(Vec::new()),
+                        };
+                        let call = ToolCall {
+                            id: String::from(it.get("call_id").or_else(|| it.get("id")).and_then(Json::as_str).unwrap_or("call_0")),
+                            name: String::from(it.get("name").and_then(Json::as_str).unwrap_or("")),
+                            args,
+                        };
+                        // Con il testo dell'assistente appena prima, nello stesso messaggio.
+                        match messages.last_mut() {
+                            Some(m) if m.role == "assistant" => m.calls.push(call),
+                            _ => {
+                                let mut m = Msg::new("assistant", "");
+                                m.calls.push(call);
+                                messages.push(m);
+                            }
+                        }
+                    }
+                    "function_call_output" => {
+                        let out = match it.get("output") {
+                            Some(Json::Str(o)) => o.clone(),
+                            Some(Json::Arr(parts)) => parts.iter().filter_map(|p| p.get("text").and_then(Json::as_str)).collect::<Vec<_>>().join(""),
+                            Some(o) => o.compact(),
+                            None => String::new(),
+                        };
+                        let mut m = Msg::new("tool", &out);
+                        m.tool_call_id = it.get("call_id").and_then(Json::as_str).map(String::from);
+                        messages.push(m);
+                    }
+                    _ => {} // ragionamento dei turni precedenti e altri elementi
+                }
+            }
+        }
+        _ => {}
+    }
+    if messages.iter().all(|m| m.content.is_empty() && m.calls.is_empty()) {
+        return Err(String::from("nessun messaggio"));
+    }
+    let effort = match req.get("reasoning").and_then(|r| r.get("effort")).and_then(Json::as_str) {
+        Some(e) => Effort::parse(e),
+        None => Effort::Off,
+    };
+    let tools: Vec<Json> = if req.get("tool_choice").and_then(Json::as_str) == Some("none") {
+        Vec::new()
+    } else {
+        req.get("tools")
+            .and_then(Json::as_arr)
+            .unwrap_or(&[])
+            .iter()
+            .filter(|t| t.get("type").and_then(Json::as_str) == Some("function"))
+            .map(|t| {
+                if t.get("function").is_some() {
+                    return t.clone();
+                }
+                let mut f: Vec<(String, Json)> = Vec::new();
+                for k in ["name", "description", "parameters"] {
+                    if let Some(v) = t.get(k) {
+                        f.push((String::from(k), v.clone()));
+                    }
+                }
+                Json::Obj(alloc::vec![(String::from("type"), Json::Str(String::from("function"))), (String::from("function"), Json::Obj(f))])
+            })
+            .collect()
+    };
+    Ok(Request {
+        model: String::from(req.get("model").and_then(Json::as_str).unwrap_or("")),
+        num_ctx: 0,
+        messages,
+        images,
+        tools,
+        effort,
+        // Senza limite indicato: fino al contesto (come OpenAI), al massimo 32768.
+        max_tokens: num("max_output_tokens").unwrap_or(32768.0) as usize,
+        temperature: num("temperature").unwrap_or(0.7) as f32,
+        top_p: num("top_p").unwrap_or(0.95) as f32,
+        stream: req.get("stream").and_then(Json::as_bool).unwrap_or(false),
+        include_usage: false,
+    })
+}
+
 fn parse_request(body: &[u8], api: http::Api) -> Result<Request, String> {
     let text = core::str::from_utf8(body).map_err(|_| String::from("corpo non UTF-8"))?;
     let req = json::parse(text)?;
+    if api == http::Api::OpenAiResponses {
+        return parse_responses(&req);
+    }
     let num = |j: &Json, k: &str| j.get(k).and_then(Json::as_f64);
     let opts = req.get("options");
     let opt = |k: &str| opts.and_then(|o| num(o, k));
@@ -1661,7 +1809,7 @@ pub fn show_json(name: &str) -> String {
 
 fn api_error(api: http::Api, code: &str, msg: &str) -> Vec<u8> {
     let m = http::json_escape(msg);
-    let body = if api == http::Api::OpenAiChat {
+    let body = if matches!(api, http::Api::OpenAiChat | http::Api::OpenAiResponses) {
         format!("{{\"error\":{{\"message\":\"{}\",\"type\":\"invalid_request_error\"}}}}", m)
     } else {
         format!("{{\"error\":\"{}\"}}", m)
@@ -1696,6 +1844,214 @@ fn ollama_calls(calls: &[ToolCall]) -> String {
     format!("[{}]", list.join(","))
 }
 
+/// Elementi d'uscita dell'API Responses già finiti (per output_item.done e la risposta).
+fn resp_message(iid: &str, text: &str) -> String {
+    format!(
+        "{{\"type\":\"message\",\"id\":\"{}\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":\"{}\",\"annotations\":[]}}]}}",
+        iid,
+        http::json_escape(text)
+    )
+}
+fn resp_reasoning(iid: &str, text: &str) -> String {
+    format!(
+        "{{\"type\":\"reasoning\",\"id\":\"{}\",\"summary\":[],\"content\":[{{\"type\":\"reasoning_text\",\"text\":\"{}\"}}]}}",
+        iid,
+        http::json_escape(text)
+    )
+}
+fn resp_call(iid: &str, c: &ToolCall, args: &str, status: &str) -> String {
+    format!(
+        "{{\"type\":\"function_call\",\"id\":\"{}\",\"call_id\":\"{}\",\"name\":\"{}\",\"arguments\":\"{}\",\"status\":\"{}\"}}",
+        iid,
+        http::json_escape(&c.id),
+        http::json_escape(&c.name),
+        http::json_escape(args),
+        status
+    )
+}
+
+/// Risposta nel formato dell'API Responses (Codex CLI). A flusso: eventi `response.*`
+/// (created, in_progress, poi per ogni elemento d'uscita output_item.added, i pezzi
+/// output_text.delta / reasoning_text.delta / function_call_arguments.delta e
+/// output_item.done, infine completed con la risposta intera e i token). Ragionamento ed
+/// elementi di testo nell'ordine in cui arrivano, le chiamate alla fine.
+fn serve_responses(conn: usize, epoch: u64, req: Request, id: u64, model_j: &str) {
+    let created = crate::sysinfo::unix_now();
+    let rid = format!("resp_allm_{}", id);
+    let response = |status: &str, output: &str, usage: &str, extra: &str| {
+        format!(
+            "{{\"id\":\"{}\",\"object\":\"response\",\"created_at\":{},\"status\":\"{}\",\"model\":\"{}\",\"output\":[{}],\
+             \"usage\":{},\"parallel_tool_calls\":true,\"tool_choice\":\"auto\",\"tools\":[]{}}}",
+            rid, created, status, model_j, output, usage, extra
+        )
+    };
+    let usage = |r: &ChatResult| {
+        format!(
+            "{{\"input_tokens\":{},\"input_tokens_details\":{{\"cached_tokens\":{}}},\"output_tokens\":{},\"output_tokens_details\":{{\"reasoning_tokens\":0}},\"total_tokens\":{}}}",
+            r.prompt_tokens,
+            r.reused,
+            r.completion_tokens,
+            r.prompt_tokens + r.completion_tokens
+        )
+    };
+    let finished = |r: &ChatResult| -> (&'static str, &'static str) {
+        if r.finish == "length" {
+            ("incomplete", ",\"error\":null,\"incomplete_details\":{\"reason\":\"max_output_tokens\"}")
+        } else {
+            ("completed", ",\"error\":null,\"incomplete_details\":null")
+        }
+    };
+    let log = |r: &ChatResult| {
+        crate::kprintln!(
+            "\n\x1b[90m[chat {}: {} token, {:.1} token/s, {}, domanda {} token di cui {} riusati]\x1b[0m",
+            id,
+            r.completion_tokens,
+            r.tokens_per_s,
+            r.finish,
+            r.prompt_tokens,
+            r.reused
+        );
+    };
+    if !req.stream {
+        let r = match chat(&req.messages, &req.images, &req.tools, req.effort, req.max_tokens, req.temperature, req.top_p, |t, _| {
+            crate::kprint!("{}", t);
+            true
+        }) {
+            Ok(r) => r,
+            Err(e) => return net::respond(conn, epoch, api_error(http::Api::OpenAiResponses, "500 Internal Server Error", &e)),
+        };
+        log(&r);
+        let mut out: Vec<String> = Vec::new();
+        if !r.reasoning.is_empty() {
+            out.push(resp_reasoning(&format!("rs_allm_{}_0", id), &r.reasoning));
+        }
+        if !r.text.trim().is_empty() || r.calls.is_empty() {
+            out.push(resp_message(&format!("msg_allm_{}_0", id), &r.text));
+        }
+        for (k, c) in r.calls.iter().enumerate() {
+            out.push(resp_call(&format!("fc_allm_{}_{}", id, k), c, &c.args.compact(), "completed"));
+        }
+        let (status, extra) = finished(&r);
+        return net::respond(conn, epoch, http::json_response("200 OK", &response(status, &out.join(","), &usage(&r), extra)));
+    }
+    if !net::stream_begin(conn, epoch, http::stream_header("text/event-stream")) {
+        return;
+    }
+    // Eventi: tipo, numero progressivo e campi.
+    let mut seq = 0u64;
+    let mut ev = |name: &str, fields: &str| -> String {
+        seq += 1;
+        format!("event: {}\ndata: {{\"type\":\"{}\",\"sequence_number\":{},{}}}\n\n", name, name, seq - 1, fields)
+    };
+    let start = response("in_progress", "", "null", ",\"error\":null,\"incomplete_details\":null");
+    let mut head = ev("response.created", &format!("\"response\":{}", start));
+    head.push_str(&ev("response.in_progress", &format!("\"response\":{}", start)));
+    net::stream_push(conn, epoch, head.as_bytes());
+    // Elementi d'uscita: (ragionamento?, id, testo); l'ultimo è aperto finché arriva testo
+    // dello stesso tipo.
+    let mut items: Vec<(bool, String, String)> = Vec::new();
+    let mut open = false;
+    let close = |ev: &mut dyn FnMut(&str, &str) -> String, idx: usize, it: &(bool, String, String)| -> String {
+        let (reasoning, iid, text) = it;
+        let t = http::json_escape(text);
+        if *reasoning {
+            let mut s = ev("response.reasoning_text.done", &format!("\"item_id\":\"{}\",\"output_index\":{},\"content_index\":0,\"text\":\"{}\"", iid, idx, t));
+            s.push_str(&ev("response.output_item.done", &format!("\"output_index\":{},\"item\":{}", idx, resp_reasoning(iid, text))));
+            s
+        } else {
+            let mut s = ev("response.output_text.done", &format!("\"item_id\":\"{}\",\"output_index\":{},\"content_index\":0,\"text\":\"{}\"", iid, idx, t));
+            s.push_str(&ev(
+                "response.content_part.done",
+                &format!(
+                    "\"item_id\":\"{}\",\"output_index\":{},\"content_index\":0,\"part\":{{\"type\":\"output_text\",\"text\":\"{}\",\"annotations\":[]}}",
+                    iid, idx, t
+                ),
+            ));
+            s.push_str(&ev("response.output_item.done", &format!("\"output_index\":{},\"item\":{}", idx, resp_message(iid, text))));
+            s
+        }
+    };
+    let result = chat(&req.messages, &req.images, &req.tools, req.effort, req.max_tokens, req.temperature, req.top_p, |t, reasoning| {
+        crate::kprint!("{}", t);
+        let mut s = String::new();
+        if !open || items.last().is_some_and(|it| it.0 != reasoning) {
+            if open {
+                let idx = items.len() - 1;
+                s.push_str(&close(&mut ev, idx, &items[idx]));
+            }
+            let idx = items.len();
+            let iid = format!("{}_allm_{}_{}", if reasoning { "rs" } else { "msg" }, id, idx);
+            if reasoning {
+                s.push_str(&ev(
+                    "response.output_item.added",
+                    &format!("\"output_index\":{},\"item\":{{\"type\":\"reasoning\",\"id\":\"{}\",\"summary\":[],\"content\":[]}}", idx, iid),
+                ));
+            } else {
+                s.push_str(&ev(
+                    "response.output_item.added",
+                    &format!(
+                        "\"output_index\":{},\"item\":{{\"type\":\"message\",\"id\":\"{}\",\"status\":\"in_progress\",\"role\":\"assistant\",\"content\":[]}}",
+                        idx, iid
+                    ),
+                ));
+                s.push_str(&ev(
+                    "response.content_part.added",
+                    &format!(
+                        "\"item_id\":\"{}\",\"output_index\":{},\"content_index\":0,\"part\":{{\"type\":\"output_text\",\"text\":\"\",\"annotations\":[]}}",
+                        iid, idx
+                    ),
+                ));
+            }
+            items.push((reasoning, iid, String::new()));
+            open = true;
+        }
+        let idx = items.len() - 1;
+        items[idx].2.push_str(t);
+        let delta = if reasoning { "response.reasoning_text.delta" } else { "response.output_text.delta" };
+        s.push_str(&ev(delta, &format!("\"item_id\":\"{}\",\"output_index\":{},\"content_index\":0,\"delta\":\"{}\"", items[idx].1, idx, http::json_escape(t))));
+        net::stream_push(conn, epoch, s.as_bytes())
+    });
+    let mut s = String::new();
+    if open {
+        let idx = items.len() - 1;
+        s.push_str(&close(&mut ev, idx, &items[idx]));
+    }
+    match &result {
+        Ok(r) => {
+            let mut out: Vec<String> = items.iter().map(|(rs, iid, text)| if *rs { resp_reasoning(iid, text) } else { resp_message(iid, text) }).collect();
+            for (k, c) in r.calls.iter().enumerate() {
+                let idx = items.len() + k;
+                let iid = format!("fc_allm_{}_{}", id, idx);
+                let args = c.args.compact();
+                s.push_str(&ev("response.output_item.added", &format!("\"output_index\":{},\"item\":{}", idx, resp_call(&iid, c, "", "in_progress"))));
+                s.push_str(&ev(
+                    "response.function_call_arguments.delta",
+                    &format!("\"item_id\":\"{}\",\"output_index\":{},\"delta\":\"{}\"", iid, idx, http::json_escape(&args)),
+                ));
+                s.push_str(&ev(
+                    "response.function_call_arguments.done",
+                    &format!("\"item_id\":\"{}\",\"output_index\":{},\"arguments\":\"{}\"", iid, idx, http::json_escape(&args)),
+                ));
+                let item = resp_call(&iid, c, &args, "completed");
+                s.push_str(&ev("response.output_item.done", &format!("\"output_index\":{},\"item\":{}", idx, item)));
+                out.push(item);
+            }
+            let (status, extra) = finished(r);
+            let name = if status == "completed" { "response.completed" } else { "response.incomplete" };
+            s.push_str(&ev(name, &format!("\"response\":{}", response(status, &out.join(","), &usage(r), extra))));
+        }
+        Err(e) => {
+            let extra = format!(",\"error\":{{\"code\":\"server_error\",\"message\":\"{}\"}},\"incomplete_details\":null", http::json_escape(e));
+            s.push_str(&ev("response.failed", &format!("\"response\":{}", response("failed", "", "null", &extra))));
+        }
+    }
+    net::stream_push(conn, epoch, s.as_bytes());
+    net::stream_end(conn, epoch);
+    if let Ok(r) = result {
+        log(&r);
+    }
+}
+
 /// Esegue una richiesta di generazione e risponde nel formato dell'API.
 fn serve_chat(conn: usize, epoch: u64, body: &[u8], api: http::Api) {
     let req = match parse_request(body, api) {
@@ -1711,6 +2067,9 @@ fn serve_chat(conn: usize, epoch: u64, body: &[u8], api: http::Api) {
     let created = crate::sysinfo::unix_now();
     let now_iso = || crate::sysinfo::rfc3339(crate::sysinfo::unix_now());
     crate::kprint!("\n\x1b[96m[chat {} {:?}]\x1b[0m ", id, api);
+    if api == http::Api::OpenAiResponses {
+        return serve_responses(conn, epoch, req, id, &model_j);
+    }
 
     if req.stream {
         let ctype = if api == http::Api::OpenAiChat { "text/event-stream" } else { "application/x-ndjson" };
@@ -1733,7 +2092,7 @@ fn serve_chat(conn: usize, epoch: u64, body: &[u8], api: http::Api) {
             // Ragionamento: reasoning_content (OpenAI), thinking (Ollama).
             let (ok, ol) = if reasoning { ("reasoning_content", "thinking") } else { ("content", "content") };
             let line = match api {
-                http::Api::OpenAiChat => openai_chunk(&format!("{{\"{}\":\"{}\"}}", ok, piece), "null"),
+                http::Api::OpenAiChat | http::Api::OpenAiResponses => openai_chunk(&format!("{{\"{}\":\"{}\"}}", ok, piece), "null"),
                 http::Api::OllamaChat => format!(
                     "{{\"model\":\"{}\",\"created_at\":\"{}\",\"message\":{{\"role\":\"assistant\",\"content\":\"\",\"{}\":\"{}\"}},\"done\":false}}\n",
                     model_j,
