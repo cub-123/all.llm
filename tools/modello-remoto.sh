@@ -39,10 +39,11 @@ kill $web 2>/dev/null || true
 # SOLO_INVIO=1: solo nell'archivio, senza caricarlo (per esempio un modulo visivo mmproj).
 [ "${SOLO_INVIO:-0}" = 1 ] && { echo "$name nell'archivio"; exit 0; }
 # Contesto facoltativo: CONTESTO=32768 tools/modello-remoto.sh ... (0 = automatico).
+# IMMAGINI=0: senza il modulo visivo (più VRAM per il contesto); IMMAGINI=1: con.
 ctx="${CONTESTO:-0}"
 modello() { python3 -c 'import json,sys; print(json.dumps(json.loads(sys.argv[1]).get("modello")))' "$1"; }
 prima=$(modello "$(stato)")
-if [ "$ctx" = 0 ]; then body="$name"; else body="{\"file\":\"$name\",\"contesto\":$ctx}"; fi
+body=$(python3 -c 'import json,sys; d={"file":sys.argv[1],"contesto":int(sys.argv[2])}; d.update({} if sys.argv[3]=="" else {"immagini":sys.argv[3]=="1"}); print(json.dumps(d))' "$name" "$ctx" "${IMMAGINI:-}")
 acurl -s --max-time 10 -X POST --data "$body" "$api/api/carica" >/dev/null
 for _ in $(seq 1 600); do
     s=$(stato)

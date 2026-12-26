@@ -22,7 +22,12 @@ mod qwen4;
 mod file;
 #[path = "ai_visione.rs"]
 mod vision;
-pub use vision::{gpu_test as vision_gpu_test, loaded_file as vision_file};
+pub use vision::{enabled as vision_enabled, gpu_test as vision_gpu_test, loaded_file as vision_file};
+
+/// Scelta del modulo visivo per i prossimi caricamenti (dal gestore HTTP: solo un atomico).
+pub fn set_vision(on: bool) {
+    vision::ENABLED.store(on, Ordering::Relaxed);
+}
 pub use file::progress_json as load_progress_json;
 
 /// Le CPU del sistema come esecutore parallelo per il motore.
@@ -322,12 +327,13 @@ pub fn largest_after_unload() -> u64 {
 const LAST_MODEL: &str = "impostazioni/ultimo-modello";
 static LAST_SAVED: Mutex<String> = Mutex::new(String::new());
 
-/// Ricorda il modello caricato, per ricaricarlo all'avvio (solo con l'archivio sull'SSD).
+/// Ricorda il modello caricato, per ricaricarlo all'avvio (solo con l'archivio sull'SSD):
+/// nome, contesto chiesto e scelta del modulo visivo.
 fn remember_model(name: &str, ctx: usize) {
     if !crate::disco::archive_ready() || !http::FILES.lock().iter().any(|f| f.name == name && f.disk.is_some()) {
         return;
     }
-    let text = format!("{}\n{}\n", name, ctx);
+    let text = format!("{}\n{}\n{}\n", name, ctx, if vision::enabled() { "immagini" } else { "senza-immagini" });
     if *LAST_SAVED.lock() == text {
         return;
     }
@@ -345,6 +351,7 @@ pub fn autoload() {
     let mut it = text.lines();
     let name = String::from(it.next().unwrap_or("").trim());
     let ctx = it.next().and_then(|c| c.trim().parse().ok()).unwrap_or(0);
+    vision::ENABLED.store(it.next().map(str::trim) != Some("senza-immagini"), Ordering::Relaxed);
     *LAST_SAVED.lock() = text.clone();
     if name.is_empty() || !http::FILES.lock().iter().any(|f| f.name == name) {
         return;

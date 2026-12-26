@@ -666,12 +666,13 @@ fn handle(
         ("POST", "/api/carica") => {
             let name = body_text_or_field(body, "file");
             // Contesto facoltativo: {"file": ..., "contesto": 32768} (0 o assente = automatico).
-            let ctx = core::str::from_utf8(body)
-                .ok()
-                .and_then(|t| crate::json::parse(t.trim()).ok())
-                .and_then(|j| j.get("contesto").and_then(|v| v.as_f64()))
-                .filter(|v| *v > 0.0)
-                .unwrap_or(0.0) as usize;
+            let j = core::str::from_utf8(body).ok().and_then(|t| crate::json::parse(t.trim()).ok());
+            let ctx = j.as_ref().and_then(|j| j.get("contesto").and_then(|v| v.as_f64())).filter(|v| *v > 0.0).unwrap_or(0.0) as usize;
+            // "immagini": false = senza il modulo visivo (più VRAM per il contesto); assente =
+            // la scelta di prima. Vale per questo caricamento e per i successivi.
+            if let Some(v) = j.as_ref().and_then(|j| j.get("immagini")).and_then(|v| v.as_bool()) {
+                crate::ai::set_vision(v);
+            }
             if FILES.lock().iter().any(|f| f.name == name) {
                 actions.push(Action::Load(name, ctx));
                 json_response("202 Accepted", "{\"ok\":true}")

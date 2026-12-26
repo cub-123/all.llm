@@ -162,7 +162,9 @@
       <option value="65536">65536 token</option><option value="131072">131072 token</option>
       <option value="262144">262144 token</option><option value="524288">524288 token</option>
       <option value="1048576">1048576 token</option>
-    </select></label></p>
+    </select></label>
+    <label style="margin-left:14px" title="Senza il modulo visivo il modello non legge le immagini, ma la sua memoria sulla GPU va al contesto (Muse-Glimmer sulla RTX 4090: 893184 token invece di 663552)">
+      <input type="checkbox" id="vis" style="flex:none" checked> leggi le immagini (modulo visivo)</label></p>
     <table id="files"><tr><td class="dim">nessun file</td></tr></table>
     <p><small>Compatibilità: formato e architettura supportati dal motore, memoria libera e velocità stimata dalla banda della memoria (sulla GPU AMD se pronta, altrimenti sulla CPU).<br>
     API per altri programmi: OpenAI <code id="ep1">http://…/v1</code> &middot; Ollama <code id="ep2">http://…:11434</code></small></p>
@@ -242,6 +244,8 @@ async function aggiorna() {
     const host = location.hostname, pr = acc.configurato ? 'https://' : location.protocol + '//';
     $('ep1').textContent = pr + host + '/v1'; $('ep2').textContent = pr + host + ':11434';
     loaded = s.modello;
+    // La casella segue la scelta in uso (quella dell'ultimo caricamento), se non la si sta cambiando.
+    if (typeof s.immagini === 'boolean' && document.activeElement != $('vis') && !visToccata) $('vis').checked = s.immagini;
     const cl = s.caricamento;
     $('mod').textContent = cl ? 'caricamento di ' + cl.file + ' dall\'SSD: ' + Math.floor(100 * cl.letti / Math.max(cl.totale, 1)) + ' % di ' + gib(cl.totale) :
       loaded ? loaded.nome + ' · contesto ' + loaded.contesto + (loaded.dispositivo ? ' · su ' + loaded.dispositivo : '') + (loaded.token_al_secondo ? ' · ' + loaded.token_al_secondo + ' token/s' : '') + (s.visione ? ' · legge le immagini' : '') :
@@ -290,11 +294,12 @@ async function aggiorna() {
   } catch (e) {}
 }
 
-let caricando = '', caricandoDa = 0, mselKey = '';
+let caricando = '', caricandoDa = 0, mselKey = '', visToccata = false;
+$('vis').onchange = () => visToccata = true;
 async function carica(nome) {
   if (!nome) return;
-  caricando = nome; caricandoDa = Date.now();
-  await fetch('/api/carica', {method:'POST', body: JSON.stringify({file: nome, contesto: +$('ctx').value})});
+  caricando = nome; caricandoDa = Date.now(); visToccata = false;
+  await fetch('/api/carica', {method:'POST', body: JSON.stringify({file: nome, contesto: +$('ctx').value, immagini: $('vis').checked})});
   $('mod').textContent = 'caricamento di ' + nome + '…';
   mselKey = '';
 }

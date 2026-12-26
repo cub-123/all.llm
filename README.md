@@ -219,6 +219,9 @@ curl -X POST -d '{"fonte":"hf","repo":"Qwen/Qwen3-0.6B-GGUF","file":"Qwen3-0.6B-
 curl -X POST -d '{"fonte":"ollama","modello":"qwen3","tag":"0.6b"}' http://<ip-allm>/api/scarica
 tools/modello-remoto.sh http://<ip-allm> build/modelli/Qwen3-0.6B-Q8_0.gguf   # file locale, scaricato e caricato
 curl -X POST --data "Qwen3-0.6B-Q8_0.gguf" http://<ip-allm>/api/carica
+# contesto scelto (0 = il più grande che entra) e senza il modulo visivo: niente immagini,
+# ma la sua VRAM va al contesto (Muse-Glimmer sulla RTX 4090: 893 184 token invece di 663 552)
+curl -X POST -d '{"file":"Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf","contesto":0,"immagini":false}' http://<ip-allm>/api/carica
 curl http://<ip-allm>/v1/chat/completions -d '{"messages":[{"role":"user","content":"Ciao!"}]}'
 curl http://<ip-allm>:11434/api/chat -d '{"model":"Qwen3-0.6B-Q8_0","messages":[{"role":"user","content":"Ciao!"}]}'
 ```

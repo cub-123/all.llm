@@ -50,10 +50,19 @@ fn find_for(arch: &str) -> Option<http::MemFile> {
     candidates.into_iter().find(|f| projector_of(f) == Some(arch))
 }
 
+/// Scelta dell'utente: caricare il modulo visivo con il modello (`POST /api/carica` con
+/// "immagini", casella della pagina; ricordata con l'ultimo modello). Senza, la sua VRAM
+/// resta al contesto (Muse-Glimmer sulla RTX 4090: 893 184 token invece di 663 552).
+pub static ENABLED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
+pub fn enabled() -> bool {
+    ENABLED.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 /// VRAM da lasciare al modulo visivo quando si carica il modello di testo `arch` sulla GPU
 /// NVIDIA: pesi (Q8_0 riallineato: + 8 %) e lavoro di un'immagine grande.
 pub(super) fn reserve_for(arch: &str) -> u64 {
-    if !matches!(arch, "muse-glimmer" | "qwen4exp") || !crate::nvidia::llm_ready() {
+    if !enabled() || !matches!(arch, "muse-glimmer" | "qwen4exp") || !crate::nvidia::llm_ready() {
         return 0;
     }
     find_for(arch).map_or(0, |f| f.len * 108 / 100 + (512 << 20))
@@ -101,9 +110,9 @@ pub(super) fn header_of(f: &http::MemFile) -> Option<Header> {
     r
 }
 
-/// Nell'archivio c'è un modulo visivo per l'architettura `arch`.
+/// Nell'archivio c'è un modulo visivo per l'architettura `arch` (e l'utente lo vuole).
 pub(super) fn has_projector(arch: &str) -> bool {
-    matches!(arch, "muse-glimmer" | "qwen4exp") && find_for(arch).is_some()
+    enabled() && matches!(arch, "muse-glimmer" | "qwen4exp") && find_for(arch).is_some()
 }
 
 /// Toglie il modulo visivo (con il modello).
@@ -121,6 +130,9 @@ pub(super) fn load_for(arch: &str) -> String {
     let Some(f) = find_for(arch) else {
         return String::from("; immagini: manca il modulo visivo (file mmproj del modello)");
     };
+    if !enabled() {
+        return format!("; immagini: modulo visivo {} non caricato per scelta (più VRAM per il contesto)", f.name);
+    }
     let t0 = cpu::rdtsc();
     let res = file::read_model(core::slice::from_ref(&f)).and_then(|(g, mem)| {
         let v = Vision::load(&g)?;
@@ -164,7 +176,11 @@ pub fn loaded_file() -> Option<String> {
 /// colonne e righe di token.
 pub(super) fn encode(bytes: &[u8]) -> Result<(Vec<f32>, usize, usize), String> {
     let mut g = VISION.lock();
-    let ve = g.as_mut().ok_or("il modello caricato non ha il modulo visivo (file mmproj): le immagini non si possono leggere")?;
+    let ve = g.as_mut().ok_or(if enabled() {
+        "il modello caricato non ha il modulo visivo (file mmproj): le immagini non si possono leggere"
+    } else {
+        "il modello è caricato senza il modulo visivo (scelta \"leggi le immagini\" disattivata): le immagini non si possono leggere"
+    })?;
     let mut h = crate::sha256::Sha256::new();
     h.update(bytes);
     let key = h.finish();
