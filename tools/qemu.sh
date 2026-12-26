@@ -69,6 +69,33 @@ net_checks() {
     grep -q "Ollama is running" <<<"$page" || { net_result="porta Ollama: risposta non valida"; return; }
     page=$(curl -sf --max-time 5 "http://127.0.0.1:${ALLM_OLLAMA_PORT:-18434}/api/tags") || { net_result="Ollama /api/tags non raggiungibile"; return; }
     grep -q '"models"' <<<"$page" || { net_result="Ollama /api/tags non valido"; return; }
+    # App create dall'AI (senza modello: codice già scritto): creazione, dati, nuova
+    # versione, annullamento, eliminazione.
+    local appres
+    appres=$(python3 -I - "$api" <<'PY'
+import json, sys, urllib.request
+api = sys.argv[1]
+def call(path, body=None):
+    req = urllib.request.Request(api + path, data=None if body is None else json.dumps(body).encode(), headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=10) as r:
+        return json.load(r)
+try:
+    a = call("/api/app", {"descrizione": "prova", "codice": "<!DOCTYPE html><html><head><title>Prova QEMU</title></head><body>v1</body></html>"})["app"]
+    assert a["id"] == "prova-qemu" and a["versione"] == 1, a
+    call("/api/app/prova-qemu/dati", {"chiave": "conteggio", "valore": {"n": 3, "testo": "è ok"}})
+    assert call("/api/app/prova-qemu/dati?chiave=conteggio")["valore"] == {"n": 3, "testo": "è ok"}
+    assert call("/api/app/prova-qemu/dati")["chiavi"] == ["conteggio"]
+    assert call("/api/app/prova-qemu/codice", {"codice": "<html><body>v2</body></html>"})["app"]["versione"] == 2
+    assert call("/api/app/prova-qemu/annulla", {})["app"]["versione"] == 1
+    assert "v1" in call("/api/app/prova-qemu")["codice"]
+    call("/api/app/prova-qemu/elimina", {})
+    assert call("/api/app")["app"] == []
+    print("ok")
+except Exception as e:
+    print("errore:", repr(e)[:300])
+PY
+)
+    [ "$appres" = "ok" ] || { net_result="API delle app: $appres"; return; }
     mkdir -p "$build/web"
     [ -f "$build/web/prova.bin" ] || head -c $((64 * 1024 * 1024)) /dev/urandom > "$build/web/prova.bin"
     local want; want=$(sha256sum "$build/web/prova.bin" | cut -d' ' -f1)
@@ -235,7 +262,7 @@ test)
     show_log "$build/serial.log"
     [ "$result" = ok ] || { echo "PROVA FALLITA (avvio): $result" >&2; exit 1; }
     [ "$net_result" = ok ] || { echo "PROVA FALLITA (rete): $net_result" >&2; exit 1; }
-    echo "OK rete: DHCP, pagina web, API e download di 64 MiB con SHA-256 corretto${https_note:-}"
+    echo "OK rete: DHCP, pagina web, API (anche delle app) e download di 64 MiB con SHA-256 corretto${https_note:-}"
     echo "OK ${https_all:-}"
     echo "${access_note:-}"
     echo "OK prova della memoria con la rete attiva: ${memtest_note:-}"

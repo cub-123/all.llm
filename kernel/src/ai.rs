@@ -1335,6 +1335,7 @@ pub fn run_job(job: http::Action) {
             }
         }
         http::Action::Chat { conn, epoch, body, api } => serve_chat(conn, epoch, &body, api),
+        http::Action::App(job) => crate::app::run(job),
         http::Action::Delete(name) => {
             if loaded_file().as_deref() == Some(name.as_str()) {
                 unload_all();

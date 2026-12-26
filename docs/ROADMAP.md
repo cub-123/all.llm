@@ -386,11 +386,25 @@ Prima scheda: Radeon RX 580 8 GB (Polaris, GCN 4, gfx803) del vecchio PC di prov
 - Divisione del modello per strati tra più GPU (anche NVIDIA + AMD + CPU).
 - Poi parallelismo tensoriale con trasferimenti PCIe peer-to-peer, se supportati.
 
-## Fase 8 — App create dall'AI ⏳
+## Fase 8 — App create dall'AI ✅
 
-- Ambiente isolato in cui girano programmi scritti dal modello (scelta da fare
-  tra un interprete WebAssembly e un linguaggio di scripting incorporato).
-- Le app compaiono nell'interfaccia web e possono usare il modello.
+- ✅ Un'app è una pagina HTML (CSS e JavaScript nel file) scritta dal modello caricato a
+  partire da una descrizione, e modificata chiedendolo al modello (riscrive tutto il file;
+  la versione precedente resta per annullare). Tutte le app in un file dell'archivio
+  dell'SSD (`impostazioni/app`), il lavoro del modello nel ciclo principale (`app.rs`).
+- ✅ Ambiente isolato: il browser. L'app gira in un iframe con `sandbox` senza
+  `allow-same-origin` e una regola CSP senza connessioni: niente internet, cookie,
+  sessione, `localStorage` né pagina principale (provato in Chrome). Con all.llm parla solo
+  con `postMessage` verso la pagina, che esegue le richieste con la sessione dell'utente:
+  oggetto `allm` con `chat` (il modello, anche a pezzi), `storage` (dati dell'app, al
+  massimo 1 MiB, sull'SSD) e `info`.
+- ✅ Le app compaiono nella pagina (sezione «App create dall'AI», collegamento diretto
+  `#app=id`) e si possono creare anche dagli agenti (`POST /api/app`).
+- Provato con Muse-Glimmer sul vecchio PC: lista della spesa con ricette dal modello
+  (5190 token in 107 s), modifica «aggiungi una nota a ogni prodotto» (119 s), dati e app
+  ritrovati dopo un riavvio.
+- Da fare: programmi che girano nel sistema senza il browser (attività pianificate), per
+  esempio con un interprete WebAssembly.
 
 ## Trasversali
 

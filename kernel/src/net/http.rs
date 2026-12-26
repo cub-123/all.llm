@@ -144,6 +144,8 @@ pub enum Action {
     /// Prova della RAM per `secs` secondi; con `all` toglie prima il modello caricato
     /// (più memoria da provare) e lo ricarica alla fine.
     MemTest { secs: u64, all: bool },
+    /// App create dall'AI: il modello scrive o modifica un'app (`app::run`).
+    App(crate::app::AppJob),
 }
 
 struct Conn {
@@ -486,6 +488,7 @@ fn need(method: &str, path: &str) -> Need {
         | ("POST", "/v1/responses")
         | ("POST", "/api/carica") => Need::User,
         (_, p) if p == "/api/utente" || p.starts_with("/api/utente/") => Need::User,
+        (_, p) if p == "/api/app" || p.starts_with("/api/app/") => Need::User,
         _ => Need::Admin,
     }
 }
@@ -643,6 +646,11 @@ fn handle(
             None => auth_error("401 Unauthorized", p, "accesso richiesto"),
         },
         (m, p) if p == "/api/utenti" || p.starts_with("/api/utenti/") => out(crate::accessi::admin(m, p, body)),
+        // App create dall'AI.
+        (m, p) if p == "/api/app" || p.starts_with("/api/app/") => match &ctx.who {
+            Some(w) => out(crate::app::api(w, m, p, query, body, actions)),
+            None => auth_error("401 Unauthorized", p, "accesso richiesto"),
+        },
         // Certificato dell'autorità di all.llm, da installare sui PC che usano l'HTTPS.
         ("GET", "/ca.crt") | ("GET", "/ca.pem") => {
             // Tutti e due in PEM: update-ca-certificates (Ubuntu) ignora in silenzio i file DER,

@@ -57,9 +57,15 @@ hardware diverso:
 >   Q3_K, Q4_K, Q5_K, Q6_K, IQ4_XS, Q8_0, F16 sulla GPU NVIDIA (tutti tranne F16 anche
 >   con la domanda a blocchi sulle unità tensoriali).
 >   Architetture: Llama, Qwen2/Qwen2.5, Qwen3.
+> - **App create dall'AI**: nella pagina si descrive un'app («una lista della spesa che
+>   suggerisce ricette») e il modello caricato la scrive (una pagina HTML con CSS e
+>   JavaScript); si modifica chiedendolo al modello, con l'annullamento dell'ultima
+>   modifica. Le app girano nel browser in un riquadro isolato (niente internet, cookie o
+>   sessione) e usano all.llm solo con l'oggetto `allm`: `allm.chat` (il modello) e
+>   `allm.storage` (dati propri, salvati sull'SSD).
 >
-> Prossime tappe (velocità sulla GPU NVIDIA, più GPU insieme, archivio dei modelli su disco,
-> nuove architetture, app create dall'AI): vedi [docs/ROADMAP.md](docs/ROADMAP.md).
+> Prossime tappe (più conversazioni insieme, velocità sulla GPU NVIDIA, più GPU insieme,
+> nuove architetture): vedi [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## Cosa fa oggi
 
@@ -193,6 +199,13 @@ riassumere la conversazione. A ogni passo all.llm riusa la parte della conversaz
 elaborata (`cached_tokens` nelle risposte), anche quando OpenCode riscrive in modo diverso la
 risposta precedente o chiede in mezzo il titolo della sessione: solo i token nuovi si
 elaborano.
+
+**App create dall'AI dagli agenti**: oltre alla pagina, un programma può creare un'app con
+il codice già scritto (`POST /api/app` con `{"nome": "...", "descrizione": "...", "codice":
+"<!DOCTYPE html>..."}`), chiederla al modello (`{"descrizione": "..."}`), modificarla
+(`POST /api/app/<id>/modifica` con `{"richiesta": "..."}` o `/codice` con il codice nuovo),
+annullare l'ultima modifica (`/annulla`) ed eliminarla (`/elimina`); `GET /api/app` dà
+l'elenco e lo stato del lavoro del modello, `GET /api/app/<id>` il codice.
 
 **Aider** (provato con la 0.86.2, formati di modifica `whole` e `diff`, a flusso e no):
 

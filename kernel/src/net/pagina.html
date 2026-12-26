@@ -54,9 +54,19 @@
   pre { white-space:pre-wrap; overflow-wrap:anywhere; font-size:12px; background:#8881; padding:8px; border-radius:6px; margin:6px 0; }
   ol { margin:6px 0; padding-left:20px; } ol li { margin:4px 0; }
   label { display:inline-flex; align-items:center; gap:6px; }
+  #appview { position:fixed; inset:0; z-index:10; background:var(--bg); display:flex; flex-direction:column; }
+  #appview .bar2 { display:flex; gap:8px; align-items:center; padding:8px 12px; border-bottom:1px solid #8883; flex-wrap:wrap; }
+  #appview .bar2 input { min-width:200px; }
+  #appframe { flex:1; width:100%; border:0; background:#fff; }
 </style>
 </head>
 <body>
+<div id="appview" hidden>
+  <div class="bar2"><b id="apptitle"></b><span id="appinfo" class="dim"></span>
+    <form id="appmodf" style="flex:1;min-width:240px"><input id="appchg" placeholder="Cosa cambiare? Il modello riscrive l'app (per esempio «aggiungi un pulsante per svuotare la lista»)"><button id="appmod">Modifica</button></form>
+    <button class="sec" id="appundo">Annulla l'ultima modifica</button><button class="sec" id="appsrc">Scarica il codice</button><button class="sec" id="appclose">Chiudi</button></div>
+  <iframe id="appframe" sandbox="allow-scripts allow-forms allow-modals allow-downloads" title="App"></iframe>
+</div>
 <header><h1>all<span>.llm</span></h1><p>Sistema operativo AI senza sistema operativo &middot; versione <span id="ver">-</span> &middot; attivo da <span id="up">-</span></p>
   <span style="margin-left:auto;display:flex;gap:8px;align-items:baseline;flex-wrap:wrap"><span id="who" class="dim"></span>
   <button id="account" class="sec" hidden>Account</button><button id="logout" class="sec" hidden>Esci</button>
@@ -134,6 +144,13 @@
         <input type="file" id="imgfile" accept="image/png,image/jpeg" multiple hidden></div>
     </form>
     <div id="imgs" title="Immagini allegate al prossimo messaggio (clic per toglierle)"></div>
+  </section>
+  <section class="wide"><h2><span>App create dall'AI</span><span id="appstato" class="dim" style="text-transform:none;letter-spacing:0"></span></h2>
+    <div id="applist" class="dim">-</div>
+    <form id="appform" style="margin-top:10px">
+      <textarea id="appdesc" rows="2" placeholder="Descrivi l'app da creare: per esempio «una lista della spesa divisa per reparti» o «un quiz di storia con le domande fatte dal modello». La scrive il modello caricato."></textarea>
+      <button id="appnew">Crea l'app</button>
+    </form>
   </section>
   <section class="wide"><h2><span>Modelli</span><span id="fit" class="dim" style="text-transform:none;letter-spacing:0"></span></h2>
     <div class="tabs admin-only"><button class="tab on" data-t="ol">Ollama</button><button class="tab" data-t="hf">Hugging Face</button><button class="tab" data-t="url">Indirizzo</button></div>
@@ -645,9 +662,133 @@ $('spegni').onclick = async () => {
       '<p>Lo spegnimento è stato chiesto. Per riaccendere il PC usa il pulsante di accensione.</p></section></main>';
   } catch (e) { alert('Errore: ' + e.message); }
 };
+// --- App create dall'AI ---
+// L'app gira in un iframe con sandbox (senza allow-same-origin: niente cookie, sessione né
+// pagina principale) e una regola CSP senza connessioni; parla con all.llm solo con
+// postMessage verso questa pagina, che esegue le richieste (modello e dati dell'app).
+let appCur = null, appCode = '', appJob = null, appPoll = null;
+const APP_CSP = "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; form-action 'none'";
+const APP_BRIDGE = "<script>(()=>{let n=0;const w=new Map();addEventListener('message',e=>{if(e.source!==parent)return;const m=e.data||{};const p=w.get(m.id);if(!p)return;" +
+  "if('token' in m){p.t&&p.t(m.token);return}w.delete(m.id);m.ok?p.r(m.result):p.j(new Error(m.error||'errore'))});" +
+  "const call=(op,args,t)=>new Promise((r,j)=>{const id=++n;w.set(id,{r,j,t});parent.postMessage({allm:1,id,op,args},'*')});" +
+  "window.allm=Object.freeze({chat:(messages,o={})=>call('chat',{messages,temperature:o.temperature,maxTokens:o.maxTokens,stream:typeof o.onToken==='function'},o.onToken)," +
+  "storage:Object.freeze({get:k=>call('get',{key:String(k)}),set:(k,v)=>call('set',{key:String(k),value:v===undefined?null:v}),remove:k=>call('set',{key:String(k),value:null}),keys:()=>call('keys',{})})," +
+  "info:()=>call('info',{})})})();<\/script>";
+function appDoc(code) {
+  const head = '<meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="' + APP_CSP + '">' + APP_BRIDGE;
+  const m = code.match(/<head[^>]*>/i);
+  return m ? code.slice(0, m.index + m[0].length) + head + code.slice(m.index + m[0].length)
+           : '<!DOCTYPE html><html><head>' + head + '</head><body>' + code + '</body></html>';
+}
+async function apps() {
+  let j; try { const r = await fetch('/api/app'); if (!r.ok) return; j = await r.json(); } catch (e) { return; }
+  const L = j.lavoro;
+  // Fine di un lavoro: esito, e l'app aperta si ricarica se è quella modificata.
+  if (appJob && L && !L.in_corso) {
+    if (L.ok && appCur && L.id === appCur.id) apriApp(appCur.id);
+    $('appinfo').textContent = appCur ? 'versione ' + appCur.versione : '';
+  }
+  appJob = L && L.in_corso ? L : null;
+  $('appstato').innerHTML = L ? (L.in_corso ? 'il modello sta scrivendo (' + L.token + ' token)…'
+    : '<span class="' + (L.ok ? 'ok' : 'warn') + '">' + esc(L.esito) + '</span>') : (j.ssd ? '' : 'senza SSD le app restano fino al riavvio');
+  if (appJob && appCur && L.id === appCur.id) $('appinfo').textContent = 'il modello sta riscrivendo l\'app (' + L.token + ' token)…';
+  $('appnew').disabled = !!appJob || !j.modello; $('appmod').disabled = !!appJob || !j.modello;
+  $('appnew').title = j.modello ? '' : 'carica prima un modello';
+  $('applist').innerHTML = j.app.length ? '<table class="list">' + j.app.map(a =>
+      '<tr><td><b>' + esc(a.nome) + '</b><br><small>' + esc(a.descrizione) + '</small></td><td class="dim">versione ' + a.versione +
+      (a.autore ? ' · ' + esc(a.autore) : '') + '<br>' + quando(a.aggiornata) + '</td><td class="r"><button class="sec" onclick="apriApp(\'' + esc(a.id) +
+      '\')">Apri</button> <button class="sec" onclick="eliminaApp(\'' + esc(a.id) + '\')">Elimina</button></td></tr>').join('') + '</table>'
+    : '<span class="dim">Nessuna app: descrivine una qui sotto e la scrive il modello caricato.</span>';
+  clearTimeout(appPoll);
+  if (appJob) appPoll = setTimeout(apps, 1500);
+}
+async function apriApp(id) {
+  const r = await fetch('/api/app/' + encodeURIComponent(id)); const j = await r.json().catch(() => ({}));
+  if (!r.ok) { alert(j.errore || r.statusText); return; }
+  appCur = j.app; appCode = j.codice;
+  $('apptitle').textContent = appCur.nome; $('appinfo').textContent = 'versione ' + appCur.versione;
+  $('appundo').disabled = !appCur.annullabile;
+  $('appframe').srcdoc = appDoc(appCode); $('appview').hidden = false;
+  if (location.hash !== '#app=' + id) history.replaceState(null, '', '#app=' + id);
+}
+$('appclose').onclick = () => { $('appview').hidden = true; $('appframe').srcdoc = ''; appCur = null; history.replaceState(null, '', location.pathname); };
+$('appsrc').onclick = () => {
+  const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([appCode], {type: 'text/html'}));
+  a.download = appCur.id + '.html'; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+};
+$('appundo').onclick = async () => {
+  if (!appCur || !confirm('Tornare alla versione precedente di «' + appCur.nome + '»?')) return;
+  const r = await post('/api/app/' + encodeURIComponent(appCur.id) + '/annulla', {}); const j = await r.json().catch(() => ({}));
+  if (!r.ok) { alert(j.errore || r.statusText); return; }
+  apriApp(appCur.id); apps();
+};
+async function eliminaApp(id) {
+  if (!confirm('Eliminare l\'app e i suoi dati?')) return;
+  const r = await post('/api/app/' + encodeURIComponent(id) + '/elimina', {}); const j = await r.json().catch(() => ({}));
+  if (!r.ok) alert(j.errore || r.statusText);
+  apps();
+}
+$('appform').onsubmit = async e => {
+  e.preventDefault(); const d = $('appdesc').value.trim(); if (!d) return;
+  const r = await post('/api/app', {descrizione: d}); const j = await r.json().catch(() => ({}));
+  if (!r.ok) { alert(j.errore || r.statusText); return; }
+  $('appdesc').value = ''; apps();
+};
+$('appmodf').onsubmit = async e => {
+  e.preventDefault(); const q = $('appchg').value.trim(); if (!q || !appCur) return;
+  const r = await post('/api/app/' + encodeURIComponent(appCur.id) + '/modifica', {richiesta: q}); const j = await r.json().catch(() => ({}));
+  if (!r.ok) { alert(j.errore || r.statusText); return; }
+  $('appchg').value = ''; apps();
+};
+// Richieste dell'app aperta (solo dal suo iframe).
+async function appChat(a, onTok) {
+  const msgs = (Array.isArray(a.messages) ? a.messages : []).filter(x => x && typeof x.content === 'string')
+    .map(x => ({role: ['system', 'user', 'assistant'].includes(x.role) ? x.role : 'user', content: x.content}));
+  if (!msgs.length) throw new Error('messaggi mancanti');
+  const body = {messages: msgs, stream: !!a.stream, temperature: typeof a.temperature === 'number' ? a.temperature : 0.7,
+    max_tokens: Math.min(Math.max(+a.maxTokens || 1024, 1), 8192)};
+  const res = await fetch('/v1/chat/completions', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
+  if (!res.ok) { const e = await res.json().catch(() => ({})); throw new Error((e.error && e.error.message) || res.statusText); }
+  if (!a.stream) { const j = await res.json(); return (j.choices[0].message.content) || ''; }
+  const reader = res.body.getReader(), dec = new TextDecoder(); let buf = '', text = '';
+  for (;;) {
+    const {done, value} = await reader.read(); if (done) break;
+    buf += dec.decode(value, {stream: true}); let i;
+    while ((i = buf.indexOf('\n\n')) >= 0) {
+      const ev = buf.slice(0, i); buf = buf.slice(i + 2);
+      if (!ev.startsWith('data: ')) continue; const data = ev.slice(6); if (data === '[DONE]') continue;
+      const j = JSON.parse(data); if (j.error) throw new Error(j.error.message);
+      const c = j.choices && j.choices[0] && j.choices[0].delta && j.choices[0].delta.content;
+      if (c) { text += c; onTok(c); }
+    }
+  }
+  return text;
+}
+window.addEventListener('message', async e => {
+  const f = $('appframe');
+  if (!appCur || !f.contentWindow || e.source !== f.contentWindow) return;
+  const m = e.data; if (!m || m.allm !== 1 || typeof m.id !== 'number') return;
+  const send = x => f.contentWindow && f.contentWindow.postMessage(Object.assign({id: m.id}, x), '*');
+  const base = '/api/app/' + encodeURIComponent(appCur.id), a = m.args || {};
+  const json = async r => { const j = await r.json().catch(() => ({})); if (!r.ok || j.ok === false) throw new Error(j.errore || r.statusText); return j; };
+  try {
+    let result = null;
+    if (m.op === 'get') result = (await json(await fetch(base + '/dati?chiave=' + encodeURIComponent(a.key)))).valore;
+    else if (m.op === 'set') await json(await post(base + '/dati', {chiave: a.key, valore: a.value === undefined ? null : a.value}));
+    else if (m.op === 'keys') result = (await json(await fetch(base + '/dati'))).chiavi;
+    else if (m.op === 'info') result = {modello: $('mod').textContent, utente: acc.utente ? chi(acc.utente) : ''};
+    else if (m.op === 'chat') result = await appChat(a, t => send({token: t}));
+    else throw new Error('operazione sconosciuta');
+    send({ok: true, result});
+  } catch (err) { send({ok: false, error: String(err.message || err)}); }
+});
+
 const timer = setInterval(aggiorna, 1500);
 accesso().then(() => {
   aggiorna(); if (isAdmin()) ollama();
+  apps();
+  // #app=id: apre subito l'app.
+  if (location.hash.startsWith('#app=')) apriApp(decodeURIComponent(location.hash.slice(5)));
   // Collegamenti diretti: #configura (procedura dell'accesso), #account (chiavi e password).
   if (location.hash == '#configura' && !acc.configurato) { setupOpen = true; accesso(); }
   if (location.hash == '#account' && acc.utente) apriAccount();
