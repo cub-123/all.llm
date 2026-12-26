@@ -192,6 +192,18 @@ elaborata (`cached_tokens` nelle risposte), anche quando OpenCode riscrive in mo
 risposta precedente o chiede in mezzo il titolo della sessione: solo i token nuovi si
 elaborano.
 
+**Aider** (provato con la 0.86.2, formati di modifica `whole` e `diff`, a flusso e no):
+
+```sh
+OPENAI_API_BASE=https://IP-RETE-LOCALE/v1 OPENAI_API_KEY=allm-... \
+  aider --model openai/Muse-Glimmer-1.5-30B-INT4-Q4_K --edit-format diff
+```
+
+Aider è in Python (httpx): se non usa i certificati del sistema, si aggiunge
+`SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt` (o il file dell'autorità di all.llm) al
+comando. Le richieste di Aider per i messaggi di commit non tolgono la conversazione dalla
+cache (domande di passaggio).
+
 **Codex CLI** (provato con la 0.180.0, API Responses `POST /v1/responses`, anche a flusso,
 con chiamate agli strumenti e ragionamento): in `~/.codex/config.toml`
 
