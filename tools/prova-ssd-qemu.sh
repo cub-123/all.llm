@@ -167,6 +167,12 @@ mcopy -o -i "$build/ssd.img@@1M" "$build/ssd-eccezione.tmp" ::/allm/test-eccezio
 rm -f "$build/ssd-eccezione.tmp"
 boot eccezione
 wait_log "ECCEZIONE CPU" 60
+# Il resto del messaggio (registri, poi il riavvio previsto) può arrivare un po' dopo sulla
+# seriale: su una macchina lenta (CI) controllarlo subito falliva a caso.
+for _ in $(seq 1 60); do
+    grep -q "riavvio automatico tra" "$log" && break
+    sleep 0.5
+done
 grep -q "riavvio automatico tra" "$log" || fail "dopo l'eccezione non è previsto il riavvio automatico"
 wait_exit 60
 echo "OK eccezione su PC installato: riavvio automatico"
