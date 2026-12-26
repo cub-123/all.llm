@@ -58,6 +58,13 @@ Legenda: ✅ fatto · 🔨 in corso · ⏳ da fare
   `OLLAMA_AUTH=1`), porta 80 che rimanda all'HTTPS, permessi utente/amministratore;
   chiave degli strumenti firmata con la chiave degli aggiornamenti. Provato in `make test`
   (anche le firme ed25519) e con il vero client ollama.
+- ✅ Riuso della cache KV con gli agenti (OpenCode): alla fine di ogni domanda gli anelli
+  degli strati a finestra (Muse-Glimmer, 52 MB) si copiano nella RAM di sistema; se il
+  client riscrive la risposta precedente si riparte da lì invece che da capo. Una domanda
+  breve e diversa in mezzo (il titolo della sessione) salva prima le posizioni che
+  sovrascrive e le rimette a posto dopo. Compito di OpenCode in quattro passi: dal
+  secondo passo riusati 10 843 token su 10 976, 11 638 su 11 665 (prima: da capo a ogni
+  passo).
 - ✅ Contesti fino a un milione di posizioni con la domanda a blocchi: i risultati parziali
   dell'attenzione dei 32 token stanno in 256 posti per testa (il pezzo da 256 posizioni c
   nel posto c % 256; oltre 65 536 posizioni ogni gruppo unisce più pezzi con il softmax

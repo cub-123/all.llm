@@ -56,6 +56,15 @@ struct Engine {
     /// conversazione successiva riparte dal primo punto diverso. Vuoto dopo ogni uso della
     /// cache fuori dalla chat (prove).
     cached: Mutex<Vec<u64>>,
+    /// Chiavi della domanda alla fine della quale sono stati copiati gli anelli degli strati
+    /// a finestra (`Gpu::ring_copy`); vale solo se è un prefisso di `cached`.
+    ring_keys: Vec<u64>,
+    /// Gli anelli sulla GPU contengono la coda di `cached` (no dopo una domanda di
+    /// passaggio: allora si riparte dalla loro copia).
+    ring_live: bool,
+    /// Domanda dell'ultima domanda di passaggio (per capire se il client è passato a
+    /// un'altra conversazione).
+    side_keys: Vec<u64>,
     /// Memoria del file letto dall'SSD (ultimo campo: si libera dopo il modello).
     _mem: Option<file::Resident>,
 }
@@ -70,6 +79,16 @@ pub(super) fn prompt_keys(ids: &[u32], img_pos: &[Option<(usize, usize)>], hashe
             None => t as u64,
         })
         .collect()
+}
+
+/// Conversazione in cache abbastanza lunga da proteggerla da una domanda di passaggio.
+const SIDE_MIN_PREV: usize = 2048;
+
+/// Errore della GPU durante una richiesta: si continua sulla CPU.
+fn gpu_fail(e: &mut Engine, err: String) -> String {
+    crate::warn!("GPU: {}; si continua sulla CPU", err);
+    e.gpu = None;
+    format!("errore della GPU ({}): riprova, ora risponde la CPU", err)
 }
 
 /// Lunghezza del prefisso comune.
@@ -122,6 +141,34 @@ impl Gpu {
                 nv.vram_bytes >> 20
             ),
             _ => String::new(),
+        }
+    }
+    /// Posizioni dell'anello degli strati a finestra sulla GPU (0 = nessun anello).
+    fn ring(&self) -> usize {
+        match self {
+            Gpu::Nvidia(g) | Gpu::Mixed { nv: g, .. } => g.ring(),
+            Gpu::Amd(_) => 0,
+        }
+    }
+    /// Copia (`save`) o ripristino degli anelli degli strati a finestra.
+    fn ring_copy(&self, save: bool) -> Result<u64, String> {
+        match self {
+            Gpu::Nvidia(g) | Gpu::Mixed { nv: g, .. } => g.ring_copy(save),
+            Gpu::Amd(_) => Ok(0),
+        }
+    }
+    /// Posizioni salvabili per una domanda di passaggio (0 = no: solo con il modello tutto
+    /// sulla GPU NVIDIA).
+    fn side_cap(&self) -> usize {
+        match self {
+            Gpu::Nvidia(g) => g.side_cap(),
+            _ => 0,
+        }
+    }
+    fn side_copy(&self, save: bool, base: usize, from: usize, to: usize) -> Result<u64, String> {
+        match self {
+            Gpu::Nvidia(g) => g.side_copy(save, base, from, to),
+            _ => Err(String::from("niente appoggio per le domande di passaggio")),
         }
     }
     fn ctx(&self) -> usize {
@@ -505,7 +552,7 @@ pub fn load(file_name: &str, ctx_req: usize) -> Result<String, String> {
         state.kv_bytes() >> 20,
         gpu_note
     );
-    let mut e = Engine { name, file: String::from(file_name), model, tok, state, gpu: None, ctx_req, cached: Mutex::new(Vec::new()), _mem: mem };
+    let mut e = Engine { name, file: String::from(file_name), model, tok, state, gpu: None, ctx_req, cached: Mutex::new(Vec::new()), ring_keys: Vec::new(), ring_live: true, side_keys: Vec::new(), _mem: mem };
     if let Some(g) = gpu {
         let kv8 = match &g {
             Gpu::Nvidia(n) | Gpu::Mixed { nv: n, .. } => n.kv8,
@@ -1034,15 +1081,57 @@ pub fn chat(
     let img_of = |i: usize| -> Option<&[f32]> { img_pos.get(i).copied().flatten().map(|(k, row)| &img_vec[k][row * n_embd..(row + 1) * n_embd]) };
     // Riuso della cache KV: si riparte dal primo punto diverso dalla conversazione
     // precedente (almeno l'ultimo token si rielabora, servono i suoi logit). Con l'anello
-    // degli strati a finestra (Muse-Glimmer) le posizioni più vecchie della finestra sono
-    // state sovrascritte: si riusa solo se la sequenza precedente stava nella finestra o se
-    // la nuova la continua.
+    // degli strati a finestra sulla GPU (Muse-Glimmer) le posizioni più vecchie sono state
+    // sovrascritte: il punto va bene solo se la sua finestra è ancora nell'anello;
+    // altrimenti si riparte dalla fine della domanda precedente con gli anelli copiati lì
+    // (il client può rendere la risposta precedente in modo diverso da come il modello
+    // l'ha generata: OpenCode con le chiamate agli strumenti), altrimenti da capo.
     let keys = prompt_keys(&ids, &img_pos, &image_hashes(images));
     let prev = core::mem::take(&mut *e.cached.lock());
+    let side_prev = core::mem::take(&mut e.side_keys);
     let mut start = common_prefix(&prev, &keys).min(keys.len().saturating_sub(1));
-    let swa = e.model.cfg.swa;
-    if swa > 0 && prev.len() > swa && start + 1 < prev.len() {
-        start = 0;
+    let ring = e.gpu.as_ref().map_or(0, |g| g.ring());
+    let win = e.model.cfg.swa;
+    // L'anello sulla GPU contiene la coda di `prev` (no dopo una domanda di passaggio).
+    let ring_live = e.ring_live;
+    let in_ring = |s: usize| ring == 0 || (ring_live && (prev.len() <= ring || (s + 1).saturating_sub(win) >= prev.len() - ring));
+    let mut restore = false;
+    if !in_ring(start) {
+        // Dagli anelli copiati alla fine della domanda precedente (lunga `ps`): si riparte dal
+        // primo punto diverso da quella domanda (anche un po' prima della fine: il modello di
+        // conversazione può rendere diversamente l'inizio della risposta), se la sua
+        // finestra è nella copia.
+        let ps = e.ring_keys.len();
+        let s = common_prefix(&e.ring_keys, &keys).min(keys.len().saturating_sub(1));
+        let snap_ok = ps > 0 && common_prefix(&e.ring_keys, &prev) == ps && (ps <= ring || (s + 1).saturating_sub(win) >= ps - ring);
+        if snap_ok && s > 0 && s <= start {
+            start = s;
+            restore = true;
+        } else {
+            start = 0;
+        }
+    }
+    // Domanda di passaggio: breve e diversa da una conversazione lunga già nella cache (con
+    // OpenCode il titolo della sessione, chiesto fra un passo e l'altro). Le posizioni degli
+    // strati senza anello che sovrascrive si salvano prima e si rimettono a posto dopo: la
+    // conversazione lunga resta riusabile (gli anelli dalla loro copia). Non se la domanda
+    // continua la domanda di passaggio precedente (il client è passato a un'altra
+    // conversazione).
+    let side_cap = e.gpu.as_ref().filter(|g| !g.cpu_embed()).map_or(0, |g| g.side_cap());
+    // (Continuazione: più lunga della domanda di passaggio e con quasi tutta quella dentro;
+    // la stessa domanda ripetuta resta di passaggio.)
+    let switched = !side_prev.is_empty()
+        && keys.len() > side_prev.len()
+        && common_prefix(&side_prev, &keys) * 10 >= side_prev.len() * 9
+        && common_prefix(&side_prev, &keys) > start;
+    // (prima posizione salvata, fine del salvataggio)
+    let mut side: Option<(usize, usize)> = None;
+    if side_cap > 0 && !switched && prev.len() >= SIDE_MIN_PREV && keys.len() * 2 <= prev.len() && keys.len() - start + 256 <= side_cap {
+        let end = keys.len().min(prev.len());
+        if let Some(Err(err)) = e.gpu.as_ref().map(|g| g.side_copy(true, start, start, end)) {
+            return Err(gpu_fail(e, err));
+        }
+        side = Some((start, end));
     }
     // Sulla GPU il contesto può essere più corto (cache KV nella VRAM).
     let ctx = e.gpu.as_ref().map_or(e.state.ctx, |g| g.ctx().min(e.state.ctx));
@@ -1077,6 +1166,13 @@ pub fn chat(
             }
         }
     };
+    let mut notes: Vec<String> = Vec::new();
+    if restore {
+        if let Some(Err(err)) = e.gpu.as_ref().map(|g| g.ring_copy(false)) {
+            return Err(gpu_fail(e, err));
+        }
+        notes.push(format!("riuso: anelli degli strati a finestra dalla copia della domanda precedente, da {} token", start));
+    }
     match &e.gpu {
         // Sulla GPU NVIDIA la domanda va a blocchi di token (pesi letti una volta per blocco),
         // anche con le immagini (vettori al posto dell'embedding).
@@ -1107,6 +1203,14 @@ pub fn chat(
     } else {
         Sampler::new(temperature, 40, top_p, cpu::rdtsc())
     };
+    // Copia degli anelli alla fine della domanda, per la richiesta successiva (non per una
+    // domanda di passaggio: resta quella della conversazione lunga).
+    if side.is_none() && e.gpu.as_ref().is_some_and(|g| g.ring() > 0) {
+        if let Some(Err(err)) = e.gpu.as_ref().map(|g| g.ring_copy(true)) {
+            return Err(gpu_fail(e, err));
+        }
+        e.ring_keys = keys.clone();
+    }
     let prompt_ns = cpu::elapsed_us(t_prompt) * 1000;
     let mut out = Out::new(&e.model.cfg.arch, tools, effort);
     // Posizioni nella cache KV: la domanda, poi i token generati passati al modello.
@@ -1130,11 +1234,50 @@ pub fn chat(
             break;
         }
         let pos = e.state.pos;
+        // Domanda di passaggio: si salvano altre posizioni prima di scriverle (256 alla
+        // volta); se non entrano più, la conversazione lunga si perde.
+        if let Some((base, end)) = side {
+            if pos >= end && end < prev.len() {
+                let ne = (end + 256).min(prev.len());
+                if ne - base > side_cap {
+                    side = None;
+                    notes.push(format!("domanda di passaggio troppo lunga: la conversazione precedente ({} token) non resta nella cache", prev.len()));
+                } else {
+                    if let Some(Err(err)) = e.gpu.as_ref().map(|g| g.side_copy(true, base, end, ne)) {
+                        return Err(gpu_fail(e, err));
+                    }
+                    side = Some((base, ne));
+                }
+            }
+        }
         step(e, next, None, pos)?;
         done_keys.push(next as u64);
         net::poll();
     }
-    *e.cached.lock() = done_keys;
+    match side {
+        // La conversazione lunga torna nella cache: le posizioni salvate al loro posto, gli
+        // anelli dalla loro copia alla prossima richiesta.
+        Some((base, end)) => {
+            if let Some(Err(err)) = e.gpu.as_ref().map(|g| g.side_copy(false, base, base, end)) {
+                return Err(gpu_fail(e, err));
+            }
+            notes.push(format!(
+                "domanda di passaggio: la conversazione precedente ({} token) resta nella cache ({} posizioni salvate e rimesse a posto)",
+                prev.len(),
+                end - base
+            ));
+            e.side_keys = done_keys[..ids.len()].to_vec();
+            e.ring_live = false;
+            *e.cached.lock() = prev;
+        }
+        None => {
+            e.ring_live = true;
+            *e.cached.lock() = done_keys;
+        }
+    }
+    for n in &notes {
+        crate::kprintln!("\n\x1b[90m[{}]\x1b[0m", n);
+    }
     let calls = out.finish(&mut on_text);
     if !calls.is_empty() {
         finish = "tool_calls";

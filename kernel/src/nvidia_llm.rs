@@ -1046,6 +1046,43 @@ pub struct NvModel {
     pub batch_note: String,
     /// Cache KV a 8 bit (contesti lunghi).
     pub kv8: bool,
+    /// Copia degli anelli degli strati a finestra (None se non ci sono anelli).
+    ring_snap: Option<RingSnap>,
+    /// Appoggio per le posizioni degli strati senza anello sovrascritte da una domanda di
+    /// passaggio (None se il modello non sta tutto sulla GPU).
+    side: Option<SideSave>,
+}
+
+/// Posizioni della cache KV degli strati senza anello salvate nella RAM di sistema prima
+/// che una domanda di passaggio (OpenCode: titolo della sessione) le sovrascriva, e rimesse
+/// a posto dopo: la conversazione lunga resta nella cache.
+struct SideSave {
+    buf: Buf,
+    va: u64,
+    /// Posizioni che entrano nell'appoggio.
+    cap: usize,
+    /// Per strato e parte (K, V e le loro scale): indirizzo virtuale della posizione 0,
+    /// byte per posizione, spostamento nell'appoggio.
+    parts: Vec<(u64, u64, u64)>,
+}
+
+/// Al massimo tante posizioni salvate per una domanda di passaggio (e al massimo
+/// SIDE_BYTES di RAM).
+const SIDE_MAX: usize = 8192;
+const SIDE_BYTES: u64 = 512 << 20;
+
+/// Copia degli anelli della cache KV degli strati a finestra nella RAM di sistema, fatta
+/// alla fine di ogni domanda: la richiesta successiva può ripartire da lì anche se la
+/// generazione (o la risposta resa in modo diverso dal client) ha sovrascritto le posizioni
+/// più vecchie dell'anello. Gli anelli stanno all'inizio di kc, vc (e delle scale con la
+/// cache a 8 bit): una copia per zona.
+struct RingSnap {
+    buf: Buf,
+    va: u64,
+    /// (indirizzo virtuale nella VRAM, spostamento nella copia, byte).
+    parts: Vec<(u64, u64, u64)>,
+    /// Posizioni dell'anello.
+    ring: usize,
 }
 
 /// VRAM da lasciare libera al caricamento del prossimo modello di testo (modulo visivo).
@@ -1064,6 +1101,12 @@ impl Drop for NvModel {
         let mut sys: Vec<&Buf> = alloc::vec![&self.ctl, &self.logits, &self.arena.params, &self.arena.qmds];
         if let Some(b) = &self.xin {
             sys.push(b);
+        }
+        if let Some(r) = &self.ring_snap {
+            sys.push(&r.buf);
+        }
+        if let Some(s) = &self.side {
+            sys.push(&s.buf);
         }
         if let Some(b) = &mut self.batch {
             b.vram.free();
@@ -1264,6 +1307,8 @@ pub fn load(m: &Model, ctx: usize, exact: bool) -> Result<NvModel, String> {
             },
             batch: b.batch.take(),
             batch_note: core::mem::take(&mut b.batch_note),
+            ring_snap: b.ring_snap.take(),
+            side: b.side.take(),
             kv8,
             vram,
             n_vocab: m.output.rows,
@@ -1360,6 +1405,8 @@ struct Built {
     batch: Option<Batch>,
     /// Perché la domanda a blocchi non c'è (per il rapporto).
     batch_note: String,
+    ring_snap: Option<RingSnap>,
+    side: Option<SideSave>,
 }
 
 /// Un lancio della lista di un token: comandi, barriera dopo, programma, gruppi.
@@ -1458,17 +1505,74 @@ fn build_inner(
     let ring = ring_len(c);
     let ring_of = |l: usize| if c.is_swa(l) && ring > 0 && ctx > ring { ring } else { 0 };
     let bpv = if kv8 { 1u64 } else { 2 };
-    let mut kv_off: Vec<(u64, u64)> = Vec::new();
+    // Prima gli strati con l'anello (una zona sola da copiare per il riuso), poi gli altri.
+    let mut kv_off: Vec<(u64, u64)> = alloc::vec![(0, 0); c.n_layer - first];
     let (mut kv_tot, mut sc_tot) = (0u64, 0u64);
-    for l in first..c.n_layer {
-        let slots = if ring_of(l) > 0 { ring_of(l) } else { ctx } as u64;
-        kv_off.push((kv_tot, sc_tot));
-        kv_tot += slots * kv_dim as u64 * bpv;
-        sc_tot += slots * (kv_dim / 32) as u64 * 4;
+    let (mut ring_kv, mut ring_sc) = (0u64, 0u64);
+    for with_ring in [true, false] {
+        for l in first..c.n_layer {
+            if (ring_of(l) > 0) != with_ring {
+                continue;
+            }
+            let slots = if ring_of(l) > 0 { ring_of(l) } else { ctx } as u64;
+            kv_off[l - first] = (kv_tot, sc_tot);
+            kv_tot += slots * kv_dim as u64 * bpv;
+            sc_tot += slots * (kv_dim / 32) as u64 * 4;
+        }
+        if with_ring {
+            (ring_kv, ring_sc) = (kv_tot, sc_tot);
+        }
     }
     let kc = vram.take(kv_tot)?;
     let vc = vram.take(kv_tot)?;
     let (ksc, vsc) = if kv8 { (vram.take(sc_tot)?, vram.take(sc_tot)?) } else { (0, 0) };
+    // Copia degli anelli nella RAM di sistema (la usa solo la GPU: niente righe della CPU
+    // in sospeso nelle cache, che potrebbero coprire quello che scrive la GPU).
+    let ring_snap = if ring_kv > 0 {
+        let mut parts = alloc::vec![(a(kc), 0, ring_kv), (a(vc), ring_kv, ring_kv)];
+        if kv8 {
+            parts.push((a(ksc), 2 * ring_kv, ring_sc));
+            parts.push((a(vsc), 2 * ring_kv + ring_sc, ring_sc));
+        }
+        let (b, va) = sys(gpu, parts.iter().map(|p| p.2).sum())?;
+        crate::arch::cpu::clflush_range(b.pa, b.len);
+        Some(RingSnap { buf: b, va, parts, ring })
+    } else {
+        None
+    };
+    // Appoggio per le domande di passaggio: strati senza anello, solo con il modello tutto
+    // sulla GPU (gli strati della CPU hanno la loro cache).
+    let side = {
+        let mut parts: Vec<(u64, u64, u64)> = Vec::new();
+        for l in first..c.n_layer {
+            if ring_of(l) > 0 {
+                continue;
+            }
+            let (ko, so) = kv_off[l - first];
+            let kvb = kv_dim as u64 * bpv;
+            parts.push((a(kc + ko), kvb, 0));
+            parts.push((a(vc + ko), kvb, 0));
+            if kv8 {
+                let scb = (kv_dim / 32) as u64 * 4;
+                parts.push((a(ksc + so), scb, 0));
+                parts.push((a(vsc + so), scb, 0));
+            }
+        }
+        let per_pos: u64 = parts.iter().map(|p| p.1).sum();
+        let cap = if first > 0 || per_pos == 0 { 0 } else { ((SIDE_BYTES / per_pos) as usize).min(SIDE_MAX).min(ctx) / 256 * 256 };
+        if cap >= 1024 {
+            let mut off = 0;
+            for p in parts.iter_mut() {
+                p.2 = off;
+                off += p.1 * cap as u64;
+            }
+            let (b, va) = sys(gpu, off)?;
+            crate::arch::cpu::clflush_range(b.pa, b.len);
+            Some(SideSave { buf: b, va, cap, parts })
+        } else {
+            None
+        }
+    };
     // Modello diviso: lo stato residuo arriva dalla CPU attraverso questo buffer.
     let cpu_embed = first > 0;
     // Ingresso dalla CPU: stato residuo (modello diviso) o vettore d'immagine.
@@ -1801,6 +1905,8 @@ fn build_inner(
         dispatches,
         batch,
         batch_note,
+        ring_snap,
+        side,
     })
 }
 
@@ -2484,6 +2590,57 @@ fn sqrt(x: f32) -> f32 {
 static RUN_TSC: [core::sync::atomic::AtomicU64; 5] = [const { core::sync::atomic::AtomicU64::new(0) }; 5];
 
 impl NvModel {
+    /// Posizioni dell'anello degli strati a finestra (0 = nessun anello: la cache KV
+    /// tiene tutte le posizioni).
+    pub fn ring(&self) -> usize {
+        self.ring_snap.as_ref().map_or(0, |r| r.ring)
+    }
+
+    /// Copia degli anelli degli strati a finestra nella RAM di sistema (`save`) o loro
+    /// ripristino dalla copia. Restituisce i microsecondi.
+    pub fn ring_copy(&self, save: bool) -> Result<u64, String> {
+        let Some(r) = &self.ring_snap else { return Ok(0) };
+        let mut g = RPC.lock();
+        let rpc = g.as_mut().ok_or("GSP-RM non avviato")?;
+        let mut gl = GPU.lock();
+        let gpu = gl.as_mut().ok_or("canale di calcolo non pronto")?;
+        let regions: Vec<(u64, u64, u64)> =
+            r.parts.iter().map(|&(vram, off, len)| if save { (vram, r.va + off, len) } else { (r.va + off, vram, len) }).collect();
+        gpu.copy_list(rpc, &regions)
+    }
+
+    /// Posizioni che l'appoggio delle domande di passaggio può tenere (0 = niente appoggio).
+    pub fn side_cap(&self) -> usize {
+        self.side.as_ref().map_or(0, |s| s.cap)
+    }
+
+    /// Salva (`save`) o rimette a posto le posizioni `from..to` degli strati senza anello;
+    /// nell'appoggio la posizione `base` è la prima. Restituisce i microsecondi.
+    pub fn side_copy(&self, save: bool, base: usize, from: usize, to: usize) -> Result<u64, String> {
+        let Some(s) = &self.side else { return Err(String::from("niente appoggio per le domande di passaggio")) };
+        if from < base || to > base + s.cap || to > self.ctx {
+            return Err(format!("posizioni {}..{} fuori dall'appoggio ({} da {})", from, to, s.cap, base));
+        }
+        if to <= from {
+            return Ok(0);
+        }
+        let regions: Vec<(u64, u64, u64)> = s
+            .parts
+            .iter()
+            .map(|&(vram, bpp, off)| {
+                let v = vram + from as u64 * bpp;
+                let b = s.va + off + (from - base) as u64 * bpp;
+                let n = (to - from) as u64 * bpp;
+                if save { (v, b, n) } else { (b, v, n) }
+            })
+            .collect();
+        let mut g = RPC.lock();
+        let rpc = g.as_mut().ok_or("GSP-RM non avviato")?;
+        let mut gl = GPU.lock();
+        let gpu = gl.as_mut().ok_or("canale di calcolo non pronto")?;
+        gpu.copy_list(rpc, &regions)
+    }
+
     /// 20 token veri dalla posizione `pos`: tempo per token e sue fasi lato CPU.
     pub fn time_tokens(&self, token: u32, pos: usize) -> Result<String, String> {
         for a in RUN_TSC.iter() {

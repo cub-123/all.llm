@@ -185,7 +185,10 @@ I nomi dei modelli sono quelli dei file senza `.gguf`; `limit.context` non deve 
 contesto con cui all.llm ha caricato il modello (`ollama ps` o la pagina): le istruzioni di
 OpenCode occupano già circa 10 000 token. all.llm manda i token usati alla fine delle
 risposte a flusso (anche con `stream_options.include_usage`), così OpenCode sa quando
-riassumere la conversazione.
+riassumere la conversazione. A ogni passo all.llm riusa la parte della conversazione già
+elaborata (`cached_tokens` nelle risposte), anche quando OpenCode riscrive in modo diverso la
+risposta precedente o chiede in mezzo il titolo della sessione: solo i token nuovi si
+elaborano.
 
 **Client ollama da terminale**: si registra nel pannello Account (Chiavi Ollama) il
 contenuto di `~/.ollama/id_ed25519.pub` (Windows: `%USERPROFILE%\.ollama\id_ed25519.pub`;

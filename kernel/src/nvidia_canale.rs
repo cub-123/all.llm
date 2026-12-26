@@ -1162,22 +1162,29 @@ impl Gpu {
     /// Comandi del copy engine: copia di `len` byte da `src` a `dst` (indirizzi virtuali),
     /// a pezzi da 1 GiB; l'ultimo pezzo riscrive le cache e poi scrive `seq` nel semaforo
     /// del copy engine (`sem` + 0x40), da aspettare con `wait_copy`.
-    fn copy_cmds(&self, src: u64, dst: u64, len: u64, seq: u32) -> Vec<u32> {
+    /// Comandi del copy engine per più copie (sorgente, destinazione, byte) di seguito: il
+    /// semaforo si scrive solo alla fine dell'ultima.
+    fn copy_cmds(&self, regions: &[(u64, u64, u64)], seq: u32) -> Vec<u32> {
         let ce = |addr: u32, n: u32| mhdr(addr, n) | (SUBCH_COPY << 13);
         let sva = VA_SYS + self.sem.pa + 0x40;
         let mut c: Vec<u32> = alloc::vec![ce(CE_SEMAPHORE_A, 3), (sva >> 32) as u32, sva as u32, seq];
-        let mut done = 0;
-        while done < len {
-            let n = (len - done).min(COPY_CHUNK);
-            let (s, d) = (src + done, dst + done);
-            let last = done + n == len;
-            let flags = DMA_PITCH
-                | DMA_DISABLE_PLC
-                | if done == 0 { DMA_NON_PIPELINED } else { DMA_PIPELINED }
-                | if last { DMA_FLUSH | DMA_SEMAPHORE } else { 0 };
-            c.extend_from_slice(&[ce(CE_OFFSET_IN_UPPER, 4), (s >> 32) as u32, s as u32, (d >> 32) as u32, d as u32]);
-            c.extend_from_slice(&[ce(CE_LINE_LENGTH_IN, 1), n as u32, ce(CE_LAUNCH_DMA, 1), flags]);
-            done += n;
+        let mut first = true;
+        let last_r = regions.iter().rposition(|r| r.2 > 0);
+        for (i, &(src, dst, len)) in regions.iter().enumerate() {
+            let mut done = 0;
+            while done < len {
+                let n = (len - done).min(COPY_CHUNK);
+                let (s, d) = (src + done, dst + done);
+                let last = done + n == len && Some(i) == last_r;
+                let flags = DMA_PITCH
+                    | DMA_DISABLE_PLC
+                    | if first { DMA_NON_PIPELINED } else { DMA_PIPELINED }
+                    | if last { DMA_FLUSH | DMA_SEMAPHORE } else { 0 };
+                c.extend_from_slice(&[ce(CE_OFFSET_IN_UPPER, 4), (s >> 32) as u32, s as u32, (d >> 32) as u32, d as u32]);
+                c.extend_from_slice(&[ce(CE_LINE_LENGTH_IN, 1), n as u32, ce(CE_LAUNCH_DMA, 1), flags]);
+                done += n;
+                first = false;
+            }
         }
         c
     }
@@ -1248,7 +1255,15 @@ impl Gpu {
 
     /// Copia `len` byte da `src` a `dst` (indirizzi virtuali della GPU) con il copy engine.
     pub fn copy(&mut self, rpc: &mut Rpc, src: u64, dst: u64, len: u64) -> Result<u64, String> {
-        self.run_copy(rpc, |g, seq| g.copy_cmds(src, dst, len, seq))
+        self.run_copy(rpc, |g, seq| g.copy_cmds(&[(src, dst, len)], seq))
+    }
+
+    /// Più copie (sorgente, destinazione, byte) in un solo lavoro del copy engine.
+    pub fn copy_list(&mut self, rpc: &mut Rpc, regions: &[(u64, u64, u64)]) -> Result<u64, String> {
+        if regions.iter().all(|r| r.2 == 0) {
+            return Ok(0);
+        }
+        self.run_copy(rpc, |g, seq| g.copy_cmds(regions, seq))
     }
 
     /// Riempie `len` byte (multiplo di 4) a `dst` con la parola `value`.
