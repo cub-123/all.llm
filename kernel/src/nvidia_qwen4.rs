@@ -18,7 +18,7 @@ use super::*;
 use allm_llm::qwen4::{Mixer, Model4};
 
 /// Programmi del motore di Qwen4 (tools/gpu-programmi-nvidia.sh).
-static PROG4: [(&str, Bins); 27] = [
+static PROG4: [(&str, Bins); 31] = [
     // Esperti in Q2_K, Q3_K, IQ4_XS, Q5_K (kformati.glsl).
     programma!("matvec_q5k_sel"),
     programma!("moe_down_q5k"),
@@ -35,6 +35,9 @@ static PROG4: [(&str, Bins); 27] = [
     programma!("hc_up_f32"),
     programma!("matvec_f32"),
     programma!("gdn_step"),
+    programma!("gdn_step_b"),
+    programma!("gdn_ring_b"),
+    programma!("hc_prep_b"),
     programma!("qsa_prep"),
     programma!("qsa_score"),
     programma!("qsa_select"),
@@ -46,6 +49,7 @@ static PROG4: [(&str, Bins); 27] = [
     programma!("ple_mix"),
     programma!("matvec_q8_u2"),
     programma!("quant_q8k"),
+    programma!("matmul_q8_tc"),
     programma!("swiglu_q8k"),
 ];
 
@@ -53,7 +57,17 @@ static PROG4: [(&str, Bins); 27] = [
 const NCH: usize = 16;
 
 /// Token per blocco della domanda a blocchi di Qwen4.
-pub const NB4: usize = 16;
+pub const NB4: usize = 64;
+/// Token per lancio dei prodotti tensoriali (due gruppi da 16 in gl_WorkGroupID.x: i
+/// programmi ne gestiscono al massimo 32); il blocco ne fa NB4 / 32 lanci.
+const TC_TOK: usize = 32;
+const TC_GX: u32 = (TC_TOK / 16) as u32;
+/// Colonne massime dei prodotti tensoriali del blocco (x in Q8_K di tutti i token).
+const BX_COLS: usize = 8192;
+/// Prodotti tensoriali contemporanei con le colonne divise in una tappa, e loro aree.
+const SITES: usize = 8;
+const SITE_PART: u64 = 4 << 20;
+const SITE_CNT: u64 = 4096;
 
 /// Un lancio della lista di un token, da replicare per i token del blocco.
 struct Proto {
@@ -61,8 +75,11 @@ struct Proto {
     params: Vec<u8>,
     /// Posizioni degli indirizzi in `params`.
     ptrs: Vec<usize>,
-    groups: u32,
+    grid: [u32; 3],
     wait: bool,
+    /// Lancio unico per tutti i token del blocco (programmi _b, prodotti tensoriali): niente
+    /// copie per token.
+    batched: bool,
 }
 
 /// Tappa della lista del blocco: i lanci di ogni token, barriera alla fine (`wait`) e, per
@@ -70,10 +87,35 @@ struct Proto {
 /// chiavi dell'indicizzatore), anche fra un token e l'altro (`seq`); `last_only`: solo per
 /// l'ultimo token (lettura finale e logit).
 struct Stage {
+    /// Lanci unici per tutto il blocco (prima di quelli per token: sono indipendenti).
+    once: Vec<u32>,
+    /// Lanci per token (vuoto se la tappa ha solo lanci unici).
     launches: Vec<Vec<u32>>,
     wait: bool,
     seq: bool,
     last_only: bool,
+    /// Programmi della tappa (per il profilo).
+    names: String,
+}
+
+impl Stage {
+    /// Comandi della tappa per n token (la barriera `b` alla fine e, nelle tappe
+    /// sequenziali, fra un token e l'altro).
+    fn emit(&self, n: usize, b: &[u32], cmds: &mut Vec<u32>) {
+        cmds.extend_from_slice(&self.once);
+        if !self.launches.is_empty() {
+            let toks = if self.last_only { n - 1..n } else { 0..n };
+            for t in toks {
+                cmds.extend_from_slice(&self.launches[t]);
+                if self.seq && self.wait {
+                    cmds.extend_from_slice(b);
+                }
+            }
+        }
+        if self.wait && !(self.seq && !self.launches.is_empty()) {
+            cmds.extend_from_slice(b);
+        }
+    }
 }
 
 /// Lista della domanda a blocchi: tappe, lanci nella loro arena, posti dei QMD di qsa_attn
@@ -86,7 +128,7 @@ struct Block {
 
 /// Costruisce la lista del blocco dai prototipi: per ogni token gli indirizzi che cadono in
 /// una delle zone per token (`regions`: inizio della copia del token 0, lunghezza) si
-/// spostano alla copia del token.
+/// spostano alla copia del token. `attn`: indici dei prototipi di qsa_attn.
 fn build_block(gpu: &mut Gpu, bufs: &mut Vec<Buf>, codes: &[Code], protos: &[Proto], out_from: usize, regions: &[(u64, u64)], attn: &[usize]) -> Result<Block, String> {
     let slots = protos.len() * NB4;
     let (params, params_va) = sys_buf(gpu, (slots * PARAMS_SLOT) as u64)?;
@@ -106,12 +148,20 @@ fn build_block(gpu: &mut Gpu, bufs: &mut Vec<Buf>, codes: &[Code], protos: &[Pro
         }
         let end = (j + 1).min(protos.len());
         let group = &protos[i..end];
-        let seq = group.iter().any(|p| matches!(p.prog, "gdn_step" | "ple_mix" | "qsa_prep"));
+        let seq = group.iter().any(|p| !p.batched && matches!(p.prog, "gdn_step" | "ple_mix" | "qsa_prep"));
         let last_only = i >= out_from;
+        let mut once = Vec::new();
+        for pr in group.iter().filter(|p| p.batched) {
+            once.extend_from_slice(&arena.launch(code(pr.prog), &pr.params, pr.grid)?);
+        }
+        let per_token = group.iter().any(|p| !p.batched);
         let mut launches = Vec::with_capacity(NB4);
-        for t in 0..NB4 {
+        for t in 0..if per_token { NB4 } else { 0 } {
             let mut words = Vec::new();
             for (k, pr) in group.iter().enumerate() {
+                if pr.batched {
+                    continue;
+                }
                 let mut params = pr.params.clone();
                 for &o in &pr.ptrs {
                     let v = u64::from_le_bytes(params[o..o + 8].try_into().unwrap());
@@ -123,11 +173,16 @@ fn build_block(gpu: &mut Gpu, bufs: &mut Vec<Buf>, codes: &[Code], protos: &[Pro
                 if attn.contains(&(i + k)) {
                     attn_slots[t].push(arena.used);
                 }
-                words.extend_from_slice(&arena.launch(code(pr.prog), &params, [pr.groups, 1, 1])?);
+                words.extend_from_slice(&arena.launch(code(pr.prog), &params, pr.grid)?);
             }
             launches.push(words);
         }
-        stages.push(Stage { launches, wait: protos[end - 1].wait, seq, last_only });
+        let mut names: Vec<String> = group
+            .iter()
+            .map(|p| if p.batched { format!("{}[{}x{}x{}]", p.prog, p.grid[0], p.grid[1], p.grid[2]) } else { String::from(p.prog) })
+            .collect();
+        names.dedup();
+        stages.push(Stage { once, launches, wait: protos[end - 1].wait, seq, last_only, names: names.join("+") });
         i = end;
     }
     Ok(Block { stages, arena, attn_slots })
@@ -399,7 +454,15 @@ fn build(
     let nr = c.hc * d;
     let ra = wt(&mut vram_w, f(nr))?;
     let rb = wt(&mut vram_w, f(nr))?;
-    let lo = [wt(&mut vram_w, f(c.hc_rank + c.hc))?, wt(&mut vram_w, f(c.hc_rank + c.hc))?];
+    // Proiezioni giù della lettura HC: copie per token consecutive senza spazi (passo =
+    // righe), come le scrive il prodotto tensoriale del blocco.
+    fn wt_exact(w: &mut (&mut VramSet, &mut Vec<(u64, u64)>), len: u64) -> Result<u64, String> {
+        let l = len.next_multiple_of(16);
+        let pa = w.0.take((l * NB4 as u64).next_multiple_of(256))?;
+        w.1.push((VA_VRAM + pa, l));
+        Ok(pa)
+    }
+    let lo = [wt_exact(&mut vram_w, f(c.hc_rank + c.hc))?, wt_exact(&mut vram_w, f(c.hc_rank + c.hc))?];
     let scale = wt(&mut vram_w, f(c.hc))?;
     let x = wt(&mut vram_w, f(d))?;
     let pe = wt(&mut vram_w, f(d))?;
@@ -437,6 +500,20 @@ fn build(
     let key = wt(&mut vram_w, f(nr))?;
     let value = wt(&mut vram_w, f(d))?;
     drop(vram_w);
+    // Passo (in float) fra le copie per token di un buffer di lavoro.
+    let stride = |pa: u64| -> u32 { regions.iter().find(|r| r.0 == VA_VRAM + pa).map_or(0, |r| (r.1 / 4) as u32) };
+    // Solo per il blocco: x in Q8_K di tutti i token (consecutivi) e, per i prodotti con le
+    // colonne divise, parziali e contatori (azzerati qui; ogni prodotto li rimette a zero).
+    let bx = (
+        vram.take((NB4 * BX_COLS) as u64)?,
+        vram.take((NB4 * BX_COLS / 256 * 4) as u64)?,
+        vram.take((NB4 * BX_COLS / 16 * 4) as u64)?,
+    );
+    let mut sites = [(0u64, 0u64); SITES];
+    for s in sites.iter_mut() {
+        *s = (vram.take(SITE_PART)?, vram.take(SITE_CNT)?);
+        gpu.fill(rpc, a(s.1), SITE_CNT, 0)?;
+    }
     // Tabella RoPE (64 dimensioni): (cos, sin) per posizione e coppia, come la CPU.
     let half = c.rope_dims / 2;
     let mut table: Vec<u8> = Vec::with_capacity(ctx * half * 8);
@@ -468,17 +545,116 @@ fn build(
 
     let mut cmds: Vec<Launch> = Vec::new();
     let mut attn_slots: Vec<usize> = Vec::new();
+    // Indici dei prototipi di qsa_attn (non coincidono con i posti dell'arena: ci sono lanci
+    // solo della lista di un token e solo del blocco).
+    let mut attn_protos: Vec<usize> = Vec::new();
     // Prototipi dei lanci (programma, parametri, indirizzi da rilocare, gruppi, barriera):
     // da qui la lista del blocco di NB4 token.
     let protos: core::cell::RefCell<Vec<Proto>> = core::cell::RefCell::new(Vec::new());
     let call_w = |cmds: &mut Vec<Launch>, arena: &mut Arena, name: &str, args: Args, groups: u32, wait: bool| -> Result<(), String> {
         let label = PROG4.iter().find(|p| p.0 == name).map(|p| p.0).unwrap_or("?");
         cmds.push((arena.launch(prog(name), &args.0, [groups.max(1), 1, 1])?, wait, label, groups));
-        protos.borrow_mut().push(Proto { prog: label, params: args.0, ptrs: args.1, groups: groups.max(1), wait });
+        protos.borrow_mut().push(Proto { prog: label, params: args.0, ptrs: args.1, grid: [groups.max(1), 1, 1], wait, batched: false });
         Ok(())
     };
+    // Lancio solo della lista di un token (per il blocco ci sono lanci _b a parte).
+    let call_single = |cmds: &mut Vec<Launch>, arena: &mut Arena, name: &str, args: Args, groups: u32, wait: bool| -> Result<(), String> {
+        let label = PROG4.iter().find(|p| p.0 == name).map(|p| p.0).unwrap_or("?");
+        cmds.push((arena.launch(prog(name), &args.0, [groups.max(1), 1, 1])?, wait, label, groups));
+        Ok(())
+    };
+    // Lancio solo del blocco, unico per tutti i token.
+    let call_block = |name: &str, args: Args, grid: [u32; 3], wait: bool| {
+        let label = PROG4.iter().find(|p| p.0 == name).map(|p| p.0).unwrap_or("?");
+        protos.borrow_mut().push(Proto { prog: label, params: args.0, ptrs: args.1, grid, wait, batched: true });
+    };
+    // Lancio solo del blocco, ripetuto per ogni token.
+    let call_tokens = |name: &str, args: Args, groups: u32, wait: bool| {
+        let label = PROG4.iter().find(|p| p.0 == name).map(|p| p.0).unwrap_or("?");
+        protos.borrow_mut().push(Proto { prog: label, params: args.0, ptrs: args.1, grid: [groups.max(1), 1, 1], wait, batched: false });
+    };
+    // Prodotti Q8_0 densi: nella lista di un token matvec_q8_u2; nel blocco, se le copie per
+    // token di ingresso e uscita sono consecutive (passo = colonne / righe), x in Q8_K per
+    // tutti i token (`quant`: solo il primo prodotto di un gruppo con lo stesso ingresso) e un
+    // prodotto con le unità tensoriali, pesi letti una volta; altrimenti matvec per token.
+    // Colonne divise in ks pezzi se i gruppi sarebbero pochi (come nei modelli densi), con
+    // un'area di parziali e contatori per prodotto contemporaneo della tappa (`site`).
     let q8 = |w: &Mat, src: u64, dst: u64| -> (Args, u32) {
         (Args::new().ptr(a(w.qs)).ptr(a(w.sc)).ptr(src).ptr(dst).u(w.rows).u(w.cols), w.rows.div_ceil(MATVEC_ROWS_PER_GROUP))
+    };
+    let tc_mm = super::TC_MM.load(core::sync::atomic::Ordering::Relaxed);
+    let site_n = core::cell::Cell::new(0usize);
+    // Solo il blocco: prodotto con le unità tensoriali se possibile, altrimenti `per_token`
+    // (matvec_q8_u2 per token). `src` 0: x in Q8_K già pronta (hc_prep_b).
+    let tc_or_tokens = |w: &Mat, src: u64, dst: u64, wait: bool, quant: bool, per_token: Option<(Args, u32)>| -> Result<(), String> {
+        // Tappa nuova (l'ultimo lancio ha la barriera): aree dei parziali di nuovo libere.
+        // x in Q8_K si riscrive solo fuori dalle tappe con un prodotto che la legge.
+        {
+            let pr = protos.borrow();
+            let from = pr.iter().rposition(|p| p.wait).map_or(0, |i| i + 1);
+            if from == pr.len() {
+                site_n.set(0);
+            } else if quant && pr[from..].iter().any(|p| p.prog == "matmul_q8_tc") {
+                return Err(String::from("Qwen4: x in Q8_K riscritta mentre un prodotto la legge"));
+            }
+        }
+        let ok = tc_mm && w.kind == Kind::Q8 && w.cols % 256 == 0 && w.cols as usize <= BX_COLS && (src == 0 || stride(src) == w.cols) && stride(dst) == w.rows && site_n.get() < SITES;
+        if !ok {
+            let (ar, g) = per_token.ok_or("Qwen4: prodotto del blocco senza alternativa per token")?;
+            call_tokens("matvec_q8_u2", ar, g, wait);
+            if wait {
+                site_n.set(0);
+            }
+            return Ok(());
+        }
+        if quant && src != 0 {
+            call_block("quant_q8k", Args::new().ptr(a(src)).ptr(a(bx.0)).ptr(a(bx.1)).ptr(a(bx.2)), [NB4 as u32 * w.cols / 256, 1, 1], true);
+            site_n.set(0);
+        }
+        let groups = w.rows.div_ceil(64);
+        let all = TC_GX * groups;
+        let mut ks = if all >= 256 { 1 } else { 256u32.div_ceil(all).min(w.cols / 256 / 2).clamp(1, 16) };
+        while ks > 1 && ks as u64 * 32 * w.rows as u64 * 4 > SITE_PART {
+            ks -= 1;
+        }
+        let halves = NB4 / TC_TOK;
+        if ks > 1 && site_n.get() + halves > SITES {
+            return Err(String::from("Qwen4: troppi prodotti tensoriali con le colonne divise in una tappa"));
+        }
+        for h in 0..halves as u64 {
+            let (part, cnt) = if ks > 1 {
+                let s = sites[site_n.get()];
+                site_n.set(site_n.get() + 1);
+                (a(s.0), a(s.1))
+            } else {
+                (0, 0)
+            };
+            // Metà h: token h · TC_TOK.. (x in Q8_K e uscite consecutive per token).
+            let t0 = h * TC_TOK as u64;
+            let (cols, rows) = (w.cols as u64, w.rows as u64);
+            let args = Args::new()
+                .ptr(a(w.qs))
+                .ptr(a(bx.0) + t0 * cols)
+                .ptr(a(bx.1) + t0 * (cols / 256) * 4)
+                .ptr(a(bx.2) + t0 * (cols / 16) * 4)
+                .ptr(a(dst) + t0 * rows * 4)
+                .u(w.rows)
+                .u(w.cols)
+                .u(ks)
+                .ptr(part)
+                .ptr(cnt)
+                .ptr(a(w.sc));
+            call_block("matmul_q8_tc", args, [TC_GX, groups, ks], wait && h + 1 == halves as u64);
+        }
+        if wait {
+            site_n.set(0);
+        }
+        Ok(())
+    };
+    let dense = |cmds: &mut Vec<Launch>, arena: &mut Arena, w: &Mat, src: u64, dst: u64, wait: bool, quant: bool| -> Result<(), String> {
+        let (ar, g) = q8(w, a(src), a(dst));
+        call_single(cmds, arena, "matvec_q8_u2", ar.clone(), g, wait)?;
+        tc_or_tokens(w, src, dst, wait, quant, Some((ar, g)))
     };
     let f32mv = |w: u64, rows: usize, cols: usize, src: u64, dst: u64| -> (Args, u32) {
         (Args::new().ptr(a(w)).ptr(src).ptr(dst).u(rows as u32).u(cols as u32), (rows as u32).div_ceil(8))
@@ -508,13 +684,55 @@ fn build(
                        h: &allm_llm::qwen4::Hc,
                        pending: bool,
                        cur: &mut u64,
-                       li: &mut usize|
+                       li: &mut usize,
+                       block: bool|
      -> Result<(), String> {
         let gamma = floats(gpu, rpc, st, vram, &h.norm)?;
         let other = if *cur == ra { rb } else { ra };
         let prev_inj = a(lo[1 - *li]) + f(c.hc_rank);
         let rows = h.fused.rows as u32;
-        if h.fused.ty == GgmlType::Q8_0 && h.up.ty == GgmlType::Q8_0 {
+        // Nel blocco (se il prodotto tensoriale è possibile): hc_prep_b per (flusso, token),
+        // poi la proiezione giù di tutti i token con i pesi letti una volta.
+        let tc = block && tc_mm && h.fused.ty == GgmlType::Q8_0 && h.up.ty == GgmlType::Q8_0 && h.fused.cols == nr && stride(lo[*li]) == rows;
+        if tc {
+            let wd = quant_mat(gpu, rpc, st, vram, &h.fused, Kind::Q8)?;
+            let wu = quant_mat(gpu, rpc, st, vram, &h.up, Kind::Q8)?;
+            let args = Args::new()
+                .ptr(a(*cur))
+                .ptr(a(y))
+                .ptr(prev_inj)
+                .ptr(a(gamma))
+                .ptr(a(wd.qs))
+                .ptr(a(wd.sc))
+                .ptr(a(other))
+                .ptr(a(lo[*li]))
+                .ptr(a(scale))
+                .u(rows)
+                .u(pending as u32)
+                .f(c.eps);
+            call_single(cmds, arena, "hc_down", args, rows.div_ceil(8), true)?;
+            let pargs = Args::new()
+                .ptr(a(*cur))
+                .ptr(a(y))
+                .ptr(prev_inj)
+                .ptr(a(gamma))
+                .ptr(a(other))
+                .ptr(a(scale))
+                .ptr(a(bx.0))
+                .ptr(a(bx.1))
+                .ptr(a(bx.2))
+                .ptr(ctl_va)
+                .u(pending as u32)
+                .f(c.eps)
+                .u(stride(*cur))
+                .u(stride(y))
+                .u(stride(lo[1 - *li]))
+                .u(stride(scale));
+            call_block("hc_prep_b", pargs, [c.hc as u32, NB4 as u32, 1], true);
+            tc_or_tokens(&wd, 0, lo[*li], true, false, None)?;
+            let args = Args::new().ptr(a(lo[*li])).ptr(a(wu.qs)).ptr(a(wu.sc)).ptr(a(other)).ptr(a(gamma)).ptr(a(scale)).ptr(a(x));
+            call_w(cmds, arena, "hc_up", args, (d / 8) as u32, true)?;
+        } else if h.fused.ty == GgmlType::Q8_0 && h.up.ty == GgmlType::Q8_0 {
             let wd = quant_mat(gpu, rpc, st, vram, &h.fused, Kind::Q8)?;
             let wu = quant_mat(gpu, rpc, st, vram, &h.up, Kind::Q8)?;
             let args = Args::new()
@@ -564,10 +782,8 @@ fn build(
             let p = &m.ple;
             let wk = quant_mat(gpu, rpc, st, vram, &p.key, Kind::Q8)?;
             let wv = quant_mat(gpu, rpc, st, vram, &p.value, Kind::Q8)?;
-            let (ar, g) = q8(&wk, a(pe), a(key));
-            call_w(&mut cmds, &mut arena, "matvec_q8_u2", ar, g, false)?;
-            let (ar, g) = q8(&wv, a(pe), a(value));
-            call_w(&mut cmds, &mut arena, "matvec_q8_u2", ar, g, true)?;
+            dense(&mut cmds, &mut arena, &wk, pe, key, false, true)?;
+            dense(&mut cmds, &mut arena, &wv, pe, value, true, false)?;
             let nk = floats(gpu, rpc, st, vram, &p.norm_key)?;
             let nq = floats(gpu, rpc, st, vram, &p.norm_query)?;
             let nc = floats(gpu, rpc, st, vram, &p.norm_conv)?;
@@ -593,12 +809,11 @@ fn build(
             cur = other;
             pending = false;
         }
-        hc_read(&mut cmds, &mut arena, gpu, rpc, st, vram, &layer.hc_attn, pending, &mut cur, &mut li)?;
+        hc_read(&mut cmds, &mut arena, gpu, rpc, st, vram, &layer.hc_attn, pending, &mut cur, &mut li, true)?;
         match &layer.mixer {
             Mixer::Gdn { qkvz, ba: wba, conv, dt_bias, a: aa, norm, out, .. } => {
                 let w = quant_mat(gpu, rpc, st, vram, qkvz, Kind::Q8)?;
-                let (ar, g) = q8(&w, a(x), a(raw));
-                call_w(&mut cmds, &mut arena, "matvec_q8_u2", ar, g, false)?;
+                dense(&mut cmds, &mut arena, &w, x, raw, false, true)?;
                 let wb = upload_f32(gpu, rpc, st, vram, wba)?;
                 let (ar, g) = f32mv(wb, wba.rows, wba.cols, a(x), a(ba));
                 call_w(&mut cmds, &mut arena, "matvec_f32", ar, g, true)?;
@@ -619,17 +834,20 @@ fn build(
                     .ptr(a(gy))
                     .ptr(ctl_va)
                     .f(c.eps);
-                call_w(&mut cmds, &mut arena, "gdn_step", args, c.gdn_hv as u32, true)?;
+                call_single(&mut cmds, &mut arena, "gdn_step", args.clone(), c.gdn_hv as u32, true)?;
+                // Nel blocco: tutti i token in un lancio (stato nei registri), poi l'anello.
+                let bargs = args.u(stride(raw)).u(stride(ba)).u(stride(gy));
+                call_block("gdn_step_b", bargs, [c.gdn_hv as u32, 1, 1], true);
+                let rargs = Args::new().ptr(a(raw)).ptr(a(base)).ptr(ctl_va).u(stride(raw));
+                call_block("gdn_ring_b", rargs, [(conv_ch / 256) as u32, 1, 1], true);
                 let wo = quant_mat(gpu, rpc, st, vram, out, Kind::Q8)?;
-                let (ar, g) = q8(&wo, a(gy), a(y));
-                call_w(&mut cmds, &mut arena, "matvec_q8_u2", ar, g, true)?;
+                dense(&mut cmds, &mut arena, &wo, gy, y, true, true)?;
                 gi += 1;
             }
             Mixer::Qsa { q, k, v, q_norm, k_norm, out, idx_q, idx_k, idx_qn, idx_kn } => {
-                for (t, dst) in [(q, qg), (k, kk), (v, vv)] {
+                for (ti, (t, dst)) in [(q, qg), (k, kk), (v, vv)].into_iter().enumerate() {
                     let w = quant_mat(gpu, rpc, st, vram, t, Kind::Q8)?;
-                    let (ar, g) = q8(&w, a(x), a(dst));
-                    call_w(&mut cmds, &mut arena, "matvec_q8_u2", ar, g, false)?;
+                    dense(&mut cmds, &mut arena, &w, x, dst, false, ti == 0)?;
                 }
                 let wiq = upload_f32(gpu, rpc, st, vram, idx_q)?;
                 let (ar, g) = f32mv(wiq, idx_q.rows, idx_q.cols, a(x), a(iq));
@@ -682,16 +900,16 @@ fn build(
                     .f(1.0 / sqrt(c.head_dim as f32));
                 call_w(&mut cmds, &mut arena, "qsa_attn", args, c.n_head as u32, true)?;
                 attn_slots.push(arena.used - 1);
+                attn_protos.push(protos.borrow().len() - 1);
                 let args = Args::new().ptr(a(part_o)).ptr(a(part_ms)).ptr(a(qg)).ptr(a(att)).ptr(ctl_va);
                 call_w(&mut cmds, &mut arena, "qsa_combine", args, c.n_head as u32, true)?;
                 let wo = quant_mat(gpu, rpc, st, vram, out, Kind::Q8)?;
-                let (ar, g) = q8(&wo, a(att), a(y));
-                call_w(&mut cmds, &mut arena, "matvec_q8_u2", ar, g, true)?;
+                dense(&mut cmds, &mut arena, &wo, att, y, true, true)?;
                 qi += 1;
             }
         }
         pending = true;
-        hc_read(&mut cmds, &mut arena, gpu, rpc, st, vram, &layer.hc_ffn, pending, &mut cur, &mut li)?;
+        hc_read(&mut cmds, &mut arena, gpu, rpc, st, vram, &layer.hc_ffn, pending, &mut cur, &mut li, true)?;
         // MoE: x in Q8_K per gli esperti, router (con il gate dell'esperto condiviso come
         // riga in più), gate e up dell'esperto condiviso; poi scelta, esperti, uscita.
         let e = &layer.moe;
@@ -708,10 +926,8 @@ fn build(
         let wsg = quant_mat(gpu, rpc, st, vram, &e.sh_gate, Kind::Q8)?;
         let wsu = quant_mat(gpu, rpc, st, vram, &e.sh_up, Kind::Q8)?;
         let wsd = quant_mat(gpu, rpc, st, vram, &e.sh_down, Kind::Q8)?;
-        let (ar, g) = q8(&wsg, a(x), a(sg));
-        call_w(&mut cmds, &mut arena, "matvec_q8_u2", ar, g, false)?;
-        let (ar, g) = q8(&wsu, a(x), a(su));
-        call_w(&mut cmds, &mut arena, "matvec_q8_u2", ar, g, true)?;
+        dense(&mut cmds, &mut arena, &wsg, x, sg, false, true)?;
+        dense(&mut cmds, &mut arena, &wsu, x, su, true, false)?;
         let args = Args::new().ptr(a(logit)).ptr(a(ids)).ptr(a(ew)).ptr(a(shg)).u(c.n_used as u32);
         call_w(&mut cmds, &mut arena, "moe_route", args, 1, true)?;
         let (wg, pg, _) = expert_mat(gpu, rpc, st, vram, &e.gate)?;
@@ -755,12 +971,12 @@ fn build(
     // Uscita: lettura HC finale (con la scrittura in sospeso dell'ultimo MoE), logit (nella
     // domanda a blocchi solo per l'ultimo token).
     let out_from = protos.borrow().len();
-    hc_read(&mut cmds, &mut arena, gpu, rpc, st, vram, &m.out_hc, pending, &mut cur, &mut li)?;
+    hc_read(&mut cmds, &mut arena, gpu, rpc, st, vram, &m.out_hc, pending, &mut cur, &mut li, false)?;
     let wout = quant_mat(gpu, rpc, st, vram, &m.output, Kind::Q8)?;
     let (ar, g) = q8(&wout, a(x), a(logits_vram));
     call_w(&mut cmds, &mut arena, "matvec_q8_u2", ar, g, true)?;
     let dispatches = cmds.len();
-    let block = build_block(gpu, bufs, codes, &protos.into_inner(), out_from, &regions, &attn_slots)?;
+    let block = build_block(gpu, bufs, codes, &protos.into_inner(), out_from, &regions, &attn_protos)?;
     Ok(NvQwen4 {
         block,
         inp_len,
@@ -845,8 +1061,11 @@ impl NvQwen4 {
 
     /// Domanda a blocchi: `n` token (1..=NB4) alle celle pos0.. con i loro ingressi
     /// (`embs` e `ples`: n × d) e posizioni RoPE; i logit solo dell'ultimo, se `logits`.
+    /// Prima metà: ingressi del blocco e invio dei lavori, senza
+    /// aspettare (la CPU intanto può preparare il blocco successivo: gli ingressi del
+    /// blocco in corso non si toccano fino a `block_finish`). Restituisce l'ultimo lavoro.
     #[allow(clippy::too_many_arguments)]
-    pub fn forward_block(&self, embs: &[f32], ples: &[f32], pos0: usize, p3: &[[u32; 3]], pb3: &[[u32; 3]], logits: bool) -> Result<Option<&[f32]>, String> {
+    pub fn block_submit(&self, embs: &[f32], ples: &[f32], pos0: usize, p3: &[[u32; 3]], pb3: &[[u32; 3]], logits: bool) -> Result<Option<u32>, String> {
         let d = self.d;
         let n = p3.len();
         if n == 0 || n > NB4 || embs.len() < n * d || ples.len() < n * d || pb3.len() < n {
@@ -863,6 +1082,9 @@ impl NvQwen4 {
                 crate::arch::cpu::clflush_range(self.block.arena.qmds.pa + off as u64, 4);
             }
         }
+        // Numero dei token per i lanci unici del blocco (ctl[14] del token 0).
+        self.ctl.w32(14 * 4, n as u32);
+        crate::arch::cpu::clflush_range(self.ctl.pa + 14 * 4, 4);
         let mut g = RPC.lock();
         let rpc = g.as_mut().ok_or("GSP-RM non avviato")?;
         let mut gl = GPU.lock();
@@ -877,16 +1099,7 @@ impl NvQwen4 {
             if st.last_only && !logits {
                 break;
             }
-            let toks = if st.last_only { n - 1..n } else { 0..n };
-            for t in toks {
-                cmds.extend_from_slice(&st.launches[t]);
-                if st.seq && st.wait {
-                    cmds.extend_from_slice(&b);
-                }
-            }
-            if st.wait && !st.seq {
-                cmds.extend_from_slice(&b);
-            }
+            st.emit(n, &b, &mut cmds);
             if cmds.len() > 24 << 10 {
                 seqs.push(gpu.submit(rpc, &cmds)?);
                 cmds.clear();
@@ -895,7 +1108,16 @@ impl NvQwen4 {
         if !cmds.is_empty() {
             seqs.push(gpu.submit(rpc, &cmds)?);
         }
-        if let Some(&last) = seqs.last() {
+        Ok(seqs.last().copied())
+    }
+
+    /// Seconda metà: attesa dell'ultimo lavoro e logit.
+    pub fn block_finish(&self, seq: Option<u32>, logits: bool) -> Result<Option<&[f32]>, String> {
+        let mut g = RPC.lock();
+        let rpc = g.as_mut().ok_or("GSP-RM non avviato")?;
+        let mut gl = GPU.lock();
+        let gpu = gl.as_mut().ok_or("canale di calcolo non pronto")?;
+        if let Some(last) = seq {
             gpu.wait(rpc, last, 10_000_000)?;
         }
         if !logits {
@@ -903,6 +1125,130 @@ impl NvQwen4 {
         }
         gpu.copy(rpc, self.logits_vram, VA_SYS + self.logits.pa, (self.n_vocab as u64 * 4).next_multiple_of(4))?;
         Ok(Some(unsafe { core::slice::from_raw_parts(self.logits.pa as *const f32, self.n_vocab) }))
+    }
+
+    /// Profilo di un blocco (passo modello-profilo con Qwen4): come `forward_block` con il
+    /// tempo della GPU dopo ogni tappa (barriera compresa); somme per gruppo di programmi.
+    #[allow(clippy::too_many_arguments)]
+    pub fn profile_block(&self, embs: &[f32], ples: &[f32], pos0: usize, p3: &[[u32; 3]], pb3: &[[u32; 3]]) -> Result<String, String> {
+        let d = self.d;
+        let n = p3.len();
+        if n == 0 || n > NB4 || embs.len() < n * d || ples.len() < n * d || pb3.len() < n || pos0 + n > self.ctx {
+            return Err(String::from("blocco di Qwen4 non valido"));
+        }
+        for t in 0..n {
+            let groups = self.set_token(t, &embs[t * d..(t + 1) * d], &ples[t * d..(t + 1) * d], pos0 + t, p3[t], pb3[t]);
+            for &slot in &self.block.attn_slots[t] {
+                let off = slot * QMD_SLOT + canale::QMD_GRID_X[ada() as usize] * 4;
+                self.block.arena.qmds.w32(off, groups);
+                crate::arch::cpu::clflush_range(self.block.arena.qmds.pa + off as u64, 4);
+            }
+        }
+        // Numero dei token per i lanci unici del blocco (ctl[14] del token 0).
+        self.ctl.w32(14 * 4, n as u32);
+        crate::arch::cpu::clflush_range(self.ctl.pa + 14 * 4, 4);
+        let mut g = RPC.lock();
+        let rpc = g.as_mut().ok_or("GSP-RM non avviato")?;
+        let mut gl = GPU.lock();
+        let gpu = gl.as_mut().ok_or("canale di calcolo non pronto")?;
+        let stages: Vec<&Stage> = self.block.stages.iter().filter(|s| !s.last_only).collect();
+        let (ts, ts_va) = sys_buf(gpu, (stages.len() as u64 + 1) * 16)?;
+        let sem = |slot: usize| -> [u32; 7] {
+            let va = ts_va + slot as u64 * 16;
+            [canale::mhdr(0x5c, 4), va as u32, (va >> 32) as u32, slot as u32, 0, canale::mhdr(0x6c, 1), 1 | (1 << 20) | (1 << 25)]
+        };
+        let b = barrier_words(BARRIER.load(core::sync::atomic::Ordering::Relaxed));
+        let mut cmds: Vec<u32> = Vec::with_capacity(32 << 10);
+        cmds.extend_from_slice(&sem(0));
+        let mut seqs = Vec::new();
+        let mut res = Ok(());
+        for (i, st) in stages.iter().enumerate() {
+            st.emit(n, &b, &mut cmds);
+            cmds.extend_from_slice(&sem(i + 1));
+            if cmds.len() > 24 << 10 {
+                match gpu.submit(rpc, &cmds) {
+                    Ok(s) => seqs.push(s),
+                    Err(e) => {
+                        res = Err(e);
+                        break;
+                    }
+                }
+                cmds.clear();
+            }
+        }
+        if res.is_ok() && !cmds.is_empty() {
+            match gpu.submit(rpc, &cmds) {
+                Ok(s) => seqs.push(s),
+                Err(e) => res = Err(e),
+            }
+        }
+        if res.is_ok() {
+            if let Some(&last) = seqs.last() {
+                res = gpu.wait(rpc, last, 30_000_000).map(|_| ());
+            }
+        }
+        crate::arch::cpu::clflush_range(ts.pa, ts.len);
+        let t: Vec<u64> = (0..=stages.len()).map(|i| ts.r64(i * 16 + 8)).collect();
+        gpu.vmm.unmap_4k(ts_va, ts.len);
+        crate::phys::free(ts.pa, ts.len);
+        res?;
+        let mut by: Vec<(String, u64, usize)> = Vec::new();
+        for (i, st) in stages.iter().enumerate() {
+            let dt = t[i + 1].wrapping_sub(t[i]);
+            let key = format!("{}{}", st.names, if st.seq { " (in sequenza)" } else { "" });
+            match by.iter_mut().find(|e| e.0 == key) {
+                Some(e) => {
+                    e.1 += dt;
+                    e.2 += 1;
+                }
+                None => by.push((key, dt, 1)),
+            }
+        }
+        by.sort_by(|a, b| b.1.cmp(&a.1));
+        let total = t[stages.len()].wrapping_sub(t[0]).max(1);
+        // Ripetizioni: la prima tappa di ogni tipo di prodotto tensoriale 8 volte di fila
+        // (tempi dal secondo in poi), per distinguere i costi a freddo da quelli del lavoro.
+        let mut reps = String::new();
+        let mut seen: Vec<&str> = Vec::new();
+        for st in stages.iter() {
+            if st.once.is_empty() || !st.launches.is_empty() || seen.contains(&st.names.as_str()) {
+                continue;
+            }
+            seen.push(&st.names);
+            let (ts2, ts2_va) = sys_buf(gpu, 9 * 16)?;
+            let sem2 = |slot: usize| -> [u32; 7] {
+                let va = ts2_va + slot as u64 * 16;
+                [canale::mhdr(0x5c, 4), va as u32, (va >> 32) as u32, slot as u32, 0, canale::mhdr(0x6c, 1), 1 | (1 << 20) | (1 << 25)]
+            };
+            let mut c2: Vec<u32> = Vec::new();
+            c2.extend_from_slice(&sem2(0));
+            for k in 0..8 {
+                c2.extend_from_slice(&st.once);
+                c2.extend_from_slice(&b);
+                c2.extend_from_slice(&sem2(k + 1));
+            }
+            let r2 = gpu.run(rpc, &c2);
+            crate::arch::cpu::clflush_range(ts2.pa, ts2.len);
+            let tt: Vec<u64> = (0..9).map(|i| ts2.r64(i * 16 + 8)).collect();
+            gpu.vmm.unmap_4k(ts2_va, ts2.len);
+            crate::phys::free(ts2.pa, ts2.len);
+            r2?;
+            let d: Vec<u64> = (0..8).map(|i| tt[i + 1].wrapping_sub(tt[i]) / 1000).collect();
+            reps.push_str(&format!("; ripetuto {}: {:?} us", st.names, d));
+        }
+        Ok(format!(
+            "blocco di {} token dalla posizione {}: {} tappe, {} us di GPU ({:.0} token/s); per tappa: {}",
+            n,
+            pos0,
+            stages.len(),
+            total / 1000,
+            n as f64 * 1e9 / total as f64,
+            by.iter()
+                .take(24)
+                .map(|(k, dt, c)| format!("{} {}x {} us ({:.0}%)", k, c, dt / 1000, *dt as f64 * 100.0 / total as f64))
+                .collect::<Vec<_>>()
+                .join("; ")
+        ) + &reps)
     }
 
     /// Un token: `emb` riga di embedding (o vettore dell'immagine), `ple` ingresso del PLE,

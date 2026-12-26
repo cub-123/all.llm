@@ -74,7 +74,7 @@ done
 NAK_DEFINES="-DPROG_MATVEC_F16 -DROWS=4 -DBATCH" nak "$dir/inferenza.comp" "$out/matvec_f16_b"
 NAK_DEFINES="-DUNROLL=2 -DBATCH" nak "$dir/matvec_q8.comp" "$out/matvec_q8_b"
 # Qwen4-35B-A3B (qwen4exp): gpu/nvidia/qwen4.comp; varianti _f32 con i pesi in f32 (dal BF16).
-for prog in q4_embed hc_down hc_up matvec_f32 gdn_step qsa_prep qsa_score qsa_attn qsa_combine moe_route matvec_q4k_sel moe_down ple_mix; do
+for prog in q4_embed hc_down hc_prep_b hc_up matvec_f32 gdn_step gdn_step_b gdn_ring_b qsa_prep qsa_score qsa_attn qsa_combine moe_route matvec_q4k_sel moe_down ple_mix; do
     def=$(tr '[:lower:]' '[:upper:]' <<<"$prog")
     NAK_DEFINES="-DPROG_$def" nak "$dir/qwen4.comp" "$out/$prog"
 done

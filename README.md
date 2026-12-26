@@ -48,7 +48,9 @@ hardware diverso:
 >   La domanda (e nella chat tutta la conversazione) si elabora a blocchi di 32
 >   token con le unità tensoriali (prodotti int8 e f16, attenzione in f16): 993
 >   token/s con Qwen3-8B sul portatile, 907 con Muse-Glimmer sulla RTX 4090 (746 su
->   una domanda di 122 000 token, 597 su una di 400 000).
+>   una domanda di 122 000 token, 597 su una di 400 000). Qwen4-35B-A3B (MoE con
+>   DeltaNet) elabora la domanda a blocchi di 64 token: 1122 token/s sulla RTX 4090
+>   (954 su una domanda di 12 000 token, 806 su una di 39 000).
 >   Con i firmware GSP sul disco di avvio la GPU è pronta da sola all'accensione.
 > - **Modelli**: dalla pagina web si sceglie il modello da **Hugging Face** o dal
 >   **registro Ollama** (HTTPS con verifica dei certificati), vedendo prima se è

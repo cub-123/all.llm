@@ -64,6 +64,18 @@ Legenda: ✅ fatto · 🔨 in corso · ⏳ da fare
   canale di calcolo. Passo `riavvia-gsp` (1,5 s, il modello si ricarica da solo) e
   all'avvio, se GSP-RM non parte, nuovo tentativo prima del riavvio del PC (2,4 s invece di
   ~30). Il reset del bus (SBR) provato il 25/12 non bastava.
+- ✅ Qwen4 più veloce nelle domande (blocchi di 64 token): DeltaNet di tutto il blocco in
+  un lancio (`gdn_step_b`, stato 128 × 128 della testa nei registri, letto e scritto una
+  volta), prodotti Q8_0 densi e proiezioni giù della lettura HC con le unità tensoriali
+  (pesi letti una volta per 32 token), righe della tabella a n-grammi di tutto il blocco
+  in una lettura dall'SSD, CPU che prepara il blocco successivo mentre la GPU calcola.
+  RTX 4090: 512 token 1122 token/s (prima 386), ago nel pagliaio a 2844, 11 984 e
+  39 340 token (12 000 token in 13 s). Nei prodotti tensoriali l'ultimo
+  gruppo somma i pezzi delle colonne con le letture in parallelo (prima una dopo
+  l'altra: ~8 · pezzi latenze della L2), stessi risultati al bit; codice dei programmi
+  letto in anticipo all'avvio dei lanci (campi PROGRAM_PREFETCH del QMD). Resta il MoE
+  (47 % del blocco): ogni token legge i suoi 8 esperti; raggrupparli per esperto
+  dimezzerebbe la lettura.
 - ✅ Domanda a blocchi con le unità tensoriali per tutti i formati tranne F16: due
   programmi generici (int8 16×16×32 per Q4_K, Q5_K, IQ4_XS, Q8_0; f16 16×16×16, esatto, per
   Q6_K, Q2_K, Q3_K), confrontati con la CPU nella prova `formati` (errore ~1e-7, anche

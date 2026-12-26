@@ -610,6 +610,36 @@ impl Model4<'_> {
         Ok(emb)
     }
 
+    /// `ple_input` per più token (token, predecessori) in una volta: con la tabella sul
+    /// disco tutte le righe in una sola lettura (le letture restano in volo insieme). Uscita:
+    /// n × d.
+    pub fn ple_inputs(&self, toks: &[(u32, [i64; 2])]) -> Result<Vec<f32>, String> {
+        let c = &self.cfg;
+        let p = &self.ple;
+        if self.table_in_memory() {
+            let mut out = Vec::with_capacity(toks.len() * c.d);
+            for &(t, prev) in toks {
+                out.extend_from_slice(&self.ple_input(t, prev)?);
+            }
+            return Ok(out);
+        }
+        let read = self.reader.as_ref().ok_or("tabella a n-grammi non in memoria e senza lettore")?;
+        let rb = p.table.row_bytes();
+        let mut at: Vec<u64> = Vec::with_capacity(toks.len() * c.ple_heads);
+        for &(t, prev) in toks {
+            at.extend(self.ple_rows(t, prev).iter().map(|&r| p.table_at.1 + r * rb as u64));
+        }
+        let mut raw = vec![0u8; at.len() * rb];
+        read(p.table_at.0, &at, rb, &mut raw).map_err(|e| format!("lettura della tabella a n-grammi: {}", e))?;
+        let mut out = vec![0.0; toks.len() * c.d];
+        for (i, chunk) in raw.chunks_exact(rb).enumerate() {
+            let (k, h) = (i / c.ple_heads, i % c.ple_heads);
+            let o = k * c.d + h * c.ple_dim;
+            quant::dequant(p.table.ty, chunk, &mut out[o..o + c.ple_dim]);
+        }
+        Ok(out)
+    }
+
     /// Riga di embedding del token (per i motori su GPU, che la ricevono dalla CPU).
     pub fn embed_row(&self, token: u32, out: &mut [f32]) {
         self.tok_embd.dequant_row(token as usize, out);

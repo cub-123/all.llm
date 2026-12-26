@@ -787,6 +787,9 @@ pub fn gpu_long_test() -> Result<String, String> {
 
 /// Profilo di un token sulla GPU NVIDIA (tempo per programma, dai timestamp della GPU).
 pub fn gpu_profile() -> Result<String, String> {
+    if qwen4::loaded() {
+        return qwen4::gpu_profile();
+    }
     let guard = ENGINE.lock();
     let e = guard.as_ref().ok_or("nessun modello caricato (POST /api/carica)")?;
     e.cached.lock().clear(); // le prove riscrivono la cache KV

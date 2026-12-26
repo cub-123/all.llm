@@ -111,12 +111,14 @@ fn prompt_block_with<'a>(
     let d = model.cfg.d;
     let blk = model.cfg.idx_block;
     let u = |p: [usize; 3]| [p[0] as u32, p[1] as u32, p[2] as u32];
-    let mut i = start;
-    while i < ids.len() {
+    // Ingressi di un blocco (embedding, righe della tabella a n-grammi lette insieme,
+    // posizioni) per i token da `i`.
+    type Prep = (usize, Vec<f32>, Vec<f32>, Vec<[u32; 3]>, Vec<[u32; 3]>);
+    let prep = |i: usize, prev: &mut [i64; 2], state: &State4| -> Result<Prep, String> {
         let end = (i + NB4).min(ids.len());
         let n = end - i;
         let mut embs = alloc::vec![0.0f32; n * d];
-        let mut ples: Vec<f32> = Vec::with_capacity(n * d);
+        let mut toks = Vec::with_capacity(n);
         let (mut p3, mut pb3) = (Vec::with_capacity(n), Vec::with_capacity(n));
         for (k, p) in (i..end).enumerate() {
             let t = ids[p];
@@ -124,14 +126,29 @@ fn prompt_block_with<'a>(
                 Some(v) => embs[k * d..(k + 1) * d].copy_from_slice(v),
                 None => model.embed_row(t, &mut embs[k * d..(k + 1) * d]),
             }
-            ples.extend_from_slice(&model.ple_input(t, *prev)?);
+            toks.push((t, *prev));
             p3.push(u(state.pos_of(p)));
             pb3.push(u(state.pos_of(p / blk * blk)));
             *prev = [t as i64, prev[0]];
         }
-        if let Some(l) = g.forward_block(&embs, &ples, i, &p3, &pb3, end == ids.len())? {
+        let ples = model.ple_inputs(&toks)?;
+        Ok((end, embs, ples, p3, pb3))
+    };
+    // Mentre la GPU calcola un blocco la CPU prepara il successivo.
+    let mut next = if start < ids.len() { Some(prep(start, prev, state)?) } else { None };
+    let mut i = start;
+    while let Some((end, embs, ples, p3, pb3)) = next.take() {
+        let last = end == ids.len();
+        let seq = g.block_submit(&embs, &ples, i, &p3, &pb3, last)?;
+        let ahead = if last { None } else { Some(prep(end, prev, state)) };
+        let res = g.block_finish(seq, last)?;
+        if let Some(l) = res {
             state.logits.copy_from_slice(l);
         }
+        next = match ahead {
+            Some(r) => Some(r?),
+            None => None,
+        };
         i = end;
         net::poll();
     }
@@ -377,6 +394,32 @@ pub(super) fn chat(
 /// Prova di Qwen4 sulla GPU (passo "modello"): gli stessi token sulla CPU e sulla GPU (la
 /// domanda di prova, poi la continuazione greedy della CPU), confronto dei logit e del token
 /// più probabile; poi la velocità della GPU su 64 token.
+/// Profilo di un blocco di 16 token sulla GPU (passo modello-profilo con Qwen4).
+pub(super) fn gpu_profile() -> Result<String, String> {
+    use crate::nvidia::NB4;
+    let mut guard = ENGINE4.lock();
+    let e = guard.as_mut().ok_or("nessun modello Qwen4 caricato")?;
+    e.cached.lock().clear();
+    let g = e.gpu.as_ref().ok_or("Qwen4 non è sulla GPU")?;
+    let d = e.model.cfg.d;
+    let ids = e.tok.encode("Il fiume scorreva lento tra le colline coperte di vigne, mentre nel mercato del paese si vendevano formaggi, pane e olive.", false);
+    g.reset()?;
+    e.state.reset();
+    let mut prev = [-1i64; 2];
+    let (mut embs, mut ples, mut p3, mut pb3) = (alloc::vec![0.0f32; NB4 * d], Vec::new(), Vec::new(), Vec::new());
+    for k in 0..NB4 {
+        let t = ids[k % ids.len()];
+        e.model.embed_row(t, &mut embs[k * d..(k + 1) * d]);
+        ples.extend_from_slice(&e.model.ple_input(t, prev)?);
+        p3.push([k as u32; 3]);
+        pb3.push([(k / e.model.cfg.idx_block * e.model.cfg.idx_block) as u32; 3]);
+        prev = [t as i64, prev[0]];
+    }
+    let r = g.profile_block(&embs, &ples, 0, &p3, &pb3);
+    g.reset()?;
+    r
+}
+
 pub(super) fn gpu_test() -> Result<String, String> {
     let mut guard = ENGINE4.lock();
     let e = guard.as_mut().ok_or("nessun modello caricato")?;
