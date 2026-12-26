@@ -198,7 +198,11 @@ ollama run <modello>
 ```
 
 Con `OLLAMA_AUTH=1` il client firma ogni richiesta con la sua chiave ed25519; all.llm
-verifica la firma (valida 10 minuti) con la chiave registrata.
+verifica la firma (valida 10 minuti) con la chiave registrata (provato con i client 0.9.2 e
+0.40.25). Con Ollama installato come snap (Ubuntu) lo snap sostituisce `OLLAMA_HOST` con la
+sua impostazione e tiene la chiave in `~/snap/ollama/current/.ollama/`: crearla lì con
+`ssh-keygen`, registrarla e usare il programma dello snap direttamente:
+`alias ollama-allm='HOME=$HOME/snap/ollama/current OLLAMA_AUTH=1 OLLAMA_HOST=https://<indirizzo>:11434 /snap/ollama/current/bin/ollama'`.
 
 **Strumenti del PC di sviluppo**: `tools/accesso-strumenti.sh http://<indirizzo>` ottiene
 in HTTPS una chiave dell'amministratore con una richiesta firmata con la chiave degli

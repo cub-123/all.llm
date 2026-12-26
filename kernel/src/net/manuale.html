@@ -108,6 +108,12 @@
       </ul></li>
     <li>Prova: <code>ollama list</code> (i modelli di all.llm), <code>ollama run <span class="m0">modello</span></code>, <code>ollama ps</code> (modello caricato e contesto).</li>
   </ol>
+  <p><b>Ubuntu con Ollama installato come snap</b> (<code>/snap/bin/ollama</code>): lo snap ignora <code>OLLAMA_HOST</code> del terminale
+    (lo sostituisce con la sua impostazione, cioè il server Ollama locale) e legge la chiave da <code>~/snap/ollama/current/.ollama/</code>.
+    Crea lì la chiave (<code>ssh-keygen -t ed25519 -f ~/snap/ollama/current/.ollama/id_ed25519</code>), registra il suo <code>.pub</code> nel tuo
+    account e usa il programma dello snap direttamente, con un alias in <code>~/.bashrc</code>:
+    <code>alias ollama-allm='HOME=$HOME/snap/ollama/current OLLAMA_AUTH=1 OLLAMA_HOST=https://<span class="h">-</span>:11434 /snap/ollama/current/bin/ollama'</code>,
+    poi <code>ollama-allm list</code> (provato con la versione 0.40.25). In alternativa, l'installazione da ollama.com al posto dello snap.</p>
   <p>Se sullo stesso PC usi anche un Ollama locale, non impostare <code>OLLAMA_HOST</code> per sempre (il server locale la usa per scegliere dove
     ascoltare): mettila solo nel terminale in cui ti serve, per esempio in PowerShell
     <code>$env:OLLAMA_HOST="https://<span class="h">-</span>:11434"; $env:OLLAMA_AUTH="1"</code>.</p>
