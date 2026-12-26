@@ -655,6 +655,14 @@ pub static FLASH: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBoo
 /// 82 µs per strato con qwen3-14b contro ~240 di attn_part_b).
 pub static FLASH_MIN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(FLASH_MIN_DEFAULT);
 pub const FLASH_MIN_DEFAULT: usize = 0;
+/// Attenzione della domanda a blocchi con le unità tensoriali al posto di attn_flash_b
+/// (passo tc-N, al prossimo caricamento): 0 = attn_flash_b, 1 = attn_tc_b a gruppi da 128
+/// thread (64 domande), 2 = da 256 (128 domande).
+pub static TC: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(1);
+/// Prodotti Q4_K e Q6_K della domanda a blocchi con le unità tensoriali (matmul_q4k_tc con
+/// int8, matmul_q6k_tc con f16) al posto di matmul_q4k_q8/matmul_q6k_q8 (passo
+/// tcmm-0/tcmm-1, al prossimo caricamento).
+pub static TC_MM: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
 
 impl Batch {
     /// Lista dei lanci per il blocco preparato: attn_part_b al posto di attn_flash_b se il
@@ -677,10 +685,15 @@ macro_rules! programma {
 }
 
 /// Programmi del motore (tools/gpu-programmi-nvidia.sh).
-static PROGRAMMI: [(&str, Bins); 49] = [
+static PROGRAMMI: [(&str, Bins); 57] = [
     // Attenzione a piastrelle della domanda a blocchi (K e V letti una volta per 32 domande).
     programma!("attn_flash_b_h128"),
     programma!("attn_flash_b_h128_kv8"),
+    // La stessa con le unità tensoriali (64 o 128 domande per gruppo).
+    programma!("attn_tc_b_h128"),
+    programma!("attn_tc_b_h128_kv8"),
+    programma!("attn_tc_b_h128_w256"),
+    programma!("attn_tc_b_h128_kv8_w256"),
     // Domanda a blocchi con norme sul posto, cache a 8 bit (Muse-Glimmer e contesti lunghi).
     programma!("rms_scale_b"),
     programma!("qk_rope_b_kv8"),
@@ -701,6 +714,10 @@ static PROGRAMMI: [(&str, Bins); 49] = [
     programma!("logit_cap"),
     // Domanda a blocchi (un token per gl_WorkGroupID.y, prodotti K a piastrelle).
     programma!("matmul_q4k_q8"),
+    programma!("matmul_q4k_tc"),
+    programma!("matmul_q6k_tc"),
+    programma!("matmul_q4k_tc_t32"),
+    programma!("matmul_q6k_tc_t32"),
     programma!("matmul_q6k_q8"),
     programma!("matvec_q8_b"),
     programma!("matvec_f16_b"),
@@ -1365,6 +1382,9 @@ struct LayerG {
 /// pieno stanno negli ultimi posti, così l'ultimo token è sempre nel posto NB - 1.
 struct Batch {
     cmds: Vec<Launch>,
+    /// Contatori dei prodotti con le colonne divise (indirizzo virtuale, byte): da azzerare
+    /// una volta dopo la costruzione (poi li rimette a zero l'ultimo gruppo di ogni lancio).
+    zero: Vec<(u64, u64)>,
     /// Da qui: norma finale e logit dell'ultimo posto (solo nell'ultimo blocco).
     logits_from: usize,
     arena: Arena,
@@ -1886,7 +1906,12 @@ fn build_inner(
         (false, Some(tok)) => {
             let ctx_b = BatchCtx { m, ctx, codes, layers: &layers_g, tok, output, out_norm, rope, logits_vram, ones, kv8 };
             match build_batch(&ctx_b, gpu) {
-                Ok(b) => (Some(b), String::new()),
+                Ok(b) => {
+                    for &(va, len) in &b.zero {
+                        gpu.fill(rpc, va, len, 0)?;
+                    }
+                    (Some(b), String::new())
+                }
                 Err(e) => (None, e),
             }
         }
@@ -2002,15 +2027,73 @@ fn build_batch_inner(b: &BatchCtx, gpu: &mut Gpu, vram: &mut VramSet, sysl: &mut
         Ok(())
     };
     let g256 = |n: usize| (n as u32).div_ceil(256);
+    // Prodotti tensoriali con le colonne divise in ks pezzi quando i gruppi sarebbero pochi
+    // (K e V di Muse: 256 righe, 8 gruppi): almeno ~256 gruppi, almeno 2 blocchi da 256
+    // colonne per pezzo, al massimo 16 pezzi. Gruppi in x: 1 (32 token, matrici con almeno
+    // 16 384 righe) o 2.
+    let tc_mm = TC_MM.load(core::sync::atomic::Ordering::Relaxed);
+    const SPLIT_TARGET: u32 = 256;
+    let tc_gx = |rows: u32| if rows >= 16384 { 1u32 } else { 2 };
+    let split_of = |rows: u32, cols: u32| -> u32 {
+        let groups = tc_gx(rows) * rows.div_ceil(64);
+        if groups >= SPLIT_TARGET { 1 } else { SPLIT_TARGET.div_ceil(groups).min(cols / 256 / 2).clamp(1, 16) }
+    };
+    // Un'area per punto della lista (Q, K, V, gate dell'attenzione, O, gate e up della FFN,
+    // down), la stessa in tutti gli strati (separati da barriere): parziali e contatori.
+    let mut site_need = [(0u64, 0u64); 8];
+    for lg in b.layers {
+        let mut ws: Vec<(usize, Mat)> = alloc::vec![(0, lg.w[0]), (1, lg.w[1]), (2, lg.w[2]), (4, lg.w[3]), (5, lg.w[4]), (6, lg.w[5]), (7, lg.w[6])];
+        if let Some(g) = lg.gate {
+            ws.push((3, g));
+        }
+        for (site, w) in ws {
+            if tc_mm && matches!(w.kind, Kind::Q4K | Kind::Q6K) {
+                let ks = split_of(w.rows, w.cols) as u64;
+                if ks > 1 {
+                    let need = &mut site_need[site];
+                    need.0 = need.0.max(ks * NB as u64 * w.rows as u64 * 4);
+                    need.1 = need.1.max(tc_gx(w.rows) as u64 * w.rows.div_ceil(64) as u64 * 4 * 2);
+                }
+            }
+        }
+    }
+    let mut sites = [(0u64, 0u64); 8];
+    let mut zero: Vec<(u64, u64)> = Vec::new();
+    for (i, &(pl, cl)) in site_need.iter().enumerate() {
+        if pl > 0 {
+            let cnt = vram.take(cl)?;
+            sites[i] = (vram.take(pl)?, cnt);
+            zero.push((a(cnt), cl.next_multiple_of(4)));
+        }
+    }
     // y = W x per i token del blocco: formati K a piastrelle di NT token (x in Q8_K),
     // Q8_0 e F16 un token per gl_WorkGroupID.y (x in f32).
-    let mm = |w: &Mat, src: u64, dst: u64| -> (&'static str, Args, [u32; 3]) {
+    let mm = |w: &Mat, src: u64, dst: u64, site: usize| -> (&'static str, Args, [u32; 3]) {
         match w.kind {
             Kind::Q8 => (
                 "matvec_q8_b",
                 Args::new().ptr(a(w.qs)).ptr(a(w.sc)).ptr(a(src)).ptr(a(dst)).u(w.rows).u(w.cols),
                 [w.rows.div_ceil(MATVEC_ROWS_PER_GROUP), nbu, 1],
             ),
+            // Q4_K e Q6_K con le unità tensoriali: gruppi di 64 righe (4 warp) e 16 token (due
+            // gruppi in x); con almeno 16 384 righe tutti i 32 token (pesi letti una volta: lì
+            // conta la banda, altrove il numero dei gruppi).
+            Kind::Q4K | Kind::Q6K if tc_mm => {
+                let big = w.rows >= 16384;
+                let name = match (w.kind == Kind::Q4K, big) {
+                    (true, false) => "matmul_q4k_tc",
+                    (true, true) => "matmul_q4k_tc_t32",
+                    (false, false) => "matmul_q6k_tc",
+                    (false, true) => "matmul_q6k_tc_t32",
+                };
+                let ks = split_of(w.rows, w.cols);
+                let (part, cnt) = if ks > 1 { (a(sites[site].0), a(sites[site].1)) } else { (0, 0) };
+                (
+                    name,
+                    Args::new().ptr(a(w.qs)).ptr(a(xq)).ptr(a(xd)).ptr(a(xs)).ptr(a(dst)).u(w.rows).u(w.cols).u(ks).ptr(part).ptr(cnt),
+                    [tc_gx(w.rows), w.rows.div_ceil(64), ks],
+                )
+            }
             Kind::Q4K | Kind::Q6K => (
                 if w.kind == Kind::Q4K { "matmul_q4k_q8" } else { "matmul_q6k_q8" },
                 Args::new().ptr(a(w.qs)).ptr(a(xq)).ptr(a(xd)).ptr(a(xs)).ptr(a(dst)).u(w.rows).u(w.cols),
@@ -2065,12 +2148,12 @@ fn build_batch_inner(b: &BatchCtx, gpu: &mut Gpu, vram: &mut VramSet, sysl: &mut
         let [wq, wk, wv, wo, wg, wu, wd] = lg.w;
         let kq_in = kq(&[&wq, &wk, &wv]) || lg.gate.as_ref().is_some_and(|w| kq(&[w]));
         call(&mut cmds, &mut arena, "add_rmsnorm_q8k_b", add_rms(lg.attn_norm, l > 0, kq_in), norm_grid, true)?;
-        let mut proj: Vec<(Mat, u64)> = alloc::vec![(wq, q), (wk, k), (wv, v)];
+        let mut proj: Vec<(Mat, u64, usize)> = alloc::vec![(wq, q, 0), (wk, k, 1), (wv, v, 2)];
         if let Some(w) = lg.gate {
-            proj.push((w, gt));
+            proj.push((w, gt, 3));
         }
-        for (w, dst) in proj {
-            let (n, args, gr) = mm(&w, xb, dst);
+        for (w, dst, site) in proj {
+            let (n, args, gr) = mm(&w, xb, dst, site);
             call(&mut cmds, &mut arena, n, args, gr, false)?;
         }
         for (dst, bias) in [(q, lg.bias[0]), (k, lg.bias[1]), (v, lg.bias[2])] {
@@ -2115,6 +2198,14 @@ fn build_batch_inner(b: &BatchCtx, gpu: &mut Gpu, vram: &mut VramSet, sysl: &mut
             (true, _, false) => "attn_flash_b_h128",
             (true, _, true) => "attn_flash_b_h128_kv8",
         };
+        // Con le unità tensoriali: domande per gruppo secondo i thread del gruppo.
+        let (attn, qn) = match (flash, TC.load(core::sync::atomic::Ordering::Relaxed), b.kv8) {
+            (true, 1, false) => ("attn_tc_b_h128", 64),
+            (true, 1, true) => ("attn_tc_b_h128_kv8", 64),
+            (true, 2.., false) => ("attn_tc_b_h128_w256", 128),
+            (true, 2.., true) => ("attn_tc_b_h128_kv8_w256", 128),
+            _ => (attn, 32),
+        };
         let mut pargs = Args::new()
             .ptr(a(q))
             .ptr(lg.kc)
@@ -2132,13 +2223,12 @@ fn build_batch_inner(b: &BatchCtx, gpu: &mut Gpu, vram: &mut VramSet, sysl: &mut
         if b.kv8 {
             pargs = pargs.ptr(lg.ksc).ptr(lg.vsc);
         }
-        // attn_flash_b: un gruppo per testa KV e blocco da 256, 32 domande (token × teste di
-        // Q della testa KV) per gruppo in y.
-        let grid = if flash { [c.n_head_kv as u32, (NB * (c.n_head / c.n_head_kv)).div_ceil(32) as u32, 1] } else { [c.n_head as u32, nbu, 1] };
+        // attn_flash_b/attn_tc_b: un gruppo per testa KV e blocco da 256, qn domande (token ×
+        // teste di Q della testa KV) per gruppo in y.
+        let grid = if flash { [c.n_head_kv as u32, (NB * (c.n_head / c.n_head_kv)).div_ceil(qn) as u32, 1] } else { [c.n_head as u32, nbu, 1] };
         if flash {
             // Anche attn_part_b, per i blocchi con poche posizioni.
-            let part = attn.replace("flash", "part");
-            let part: &'static str = PROGRAMMI.iter().find(|p| p.0 == part).map(|p| p.0).ok_or("programma attn_part_b mancante")?;
+            let part = if b.kv8 { "attn_part_b_h128_kv8" } else { "attn_part_b_h128" };
             call(&mut cmds, &mut arena, part, pargs.clone(), [c.n_head as u32, nbu, 1], true)?;
             attn_slots.push((arena.used - 1, lg.win as usize, c.n_head));
             let l = cmds.pop().ok_or("lista vuota")?;
@@ -2192,16 +2282,16 @@ fn build_batch_inner(b: &BatchCtx, gpu: &mut Gpu, vram: &mut VramSet, sysl: &mut
                 true,
             )?;
         }
-        let (n, args, gr) = mm(&wo, att_out, xb2);
+        let (n, args, gr) = mm(&wo, att_out, xb2, 4);
         call(&mut cmds, &mut arena, n, args, gr, true)?;
         if lg.post_attn != 0 {
             let args = Args::new().ptr(a(xb2)).ptr(a(lg.post_attn)).u(c.n_embd as u32).f(c.post_norm_eps).ptr(ctl_va);
             call(&mut cmds, &mut arena, "rms_scale_b", args, [1, nbu, 1], true)?;
         }
         call(&mut cmds, &mut arena, "add_rmsnorm_q8k_b", add_rms(lg.ffn_norm, true, kq(&[&wg, &wu])), norm_grid, true)?;
-        let (n, args, gr) = mm(&wg, xb, hb);
+        let (n, args, gr) = mm(&wg, xb, hb, 5);
         call(&mut cmds, &mut arena, n, args, gr, false)?;
-        let (n, args, gr) = mm(&wu, xb, hb2);
+        let (n, args, gr) = mm(&wu, xb, hb2, 6);
         call(&mut cmds, &mut arena, n, args, gr, true)?;
         if kq(&[&wd]) {
             call(
@@ -2215,7 +2305,7 @@ fn build_batch_inner(b: &BatchCtx, gpu: &mut Gpu, vram: &mut VramSet, sysl: &mut
         } else {
             call(&mut cmds, &mut arena, "swiglu_b", Args::new().ptr(a(hb)).ptr(a(hb2)).u(c.n_ff as u32), [g256(c.n_ff), nbu, 1], true)?;
         }
-        let (n, args, gr) = mm(&wd, hb, xb2);
+        let (n, args, gr) = mm(&wd, hb, xb2, 7);
         call(&mut cmds, &mut arena, n, args, gr, true)?;
         if lg.post_ffn != 0 {
             let args = Args::new().ptr(a(xb2)).ptr(a(lg.post_ffn)).u(c.n_embd as u32).f(c.post_norm_eps).ptr(ctl_va);
@@ -2272,6 +2362,7 @@ fn build_batch_inner(b: &BatchCtx, gpu: &mut Gpu, vram: &mut VramSet, sysl: &mut
         call(&mut cmds, &mut arena, "logit_cap", args, [g256(m.output.rows), 1, 1], true)?;
     }
     Ok(Batch {
+        zero,
         xin: bxin,
         alt,
         last: core::sync::atomic::AtomicUsize::new(0),

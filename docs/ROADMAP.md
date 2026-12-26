@@ -58,6 +58,14 @@ Legenda: ✅ fatto · 🔨 in corso · ⏳ da fare
   `OLLAMA_AUTH=1`), porta 80 che rimanda all'HTTPS, permessi utente/amministratore;
   chiave degli strumenti firmata con la chiave degli aggiornamenti. Provato in `make test`
   (anche le firme ed25519) e con il vero client ollama.
+- ✅ Domanda a blocchi con le unità tensoriali (matrici cooperative di Vulkan compilate da
+  NAK: hmma/imma come le mma di NVIDIA). Attenzione `attn_tc_b` (FlashAttention-2: 16
+  domande per warp, Q·Kᵀ e P·V in f16 con somme in f32, softmax nei registri) e prodotti
+  `matmul_q4k_tc` (int8, le stesse somme intere di dp4a) / `matmul_q6k_tc` (f16, esatto per
+  gruppi da 16), con le colonne divise fra più gruppi quando le righe sono poche (somma
+  dei pezzi in ordine fisso). RTX 4090, Muse-Glimmer: 512 token 907 token/s (prima 430),
+  122 206 token in 164 s (prima 385), 397 587 in 666 s (prima 1897); qwen3-32b 531 token/s
+  (prima 322); portatile, Qwen3-8B: 993 token/s (prima 684).
 - ✅ Riuso della cache KV con gli agenti (OpenCode): alla fine di ogni domanda gli anelli
   degli strati a finestra (Muse-Glimmer, 52 MB) si copiano nella RAM di sistema; se il
   client riscrive la risposta precedente si riparte da lì invece che da capo. Una domanda

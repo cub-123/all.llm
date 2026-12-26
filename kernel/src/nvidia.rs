@@ -114,6 +114,9 @@ pub fn is_step(name: &str) -> bool {
     STEP_NAMES.contains(&name)
         || name.strip_prefix("strati-").is_some_and(|n| n.parse::<usize>().is_ok())
         || name.strip_prefix("flash-").is_some_and(|n| n.parse::<usize>().is_ok())
+        || name.strip_prefix("tc-").is_some_and(|n| n.parse::<usize>().is_ok())
+        || name == "tcmm-0"
+        || name == "tcmm-1"
         || name.strip_prefix("posti-").is_some_and(|n| n.parse::<usize>().is_ok())
 }
 
@@ -163,6 +166,26 @@ pub fn step(name: &str) -> bool {
                 1 => String::from("attenzione a piastrelle (attn_flash_b) in tutti i blocchi della domanda (al prossimo caricamento)"),
                 _ => format!("attenzione a piastrelle (attn_flash_b) nei blocchi da {} posizioni in su", v),
             })
+        }
+        // tc-0: attn_flash_b; tc-1/tc-2: attenzione con le unità tensoriali a gruppi da 128/256
+        // thread (al prossimo caricamento).
+        n if n.starts_with("tc-") => {
+            let v: usize = n[3..].parse().unwrap_or(1);
+            gsp::llm::TC.store(v, core::sync::atomic::Ordering::Relaxed);
+            Ok(match v {
+                0 => String::from("al prossimo caricamento attenzione a piastrelle senza unità tensoriali (attn_flash_b)"),
+                1 => String::from("al prossimo caricamento attenzione con le unità tensoriali (attn_tc_b, gruppi da 128 thread)"),
+                _ => String::from("al prossimo caricamento attenzione con le unità tensoriali (attn_tc_b, gruppi da 256 thread)"),
+            })
+        }
+        "tcmm-0" | "tcmm-1" => {
+            let on = name == "tcmm-1";
+            gsp::llm::TC_MM.store(on, core::sync::atomic::Ordering::Relaxed);
+            Ok(String::from(if on {
+                "al prossimo caricamento prodotti Q4_K e Q6_K della domanda a blocchi con le unità tensoriali (matmul_q4k_tc, matmul_q6k_tc)"
+            } else {
+                "al prossimo caricamento prodotti Q4_K e Q6_K della domanda a blocchi con dp4a (matmul_q4k_q8, matmul_q6k_q8)"
+            }))
         }
         b if b.starts_with("barriera-") => gsp::set_barrier(b[9..].parse().unwrap_or(99)),
         // Modello caricato: gli stessi token sulla CPU e sulla GPU (come per la GPU AMD).

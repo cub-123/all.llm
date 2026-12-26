@@ -51,7 +51,20 @@ NAK_DEFINES="-DPROG_ATTN_PART -DBATCH -DKV8" nak "$dir/inferenza.comp" "$out/att
 # (Il programma va anche con HEAD_DIM=64, ma nessun modello provato lo usa.)
 NAK_DEFINES="-DPROG_ATTN_FLASH -DBATCH -DHEAD_DIM=128" nak "$dir/inferenza.comp" "$out/attn_flash_b_h128"
 NAK_DEFINES="-DPROG_ATTN_FLASH -DBATCH -DHEAD_DIM=128 -DKV8" nak "$dir/inferenza.comp" "$out/attn_flash_b_h128_kv8"
+# La stessa attenzione con le unità tensoriali (matrici cooperative): 16 domande per warp,
+# gruppi da 128 thread (64 domande) o da 256 (128 domande).
+NAK_DEFINES="-DPROG_ATTN_TC -DBATCH -DWG=128" nak "$dir/inferenza.comp" "$out/attn_tc_b_h128"
+NAK_DEFINES="-DPROG_ATTN_TC -DBATCH -DWG=128 -DKV8" nak "$dir/inferenza.comp" "$out/attn_tc_b_h128_kv8"
+NAK_DEFINES="-DPROG_ATTN_TC -DBATCH -DWG=256" nak "$dir/inferenza.comp" "$out/attn_tc_b_h128_w256"
+NAK_DEFINES="-DPROG_ATTN_TC -DBATCH -DWG=256 -DKV8" nak "$dir/inferenza.comp" "$out/attn_tc_b_h128_kv8_w256"
 NAK_DEFINES="-DPROG_QK_ROPE -DBATCH -DKV8" nak "$dir/inferenza.comp" "$out/qk_rope_b_kv8"
+# Prodotti Q4_K della domanda a blocchi con le unità tensoriali intere (IMMA).
+# Gruppi da 4 warp (64 righe): 16 token per gruppo, 32 (pesi letti una volta) per le
+# matrici con molte righe.
+NAK_DEFINES="-DPROG_MATMUL_Q4K_TC -DWG=128" nak "$dir/inferenza.comp" "$out/matmul_q4k_tc"
+NAK_DEFINES="-DPROG_MATMUL_Q6K_TC -DWG=128" nak "$dir/inferenza.comp" "$out/matmul_q6k_tc"
+NAK_DEFINES="-DPROG_MATMUL_Q4K_TC -DWG=128 -DTT=32u" nak "$dir/inferenza.comp" "$out/matmul_q4k_tc_t32"
+NAK_DEFINES="-DPROG_MATMUL_Q6K_TC -DWG=128 -DTT=32u" nak "$dir/inferenza.comp" "$out/matmul_q6k_tc_t32"
 # Gruppi da 128 thread: con ~170 registri per thread ne entrano 3 per SM (12 warp).
 for prog in matmul_q4k_q8 matmul_q6k_q8; do
     def=$(tr '[:lower:]' '[:upper:]' <<<"$prog")

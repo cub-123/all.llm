@@ -13,6 +13,11 @@
 #extension GL_EXT_integer_dot_product : require
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_GOOGLE_include_directive : require
+#if defined(PROG_ATTN_TC) || defined(PROG_MATMUL_Q4K_TC) || defined(PROG_MATMUL_Q6K_TC)
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#endif
 
 // Thread per gruppo (-DWG=n, multiplo di 32) e righe per thread nei prodotti (-DROWS=1..4).
 #ifndef WG
@@ -34,6 +39,9 @@ layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer H1
 layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer U32W { uint v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer I32R { int v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer I32W { int v[]; };
+// Letture e scritture che passano dalla cache L2 (fra gruppi diversi dello stesso lancio).
+layout(buffer_reference, std430, buffer_reference_align = 4) coherent buffer F32C { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) coherent buffer U32C { uint v[]; };
 
 shared float tmp[WG / 32];
 
@@ -808,6 +816,615 @@ void main() {
             p.part_ms.v[2u * slot] = mb;
             p.part_ms.v[2u * slot + 1u] = lb;
         }
+    }
+}
+
+#elif defined(PROG_ATTN_TC)
+#define NB_TOK 32 // token del blocco (NB nel motore)
+// Attenzione della domanda a blocchi con le unità tensoriali: matrici cooperative 16×16×16
+// in f16 con somme in f32 (con NAK hmma.m16n8k16). Come attn_flash_b: un gruppo per (testa
+// KV, pezzo da 256 posizioni) e QN domande per gruppo in y (domanda = token del blocco ×
+// testa di Q della testa KV), stessi parziali per attn_combine, stessi posti. Ogni warp fa
+// 16 domande come FlashAttention-2: Q (già moltiplicata per la scala) nei registri come
+// matrici A, tessere di KT posizioni di K e V in f16 nella memoria condivisa, S = Q·Kᵀ e
+// O += P·V nelle unità tensoriali, softmax "online" nei registri. Gli elementi di una
+// matrice 16×16 stanno nei thread come per le istruzioni mma di NVIDIA (nak_nir_lower_cmat.c,
+// compute_mat): elemento i del thread lane → riga lane/4 + 8·((i>>1)&1), colonna
+// 2·(lane%4) + (i&1) + 8·((i>>2)&1), uguale per l'accumulatore f32 e per la matrice A f16:
+// i punteggi diventano P senza passare dalla memoria condivisa. Solo HEAD_DIM 128.
+layout(push_constant) uniform P {
+    F32R q;
+    U4R kc;
+    U4R vc;
+    F32W part_o;
+    F32W part_ms;
+    U32R ctl;
+    uint n_head;
+    uint n_head_kv;
+    uint head_dim;
+    uint nch;
+    float scale;
+    uint win;
+    uint ring;
+#ifdef KV8
+    F32R ksc;
+    F32R vsc;
+#endif
+} p;
+
+#define HD 128u
+#define NW (uint(WG) / 32u)
+#define QN (16u * NW)
+#define KT 32u
+#define SSTR (HD + 8u) // righe della memoria condivisa in f16: 272 byte (allineate a 16)
+#define CMA coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define CMB coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define CMC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+// Uscita a tessere 16×8: le matrici B 16×8 lette per righe (V) NAK le carica con ldsm
+// trasposto, quelle 16×16 con letture singole e trasposizioni (movm).
+#define CMB8 coopmat<float16_t, gl_ScopeSubgroup, 16, 8, gl_MatrixUseB>
+#define CMC8 coopmat<float, gl_ScopeSubgroup, 16, 8, gl_MatrixUseAccumulator>
+// Prima le QN domande, poi le tessere di K (righe 0..KT-1) e V (righe KT..2KT-1).
+#define SH_Q (QN * SSTR)
+#define SH_KV (2u * KT * SSTR)
+shared float16_t sh[SH_Q > SH_KV ? SH_Q : SH_KV];
+
+uint slot_of(uint t) {
+    return p.ring > 0u ? t % p.ring : t;
+}
+
+// Domanda qi del blocco per la testa KV: posizione, prima posizione vista, testa fra quelle
+// del blocco; live = la domanda esiste.
+void query_of(uint qi, uint kvh, uint grp, out uint posq, out uint loq, out uint ht, out bool live) {
+    uint tb = qi / grp, h = kvh * grp + qi % grp;
+    uint used = p.ctl.v[1];
+    posq = p.ctl.v[0] + tb - used;
+    loq = p.win > 0u && posq + 1u > p.win ? posq + 1u - p.win : 0u;
+    ht = tb * p.n_head + h;
+    live = qi < uint(NB_TOK) * grp && tb >= used;
+}
+
+// Massimo e somma fra i 4 thread di un quartetto (gli elementi di una riga).
+float max4(float x) {
+    x = max(x, subgroupShuffleXor(x, 1u));
+    return max(x, subgroupShuffleXor(x, 2u));
+}
+float sum4(float x) {
+    x += subgroupShuffleXor(x, 1u);
+    return x + subgroupShuffleXor(x, 2u);
+}
+
+// 8 valori f16 (uvec4) nella memoria condivisa.
+void put8(uint at, uvec4 w) {
+    [[unroll]] for (uint k = 0u; k < 4u; k++) {
+        f16vec2 h = unpackFloat2x16(w[k]);
+        sh[at + 2u * k] = h.x;
+        sh[at + 2u * k + 1u] = h.y;
+    }
+}
+
+#ifdef KV8
+// 16 valori int8 (uvec4) per la scala, in f16 nella memoria condivisa.
+void put16(uint at, uvec4 w, float sc) {
+    [[unroll]] for (uint k = 0u; k < 4u; k++) {
+        int x = int(w[k]);
+        sh[at + 4u * k] = float16_t(sc * float(bitfieldExtract(x, 0, 8)));
+        sh[at + 4u * k + 1u] = float16_t(sc * float(bitfieldExtract(x, 8, 8)));
+        sh[at + 4u * k + 2u] = float16_t(sc * float(bitfieldExtract(x, 16, 8)));
+        sh[at + 4u * k + 3u] = float16_t(sc * float(x >> 24));
+    }
+}
+#endif
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint warp = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    uint quad = lane >> 2u, tq = lane & 3u;
+    uint grp = p.n_head / p.n_head_kv;
+    uint kvh = gl_WorkGroupID.x % p.n_head_kv;
+    uint first = p.ctl.v[0];
+    uint lo_first = p.win > 0u && first + 1u > p.win ? first + 1u - p.win : 0u;
+    uint cs = lo_first / 256u + gl_WorkGroupID.x / p.n_head_kv;
+    uint last = p.ctl.v[2];
+    uint kv_dim = p.n_head_kv * HD;
+    uint q0 = gl_WorkGroupID.y * QN;
+    // Le QN domande in f16, già moltiplicate per la scala (zeri per quelle che non servono).
+    for (uint e = lid; e < QN * HD; e += uint(WG)) {
+        uint i = e / HD, d = e % HD;
+        uint posq, loq, ht;
+        bool live;
+        query_of(q0 + i, kvh, grp, posq, loq, ht, live);
+        sh[i * SSTR + d] = float16_t(live ? p.q.v[ht * HD + d] * p.scale : 0.0);
+    }
+    barrier();
+    CMA qa[8];
+    [[unroll]] for (uint k = 0u; k < 8u; k++) {
+        coopMatLoad(qa[k], sh, (warp * 16u) * SSTR + k * 16u, SSTR, gl_CooperativeMatrixLayoutRowMajor);
+    }
+    // Le due righe di questo thread (domande quad e quad + 8 del warp) e il loro stato.
+    uint pq0, lq0, ht0, pq1, lq1, ht1;
+    bool lv0, lv1;
+    query_of(q0 + warp * 16u + quad, kvh, grp, pq0, lq0, ht0, lv0);
+    query_of(q0 + warp * 16u + quad + 8u, kvh, grp, pq1, lq1, ht1, lv1);
+    float m0 = neg_inf(), s0 = 0.0, m1 = neg_inf(), s1 = 0.0;
+    CMC8 o[16];
+    [[unroll]] for (uint k = 0u; k < 16u; k++) {
+        o[k] = CMC8(0.0);
+    }
+    U4R kc4 = p.kc;
+    U4R vc4 = p.vc;
+    for (uint c = cs; c * 256u <= last; c += p.nch) {
+        uint t0 = c * 256u;
+        for (uint st = 0u; st < 256u / KT; st++) {
+            uint tb0 = t0 + st * KT;
+            if (tb0 > last) {
+                break; // uniforme nel gruppo
+            }
+            barrier(); // domande (la prima volta) o tessera precedente già usate
+            // Tessera di K e V in f16; fuori dalle posizioni del blocco zeri (la memoria mai
+            // scritta può contenere NaN: 0 × NaN = NaN).
+#ifdef KV8
+            for (uint e = lid; e < KT * (HD / 16u); e += uint(WG)) {
+                uint r = e / (HD / 16u), cc = e % (HD / 16u);
+                uint t = tb0 + r;
+                bool ok = t <= last && t >= lo_first;
+                uint o8 = slot_of(t) * kv_dim + kvh * HD + 16u * cc;
+                uvec4 kw = ok ? kc4.v[o8 >> 4] : uvec4(0u);
+                uvec4 vw = ok ? vc4.v[o8 >> 4] : uvec4(0u);
+                float ks = ok ? p.ksc.v[o8 >> 5] : 0.0;
+                float vs = ok ? p.vsc.v[o8 >> 5] : 0.0;
+                put16(r * SSTR + 16u * cc, kw, ks);
+                put16((KT + r) * SSTR + 16u * cc, vw, vs);
+            }
+#else
+            for (uint e = lid; e < KT * (HD / 8u); e += uint(WG)) {
+                uint r = e / (HD / 8u), cc = e % (HD / 8u);
+                uint t = tb0 + r;
+                bool ok = t <= last && t >= lo_first;
+                uint o16 = (slot_of(t) * kv_dim + kvh * HD) / 8u + cc;
+                put8(r * SSTR + 8u * cc, ok ? kc4.v[o16] : uvec4(0u));
+                put8((KT + r) * SSTR + 8u * cc, ok ? vc4.v[o16] : uvec4(0u));
+            }
+#endif
+            barrier();
+            // Punteggi S = Q·Kᵀ: KT/16 tessere 16×16 di posizioni.
+            CMC sc[2];
+            [[unroll]] for (uint n = 0u; n < 2u; n++) {
+                sc[n] = CMC(0.0);
+                [[unroll]] for (uint k = 0u; k < 8u; k++) {
+                    CMB kb;
+                    coopMatLoad(kb, sh, (n * 16u) * SSTR + k * 16u, SSTR, gl_CooperativeMatrixLayoutColumnMajor);
+                    sc[n] = coopMatMulAdd(qa[k], kb, sc[n]);
+                }
+            }
+            // Maschera (posizioni fuori da [loq, posq] di ogni riga) e massimo per riga.
+            float x0 = neg_inf(), x1 = neg_inf();
+            [[unroll]] for (uint n = 0u; n < 2u; n++) {
+                [[unroll]] for (uint i = 0u; i < 8u; i++) {
+                    uint t = tb0 + n * 16u + 2u * tq + (i & 1u) + 8u * ((i >> 2u) & 1u);
+                    bool r1 = ((i >> 1u) & 1u) != 0u;
+                    bool ok = r1 ? (lv1 && t <= pq1 && t >= lq1) : (lv0 && t <= pq0 && t >= lq0);
+                    float v = ok ? sc[n][i] : neg_inf();
+                    sc[n][i] = v;
+                    if (r1) {
+                        x1 = max(x1, v);
+                    } else {
+                        x0 = max(x0, v);
+                    }
+                }
+            }
+            float n0 = max(m0, max4(x0)), n1 = max(m1, max4(x1));
+            float a0 = m0 > neg_inf() ? exp(m0 - n0) : 0.0;
+            float a1 = m1 > neg_inf() ? exp(m1 - n1) : 0.0;
+            // P = exp(S - massimo) come matrici A in f16, e somme per riga.
+            CMA pa[2];
+            float y0 = 0.0, y1 = 0.0;
+            [[unroll]] for (uint n = 0u; n < 2u; n++) {
+                [[unroll]] for (uint i = 0u; i < 8u; i++) {
+                    bool r1 = ((i >> 1u) & 1u) != 0u;
+                    float v = sc[n][i];
+                    float ev = v > neg_inf() ? exp(v - (r1 ? n1 : n0)) : 0.0;
+                    pa[n][i] = float16_t(ev);
+                    if (r1) {
+                        y1 += ev;
+                    } else {
+                        y0 += ev;
+                    }
+                }
+            }
+            s0 = s0 * a0 + sum4(y0);
+            s1 = s1 * a1 + sum4(y1);
+            m0 = n0;
+            m1 = n1;
+            // O = O·a + P·V (V come matrici B 16×8: posizioni × dimensioni).
+            [[unroll]] for (uint k = 0u; k < 16u; k++) {
+                [[unroll]] for (uint i = 0u; i < 4u; i++) {
+                    o[k][i] *= ((i >> 1u) & 1u) != 0u ? a1 : a0;
+                }
+                [[unroll]] for (uint n = 0u; n < 2u; n++) {
+                    CMB8 vb;
+                    coopMatLoad(vb, sh, (KT + n * 16u) * SSTR + k * 8u, SSTR, gl_CooperativeMatrixLayoutRowMajor);
+                    o[k] = coopMatMulAdd(pa[n], vb, o[k]);
+                }
+            }
+        }
+    }
+    // Parziali delle righe di questo thread.
+    uint cslot = cs % p.nch;
+    uint sl0 = ht0 * p.nch + cslot, sl1 = ht1 * p.nch + cslot;
+    [[unroll]] for (uint k = 0u; k < 16u; k++) {
+        [[unroll]] for (uint i = 0u; i < 4u; i++) {
+            bool r1 = ((i >> 1u) & 1u) != 0u;
+            uint col = k * 8u + 2u * tq + (i & 1u);
+            if (r1 ? lv1 : lv0) {
+                p.part_o.v[(r1 ? sl1 : sl0) * HD + col] = o[k][i];
+            }
+        }
+    }
+    if (tq == 0u) {
+        if (lv0) {
+            p.part_ms.v[2u * sl0] = m0;
+            p.part_ms.v[2u * sl0 + 1u] = s0;
+        }
+        if (lv1) {
+            p.part_ms.v[2u * sl1] = m1;
+            p.part_ms.v[2u * sl1 + 1u] = s1;
+        }
+    }
+}
+
+#elif defined(PROG_MATMUL_Q4K_TC)
+// y = W x per i token della domanda a blocchi con le unità tensoriali intere (matrici
+// cooperative int8 16×16×32 con somme int32: IMMA). W in Q4_K, x in Q8_K come per
+// matmul_q4k_q8. Gruppi da WG/32 warp, ogni warp fa 16 righe per TT token (TT = 16:
+// gl_WorkGroupID.x = metà del blocco di token, più gruppi per le matrici con poche righe;
+// TT = 32: tutti i token, pesi letti una volta, per le matrici con molte righe);
+// gl_WorkGroupID.y = gruppo di righe. Per ogni blocco da 256 colonne: pesi espansi da 4 bit
+// a int8 e attivazioni dei token nella memoria condivisa, poi per ogni sotto-blocco da 32
+// valori un prodotto intero (le stesse somme intere di dp4a) moltiplicato per la scala del
+// sotto-blocco e sommato in intero; in float una volta per blocco:
+// dx·(d·Σ sc·Σqx − dmin·Σ m·Σx). Elementi dell'accumulatore come in attn_tc_b: elemento i
+// del thread lane → riga lane/4 + 8·((i>>1)&1), token 2·(lane%4) + (i&1) + 8·((i>>2)&1).
+layout(push_constant) uniform P {
+    U4R w;
+    U4R xq;
+    F32R xd;
+    I32R xs;
+    F32W y;
+    uint rows;
+    uint cols;
+    // Colonne divise fra ks gruppi (gl_WorkGroupID.z): parziali in part, l'ultimo gruppo
+    // che finisce (contatore in cnt) li somma nell'ordine dei pezzi e scrive y.
+    uint ks;
+    F32C part;
+    U32C cnt;
+} p;
+shared bool s_last;
+
+#ifndef TT
+#define TT 16u
+#endif
+#define NTT (uint(TT) / 16u) // matrici 16×16 di token per warp
+#define WR 16u   // righe per warp
+#define RSTR 68u // righe della memoria condivisa in parole da 32 bit: 272 byte
+#define CA coopmat<int8_t, gl_ScopeSubgroup, 16, 32, gl_MatrixUseA>
+#define CB coopmat<int8_t, gl_ScopeSubgroup, 32, 16, gl_MatrixUseB>
+#define CC coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+shared uint swt[(uint(WG) / 32u) * WR * RSTR]; // pesi int8 delle righe del gruppo
+shared uint sx[uint(TT) * RSTR];               // attivazioni int8 dei token
+shared ivec4 sbs[uint(TT) * 2u];               // somme delle attivazioni per sotto-blocco
+shared float sdx[uint(TT)];                    // scala del blocco per token
+
+// Scale (6 bit) degli 8 sotto-blocchi di Q4_K: sc nei byte di s0/s1, m in m0/m1.
+void scales8(uvec4 h, out uint s0, out uint s1, out uint m0, out uint m1) {
+    // j < 4: sc = b[4+j] & 63, m = b[8+j] & 63; j ≥ 4: sc = (b[8+j] & 15) | ((b[j] >> 6) << 4),
+    // m = (b[8+j] >> 4) | ((b[4+j] >> 6) << 4) (b = byte del blocco, b[4..15] = h.y, h.z, h.w).
+    s0 = h.y & 0x3f3f3f3fu;
+    m0 = h.z & 0x3f3f3f3fu;
+    s1 = (h.w & 0x0f0f0f0fu) | ((h.y >> 2) & 0x30303030u);
+    m1 = ((h.w >> 4) & 0x0f0f0f0fu) | ((h.z >> 2) & 0x30303030u);
+}
+
+int bsel(uint lo, uint hi, uint j) {
+    return int(((j < 4u ? lo : hi) >> ((j & 3u) * 8u)) & 0xffu);
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint warp = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    uint quad = lane >> 2u, tq = lane & 3u;
+    uint t0 = gl_WorkGroupID.x * uint(TT);
+    uint wrow = (gl_WorkGroupID.y * (uint(WG) / 32u) + warp) * WR; // prima riga del warp
+    uint nb = p.cols >> 8;
+    // Le due righe di questo thread nell'accumulatore.
+    uint ra = wrow + quad, rb = wrow + quad + 8u;
+    bool oka = ra < p.rows, okb = rb < p.rows;
+    float acc[8 * NTT];
+    [[unroll]] for (uint i = 0u; i < 8u * NTT; i++) {
+        acc[i] = 0.0;
+    }
+    uint kz = gl_WorkGroupID.z;
+    for (uint b = kz * nb / p.ks; b < (kz + 1u) * nb / p.ks; b++) {
+        barrier(); // blocco precedente già usato
+        // Attivazioni dei token (16 parole da 128 bit ciascuno), somme e scale.
+        for (uint e = lid; e < uint(TT) * 16u; e += uint(WG)) {
+            uint t = e >> 4, j = e & 15u;
+            uvec4 v = p.xq.v[((t0 + t) * p.cols + b * 256u) / 16u + j];
+            uint at = t * RSTR + 4u * j;
+            sx[at] = v.x;
+            sx[at + 1u] = v.y;
+            sx[at + 2u] = v.z;
+            sx[at + 3u] = v.w;
+        }
+        for (uint e = lid; e < uint(TT) * 2u; e += uint(WG)) {
+            uint t = e >> 1, h = e & 1u;
+            uint xo = (t0 + t) * (p.cols >> 4) + b * 16u + 8u * h;
+            ivec4 a = ivec4(p.xs.v[xo], p.xs.v[xo + 2u], p.xs.v[xo + 4u], p.xs.v[xo + 6u]);
+            ivec4 c = ivec4(p.xs.v[xo + 1u], p.xs.v[xo + 3u], p.xs.v[xo + 5u], p.xs.v[xo + 7u]);
+            sbs[e] = a + c;
+        }
+        if (lid < uint(TT)) {
+            sdx[lid] = p.xd.v[(t0 + lid) * nb + b];
+        }
+        // Pesi delle 16 righe del warp: 8 parole da 128 bit per riga (qs), nibble bassi nel
+        // sotto-blocco 2·(j/2), alti nel 2·(j/2)+1, valori (j%2)·16 ... + 15.
+        for (uint e = lane; e < WR * 8u; e += 32u) {
+            uint r = e >> 3, j = e & 7u;
+            uint row = wrow + r;
+            uvec4 q = row < p.rows ? p.w.v[(row * nb + b) * 9u + 1u + j] : uvec4(0u);
+            uint at = (warp * WR + r) * RSTR + (j >> 1) * 16u + (j & 1u) * 4u;
+            uvec4 lo = q & 0x0f0f0f0fu, hi = (q >> 4) & 0x0f0f0f0fu;
+            swt[at] = lo.x;
+            swt[at + 1u] = lo.y;
+            swt[at + 2u] = lo.z;
+            swt[at + 3u] = lo.w;
+            swt[at + 8u] = hi.x;
+            swt[at + 9u] = hi.y;
+            swt[at + 10u] = hi.z;
+            swt[at + 11u] = hi.w;
+        }
+        // Scale delle due righe del thread.
+        uvec4 ha = oka ? p.w.v[(ra * nb + b) * 9u] : uvec4(0u);
+        uvec4 hb = okb ? p.w.v[(rb * nb + b) * 9u] : uvec4(0u);
+        uint sa0, sa1, ma0, ma1, sb0, sb1, mb0, mb1;
+        scales8(ha, sa0, sa1, ma0, ma1);
+        scales8(hb, sb0, sb1, mb0, mb1);
+        barrier();
+        int mi[8 * NTT];
+        [[unroll]] for (uint i = 0u; i < 8u * NTT; i++) {
+            mi[i] = 0;
+        }
+        [[unroll]] for (uint sb = 0u; sb < 8u; sb++) {
+            CA wa;
+            coopMatLoad(wa, swt, (warp * WR) * RSTR + sb * 8u, RSTR, gl_CooperativeMatrixLayoutRowMajor);
+            int sca = bsel(sa0, sa1, sb), scb = bsel(sb0, sb1, sb);
+            [[unroll]] for (uint n = 0u; n < NTT; n++) {
+                CB xb;
+                coopMatLoad(xb, sx, (n * 16u) * RSTR + sb * 8u, RSTR, gl_CooperativeMatrixLayoutColumnMajor);
+                CC cc = coopMatMulAdd(wa, xb, CC(0));
+                [[unroll]] for (uint i = 0u; i < 8u; i++) {
+                    mi[n * 8u + i] += (((i >> 1u) & 1u) != 0u ? scb : sca) * cc[i];
+                }
+            }
+        }
+        vec2 dma = unpackHalf2x16(ha.x), dmb = unpackHalf2x16(hb.x);
+        [[unroll]] for (uint i = 0u; i < 8u * NTT; i++) {
+            bool r1 = ((i >> 1u) & 1u) != 0u;
+            uint t = (i >> 3) * 16u + 2u * tq + (i & 1u) + 8u * ((i >> 2u) & 1u);
+            // Σ m·Σx sugli 8 sotto-blocchi.
+            ivec4 b0 = sbs[2u * t], b1 = sbs[2u * t + 1u];
+            uint m0 = r1 ? mb0 : ma0, m1 = r1 ? mb1 : ma1;
+            int mn = int(m0 & 0xffu) * b0.x + int((m0 >> 8) & 0xffu) * b0.y + int((m0 >> 16) & 0xffu) * b0.z + int(m0 >> 24) * b0.w +
+                     int(m1 & 0xffu) * b1.x + int((m1 >> 8) & 0xffu) * b1.y + int((m1 >> 16) & 0xffu) * b1.z + int(m1 >> 24) * b1.w;
+            vec2 dm = r1 ? dmb : dma;
+            acc[i] += sdx[t] * (dm.x * float(mi[i]) - dm.y * float(mn));
+        }
+    }
+    if (p.ks == 1u) {
+        [[unroll]] for (uint i = 0u; i < 8u * NTT; i++) {
+            bool r1 = ((i >> 1u) & 1u) != 0u;
+            uint t = t0 + (i >> 3) * 16u + 2u * tq + (i & 1u) + 8u * ((i >> 2u) & 1u);
+            if (r1 ? okb : oka) {
+                p.y.v[t * p.rows + (r1 ? rb : ra)] = acc[i];
+            }
+        }
+        return;
+    }
+    // Parziale di questo pezzo di colonne; l'ultimo gruppo dei ks somma i pezzi in ordine.
+    [[unroll]] for (uint i = 0u; i < 8u * NTT; i++) {
+        bool r1 = ((i >> 1u) & 1u) != 0u;
+        uint t = t0 + (i >> 3) * 16u + 2u * tq + (i & 1u) + 8u * ((i >> 2u) & 1u);
+        if (r1 ? okb : oka) {
+            p.part.v[(kz * 32u + t) * p.rows + (r1 ? rb : ra)] = acc[i];
+        }
+    }
+    memoryBarrierBuffer();
+    barrier();
+    uint gid = gl_WorkGroupID.y * 2u + gl_WorkGroupID.x;
+    if (lid == 0u) {
+        s_last = atomicAdd(p.cnt.v[gid], 1u) == p.ks - 1u;
+    }
+    barrier();
+    if (!s_last) {
+        return;
+    }
+    memoryBarrierBuffer();
+    [[unroll]] for (uint i = 0u; i < 8u * NTT; i++) {
+        bool r1 = ((i >> 1u) & 1u) != 0u;
+        uint t = t0 + (i >> 3) * 16u + 2u * tq + (i & 1u) + 8u * ((i >> 2u) & 1u);
+        uint row = r1 ? rb : ra;
+        if (r1 ? okb : oka) {
+            float sum = 0.0;
+            for (uint z = 0u; z < p.ks; z++) {
+                sum += p.part.v[(z * 32u + t) * p.rows + row];
+            }
+            p.y.v[t * p.rows + row] = sum;
+        }
+    }
+    if (lid == 0u) {
+        p.cnt.v[gid] = 0u; // pronto per il prossimo lancio
+    }
+}
+
+#elif defined(PROG_MATMUL_Q6K_TC)
+// Come matmul_q4k_tc (TT token per warp) per Q6_K (blocchi allargati a 224 byte): una scala ogni 16 valori,
+// quindi matrici f16 16×16×16 con somme in f32 (hmma): pesi (q − 32) e attivazioni int8
+// sono esatti in f16 e le somme di 16 prodotti (al massimo 16·32·128) sono esatte in f32,
+// gli stessi interi di dp4a. Per ogni gruppo da 16: scala × somma, alla fine del blocco
+// d della riga × scala del token.
+layout(push_constant) uniform P {
+    U4R w;
+    U4R xq;
+    F32R xd;
+    I32R xs;
+    F32W y;
+    uint rows;
+    uint cols;
+    // Colonne divise fra ks gruppi (gl_WorkGroupID.z): parziali in part, l'ultimo gruppo
+    // che finisce (contatore in cnt) li somma nell'ordine dei pezzi e scrive y.
+    uint ks;
+    F32C part;
+    U32C cnt;
+} p;
+shared bool s_last;
+
+#ifndef TT
+#define TT 16u
+#endif
+#define NTT (uint(TT) / 16u)
+#define WR 16u    // righe per warp
+#define HSTR 264u // righe della memoria condivisa in f16: 528 byte
+#define CA coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define CB coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define CC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+shared float16_t swt[(uint(WG) / 32u) * WR * HSTR]; // pesi (q − 32) delle righe del gruppo
+shared float16_t sx[uint(TT) * HSTR];                     // attivazioni dei token
+shared float sdx[uint(TT)];
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint warp = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    uint quad = lane >> 2u, tq = lane & 3u;
+    uint t0 = gl_WorkGroupID.x * uint(TT);
+    uint wrow = (gl_WorkGroupID.y * (uint(WG) / 32u) + warp) * WR;
+    uint nb = p.cols >> 8;
+    uint ra = wrow + quad, rb = wrow + quad + 8u;
+    bool oka = ra < p.rows, okb = rb < p.rows;
+    float acc[8 * NTT];
+    [[unroll]] for (uint i = 0u; i < 8u * NTT; i++) {
+        acc[i] = 0.0;
+    }
+    uint kz = gl_WorkGroupID.z;
+    for (uint b = kz * nb / p.ks; b < (kz + 1u) * nb / p.ks; b++) {
+        barrier();
+        // Attivazioni dei 32 token in f16 (valori int8 esatti).
+        for (uint e = lid; e < uint(TT) * 16u; e += uint(WG)) {
+            uint t = e >> 4, j = e & 15u;
+            uvec4 v = p.xq.v[((t0 + t) * p.cols + b * 256u) / 16u + j];
+            uint at = t * HSTR + 16u * j;
+            [[unroll]] for (uint k = 0u; k < 4u; k++) {
+                int x = int(v[k]);
+                sx[at + 4u * k] = float16_t(bitfieldExtract(x, 0, 8));
+                sx[at + 4u * k + 1u] = float16_t(bitfieldExtract(x, 8, 8));
+                sx[at + 4u * k + 2u] = float16_t(bitfieldExtract(x, 16, 8));
+                sx[at + 4u * k + 3u] = float16_t(x >> 24);
+            }
+        }
+        if (lid < uint(TT)) {
+            sdx[lid] = p.xd.v[(t0 + lid) * nb + b];
+        }
+        // Pesi delle 16 righe del warp: per riga 8 gruppi da 32 valori (metà hf, quarto q),
+        // 16 valori per elemento di lavoro.
+        for (uint e = lane; e < WR * 16u; e += 32u) {
+            uint r = e >> 4, u = e & 15u;
+            uint g = u >> 1, part = u & 1u; // gruppo da 32 e sua metà
+            uint hf = g >> 2, q = g & 3u;
+            uint row = wrow + r;
+            uint blk = (row * nb + b) * 14u;
+            bool ok = row < p.rows;
+            uvec4 l = ok ? p.w.v[blk + (hf * 64u + (q & 1u) * 32u + part * 16u) / 16u] : uvec4(0u);
+            uvec4 h = ok ? p.w.v[blk + (128u + hf * 32u + part * 16u) / 16u] : uvec4(0u);
+            uint ls = (q >> 1) * 4u, hs = 2u * q;
+            uvec4 v = ((l >> ls) & 0x0f0f0f0fu) | (((h >> hs) & 0x03030303u) << 4);
+            uint at = (warp * WR + r) * HSTR + hf * 128u + q * 32u + part * 16u;
+            [[unroll]] for (uint k = 0u; k < 4u; k++) {
+                swt[at + 4u * k] = float16_t(int(v[k] & 0xffu) - 32);
+                swt[at + 4u * k + 1u] = float16_t(int((v[k] >> 8) & 0xffu) - 32);
+                swt[at + 4u * k + 2u] = float16_t(int((v[k] >> 16) & 0xffu) - 32);
+                swt[at + 4u * k + 3u] = float16_t(int(v[k] >> 24) - 32);
+            }
+        }
+        // Scale (16 int8) e d delle due righe del thread.
+        uvec4 sa = oka ? p.w.v[(ra * nb + b) * 14u + 12u] : uvec4(0u);
+        uvec4 sbv = okb ? p.w.v[(rb * nb + b) * 14u + 12u] : uvec4(0u);
+        float da = oka ? unpackHalf2x16(p.w.v[(ra * nb + b) * 14u + 13u].x).x : 0.0;
+        float db = okb ? unpackHalf2x16(p.w.v[(rb * nb + b) * 14u + 13u].x).x : 0.0;
+        barrier();
+        float blk[8 * NTT];
+        [[unroll]] for (uint i = 0u; i < 8u * NTT; i++) {
+            blk[i] = 0.0;
+        }
+        [[unroll]] for (uint g = 0u; g < 16u; g++) {
+            CA wa;
+            coopMatLoad(wa, swt, (warp * WR) * HSTR + g * 16u, HSTR, gl_CooperativeMatrixLayoutRowMajor);
+            float sca = float(sbyte(byte_of(sa, g))), scb = float(sbyte(byte_of(sbv, g)));
+            [[unroll]] for (uint n = 0u; n < NTT; n++) {
+                CB xb;
+                coopMatLoad(xb, sx, (n * 16u) * HSTR + g * 16u, HSTR, gl_CooperativeMatrixLayoutColumnMajor);
+                CC cc = coopMatMulAdd(wa, xb, CC(0.0));
+                [[unroll]] for (uint i = 0u; i < 8u; i++) {
+                    blk[n * 8u + i] += (((i >> 1u) & 1u) != 0u ? scb : sca) * cc[i];
+                }
+            }
+        }
+        [[unroll]] for (uint i = 0u; i < 8u * NTT; i++) {
+            uint t = (i >> 3) * 16u + 2u * tq + (i & 1u) + 8u * ((i >> 2u) & 1u);
+            acc[i] += (((i >> 1u) & 1u) != 0u ? db : da) * sdx[t] * blk[i];
+        }
+    }
+    if (p.ks == 1u) {
+        [[unroll]] for (uint i = 0u; i < 8u * NTT; i++) {
+            bool r1 = ((i >> 1u) & 1u) != 0u;
+            uint t = t0 + (i >> 3) * 16u + 2u * tq + (i & 1u) + 8u * ((i >> 2u) & 1u);
+            if (r1 ? okb : oka) {
+                p.y.v[t * p.rows + (r1 ? rb : ra)] = acc[i];
+            }
+        }
+        return;
+    }
+    // Parziale di questo pezzo di colonne; l'ultimo gruppo dei ks somma i pezzi in ordine.
+    [[unroll]] for (uint i = 0u; i < 8u * NTT; i++) {
+        bool r1 = ((i >> 1u) & 1u) != 0u;
+        uint t = t0 + (i >> 3) * 16u + 2u * tq + (i & 1u) + 8u * ((i >> 2u) & 1u);
+        if (r1 ? okb : oka) {
+            p.part.v[(kz * 32u + t) * p.rows + (r1 ? rb : ra)] = acc[i];
+        }
+    }
+    memoryBarrierBuffer();
+    barrier();
+    uint gid = gl_WorkGroupID.y * 2u + gl_WorkGroupID.x;
+    if (lid == 0u) {
+        s_last = atomicAdd(p.cnt.v[gid], 1u) == p.ks - 1u;
+    }
+    barrier();
+    if (!s_last) {
+        return;
+    }
+    memoryBarrierBuffer();
+    [[unroll]] for (uint i = 0u; i < 8u * NTT; i++) {
+        bool r1 = ((i >> 1u) & 1u) != 0u;
+        uint t = t0 + (i >> 3) * 16u + 2u * tq + (i & 1u) + 8u * ((i >> 2u) & 1u);
+        uint row = r1 ? rb : ra;
+        if (r1 ? okb : oka) {
+            float sum = 0.0;
+            for (uint z = 0u; z < p.ks; z++) {
+                sum += p.part.v[(z * 32u + t) * p.rows + row];
+            }
+            p.y.v[t * p.rows + row] = sum;
+        }
+    }
+    if (lid == 0u) {
+        p.cnt.v[gid] = 0u; // pronto per il prossimo lancio
     }
 }
 
