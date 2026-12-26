@@ -198,7 +198,9 @@ risposte a flusso (anche con `stream_options.include_usage`), così OpenCode sa 
 riassumere la conversazione. A ogni passo all.llm riusa la parte della conversazione già
 elaborata (`cached_tokens` nelle risposte), anche quando OpenCode riscrive in modo diverso la
 risposta precedente o chiede in mezzo il titolo della sessione: solo i token nuovi si
-elaborano.
+elaborano. Più client possono lavorare insieme (per esempio due sessioni di OpenCode e la
+pagina): la conversazione che non serve in quel momento va nella RAM di sistema e torna
+nella cache quando il suo client riprende (con Muse circa 90 MB e 7 ms per 5600 token).
 
 **App create dall'AI dagli agenti**: oltre alla pagina, un programma può creare un'app con
 il codice già scritto (`POST /api/app` con `{"nome": "...", "descrizione": "...", "codice":

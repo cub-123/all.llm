@@ -65,6 +65,10 @@ struct Engine {
     /// Domanda dell'ultima domanda di passaggio (per capire se il client è passato a
     /// un'altra conversazione).
     side_keys: Vec<u64>,
+    /// Conversazioni messe da parte nella RAM di sistema (più conversazioni insieme).
+    saved: Vec<SavedConv>,
+    /// Contatore per scegliere la conversazione usata meno di recente.
+    conv_clock: u64,
     /// Memoria del file letto dall'SSD (ultimo campo: si libera dopo il modello).
     _mem: Option<file::Resident>,
 }
@@ -83,6 +87,76 @@ pub(super) fn prompt_keys(ids: &[u32], img_pos: &[Option<(usize, usize)>], hashe
 
 /// Conversazione in cache abbastanza lunga da proteggerla da una domanda di passaggio.
 const SIDE_MIN_PREV: usize = 2048;
+
+/// Conversazione messa da parte nella RAM di sistema: chiavi delle posizioni (come `cached`)
+/// e la sua cache KV (strati senza anello fino alla lunghezza, anelli interi) in un buffer
+/// visibile alla GPU.
+struct SavedConv {
+    keys: Vec<u64>,
+    pa: u64,
+    len: u64,
+    va: u64,
+    last: u64,
+}
+
+impl Drop for SavedConv {
+    fn drop(&mut self) {
+        crate::nvidia::conv_buf_free(self.pa, self.len);
+    }
+}
+
+/// Più conversazioni insieme: una conversazione si mette da parte solo da tante posizioni.
+const CONV_MIN: usize = 256;
+/// RAM al massimo per le conversazioni messe da parte (e al massimo un terzo di quella libera).
+const CONV_BUDGET: u64 = 16 << 30;
+
+/// Mette da parte nella RAM la conversazione in cache (`prev`): con gli anelli vivi, o dopo
+/// una domanda di passaggio con quelli copiati alla fine della domanda (fino a `ring_keys`).
+/// Le conversazioni usate meno di recente lasciano il posto; quelle che la nuova contiene
+/// già si tolgono.
+/// Restituisce se l'ha messa da parte.
+fn save_live(e: &mut Engine, prev: &[u64], notes: &mut Vec<String>) -> Result<bool, String> {
+    if prev.len() < CONV_MIN {
+        return Ok(false);
+    }
+    let Some(g) = e.gpu.as_ref() else { return Ok(false) };
+    let ring = g.ring();
+    let (keys, from_snap): (Vec<u64>, bool) = if ring == 0 || e.ring_live {
+        (prev.to_vec(), false)
+    } else if !e.ring_keys.is_empty() && common_prefix(&e.ring_keys, prev) == e.ring_keys.len() {
+        (e.ring_keys.clone(), true)
+    } else {
+        return Ok(false);
+    };
+    let Some(bytes) = g.conv_bytes(keys.len()) else { return Ok(false) };
+    let budget = CONV_BUDGET.min(crate::phys::stats().0 / 3);
+    if bytes > budget {
+        notes.push(format!("conversazioni: quella di {} token ({} MiB) non entra nella RAM per le conversazioni", keys.len(), bytes >> 20));
+        return Ok(false);
+    }
+    // Copie superate (la nuova le contiene) e, se serve spazio, le meno recenti.
+    e.saved.retain(|s| common_prefix(&s.keys, &keys) < s.keys.len());
+    while !e.saved.is_empty() && e.saved.iter().map(|s| s.len).sum::<u64>() + bytes > budget {
+        let i = e.saved.iter().enumerate().min_by_key(|(_, s)| s.last).map(|(i, _)| i).unwrap();
+        e.saved.remove(i);
+    }
+    let (pa, len, va) = crate::nvidia::conv_buf(bytes.next_multiple_of(4096))?;
+    let t0 = cpu::rdtsc();
+    if let Err(err) = g.conv_copy(true, keys.len(), va, from_snap) {
+        crate::nvidia::conv_buf_free(pa, len);
+        return Err(err);
+    }
+    e.conv_clock += 1;
+    notes.push(format!(
+        "conversazioni: messa da parte quella di {} token ({} MiB in {} ms; nella RAM {})",
+        keys.len(),
+        len >> 20,
+        cpu::elapsed_us(t0) / 1000,
+        e.saved.len() + 1
+    ));
+    e.saved.push(SavedConv { keys, pa, len, va, last: e.conv_clock });
+    Ok(true)
+}
 
 /// Errore della GPU durante una richiesta: si continua sulla CPU.
 fn gpu_fail(e: &mut Engine, err: String) -> String {
@@ -163,6 +237,19 @@ impl Gpu {
         match self {
             Gpu::Nvidia(g) => g.side_cap(),
             _ => 0,
+        }
+    }
+    /// Byte di una conversazione di `n` posizioni da mettere da parte (None: non si può).
+    fn conv_bytes(&self, n: usize) -> Option<u64> {
+        match self {
+            Gpu::Nvidia(g) => g.conv_bytes(n),
+            _ => None,
+        }
+    }
+    fn conv_copy(&self, save: bool, n: usize, va: u64, ring_from_snapshot: bool) -> Result<u64, String> {
+        match self {
+            Gpu::Nvidia(g) => g.conv_copy(save, n, va, ring_from_snapshot),
+            _ => Err(String::from("conversazioni da mettere da parte solo sulla GPU NVIDIA")),
         }
     }
     fn side_copy(&self, save: bool, base: usize, from: usize, to: usize) -> Result<u64, String> {
@@ -558,7 +645,7 @@ pub fn load(file_name: &str, ctx_req: usize) -> Result<String, String> {
         state.kv_bytes() >> 20,
         gpu_note
     );
-    let mut e = Engine { name, file: String::from(file_name), model, tok, state, gpu: None, ctx_req, cached: Mutex::new(Vec::new()), ring_keys: Vec::new(), ring_live: true, side_keys: Vec::new(), _mem: mem };
+    let mut e = Engine { name, file: String::from(file_name), model, tok, state, gpu: None, ctx_req, cached: Mutex::new(Vec::new()), ring_keys: Vec::new(), ring_live: true, side_keys: Vec::new(), saved: Vec::new(), conv_clock: 0, _mem: mem };
     if let Some(g) = gpu {
         let kv8 = match &g {
             Gpu::Nvidia(n) | Gpu::Mixed { nv: n, .. } => n.kv8,
@@ -1093,8 +1180,43 @@ pub fn chat(
     // (il client può rendere la risposta precedente in modo diverso da come il modello
     // l'ha generata: OpenCode con le chiamate agli strumenti), altrimenti da capo.
     let keys = prompt_keys(&ids, &img_pos, &image_hashes(images));
-    let prev = core::mem::take(&mut *e.cached.lock());
+    let mut prev = core::mem::take(&mut *e.cached.lock());
     let side_prev = core::mem::take(&mut e.side_keys);
+    // Più conversazioni insieme: se la domanda continua meglio una conversazione messa da
+    // parte, quella in cache va nella RAM e l'altra torna nella cache; se la domanda lascia
+    // una conversazione (un altro client, anche una domanda breve come il titolo di
+    // OpenCode), quella si mette da parte prima di sovrascriverla. Se non si può (oltre la
+    // RAM per le conversazioni), le domande brevi le gestisce l'appoggio (più sotto).
+    let mut conv_notes: Vec<String> = Vec::new();
+    let mut conv_saved = false;
+    if e.gpu.as_ref().is_some_and(|g| g.conv_bytes(1).is_some()) {
+        let live_cp = common_prefix(&prev, &keys);
+        let best = e.saved.iter().enumerate().map(|(i, s)| (i, common_prefix(&s.keys, &keys))).max_by_key(|x| x.1);
+        let swap_in = best.filter(|&(_, cp)| cp >= CONV_MIN && cp > live_cp + 32).map(|(i, _)| i);
+        let leaving = prev.len() >= CONV_MIN && live_cp * 4 < prev.len() * 3;
+        if swap_in.is_some() || leaving {
+            let back = swap_in.map(|i| e.saved.remove(i));
+            match save_live(e, &prev, &mut conv_notes) {
+                Ok(saved) => conv_saved = saved,
+                Err(err) => return Err(gpu_fail(e, err)),
+            }
+            if let Some(s) = back {
+                let t0 = cpu::rdtsc();
+                if let Some(Err(err)) = e.gpu.as_ref().map(|g| g.conv_copy(false, s.keys.len(), s.va, false)) {
+                    return Err(gpu_fail(e, err));
+                }
+                conv_notes.push(format!(
+                    "conversazioni: ripresa quella di {} token dalla RAM ({} MiB in {} ms)",
+                    s.keys.len(),
+                    s.len >> 20,
+                    cpu::elapsed_us(t0) / 1000
+                ));
+                prev = s.keys.clone();
+                e.ring_live = true;
+                e.ring_keys.clear();
+            }
+        }
+    }
     let mut start = common_prefix(&prev, &keys).min(keys.len().saturating_sub(1));
     let ring = e.gpu.as_ref().map_or(0, |g| g.ring());
     let win = e.model.cfg.swa;
@@ -1132,7 +1254,7 @@ pub fn chat(
         && common_prefix(&side_prev, &keys) > start;
     // (prima posizione salvata, fine del salvataggio)
     let mut side: Option<(usize, usize)> = None;
-    if side_cap > 0 && !switched && prev.len() >= SIDE_MIN_PREV && keys.len() * 2 <= prev.len() && keys.len() - start + 256 <= side_cap {
+    if side_cap > 0 && !conv_saved && !switched && prev.len() >= SIDE_MIN_PREV && keys.len() * 2 <= prev.len() && keys.len() - start + 256 <= side_cap {
         let end = keys.len().min(prev.len());
         if let Some(Err(err)) = e.gpu.as_ref().map(|g| g.side_copy(true, start, start, end)) {
             return Err(gpu_fail(e, err));
@@ -1281,7 +1403,7 @@ pub fn chat(
             *e.cached.lock() = done_keys;
         }
     }
-    for n in &notes {
+    for n in conv_notes.iter().chain(&notes) {
         crate::kprintln!("\n\x1b[90m[{}]\x1b[0m", n);
     }
     let calls = out.finish(&mut on_text);

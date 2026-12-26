@@ -128,7 +128,14 @@ Primo modello funzionante: **Qwen3-0.6B Q8_0 sul portatile, 75 token/s su
   `/api/generate` (NDJSON a flusso), `/api/version`, `/api/ps`, `/api/show`.
 - ✅ Chat nella pagina web, con le risposte che compaiono man mano; CORS aperto.
 - ✅ Il modello chiesto da un client viene caricato da solo, se già scaricato.
-- ⏳ Autenticazione, HTTPS per l'interfaccia, nome `allm.local` (mDNS), più conversazioni insieme.
+- ✅ Autenticazione, HTTPS per l'interfaccia (account, chiavi API, chiavi Ollama).
+- ✅ Più conversazioni insieme (GPU NVIDIA, modello tutto sulla GPU): quando arriva una
+  conversazione diversa, quella in cache si mette da parte nella RAM di sistema (strati
+  senza anello fino alla sua lunghezza e anelli, con il copy engine) e torna nella cache
+  quando il suo client riprende; fino a 16 GiB (e al massimo un terzo della RAM libera),
+  le meno recenti lasciano il posto. Muse: 5572 token, 89 MiB in 6-7 ms; qwen3-32b: 6505
+  token, 914 MiB in 72 ms; tre conversazioni alternate riprese con risposte identiche.
+- ⏳ Nome `allm.local` (mDNS).
 
 - Driver di rete: virtio-net, Intel e1000/e1000e, igb (I210/I211), igc
   (I225/I226), Realtek r8169/r8125.

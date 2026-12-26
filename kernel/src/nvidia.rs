@@ -33,6 +33,7 @@ pub struct Capture {
 mod gsp;
 
 pub use gsp::llm::NvModel;
+pub use gsp::llm::{conv_buf, conv_buf_free};
 
 /// Stato della GPU NVIDIA per la pagina.
 pub struct PageInfo {

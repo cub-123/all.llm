@@ -1291,6 +1291,23 @@ fn sys_buf(gpu: &mut Gpu, len: u64) -> Result<(Buf, u64), String> {
     }
 }
 
+/// Buffer nella RAM di sistema visibile alla GPU (conversazioni messe da parte): indirizzo
+/// fisico, lunghezza e indirizzo virtuale della GPU.
+pub fn conv_buf(len: u64) -> Result<(u64, u64, u64), String> {
+    let mut gl = GPU.lock();
+    let gpu = gl.as_mut().ok_or("canale di calcolo non pronto")?;
+    let (b, va) = sys_buf(gpu, len)?;
+    Ok((b.pa, b.len, va))
+}
+
+/// Libera un buffer di `conv_buf`.
+pub fn conv_buf_free(pa: u64, len: u64) {
+    if let Some(gpu) = GPU.lock().as_mut() {
+        gpu.vmm.unmap_4k(VA_SYS + pa, len);
+    }
+    crate::phys::free(pa, len);
+}
+
 /// Limite di strati sulla GPU per le prove (0 = automatico), dal passo "strati-N".
 pub(super) static MAX_LAYERS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
@@ -2828,6 +2845,42 @@ impl NvModel {
         let gpu = gl.as_mut().ok_or("canale di calcolo non pronto")?;
         let regions: Vec<(u64, u64, u64)> =
             r.parts.iter().map(|&(vram, off, len)| if save { (vram, r.va + off, len) } else { (r.va + off, vram, len) }).collect();
+        gpu.copy_list(rpc, &regions)
+    }
+
+    /// Byte di una conversazione di `n` posizioni messa da parte nella RAM (strati senza
+    /// anello fino a `n`, anelli interi); None se il modello non sta tutto sulla GPU.
+    pub fn conv_bytes(&self, n: usize) -> Option<u64> {
+        let s = self.side.as_ref()?;
+        let per: u64 = s.parts.iter().map(|p| p.1).sum();
+        let ring: u64 = self.ring_snap.as_ref().map_or(0, |r| r.parts.iter().map(|p| p.2).sum());
+        Some(per * n as u64 + ring)
+    }
+
+    /// Copia una conversazione di `n` posizioni fra la cache della GPU e un buffer nella RAM
+    /// di sistema (`buf_va`, indirizzo virtuale della GPU): `save` dalla GPU al buffer, se no
+    /// il contrario. Con `ring_from_snapshot` gli anelli salvati sono quelli della copia fatta
+    /// alla fine della domanda (dopo una domanda di passaggio quelli vivi non valgono).
+    pub fn conv_copy(&self, save: bool, n: usize, buf_va: u64, ring_from_snapshot: bool) -> Result<u64, String> {
+        let s = self.side.as_ref().ok_or("conversazioni da mettere da parte solo con il modello tutto sulla GPU")?;
+        let mut regions: Vec<(u64, u64, u64)> = Vec::new();
+        let mut off = 0u64;
+        for &(vram, bpp, _) in &s.parts {
+            let len = bpp * n as u64;
+            regions.push(if save { (vram, buf_va + off, len) } else { (buf_va + off, vram, len) });
+            off += len;
+        }
+        if let Some(r) = &self.ring_snap {
+            for &(vram, snap_off, len) in &r.parts {
+                let live_or_snap = if save && ring_from_snapshot { r.va + snap_off } else { vram };
+                regions.push(if save { (live_or_snap, buf_va + off, len) } else { (buf_va + off, vram, len) });
+                off += len;
+            }
+        }
+        let mut g = RPC.lock();
+        let rpc = g.as_mut().ok_or("GSP-RM non avviato")?;
+        let mut gl = GPU.lock();
+        let gpu = gl.as_mut().ok_or("canale di calcolo non pronto")?;
         gpu.copy_list(rpc, &regions)
     }
 
