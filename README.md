@@ -52,8 +52,10 @@ hardware diverso:
 >   Con i firmware GSP sul disco di avvio la GPU è pronta da sola all'accensione.
 > - **Modelli**: dalla pagina web si sceglie il modello da **Hugging Face** o dal
 >   **registro Ollama** (HTTPS con verifica dei certificati), vedendo prima se è
->   compatibile con la macchina e quanto andrà veloce. Formati: Q4_K, Q5_K, Q6_K,
->   Q8_0, Q4_0/Q4_1/Q5_0/Q5_1, F16, BF16 sulla CPU; Q4_K, Q6_K, Q8_0, F16 sulla GPU.
+>   compatibile con la macchina e quanto andrà veloce. Formati: Q2_K, Q3_K, Q4_K,
+>   Q5_K, Q6_K, IQ4_XS, IQ4_NL, Q8_0, Q4_0/Q4_1/Q5_0/Q5_1, F16, BF16 sulla CPU; Q2_K,
+>   Q3_K, Q4_K, Q5_K, Q6_K, IQ4_XS, Q8_0, F16 sulla GPU NVIDIA (tutti tranne F16 anche
+>   con la domanda a blocchi sulle unità tensoriali).
 >   Architetture: Llama, Qwen2/Qwen2.5, Qwen3.
 >
 > Prossime tappe (velocità sulla GPU NVIDIA, più GPU insieme, archivio dei modelli su disco,

@@ -403,6 +403,108 @@ pub(super) fn formats_test() -> Result<String, String> {
             worst = worst.max(err);
             parts.push(format!("{:?}: errore massimo {:.1e} (fuori tolleranza {})", ty, err, bad));
         }
+        // Prodotti tensoriali della domanda a blocchi (32 token, ognuno con il suo x in Q8_K)
+        // contro la CPU: 16 token per gruppo, 32 per gruppo, colonne in 4 pezzi.
+        const NT32: usize = 32;
+        let mut xq32: Vec<u8> = Vec::new();
+        let mut xd32: Vec<f32> = Vec::new();
+        let mut xs32: Vec<u8> = Vec::new();
+        let mut q8s: Vec<Q8K> = Vec::new();
+        for _ in 0..NT32 {
+            let xt = r.vec(cols);
+            let mut q = Q8K::new(cols);
+            q.quantize(&xt);
+            xq32.extend(q.q.iter().map(|&v| v as u8));
+            xd32.extend_from_slice(&q.d);
+            xs32.extend(q.bsums.iter().flat_map(|&v| (v as i32).to_le_bytes()));
+            q8s.push(q);
+        }
+        let (xq_pa, xd_pa, xs_pa) = (up(gpu, rpc, &xq32)?, up(gpu, rpc, &f32_bytes(&xd32))?, up(gpu, rpc, &xs32)?);
+        let y_pa = up(gpu, rpc, &alloc::vec![0u8; NT32 * rows * 4])?;
+        let part_pa = up(gpu, rpc, &alloc::vec![0u8; 4 * NT32 * rows * 4])?;
+        let cnt_pa = up(gpu, rpc, &alloc::vec![0u8; 1024])?;
+        // (formato, byte per blocco da 256, posizione di d, minimi)
+        for (ty, sb, d_off, dmin) in [
+            (GgmlType::Q4K, 144usize, 0usize, true),
+            (GgmlType::Q5K, 176, 0, true),
+            (GgmlType::Q6K, 210, 208, false),
+            (GgmlType::Q2K, 84, 80, true),
+            (GgmlType::Q3K, 110, 108, false),
+            (GgmlType::IQ4XS, 136, 0, false),
+            (GgmlType::Q8_0, 272, 0, false),
+        ] {
+            let mut w: Vec<u8> = (0..rows * nb * sb).map(|_| r.next() as u8).collect();
+            for b in 0..rows * nb {
+                if ty == GgmlType::Q8_0 {
+                    for k in 0..8 {
+                        let o = b * sb + k * 34;
+                        w[o..o + 2].copy_from_slice(&allm_llm::quant::f32_to_f16(0.01 + 0.001 * k as f32).to_le_bytes());
+                    }
+                    continue;
+                }
+                w[b * sb + d_off..b * sb + d_off + 2].copy_from_slice(&allm_llm::quant::f32_to_f16(0.01).to_le_bytes());
+                if dmin {
+                    w[b * sb + d_off + 2..b * sb + d_off + 4].copy_from_slice(&allm_llm::quant::f32_to_f16(0.003).to_le_bytes());
+                }
+            }
+            let mut want = alloc::vec![0f32; NT32 * rows];
+            for (t, q) in q8s.iter().enumerate() {
+                for rw in 0..rows {
+                    let row = &w[rw * nb * sb..(rw + 1) * nb * sb];
+                    want[t * rows + rw] = match ty {
+                        GgmlType::Q4K => kquant::dot_q4k(allm_llm::Simd::Scalar, row, q, nb),
+                        GgmlType::Q5K => kquant::dot_q5k(allm_llm::Simd::Scalar, row, q, nb),
+                        GgmlType::Q6K => kquant::dot_q6k(allm_llm::Simd::Scalar, row, q, nb),
+                        GgmlType::Q2K => kquant::dot_q2k(allm_llm::Simd::Scalar, row, q, nb),
+                        GgmlType::Q3K => kquant::dot_q3k(allm_llm::Simd::Scalar, row, q, nb),
+                        GgmlType::IQ4XS => kquant::dot_iq4xs(allm_llm::Simd::Scalar, row, q, nb),
+                        // Q8_0 con x in Q8_K: Σ d · Σ w·x · scala del blocco di x.
+                        _ => row
+                            .chunks(34)
+                            .enumerate()
+                            .map(|(k, blk)| {
+                                let d = allm_llm::quant::f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                                let s: i32 = (0..32).map(|i| blk[2 + i] as i8 as i32 * q.q[k * 32 + i] as i32).sum();
+                                d * s as f32 * q.d[k / 8]
+                            })
+                            .sum(),
+                    };
+                }
+            }
+            let t = Tensor { ty, rows, cols, data: &w };
+            let m = upload_mat(gpu, rpc, &mut st, &mut vram, &t)?;
+            let mut errs = Vec::new();
+            for (t32, ks) in [(false, 1u32), (true, 1), (false, 4)] {
+                let name = m.kind.tc_prog(t32).ok_or("formato senza prodotto tensoriale")?;
+                let bins = &PROGRAMMI.iter().find(|p| p.0 == name).ok_or("programma mancante")?.1;
+                let (code, tmpl) = bins.get();
+                let mut prog = Program::new(gpu, rpc, code, tmpl, 4)?;
+                let (part, cnt) = if ks > 1 { (gpu.va_vram(part_pa), gpu.va_vram(cnt_pa)) } else { (0, 0) };
+                let mut args = Args::new()
+                    .ptr(gpu.va_vram(m.qs))
+                    .ptr(gpu.va_vram(xq_pa))
+                    .ptr(gpu.va_vram(xd_pa))
+                    .ptr(gpu.va_vram(xs_pa))
+                    .ptr(gpu.va_vram(y_pa))
+                    .u(rows as u32)
+                    .u(cols as u32)
+                    .u(ks)
+                    .ptr(part)
+                    .ptr(cnt);
+                if m.kind == Kind::Q8 {
+                    args = args.ptr(gpu.va_vram(m.sc));
+                }
+                let cmds = prog.launch(&args.0, [if t32 { 1 } else { 2 }, (rows / 64) as u32, ks]);
+                let run = gpu.run(rpc, &cmds);
+                prog.free(gpu);
+                run?;
+                let got = download_f32(gpu, rpc, y_pa, NT32 * rows)?;
+                let (err, bad) = compare(&got, &want);
+                worst = worst.max(err);
+                errs.push(format!("{}{} {:.1e}{}", if t32 { "32 token" } else { "16 token" }, if ks > 1 { " in 4 pezzi" } else { "" }, err, if bad > 0 { format!(" ({} fuori)", bad) } else { String::new() }));
+            }
+            parts.push(format!("tensoriale {:?}: {}", ty, errs.join(", ")));
+        }
         vram.free();
         gpu.vmm.unmap_4k(st.va, st.buf.len);
         crate::phys::free(st.buf.pa, st.buf.len);
@@ -685,7 +787,7 @@ macro_rules! programma {
 }
 
 /// Programmi del motore (tools/gpu-programmi-nvidia.sh).
-static PROGRAMMI: [(&str, Bins); 57] = [
+static PROGRAMMI: [(&str, Bins); 67] = [
     // Attenzione a piastrelle della domanda a blocchi (K e V letti una volta per 32 domande).
     programma!("attn_flash_b_h128"),
     programma!("attn_flash_b_h128_kv8"),
@@ -718,6 +820,16 @@ static PROGRAMMI: [(&str, Bins); 57] = [
     programma!("matmul_q6k_tc"),
     programma!("matmul_q4k_tc_t32"),
     programma!("matmul_q6k_tc_t32"),
+    programma!("matmul_q5k_tc"),
+    programma!("matmul_q5k_tc_t32"),
+    programma!("matmul_iq4xs_tc"),
+    programma!("matmul_iq4xs_tc_t32"),
+    programma!("matmul_q8_tc"),
+    programma!("matmul_q8_tc_t32"),
+    programma!("matmul_q2k_tc"),
+    programma!("matmul_q2k_tc_t32"),
+    programma!("matmul_q3k_tc"),
+    programma!("matmul_q3k_tc_t32"),
     programma!("matmul_q6k_q8"),
     programma!("matvec_q8_b"),
     programma!("matvec_f16_b"),
@@ -836,9 +948,30 @@ impl Kind {
     fn kq(self) -> bool {
         matches!(self, Kind::Q4K | Kind::Q6K | Kind::Q2K | Kind::Q3K | Kind::IQ4XS | Kind::Q5K)
     }
-    /// Formati nuovi senza programmi a blocchi (domanda un token alla volta) né embedding.
+    /// Formati senza programmi a blocchi senza le unità tensoriali (domanda un token alla
+    /// volta) né embedding.
     fn single_only(self) -> bool {
-        matches!(self, Kind::Q2K | Kind::Q3K | Kind::IQ4XS | Kind::Q5K)
+        !TC_MM.load(core::sync::atomic::Ordering::Relaxed) && matches!(self, Kind::Q2K | Kind::Q3K | Kind::IQ4XS | Kind::Q5K)
+    }
+    /// Nome del prodotto tensoriale della domanda a blocchi (32 token per gruppo con `t32`).
+    fn tc_prog(self, t32: bool) -> Option<&'static str> {
+        Some(match (self, t32) {
+            (Kind::Q4K, false) => "matmul_q4k_tc",
+            (Kind::Q4K, true) => "matmul_q4k_tc_t32",
+            (Kind::Q6K, false) => "matmul_q6k_tc",
+            (Kind::Q6K, true) => "matmul_q6k_tc_t32",
+            (Kind::Q5K, false) => "matmul_q5k_tc",
+            (Kind::Q5K, true) => "matmul_q5k_tc_t32",
+            (Kind::IQ4XS, false) => "matmul_iq4xs_tc",
+            (Kind::IQ4XS, true) => "matmul_iq4xs_tc_t32",
+            (Kind::Q8, false) => "matmul_q8_tc",
+            (Kind::Q8, true) => "matmul_q8_tc_t32",
+            (Kind::Q2K, false) => "matmul_q2k_tc",
+            (Kind::Q2K, true) => "matmul_q2k_tc_t32",
+            (Kind::Q3K, false) => "matmul_q3k_tc",
+            (Kind::Q3K, true) => "matmul_q3k_tc_t32",
+            _ => return None,
+        })
     }
     /// Prodotto per un token e x in Q8_K: nome del programma (formati K).
     fn kprog(self) -> &'static str {
@@ -1196,7 +1329,9 @@ fn ring_len(c: &allm_llm::model::Config) -> usize {
 /// Il modello ha la domanda a blocchi sulla GPU NVIDIA (tutti i formati hanno programmi a
 /// piastrelle).
 fn batch_capable(m: &Model) -> bool {
-    let single = |t: &Tensor| matches!(t.ty, GgmlType::Q2K | GgmlType::Q3K | GgmlType::IQ4XS | GgmlType::Q5K);
+    // Con le unità tensoriali tutti i formati hanno programmi a blocchi.
+    let tc = TC_MM.load(core::sync::atomic::Ordering::Relaxed);
+    let single = |t: &Tensor| !tc && matches!(t.ty, GgmlType::Q2K | GgmlType::Q3K | GgmlType::IQ4XS | GgmlType::Q5K);
     let any_single = single(&m.output)
         || m.layers.iter().any(|l| [&l.wq, &l.wk, &l.wv, &l.wo, &l.w_gate, &l.w_up, &l.w_down].into_iter().chain(l.attn_gate.as_ref()).any(single));
     !any_single
@@ -2047,7 +2182,7 @@ fn build_batch_inner(b: &BatchCtx, gpu: &mut Gpu, vram: &mut VramSet, sysl: &mut
             ws.push((3, g));
         }
         for (site, w) in ws {
-            if tc_mm && matches!(w.kind, Kind::Q4K | Kind::Q6K) {
+            if tc_mm && w.kind.tc_prog(false).is_some() {
                 let ks = split_of(w.rows, w.cols) as u64;
                 if ks > 1 {
                     let need = &mut site_need[site];
@@ -2075,24 +2210,19 @@ fn build_batch_inner(b: &BatchCtx, gpu: &mut Gpu, vram: &mut VramSet, sysl: &mut
                 Args::new().ptr(a(w.qs)).ptr(a(w.sc)).ptr(a(src)).ptr(a(dst)).u(w.rows).u(w.cols),
                 [w.rows.div_ceil(MATVEC_ROWS_PER_GROUP), nbu, 1],
             ),
-            // Q4_K e Q6_K con le unità tensoriali: gruppi di 64 righe (4 warp) e 16 token (due
-            // gruppi in x); con almeno 16 384 righe tutti i 32 token (pesi letti una volta: lì
-            // conta la banda, altrove il numero dei gruppi).
-            Kind::Q4K | Kind::Q6K if tc_mm => {
+            // Con le unità tensoriali (tutti i formati tranne F16): gruppi di 64 righe (4 warp)
+            // e 16 token (due gruppi in x); con almeno 16 384 righe tutti i 32 token (pesi letti
+            // una volta: lì conta la banda, altrove il numero dei gruppi). x in Q8_K anche per
+            // Q8_0 (scale di Q8_0 in fondo ai parametri).
+            k if tc_mm && k.tc_prog(false).is_some() => {
                 let big = w.rows >= 16384;
-                let name = match (w.kind == Kind::Q4K, big) {
-                    (true, false) => "matmul_q4k_tc",
-                    (true, true) => "matmul_q4k_tc_t32",
-                    (false, false) => "matmul_q6k_tc",
-                    (false, true) => "matmul_q6k_tc_t32",
-                };
                 let ks = split_of(w.rows, w.cols);
                 let (part, cnt) = if ks > 1 { (a(sites[site].0), a(sites[site].1)) } else { (0, 0) };
-                (
-                    name,
-                    Args::new().ptr(a(w.qs)).ptr(a(xq)).ptr(a(xd)).ptr(a(xs)).ptr(a(dst)).u(w.rows).u(w.cols).u(ks).ptr(part).ptr(cnt),
-                    [tc_gx(w.rows), w.rows.div_ceil(64), ks],
-                )
+                let mut args = Args::new().ptr(a(w.qs)).ptr(a(xq)).ptr(a(xd)).ptr(a(xs)).ptr(a(dst)).u(w.rows).u(w.cols).u(ks).ptr(part).ptr(cnt);
+                if k == Kind::Q8 {
+                    args = args.ptr(a(w.sc));
+                }
+                (k.tc_prog(big).unwrap(), args, [tc_gx(w.rows), w.rows.div_ceil(64), ks])
             }
             Kind::Q4K | Kind::Q6K => (
                 if w.kind == Kind::Q4K { "matmul_q4k_q8" } else { "matmul_q6k_q8" },
@@ -2109,7 +2239,8 @@ fn build_batch_inner(b: &BatchCtx, gpu: &mut Gpu, vram: &mut VramSet, sysl: &mut
             _ => unreachable!("formato senza programmi a blocchi"),
         }
     };
-    let kq = |ws: &[&Mat]| ws.iter().any(|w| w.kind.kq());
+    // x in Q8_K per i formati K e, con le unità tensoriali, anche per Q8_0.
+    let kq = |ws: &[&Mat]| ws.iter().any(|w| w.kind.kq() || (tc_mm && w.kind == Kind::Q8));
     let tok = b.tok;
     let embd = match tok.kind {
         Kind::Q8 => ("embed_q8_b", Args::new().ptr(a(tok.qs)).ptr(a(tok.sc)).ptr(a(x)).ptr(ctl_va).u(c.n_embd as u32)),
@@ -2343,8 +2474,8 @@ fn build_batch_inner(b: &BatchCtx, gpu: &mut Gpu, vram: &mut VramSet, sysl: &mut
             Args::new().ptr(a(out.qs)).ptr(a(out.sc)).ptr(a(xb + last)).ptr(a(b.logits_vram)).u(out.rows).u(out.cols),
             out.rows.div_ceil(MATVEC_ROWS_PER_GROUP),
         ),
-        Kind::Q4K | Kind::Q6K => (
-            if out.kind == Kind::Q4K { "matvec_q4k_q8" } else { "matvec_q6k_q8" },
+        k if k.kq() => (
+            k.kprog(),
             Args::new().ptr(a(out.qs)).ptr(a(xq)).ptr(a(xd)).ptr(a(xs)).ptr(a(b.logits_vram)).u(out.rows).u(out.cols),
             out.rows.div_ceil(8),
         ),

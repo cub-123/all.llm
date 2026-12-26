@@ -60,11 +60,12 @@ NAK_DEFINES="-DPROG_ATTN_TC -DBATCH -DWG=256 -DKV8" nak "$dir/inferenza.comp" "$
 NAK_DEFINES="-DPROG_QK_ROPE -DBATCH -DKV8" nak "$dir/inferenza.comp" "$out/qk_rope_b_kv8"
 # Prodotti Q4_K della domanda a blocchi con le unità tensoriali intere (IMMA).
 # Gruppi da 4 warp (64 righe): 16 token per gruppo, 32 (pesi letti una volta) per le
-# matrici con molte righe.
-NAK_DEFINES="-DPROG_MATMUL_Q4K_TC -DWG=128" nak "$dir/inferenza.comp" "$out/matmul_q4k_tc"
-NAK_DEFINES="-DPROG_MATMUL_Q6K_TC -DWG=128" nak "$dir/inferenza.comp" "$out/matmul_q6k_tc"
-NAK_DEFINES="-DPROG_MATMUL_Q4K_TC -DWG=128 -DTT=32u" nak "$dir/inferenza.comp" "$out/matmul_q4k_tc_t32"
-NAK_DEFINES="-DPROG_MATMUL_Q6K_TC -DWG=128 -DTT=32u" nak "$dir/inferenza.comp" "$out/matmul_q6k_tc_t32"
+# matrici con molte righe. TC8: matrici int8 (sotto-blocchi da 32), TC16: f16 (gruppi da 16).
+for f in "TC8 q4k Q4K" "TC8 q5k Q5K" "TC8 iq4xs IQ4XS" "TC8 q8 Q8" "TC16 q6k Q6K" "TC16 q2k Q2K" "TC16 q3k Q3K"; do
+    set -- $f
+    NAK_DEFINES="-DPROG_MATMUL_$1 -DFMT_$3 -DWG=128" nak "$dir/inferenza.comp" "$out/matmul_$2_tc"
+    NAK_DEFINES="-DPROG_MATMUL_$1 -DFMT_$3 -DWG=128 -DTT=32u" nak "$dir/inferenza.comp" "$out/matmul_$2_tc_t32"
+done
 # Gruppi da 128 thread: con ~170 registri per thread ne entrano 3 per SM (12 warp).
 for prog in matmul_q4k_q8 matmul_q6k_q8; do
     def=$(tr '[:lower:]' '[:upper:]' <<<"$prog")

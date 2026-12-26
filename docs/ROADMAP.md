@@ -58,6 +58,11 @@ Legenda: ✅ fatto · 🔨 in corso · ⏳ da fare
   `OLLAMA_AUTH=1`), porta 80 che rimanda all'HTTPS, permessi utente/amministratore;
   chiave degli strumenti firmata con la chiave degli aggiornamenti. Provato in `make test`
   (anche le firme ed25519) e con il vero client ollama.
+- ✅ Domanda a blocchi con le unità tensoriali per tutti i formati tranne F16: due
+  programmi generici (int8 16×16×32 per Q4_K, Q5_K, IQ4_XS, Q8_0; f16 16×16×16, esatto, per
+  Q6_K, Q2_K, Q3_K), confrontati con la CPU nella prova `formati` (errore ~1e-7, anche
+  con le colonne divise). Q2_K, Q3_K, IQ4_XS e Q5_K prima avevano solo la domanda un
+  token alla volta: Qwen3-0.6B a 512 token 6700-7700 token/s invece di ~600.
 - ✅ Domanda a blocchi con le unità tensoriali (matrici cooperative di Vulkan compilate da
   NAK: hmma/imma come le mma di NVIDIA). Attenzione `attn_tc_b` (FlashAttention-2: 16
   domande per warp, Q·Kᵀ e P·V in f16 con somme in f32, softmax nei registri) e prodotti
