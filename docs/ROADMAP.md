@@ -76,6 +76,16 @@ Legenda: ✅ fatto · 🔨 in corso · ⏳ da fare
   letto in anticipo all'avvio dei lanci (campi PROGRAM_PREFETCH del QMD). Resta il MoE
   (47 % del blocco): ogni token legge i suoi 8 esperti; raggrupparli per esperto
   dimezzerebbe la lettura.
+- ✅ MoE di Qwen4 raggruppato per esperto nella domanda a blocchi, ora da 128 token: scelta
+  degli esperti di tutti i token in un lancio, token raggruppati per esperto
+  (`moe_group_b`), gate/up e down di ogni esperto usato letti una volta per blocco, con i
+  pesi di 4 righe per warp nei registri e x dei suoi token nella memoria condivisa
+  (`moe_sel_b_q4k`, `moe_down_b_q4k`; programmi generici per Q2_K, Q3_K, IQ4_XS, Q5_K);
+  esperto condiviso con un prodotto tensoriale di tutti i token (prima ogni warp
+  ricalcolava silu · u). Il MoE scende dal 47 % al 20 % del blocco. RTX 4090 con un testo
+  vario (sorgenti e documentazione): 556 token 1720 token/s (prima 1090), 13 000 token
+  1500 (952), 50 000 token 1063 (761); domanda di 78 token in 0,07 s (0,10); ago nel
+  pagliaio a 2844, 11 984 e 39 340 token (39 340 in 34 s, prima 49).
 - ✅ Domanda a blocchi con le unità tensoriali per tutti i formati tranne F16: due
   programmi generici (int8 16×16×32 per Q4_K, Q5_K, IQ4_XS, Q8_0; f16 16×16×16, esatto, per
   Q6_K, Q2_K, Q3_K), confrontati con la CPU nella prova `formati` (errore ~1e-7, anche

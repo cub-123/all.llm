@@ -138,6 +138,57 @@ void q4k_unit(U4R w, U4R xq, I32R xs, uint blk, uint pp, uint xo16, uvec4 h, out
     summ = int(m0) * (xs.v[xo16] + xs.v[xo16 + 1u]) + int(m1) * (xs.v[xo16 + 2u] + xs.v[xo16 + 3u]);
 }
 
+// Esperti raggruppati della domanda a blocchi (moe_group_b): [0] esperti usati, [GRP_ACT + i]
+// esperto i-esimo, [GRP_OFF + i] prima delle sue voci (fino a [GRP_OFF + i + 1]), dal
+// GRP_LIST voci token · 16 + posto fra i suoi esperti scelti.
+#define GRP_ACT 1u
+#define GRP_OFF 257u
+#define GRP_LIST 514u
+
+#if defined(PROG_MOE_SEL_B) || defined(PROG_MOE_DOWN_B)
+#include "kformati.glsl"
+#endif
+
+#if defined(PROG_MOE_SEL_B_Q4K) || defined(PROG_MOE_DOWN_B_Q4K)
+// Esperti raggruppati in Q4_K: una unità (64 pesi) di una riga per lane, nei registri:
+// nibble bassi e alti, scale e minimi (sc0, sc1, m0, m1), d e dmin.
+struct Unit4 {
+    uvec4 l0, l1, h0, h1;
+    ivec4 sm;
+    vec2 dm;
+};
+
+Unit4 unit4(U4R w, uint blk, uint pp) {
+    uvec4 h = w.v[blk];
+    uvec4 q0 = w.v[blk + 1u + 2u * pp];
+    uvec4 q1 = w.v[blk + 2u + 2u * pp];
+    Unit4 r;
+    r.l0 = q0 & 0x0f0f0f0fu;
+    r.l1 = q1 & 0x0f0f0f0fu;
+    r.h0 = (q0 >> 4) & 0x0f0f0f0fu;
+    r.h1 = (q1 >> 4) & 0x0f0f0f0fu;
+    float sc0, m0, sc1, m1;
+    scale_min_k4(h, 2u * pp, sc0, m0);
+    scale_min_k4(h, 2u * pp + 1u, sc1, m1);
+    r.sm = ivec4(int(sc0), int(sc1), int(m0), int(m1));
+    r.dm = unpackHalf2x16(h.x);
+    return r;
+}
+
+// Unità per x (64 valori: xa = primi 32, xb = altri 32; somme per 32 sx0, sx1; scala xd).
+float unit4_dot(Unit4 r, uvec4 xa0, uvec4 xa1, uvec4 xb0, uvec4 xb1, int sx0, int sx1, float xd) {
+    int lo = dotPacked4x8EXT(int(r.l0.x), int(xa0.x)) + dotPacked4x8EXT(int(r.l0.y), int(xa0.y)) +
+             dotPacked4x8EXT(int(r.l0.z), int(xa0.z)) + dotPacked4x8EXT(int(r.l0.w), int(xa0.w)) +
+             dotPacked4x8EXT(int(r.l1.x), int(xa1.x)) + dotPacked4x8EXT(int(r.l1.y), int(xa1.y)) +
+             dotPacked4x8EXT(int(r.l1.z), int(xa1.z)) + dotPacked4x8EXT(int(r.l1.w), int(xa1.w));
+    int hi = dotPacked4x8EXT(int(r.h0.x), int(xb0.x)) + dotPacked4x8EXT(int(r.h0.y), int(xb0.y)) +
+             dotPacked4x8EXT(int(r.h0.z), int(xb0.z)) + dotPacked4x8EXT(int(r.h0.w), int(xb0.w)) +
+             dotPacked4x8EXT(int(r.h1.x), int(xb1.x)) + dotPacked4x8EXT(int(r.h1.y), int(xb1.y)) +
+             dotPacked4x8EXT(int(r.h1.z), int(xb1.z)) + dotPacked4x8EXT(int(r.h1.w), int(xb1.w));
+    return xd * (r.dm.x * float(r.sm.x * lo + r.sm.y * hi) - r.dm.y * float(r.sm.z * sx0 + r.sm.w * sx1));
+}
+#endif
+
 #if defined(PROG_Q4_EMBED)
 // Residuo iniziale: i 4 flussi uguali alla riga di embedding (calcolata dalla CPU, nella
 // RAM di sistema); l'ingresso del blocco PLE copiato nella VRAM.
@@ -959,13 +1010,21 @@ void main() {
 #elif defined(PROG_MOE_ROUTE)
 // Router del MoE (un gruppo, un thread per esperto): i n_used logit più alti (a parità
 // l'indice più basso), pesi = softmax rinormalizzata sui scelti (somma almeno 2^-14);
-// gate dell'esperto condiviso = σ(logit[n_exp]).
+// gate dell'esperto condiviso = σ(logit[n_exp]). Con -DBATCH (moe_route_b) un gruppo per
+// token del blocco (gl_WorkGroupID.y), copie per token ai passi indicati.
 layout(push_constant) uniform P {
     F32R logit;
     U32W ids;
     F32W w;
     F32W shg;
     uint n_used;
+#ifdef BATCH
+    U32R ctl;
+    uint logit_stride;
+    uint ids_stride;
+    uint w_stride;
+    uint shg_stride;
+#endif
 } p;
 
 shared uint sel[16];
@@ -974,7 +1033,16 @@ shared uint umin[WG / 32];
 
 void main() {
     uint lid = gl_LocalInvocationID.x;
-    float l = p.logit.v[lid];
+#ifdef BATCH
+    uint t = gl_WorkGroupID.y;
+    if (t >= p.ctl.v[14]) {
+        return;
+    }
+    uint lo = t * p.logit_stride, io = t * p.ids_stride, wo = t * p.w_stride, so = t * p.shg_stride;
+#else
+    uint lo = 0u, io = 0u, wo = 0u, so = 0u;
+#endif
+    float l = p.logit.v[lo + lid];
     float mx = group_max(l);
     float pr = exp(l - mx);
     float sum = group_sum(pr);
@@ -1007,11 +1075,389 @@ void main() {
         }
         tot = max(tot, 1.0 / 16384.0);
         for (uint k = 0u; k < p.n_used; k++) {
-            p.ids.v[k] = sel[k];
-            p.w.v[k] = selp[k] / tot;
+            p.ids.v[io + k] = sel[k];
+            p.w.v[wo + k] = selp[k] / tot;
         }
-        p.shg.v[0] = sigmoid(p.logit.v[WG]);
+        p.shg.v[so] = sigmoid(p.logit.v[lo + WG]);
     }
+}
+
+#elif defined(PROG_MOE_GROUP_B)
+// Domanda a blocchi: token raggruppati per esperto (un gruppo), dagli esperti scelti da
+// moe_route_b (ids del token t a t · ids_stride; ctl[14] del token 0 = numero dei token).
+// Uscita nel formato GRP_* (esperti in ordine di indice; l'ordine delle voci di un esperto
+// non conta: ogni voce ha la sua uscita).
+layout(push_constant) uniform P {
+    U32R ids;
+    U32R ctl;
+    U32W grp;
+    uint n_used;
+    uint ids_stride;
+} p;
+
+// Fino a 128 token da 16 esperti.
+shared uint sids[2048];
+shared uint cnt[WG];
+shared uint wsum[WG / 32];
+
+void main() {
+    uint e = gl_LocalInvocationID.x;
+    uint tot = p.ctl.v[14] * p.n_used;
+    cnt[e] = 0u;
+    barrier();
+    for (uint j = e; j < tot; j += WG) {
+        uint x = p.ids.v[(j / p.n_used) * p.ids_stride + j % p.n_used];
+        sids[j] = x;
+        atomicAdd(cnt[x], 1u);
+    }
+    barrier();
+    uint c = cnt[e];
+    // Posto fra gli esperti usati (16 bit alti) e prima voce (bassi): somme prefisse.
+    uint v = c | (c > 0u ? 1u << 16 : 0u);
+    uint ex = subgroupExclusiveAdd(v);
+    if (gl_SubgroupInvocationID == 31u) {
+        wsum[gl_SubgroupID] = ex + v;
+    }
+    barrier();
+    for (uint w = 0u; w < gl_SubgroupID; w++) {
+        ex += wsum[w];
+    }
+    uint slot = ex >> 16, start = ex & 0xffffu;
+    if (c > 0u) {
+        p.grp.v[GRP_ACT + slot] = e;
+        p.grp.v[GRP_OFF + slot] = start;
+    }
+    if (e == WG - 1u) {
+        uint all = ex + v;
+        p.grp.v[0] = all >> 16;
+        p.grp.v[GRP_OFF + (all >> 16)] = all & 0xffffu;
+    }
+    cnt[e] = start;
+    barrier();
+    for (uint j = e; j < tot; j += WG) {
+        uint at = atomicAdd(cnt[sids[j]], 1u);
+        p.grp.v[GRP_LIST + at] = (j / p.n_used) * 16u + j % p.n_used;
+    }
+}
+
+#elif defined(PROG_MOE_SEL_B)
+// Domanda a blocchi, gate o up degli esperti raggruppati (moe_group_b): un gruppo per
+// (16 righe, esperto usato), ogni warp legge due righe e le moltiplica per x in Q8_K di
+// ciascun token che ha scelto l'esperto (pesi letti dalla memoria una volta per blocco).
+// Riga r dell'esperto per il token t al posto k → y[t · y_stride + k · ff + r]. Formato
+// degli esperti: -DFMT_Q2K/Q3K/IQ4XS/Q5K (Q4_K: moe_sel_b_q4k).
+layout(push_constant) uniform P {
+    U4R w;
+    U4R xq;
+    F32R xd;
+    I32R xs;
+    F32W y;
+    U32R grp;
+    uint ff;
+    uint cols;
+    uint xq_stride; // in uvec4
+    uint xd_stride;
+    uint xs_stride;
+    uint y_stride;
+} p;
+
+void main() {
+    uint slot = gl_WorkGroupID.y;
+    if (slot >= p.grp.v[0]) {
+        return;
+    }
+    uint r = (gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID) * 2u;
+    if (r >= p.ff) {
+        return;
+    }
+    uint e = p.grp.v[GRP_ACT + slot];
+    uint j0 = p.grp.v[GRP_OFF + slot], j1 = p.grp.v[GRP_OFF + slot + 1u];
+    uint lane = gl_SubgroupInvocationID;
+    uint nb = p.cols >> 8;
+    uint row0 = (e * p.ff + r) * nb, row1 = row0 + nb;
+    for (uint j = j0; j < j1; j++) {
+        uint ent = p.grp.v[GRP_LIST + j];
+        uint t = ent >> 4, k = ent & 15u;
+        float a0 = 0.0, a1 = 0.0;
+        for (uint u = lane; u < nb * 4u; u += 32u) {
+            uint b = u >> 2;
+            float xd = p.xd.v[t * p.xd_stride + b];
+            uint x16 = t * p.xq_stride + b * 16u, s16 = t * p.xs_stride + b * 16u;
+            a0 += xd * KUNIT(p.w, (row0 + b) * KBLK, u & 3u, p.xq, p.xs, x16, s16);
+            a1 += xd * KUNIT(p.w, (row1 + b) * KBLK, u & 3u, p.xq, p.xs, x16, s16);
+        }
+        a0 = subgroupAdd(a0);
+        a1 = subgroupAdd(a1);
+        if (subgroupElect()) {
+            uint o = t * p.y_stride + k * p.ff + r;
+            p.y.v[o] = a0;
+            p.y.v[o + 1u] = a1;
+        }
+    }
+}
+
+#elif defined(PROG_MOE_SEL_B_Q4K)
+// Come moe_sel_b con gli esperti in Q4_K e cols = D: un gruppo per (32 righe, esperto
+// usato); ogni warp tiene nei registri un'unità di 4 righe per lane (pesi letti una volta),
+// x dei token dell'esperto a gruppi di 16 nella memoria condivisa, disposta per lane
+// (uvec4 4·lane + j al posto j·32 + lane: letture senza conflitti di banco).
+layout(push_constant) uniform P {
+    U4R w;
+    U4R xq;
+    F32R xd;
+    I32R xs;
+    F32W y;
+    U32R grp;
+    uint ff;
+    uint cols;
+    uint xq_stride; // in uvec4
+    uint xd_stride;
+    uint xs_stride;
+    uint y_stride;
+} p;
+
+#define TCH 16u
+shared uvec4 sxq[TCH * 128u];
+shared ivec4 sxs[TCH * 32u];
+shared float sxd[TCH * 8u];
+shared uint sent[TCH];
+
+void main() {
+    uint slot = gl_WorkGroupID.y;
+    if (slot >= p.grp.v[0]) {
+        return;
+    }
+    uint e = p.grp.v[GRP_ACT + slot];
+    uint j0 = p.grp.v[GRP_OFF + slot], j1 = p.grp.v[GRP_OFF + slot + 1u];
+    uint lid = gl_LocalInvocationID.x, lane = gl_SubgroupInvocationID;
+    uint r0 = gl_WorkGroupID.x * 32u + gl_SubgroupID * 4u;
+    uint b = lane >> 2, pp = lane & 3u;
+    // Righe di D / 256 = 8 blocchi da 9 uvec4.
+    uint base = ((e * p.ff + r0) * 8u + b) * 9u;
+    Unit4 w0 = unit4(p.w, base, pp);
+    Unit4 w1 = unit4(p.w, base + 72u, pp);
+    Unit4 w2 = unit4(p.w, base + 144u, pp);
+    Unit4 w3 = unit4(p.w, base + 216u, pp);
+    bool up16 = (lane & 16u) != 0u, up8 = (lane & 8u) != 0u;
+    for (uint c0 = j0; c0 < j1; c0 += TCH) {
+        uint cn = min(TCH, j1 - c0);
+        barrier();
+        if (lid < cn) {
+            sent[lid] = p.grp.v[GRP_LIST + c0 + lid];
+        }
+        barrier();
+        for (uint i = lid; i < cn * 128u; i += WG) {
+            uint k = i >> 7, g = i & 127u;
+            sxq[k * 128u + (g & 3u) * 32u + (g >> 2)] = p.xq.v[(sent[k] >> 4) * p.xq_stride + g];
+        }
+        for (uint i = lid; i < cn * 32u; i += WG) {
+            uint k = i >> 5, l = i & 31u;
+            uint o = (sent[k] >> 4) * p.xs_stride + 4u * l;
+            sxs[i] = ivec4(p.xs.v[o], p.xs.v[o + 1u], p.xs.v[o + 2u], p.xs.v[o + 3u]);
+        }
+        if (lid < cn * 8u) {
+            sxd[lid] = p.xd.v[(sent[lid >> 3] >> 4) * p.xd_stride + (lid & 7u)];
+        }
+        barrier();
+        for (uint k = 0u; k < cn; k++) {
+            uvec4 xa0 = sxq[k * 128u + lane], xa1 = sxq[k * 128u + 32u + lane];
+            uvec4 xb0 = sxq[k * 128u + 64u + lane], xb1 = sxq[k * 128u + 96u + lane];
+            ivec4 sx = sxs[k * 32u + lane];
+            int sx0 = sx.x + sx.y, sx1 = sx.z + sx.w;
+            float xd = sxd[k * 8u + b];
+            float v0 = unit4_dot(w0, xa0, xa1, xb0, xb1, sx0, sx1, xd);
+            float v1 = unit4_dot(w1, xa0, xa1, xb0, xb1, sx0, sx1, xd);
+            float v2 = unit4_dot(w2, xa0, xa1, xb0, xb1, sx0, sx1, xd);
+            float v3 = unit4_dot(w3, xa0, xa1, xb0, xb1, sx0, sx1, xd);
+            // Somme delle 4 righe sui 32 lane con 6 scambi: dopo xor 16 i lane con il bit 4
+            // tengono le righe 2 e 3 (gli altri 0 e 1), dopo xor 8 il bit 3 sceglie la riga.
+            float a0 = (up16 ? v2 : v0) + subgroupShuffleXor(up16 ? v0 : v2, 16u);
+            float a1 = (up16 ? v3 : v1) + subgroupShuffleXor(up16 ? v1 : v3, 16u);
+            float c = (up8 ? a1 : a0) + subgroupShuffleXor(up8 ? a0 : a1, 8u);
+            c += subgroupShuffleXor(c, 4u);
+            c += subgroupShuffleXor(c, 2u);
+            c += subgroupShuffleXor(c, 1u);
+            if ((lane & 7u) == 0u) {
+                uint ent = sent[k];
+                p.y.v[(ent >> 4) * p.y_stride + (ent & 15u) * p.ff + r0 + (lane >> 3)] = c;
+            }
+        }
+    }
+}
+
+#elif defined(PROG_MOE_DOWN_B_Q4K)
+// Come moe_down_b con il down in Q4_K e ff = 512 (2 blocchi per riga, 8 lane per riga): un
+// gruppo per (128 righe d'uscita, esperto usato); ogni lane tiene nei registri un'unità di 4
+// righe (i = r0 + 4·(lane / 8) + q), h dei token a gruppi di 32 nella memoria condivisa.
+layout(push_constant) uniform P {
+    U4R w;
+    U4R hq;
+    F32R hd;
+    I32R hs;
+    F32W part;
+    U32R grp;
+    uint ff;
+    uint hq_stride; // in uvec4
+    uint hd_stride;
+    uint hs_stride;
+    uint part_stride;
+} p;
+
+#define TCH 32u
+shared uvec4 sxq[TCH * 32u];
+shared ivec4 sxs[TCH * 8u];
+shared float sxd[TCH * 2u];
+shared uint sent[TCH];
+
+void main() {
+    uint slot = gl_WorkGroupID.y;
+    if (slot >= p.grp.v[0]) {
+        return;
+    }
+    uint e = p.grp.v[GRP_ACT + slot];
+    uint j0 = p.grp.v[GRP_OFF + slot], j1 = p.grp.v[GRP_OFF + slot + 1u];
+    uint lid = gl_LocalInvocationID.x, lane = gl_SubgroupInvocationID;
+    uint u = lane & 7u, b = u >> 2, pp = u & 3u;
+    uint r0 = gl_WorkGroupID.x * 128u + gl_SubgroupID * 16u + (lane >> 3) * 4u;
+    // Righe di 2 blocchi da 9 uvec4.
+    uint base = ((e * D + r0) * 2u + b) * 9u;
+    Unit4 w0 = unit4(p.w, base, pp);
+    Unit4 w1 = unit4(p.w, base + 18u, pp);
+    Unit4 w2 = unit4(p.w, base + 36u, pp);
+    Unit4 w3 = unit4(p.w, base + 54u, pp);
+    bool up4 = (lane & 4u) != 0u, up2 = (lane & 2u) != 0u;
+    for (uint c0 = j0; c0 < j1; c0 += TCH) {
+        uint cn = min(TCH, j1 - c0);
+        barrier();
+        if (lid < cn) {
+            sent[lid] = p.grp.v[GRP_LIST + c0 + lid];
+        }
+        barrier();
+        // h del token t al posto k: valori da k · 512 (32 uvec4, 32 somme, 2 scale).
+        for (uint i = lid; i < cn * 32u; i += WG) {
+            uint k = i >> 5, g = i & 31u;
+            uint ent = sent[k];
+            sxq[k * 32u + (g & 3u) * 8u + (g >> 2)] = p.hq.v[(ent >> 4) * p.hq_stride + (ent & 15u) * 32u + g];
+        }
+        if (lid < cn * 8u) {
+            uint ent = sent[lid >> 3];
+            uint o = (ent >> 4) * p.hs_stride + (ent & 15u) * 32u + 4u * (lid & 7u);
+            sxs[lid] = ivec4(p.hs.v[o], p.hs.v[o + 1u], p.hs.v[o + 2u], p.hs.v[o + 3u]);
+        }
+        if (lid < cn * 2u) {
+            uint ent = sent[lid >> 1];
+            sxd[lid] = p.hd.v[(ent >> 4) * p.hd_stride + (ent & 15u) * 2u + (lid & 1u)];
+        }
+        barrier();
+        for (uint k = 0u; k < cn; k++) {
+            uvec4 xa0 = sxq[k * 32u + u], xa1 = sxq[k * 32u + 8u + u];
+            uvec4 xb0 = sxq[k * 32u + 16u + u], xb1 = sxq[k * 32u + 24u + u];
+            ivec4 sx = sxs[k * 8u + u];
+            int sx0 = sx.x + sx.y, sx1 = sx.z + sx.w;
+            float xd = sxd[k * 2u + b];
+            float v0 = unit4_dot(w0, xa0, xa1, xb0, xb1, sx0, sx1, xd);
+            float v1 = unit4_dot(w1, xa0, xa1, xb0, xb1, sx0, sx1, xd);
+            float v2 = unit4_dot(w2, xa0, xa1, xb0, xb1, sx0, sx1, xd);
+            float v3 = unit4_dot(w3, xa0, xa1, xb0, xb1, sx0, sx1, xd);
+            // Somme delle 4 righe sugli 8 lane della riga: dopo xor 4 il bit 2 sceglie la
+            // coppia di righe, dopo xor 2 il bit 1 la riga.
+            float a0 = (up4 ? v2 : v0) + subgroupShuffleXor(up4 ? v0 : v2, 4u);
+            float a1 = (up4 ? v3 : v1) + subgroupShuffleXor(up4 ? v1 : v3, 4u);
+            float c = (up2 ? a1 : a0) + subgroupShuffleXor(up2 ? a0 : a1, 2u);
+            c += subgroupShuffleXor(c, 1u);
+            if ((lane & 1u) == 0u) {
+                uint ent = sent[k];
+                p.part.v[(ent >> 4) * p.part_stride + (ent & 15u) * D + r0 + ((lane >> 1) & 3u)] = c;
+            }
+        }
+    }
+}
+
+#elif defined(PROG_MOE_DOWN_B)
+// Domanda a blocchi, down degli esperti raggruppati: un gruppo per (righe d'uscita,
+// esperto usato), ff / 64 thread per riga (potenza di 2 fino a 32), una riga per ogni
+// token che ha scelto l'esperto: h del token t al posto k (Q8_K, ff valori per posto) →
+// part[t · part_stride + k · D + i], senza il peso dell'esperto (lo mette moe_fin_b).
+layout(push_constant) uniform P {
+    U4R w;
+    U4R hq;
+    F32R hd;
+    I32R hs;
+    F32W part;
+    U32R grp;
+    uint ff;
+    uint hq_stride; // in uvec4
+    uint hd_stride;
+    uint hs_stride;
+    uint part_stride;
+} p;
+
+void main() {
+    uint slot = gl_WorkGroupID.y;
+    if (slot >= p.grp.v[0]) {
+        return;
+    }
+    uint e = p.grp.v[GRP_ACT + slot];
+    uint j0 = p.grp.v[GRP_OFF + slot], j1 = p.grp.v[GRP_OFF + slot + 1u];
+    uint lane = gl_SubgroupInvocationID;
+    uint nb = p.ff >> 8;
+    uint per = nb * 4u;
+    uint i = (gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID) * (32u / per) + lane / per;
+    uint u = lane % per, b = u >> 2;
+    bool ok = i < D;
+    uint blk = ((e * D + i) * nb + b) * KBLK;
+    for (uint j = j0; j < j1; j++) {
+        uint ent = p.grp.v[GRP_LIST + j];
+        uint t = ent >> 4, k = ent & 15u;
+        uint xb = k * nb + b;
+        float v = 0.0;
+        if (ok) {
+            v = p.hd.v[t * p.hd_stride + xb] * KUNIT(p.w, blk, u & 3u, p.hq, p.hs, t * p.hq_stride + xb * 16u, t * p.hs_stride + xb * 16u);
+        }
+        [[unroll]] for (uint s = 1u; s < 32u; s <<= 1) {
+            if (s < per) {
+                v += subgroupShuffleXor(v, s);
+            }
+        }
+        if (ok && u == 0u) {
+            p.part.v[t * p.part_stride + k * D + i] = v;
+        }
+    }
+}
+
+#elif defined(PROG_MOE_FIN_B)
+// Domanda a blocchi, uscita del MoE dopo moe_down_b: un thread per (valore i, token t):
+// Σ_k w_k · part[k][i] (k in ordine) più σ(gate) · uscita dell'esperto condiviso (ysh, già
+// calcolata per tutti i token).
+layout(push_constant) uniform P {
+    F32R part;
+    F32R ew;
+    F32R ysh;
+    F32R shg;
+    F32W y;
+    U32R ctl;
+    uint n_used;
+    uint part_stride;
+    uint ew_stride;
+    uint ysh_stride;
+    uint shg_stride;
+    uint y_stride;
+} p;
+
+void main() {
+    uint t = gl_WorkGroupID.y;
+    if (t >= p.ctl.v[14]) {
+        return;
+    }
+    uint i = gl_WorkGroupID.x * WG + gl_LocalInvocationID.x;
+    if (i >= D) {
+        return;
+    }
+    float acc = 0.0;
+    for (uint k = 0u; k < p.n_used; k++) {
+        acc += p.ew.v[t * p.ew_stride + k] * p.part.v[t * p.part_stride + k * D + i];
+    }
+    p.y.v[t * p.y_stride + i] = acc + p.shg.v[t * p.shg_stride] * p.ysh.v[t * p.ysh_stride + i];
 }
 
 #elif defined(PROG_MATVEC_Q4K_SEL)

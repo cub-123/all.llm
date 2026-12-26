@@ -18,7 +18,7 @@ use super::*;
 use allm_llm::qwen4::{Mixer, Model4};
 
 /// Programmi del motore di Qwen4 (tools/gpu-programmi-nvidia.sh).
-static PROG4: [(&str, Bins); 31] = [
+static PROG4: [(&str, Bins); 45] = [
     // Esperti in Q2_K, Q3_K, IQ4_XS, Q5_K (kformati.glsl).
     programma!("matvec_q5k_sel"),
     programma!("moe_down_q5k"),
@@ -51,13 +51,28 @@ static PROG4: [(&str, Bins); 31] = [
     programma!("quant_q8k"),
     programma!("matmul_q8_tc"),
     programma!("swiglu_q8k"),
+    // Domanda a blocchi, esperti raggruppati (gate/up e down per formato degli esperti).
+    programma!("moe_route_b"),
+    programma!("moe_group_b"),
+    programma!("moe_fin_b"),
+    programma!("swiglu_q8k_b"),
+    programma!("moe_sel_b_q4k"),
+    programma!("moe_down_b_q4k"),
+    programma!("moe_sel_b_q2k"),
+    programma!("moe_down_b_q2k"),
+    programma!("moe_sel_b_q3k"),
+    programma!("moe_down_b_q3k"),
+    programma!("moe_sel_b_iq4xs"),
+    programma!("moe_down_b_iq4xs"),
+    programma!("moe_sel_b_q5k"),
+    programma!("moe_down_b_q5k"),
 ];
 
 /// Parti dell'attenzione per testa nei programmi (NCH di qwen4.comp).
 const NCH: usize = 16;
 
 /// Token per blocco della domanda a blocchi di Qwen4.
-pub const NB4: usize = 64;
+pub const NB4: usize = 128;
 /// Token per lancio dei prodotti tensoriali (due gruppi da 16 in gl_WorkGroupID.x: i
 /// programmi ne gestiscono al massimo 32); il blocco ne fa NB4 / 32 lanci.
 const TC_TOK: usize = 32;
@@ -68,6 +83,9 @@ const BX_COLS: usize = 8192;
 const SITES: usize = 8;
 const SITE_PART: u64 = 4 << 20;
 const SITE_CNT: u64 = 4096;
+/// Esperti raggruppati del blocco (moe_group_b, GRP_* di qwen4.comp): intestazione e voci
+/// (token · 16 + posto), in parole.
+const GRP_LIST: usize = 514;
 
 /// Un lancio della lista di un token, da replicare per i token del blocco.
 struct Proto {
@@ -130,7 +148,8 @@ struct Block {
 /// una delle zone per token (`regions`: inizio della copia del token 0, lunghezza) si
 /// spostano alla copia del token. `attn`: indici dei prototipi di qsa_attn.
 fn build_block(gpu: &mut Gpu, bufs: &mut Vec<Buf>, codes: &[Code], protos: &[Proto], out_from: usize, regions: &[(u64, u64)], attn: &[usize]) -> Result<Block, String> {
-    let slots = protos.len() * NB4;
+    // Posti: uno per lancio unico, NB4 per lancio per token.
+    let slots: usize = protos.iter().map(|p| if p.batched { 1 } else { NB4 }).sum();
     let (params, params_va) = sys_buf(gpu, (slots * PARAMS_SLOT) as u64)?;
     bufs.push(Buf { pa: params.pa, len: params.len });
     let (qmds, qmds_va) = sys_buf(gpu, (slots * QMD_SLOT) as u64)?;
@@ -252,7 +271,8 @@ fn bytes_of(t: &Tensor) -> u64 {
 fn per_pos(m: &Model4) -> u64 {
     let c = &m.cfg;
     let n_qsa = (0..c.n_layer).filter(|&l| c.is_qsa(l)).count() as u64;
-    n_qsa * (2 * (c.n_head_kv * c.head_dim * 2) as u64 + (c.idx_dim * 4 / c.idx_block) as u64) + 256 + 4
+    // Più i punteggi dell'indicizzatore (un float ogni idx_block posizioni) per token del blocco.
+    n_qsa * (2 * (c.n_head_kv * c.head_dim * 2) as u64 + (c.idx_dim * 4 / c.idx_block) as u64) + 256 + 4 + (NB4 * 4 / c.idx_block) as u64
 }
 
 /// Carica Qwen4 nella VRAM. Contesto: `ctx` (se `exact`) o il più grande che entra fino a
@@ -297,7 +317,9 @@ pub fn load(m: &Model4, ctx: usize, exact: bool) -> Result<NvQwen4, String> {
     let n_gdn = (0..c.n_layer).filter(|&l| !c.is_qsa(l)).count() as u64;
     // Stati ricorrenti e loro copia per il riuso fra le richieste.
     let recur = 2 * (n_gdn * ((4 * 8192 + 32 * 128 * 128) * 4) as u64 + 9 * 8192 * 4);
-    let fixed = weights + recur + (m.output.rows as u64 * 4) + (64 << 20);
+    // Buffer di lavoro dei token del blocco (~700 KiB ciascuno), x del blocco, parziali.
+    let work = NB4 as u64 * (768 << 10) + SITES as u64 * (SITE_PART + SITE_CNT);
+    let fixed = weights + recur + (m.output.rows as u64 * 4) + work + (64 << 20);
     let free = mem::VRAM.lock().as_ref().map_or(0, |v| v.free_total()).saturating_sub(VRAM_RESERVE.load(core::sync::atomic::Ordering::Relaxed));
     let room = free.saturating_sub(fixed + (256 << 20));
     let fit = (room / per_pos(m)) as usize / 256 * 256;
@@ -383,19 +405,39 @@ fn floats(gpu: &mut Gpu, rpc: &mut Rpc, st: &mut Stager, vram: &mut VramSet, v: 
     Ok(at)
 }
 
-/// Matrice degli esperti (Q4_K, Q2_K, Q3_K o IQ4_XS) nella VRAM, con i programmi per le righe
-/// scelte e per l'uscita del MoE.
-fn expert_mat(gpu: &mut Gpu, rpc: &mut Rpc, st: &mut Stager, vram: &mut VramSet, t: &Tensor) -> Result<(Mat, &'static str, &'static str), String> {
+/// Programmi di una matrice degli esperti: righe scelte e uscita del MoE di un token, poi
+/// gli stessi con gli esperti raggruppati della domanda a blocchi (con le righe per gruppo;
+/// None se le dimensioni non vanno bene per quel programma).
+struct ExpertProgs {
+    sel: &'static str,
+    down: &'static str,
+    sel_b: Option<(&'static str, usize)>,
+    down_b: Option<(&'static str, usize)>,
+}
+
+/// Matrice degli esperti (Q4_K, Q2_K, Q3_K, IQ4_XS o Q5_K) nella VRAM, con i suoi programmi
+/// (`ff` righe per esperto in gate e up, colonne del down).
+fn expert_mat(gpu: &mut Gpu, rpc: &mut Rpc, st: &mut Stager, vram: &mut VramSet, t: &Tensor, ff: usize) -> Result<(Mat, ExpertProgs), String> {
     let m = upload_mat(gpu, rpc, st, vram, t)?;
-    let progs = match m.kind {
-        Kind::Q4K => ("matvec_q4k_sel", "moe_down"),
-        Kind::Q2K => ("matvec_q2k_sel", "moe_down_q2k"),
-        Kind::Q3K => ("matvec_q3k_sel", "moe_down_q3k"),
-        Kind::IQ4XS => ("matvec_iq4xs_sel", "moe_down_iq4xs"),
-        Kind::Q5K => ("matvec_q5k_sel", "moe_down_q5k"),
+    // Programmi generici (kformati.glsl): un warp per due righe di gate/up, ff / 64 lane per
+    // riga del down (potenza di 2 fino a 32). Q4_K: 32 righe di gate/up e 128 del down per
+    // gruppo (pesi nei registri), down solo con ff = 512.
+    let per = ff / 64;
+    let kx_down = per.is_power_of_two() && (4..=32).contains(&per);
+    let kx = |sel_b: &'static str, down_b: &'static str| (Some((sel_b, 16)), if kx_down { Some((down_b, 8 * (32 / per))) } else { None });
+    let (sel, down, (sel_b, down_b)) = match m.kind {
+        Kind::Q4K => (
+            "matvec_q4k_sel",
+            "moe_down",
+            (if ff % 32 == 0 { Some(("moe_sel_b_q4k", 32)) } else { None }, if ff == 512 { Some(("moe_down_b_q4k", 128)) } else { None }),
+        ),
+        Kind::Q2K => ("matvec_q2k_sel", "moe_down_q2k", kx("moe_sel_b_q2k", "moe_down_b_q2k")),
+        Kind::Q3K => ("matvec_q3k_sel", "moe_down_q3k", kx("moe_sel_b_q3k", "moe_down_b_q3k")),
+        Kind::IQ4XS => ("matvec_iq4xs_sel", "moe_down_iq4xs", kx("moe_sel_b_iq4xs", "moe_down_b_iq4xs")),
+        Kind::Q5K => ("matvec_q5k_sel", "moe_down_q5k", kx("moe_sel_b_q5k", "moe_down_b_q5k")),
         _ => return Err(format!("esperti in formato {:?} non ancora supportati sulla GPU NVIDIA", t.ty)),
     };
-    Ok((m, progs.0, progs.1))
+    Ok((m, ExpertProgs { sel, down, sel_b, down_b }))
 }
 
 /// Matrice Q8_0 (riordinata) o Q4_K nella VRAM; errore per gli altri formati.
@@ -497,6 +539,10 @@ fn build(
     let sh_ff = m.layers[0].moe.sh_gate.rows;
     let sg = wt(&mut vram_w, f(sh_ff))?;
     let su = wt(&mut vram_w, f(sh_ff))?;
+    // Uscite dei down degli esperti raggruppati, per posto fra gli scelti (solo blocco).
+    let part = wt(&mut vram_w, f(c.n_used * d))?;
+    // Uscita dell'esperto condiviso (solo blocco: prodotto di tutti i token insieme).
+    let ysh = wt(&mut vram_w, f(d))?;
     let key = wt(&mut vram_w, f(nr))?;
     let value = wt(&mut vram_w, f(d))?;
     drop(vram_w);
@@ -509,6 +555,8 @@ fn build(
         vram.take((NB4 * BX_COLS / 256 * 4) as u64)?,
         vram.take((NB4 * BX_COLS / 16 * 4) as u64)?,
     );
+    // Esperti raggruppati (moe_group_b): intestazione e fino a 16 voci per token.
+    let grp = vram.take(((GRP_LIST + NB4 * 16) * 4) as u64)?;
     let mut sites = [(0u64, 0u64); SITES];
     for s in sites.iter_mut() {
         *s = (vram.take(SITE_PART)?, vram.take(SITE_CNT)?);
@@ -928,12 +976,49 @@ fn build(
         let wsd = quant_mat(gpu, rpc, st, vram, &e.sh_down, Kind::Q8)?;
         dense(&mut cmds, &mut arena, &wsg, x, sg, false, true)?;
         dense(&mut cmds, &mut arena, &wsu, x, su, true, false)?;
+        let (wg, pg) = expert_mat(gpu, rpc, st, vram, &e.gate, c.exp_ff)?;
+        let (wu, pu) = expert_mat(gpu, rpc, st, vram, &e.up, c.exp_ff)?;
+        let (wd, pd) = expert_mat(gpu, rpc, st, vram, &e.down, c.exp_ff)?;
+        // Blocco con gli esperti raggruppati: ogni esperto usato dai token del blocco si legge
+        // una volta; l'esperto condiviso con un prodotto per tutti i token (h in Q8_K nella x
+        // del blocco).
+        let grouped = pg.sel_b.is_some()
+            && pu.sel_b.is_some()
+            && pd.down_b.is_some()
+            && d == 2048
+            && c.n_used <= 16
+            && sh_ff % 256 == 0
+            && sh_ff <= BX_COLS
+            && stride(sg) as usize == sh_ff
+            && stride(su) as usize == sh_ff;
         let args = Args::new().ptr(a(logit)).ptr(a(ids)).ptr(a(ew)).ptr(a(shg)).u(c.n_used as u32);
-        call_w(&mut cmds, &mut arena, "moe_route", args, 1, true)?;
-        let (wg, pg, _) = expert_mat(gpu, rpc, st, vram, &e.gate)?;
-        let (wu, pu, _) = expert_mat(gpu, rpc, st, vram, &e.up)?;
-        let (wd, _, pd) = expert_mat(gpu, rpc, st, vram, &e.down)?;
-        for (w, dst, wait, prog_sel) in [(&wg, gbuf, false, pg), (&wu, ubuf, true, pu)] {
+        if grouped {
+            call_single(&mut cmds, &mut arena, "moe_route", args, 1, true)?;
+            let args = Args::new()
+                .ptr(a(logit))
+                .ptr(a(ids))
+                .ptr(a(ew))
+                .ptr(a(shg))
+                .u(c.n_used as u32)
+                .ptr(ctl_va)
+                .u(stride(logit))
+                .u(stride(ids))
+                .u(stride(ew))
+                .u(stride(shg));
+            call_block("moe_route_b", args, [1, NB4 as u32, 1], false);
+            // Esperto condiviso: h = silu(g) · u (anche in f32 in sg, per il prodotto per token
+            // se mancano le unità tensoriali), poi il down di tutti i token mentre si
+            // raggruppano i token per esperto.
+            let args = Args::new().ptr(a(sg)).ptr(a(su)).ptr(a(bx.0)).ptr(a(bx.1)).ptr(a(bx.2)).u(sh_ff as u32);
+            call_block("swiglu_q8k_b", args, [(sh_ff / 256) as u32, NB4 as u32, 1], true);
+            let args = Args::new().ptr(a(ids)).ptr(ctl_va).ptr(a(grp)).u(c.n_used as u32).u(stride(ids));
+            call_block("moe_group_b", args, [1, 1, 1], false);
+            tc_or_tokens(&wsd, 0, ysh, true, false, Some(q8(&wsd, a(sg), a(ysh))))?;
+        } else {
+            call_w(&mut cmds, &mut arena, "moe_route", args, 1, true)?;
+        }
+        let slots = (NB4 * c.n_used).min(c.n_exp) as u32;
+        for (w, dst, wait, p) in [(&wg, gbuf, false, &pg), (&wu, ubuf, true, &pu)] {
             let args = Args::new()
                 .ptr(a(w.qs))
                 .ptr(a(xq))
@@ -944,10 +1029,41 @@ fn build(
                 .u(ff_all as u32)
                 .u(d as u32)
                 .u(c.exp_ff as u32);
-            call_w(&mut cmds, &mut arena, prog_sel, args, (ff_all / 8) as u32, wait)?;
+            if grouped {
+                call_single(&mut cmds, &mut arena, p.sel, args, (ff_all / 8) as u32, wait)?;
+                let args = Args::new()
+                    .ptr(a(w.qs))
+                    .ptr(a(xq))
+                    .ptr(a(xd))
+                    .ptr(a(xs))
+                    .ptr(a(dst))
+                    .ptr(a(grp))
+                    .u(c.exp_ff as u32)
+                    .u(d as u32)
+                    .u(stride(xq) / 4)
+                    .u(stride(xd))
+                    .u(stride(xs))
+                    .u(stride(dst));
+                let (name, rows) = p.sel_b.unwrap();
+                call_block(name, args, [(c.exp_ff / rows) as u32, slots, 1], wait);
+            } else {
+                call_w(&mut cmds, &mut arena, p.sel, args, (ff_all / 8) as u32, wait)?;
+            }
         }
         let args = Args::new().ptr(a(gbuf)).ptr(a(ubuf)).ptr(a(xq)).ptr(a(xd)).ptr(a(xs));
-        call_w(&mut cmds, &mut arena, "swiglu_q8k", args, (ff_all / 256) as u32, true)?;
+        // Nel blocco h di tutti i token in Q8_K nella x del blocco (bx: token t dal byte
+        // t · ff_all), in un lancio.
+        let h_bx = grouped && ff_all <= BX_COLS && stride(gbuf) as usize == ff_all && stride(ubuf) as usize == ff_all;
+        if h_bx {
+            call_single(&mut cmds, &mut arena, "swiglu_q8k", args, (ff_all / 256) as u32, true)?;
+            let args = Args::new().ptr(a(gbuf)).ptr(a(ubuf)).ptr(a(bx.0)).ptr(a(bx.1)).ptr(a(bx.2)).u(ff_all as u32);
+            call_block("swiglu_q8k_b", args, [(ff_all / 256) as u32, NB4 as u32, 1], true);
+        } else {
+            call_w(&mut cmds, &mut arena, "swiglu_q8k", args, (ff_all / 256) as u32, true)?;
+        }
+        // Passi (uvec4, float, int) fra le h dei token letti da moe_down_b.
+        let hs = if h_bx { [ff_all as u32 / 16, ff_all as u32 / 256, ff_all as u32 / 16] } else { [stride(xq) / 4, stride(xd), stride(xs)] };
+        let hb = if h_bx { [a(bx.0), a(bx.1), a(bx.2)] } else { [a(xq), a(xd), a(xs)] };
         let args = Args::new()
             .ptr(a(wd.qs))
             .ptr(a(xq))
@@ -964,7 +1080,39 @@ fn build(
             .u(c.n_used as u32)
             .u(c.exp_ff as u32)
             .u(sh_ff as u32);
-        call_w(&mut cmds, &mut arena, pd, args, (d / 8) as u32, true)?;
+        if grouped {
+            call_single(&mut cmds, &mut arena, pd.down, args, (d / 8) as u32, true)?;
+            let args = Args::new()
+                .ptr(a(wd.qs))
+                .ptr(hb[0])
+                .ptr(hb[1])
+                .ptr(hb[2])
+                .ptr(a(part))
+                .ptr(a(grp))
+                .u(c.exp_ff as u32)
+                .u(hs[0])
+                .u(hs[1])
+                .u(hs[2])
+                .u(stride(part));
+            let (name, rows) = pd.down_b.unwrap();
+            call_block(name, args, [(d / rows) as u32, slots, 1], true);
+            let args = Args::new()
+                .ptr(a(part))
+                .ptr(a(ew))
+                .ptr(a(ysh))
+                .ptr(a(shg))
+                .ptr(a(y))
+                .ptr(ctl_va)
+                .u(c.n_used as u32)
+                .u(stride(part))
+                .u(stride(ew))
+                .u(stride(ysh))
+                .u(stride(shg))
+                .u(stride(y));
+            call_block("moe_fin_b", args, [(d / 256) as u32, NB4 as u32, 1], true);
+        } else {
+            call_w(&mut cmds, &mut arena, pd.down, args, (d / 8) as u32, true)?;
+        }
         pending = true;
     }
     let _ = qi;

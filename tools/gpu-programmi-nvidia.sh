@@ -90,6 +90,18 @@ for f in q2k q3k iq4xs q5k; do
     NAK_DEFINES="-DPROG_MATVEC_KX_SEL -DFMT_$F" nak "$dir/qwen4.comp" "$out/matvec_${f}_sel"
     NAK_DEFINES="-DPROG_MOE_DOWN_KX -DFMT_$F" nak "$dir/qwen4.comp" "$out/moe_down_${f}"
 done
+# Domanda a blocchi di Qwen4, esperti raggruppati: scelta per tutti i token, gruppi per
+# esperto, gate/up e down letti una volta per blocco (un programma per formato), uscita.
+NAK_DEFINES="-DPROG_MOE_ROUTE -DBATCH" nak "$dir/qwen4.comp" "$out/moe_route_b"
+for prog in moe_group_b moe_fin_b moe_sel_b_q4k moe_down_b_q4k; do
+    def=$(tr '[:lower:]' '[:upper:]' <<<"$prog")
+    NAK_DEFINES="-DPROG_$def" nak "$dir/qwen4.comp" "$out/$prog"
+done
+for f in q2k q3k iq4xs q5k; do
+    F=$(tr '[:lower:]' '[:upper:]' <<<"$f")
+    NAK_DEFINES="-DPROG_MOE_SEL_B -DFMT_$F" nak "$dir/qwen4.comp" "$out/moe_sel_b_${f}"
+    NAK_DEFINES="-DPROG_MOE_DOWN_B -DFMT_$F" nak "$dir/qwen4.comp" "$out/moe_down_b_${f}"
+done
 # Moduli visivi (mmproj): gpu/nvidia/visione.comp.
 for f in f32 bf16 f16 q41 q80; do
     F=$(echo "$f" | tr a-z A-Z)
