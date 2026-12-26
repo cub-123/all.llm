@@ -98,6 +98,12 @@ const MATVEC_ROWS_PER_GROUP: u32 = 8;
 /// (NT dei programmi matmul_*).
 pub const NB: usize = 32;
 const NT: usize = 8;
+/// Posti dei risultati parziali dell'attenzione della domanda a blocchi, per token e testa:
+/// il pezzo da 256 posizioni c va nel posto c % posti (attn_part_b, attn_flash_b,
+/// attn_combine*_b). Fino a 65 536 posizioni un posto per pezzo, come prima; oltre, ogni
+/// gruppo dell'attenzione fa più pezzi e i parziali restano 256 (con Muse-Glimmer 136 MB
+/// invece di 2,2 GB a un milione di posizioni).
+const BATCH_SLOTS: usize = 256;
 
 /// Byte di parametri (cbuf 0) e di QMD per lancio.
 const PARAMS_SLOT: usize = 256;
@@ -1153,10 +1159,11 @@ fn plan(m: &Model, ctx: usize, exact: bool, free: u64) -> Result<NvPlan, String>
     let kv_pos = kv_dim * 2 * 2;
     let kv_pos8 = kv_dim * 2 + kv_dim / 32 * 4 * 2;
     let batch = batch_capable(m);
-    // Per posizione fuori dagli strati: tabella RoPE e risultati parziali dell'attenzione
-    // (un token e, se c'è la domanda a blocchi, i suoi NB: o e massimo/somma per pezzo da 256).
-    let parts = if batch { 1 + NB } else { 1 };
-    let pos_fixed = (c.head_dim * 4 + parts * (c.n_head * c.head_dim * 4 + c.n_head * 8) / 256 + 16) as u64;
+    // Per posizione fuori dagli strati: tabella RoPE e risultati parziali dell'attenzione di
+    // un token (o e massimo/somma per pezzo da 256). Quelli dei NB token della domanda a
+    // blocchi sono al massimo BATCH_SLOTS pezzi: un costo fisso.
+    let pos_fixed = (c.head_dim * 4 + (c.n_head * c.head_dim * 4 + c.n_head * 8) / 256 + 16) as u64;
+    let batch_parts = if batch { (NB * BATCH_SLOTS * (c.n_head * c.head_dim * 4 + c.n_head * 8)) as u64 } else { 0 };
     let max_layers = match MAX_LAYERS.load(core::sync::atomic::Ordering::Relaxed) {
         0 => n,
         k => k.min(n),
@@ -1166,7 +1173,7 @@ fn plan(m: &Model, ctx: usize, exact: bool, free: u64) -> Result<NvPlan, String>
     let ring = ring_len(c) as u64;
     let n_ring = (0..n).filter(|&l| c.is_swa(l)).count() as u64;
     if let (Some(ew), true, true) = (embd_w, layers.iter().all(|l| l.is_some()), max_layers == n) {
-        let w = ew + out_w + layers.iter().map(|l| l.unwrap()).sum::<u64>();
+        let w = ew + out_w + layers.iter().map(|l| l.unwrap()).sum::<u64>() + batch_parts;
         let fit = |kvp: u64| {
             let per_pos = (n as u64 - n_ring) * kvp + pos_fixed;
             ((avail.saturating_sub(w + n_ring * ring * kvp) / per_pos) as usize).min(want) / 256 * 256
@@ -1325,6 +1332,9 @@ struct Batch {
     alt: Vec<(usize, Launch)>,
     /// Ultima posizione del blocco preparato (`set_batch`).
     last: core::sync::atomic::AtomicUsize,
+    /// Posti dei parziali dell'attenzione per token e testa (pezzi da 256 posizioni, al
+    /// massimo BATCH_SLOTS): i gruppi in x non sono mai più dei posti.
+    pslots: usize,
     vram: VramSet,
     /// Ingresso da vettori (immagini): NB vettori nella RAM di sistema, copiati nella VRAM
     /// al posto del lancio dell'embedding (il primo della lista).
@@ -1849,7 +1859,8 @@ fn build_batch_inner(b: &BatchCtx, gpu: &mut Gpu, vram: &mut VramSet, sysl: &mut
     // Buffer di lavoro per NB token, un token dopo l'altro.
     let q_dim = c.n_head * c.head_dim;
     let kv_dim = c.n_head_kv * c.head_dim;
-    let nch = b.ctx / 256;
+    // Posti dei parziali dell'attenzione (BATCH_SLOTS al massimo, anche a un milione di posizioni).
+    let nch = (b.ctx / 256).min(BATCH_SLOTS);
     let x = vram.take(nb * c.n_embd as u64 * 4)?;
     let x2 = vram.take(nb * c.n_embd as u64 * 4)?;
     let xb = vram.take(nb * c.n_embd.max(q_dim) as u64 * 4)?;
@@ -2150,6 +2161,7 @@ fn build_batch_inner(b: &BatchCtx, gpu: &mut Gpu, vram: &mut VramSet, sysl: &mut
         xin: bxin,
         alt,
         last: core::sync::atomic::AtomicUsize::new(0),
+        pslots: nch,
         x_vram: a(x), cmds, logits_from, arena, ctl, attn_slots, vram: core::mem::replace(vram, VramSet(Vec::new())) })
 }
 
@@ -2681,7 +2693,7 @@ impl NvModel {
         for &(slot, win, heads) in &b.attn_slots {
             // Con la finestra i pezzi partono dal blocco da 256 del primo token visto.
             let lo = if win > 0 && pos0 + 1 > win { pos0 + 1 - win } else { 0 };
-            let groups = (heads * (last / 256 - lo / 256 + 1)) as u32;
+            let groups = (heads * (last / 256 - lo / 256 + 1).min(b.pslots)) as u32;
             let off = slot * QMD_SLOT + canale::QMD_GRID_X[ada() as usize] * 4;
             b.arena.qmds.w32(off, groups);
             crate::arch::cpu::clflush_range(b.arena.qmds.pa + off as u64, 4);

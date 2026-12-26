@@ -368,6 +368,9 @@ void main() {
 // win > 0: solo le ultime `win` posizioni di ogni token (i pezzi partono dal primo blocco
 // da 256 della finestra del primo token del blocco); ring > 0: posto t % ring (multiplo di
 // 256: un pezzo non attraversa la fine). -DKV8: cache a 8 bit.
+// nch = posti dei parziali per testa (al massimo 256, anche con un milione di posizioni):
+// il pezzo c va nel posto c % nch; con più pezzi che posti un gruppo fa i pezzi cs, cs + nch,
+// ... e li unisce con il softmax "online" (con un solo pezzo i conti sono quelli di prima).
 layout(push_constant) uniform P {
     F32R q;
     U4R kc;
@@ -420,16 +423,15 @@ float dot16(uvec4 kk, uint o) {
 
 void main() {
     uint lid = gl_LocalInvocationID.x;
-    // Testa che varia più in fretta: la griglia (n_head * blocchi fino alla posizione)
-    // la aggiorna la CPU a ogni token.
+    // Testa che varia più in fretta: la griglia (n_head * blocchi fino alla posizione, al
+    // massimo nch) la aggiorna la CPU a ogni blocco.
     uint h = gl_WorkGroupID.x % p.n_head;
     uint first = p.ctl.v[0];
     uint lo_first = p.win > 0u && first + 1u > p.win ? first + 1u - p.win : 0u;
-    uint c = lo_first / 256u + gl_WorkGroupID.x / p.n_head;
+    uint cs = lo_first / 256u + gl_WorkGroupID.x / p.n_head;
     uint pos = pos_of(p.ctl);
     uint lo = p.win > 0u && pos + 1u > p.win ? pos + 1u - p.win : 0u;
-    uint t0 = c * 256u;
-    if (!slot_used(p.ctl) || t0 > pos || t0 + 255u < lo) {
+    if (!slot_used(p.ctl) || cs * 256u > pos) {
         return;
     }
     // Testa fra quelle di tutti i token del blocco.
@@ -440,88 +442,106 @@ void main() {
         qs[lid] = p.q.v[ht * HD + lid];
     }
     barrier();
-    uint t = t0 + lid;
-    float s = neg_inf();
-    bool valid = t <= pos && t >= lo;
-    if (valid) {
-        float d = 0.0;
+    // Stato dei pezzi già fatti: massimo, somma degli esponenziali, uscita (dimensione lid).
+    float mrun = neg_inf(), lrun = 0.0, orun = 0.0;
+    for (uint c = cs; c * 256u <= pos; c += p.nch) {
+        uint t0 = c * 256u;
+        if (t0 + 255u < lo) {
+            continue; // uniforme nel gruppo (un solo token)
+        }
+        uint t = t0 + lid;
+        float s = neg_inf();
+        bool valid = t <= pos && t >= lo;
+        if (valid) {
+            float d = 0.0;
 #ifdef KV8
-        uint kb8 = slot_of(t) * kv_dim + kvh * HD;
-        for (uint i = 0u; i < (HD >> 4); i++) {
-            d += p.ksc.v[(kb8 >> 5) + (i >> 1)] * dot16(p.kc.v[(kb8 >> 4) + i], 16u * i);
-        }
+            uint kb8 = slot_of(t) * kv_dim + kvh * HD;
+            for (uint i = 0u; i < (HD >> 4); i++) {
+                d += p.ksc.v[(kb8 >> 5) + (i >> 1)] * dot16(p.kc.v[(kb8 >> 4) + i], 16u * i);
+            }
 #else
-        uint kb = (slot_of(t) * kv_dim + kvh * HD) >> 3;
-        for (uint i = 0u; i < (HD >> 3); i++) {
-            uvec4 kk = p.kc.v[kb + i];
-            vec2 a = unpackHalf2x16(kk.x);
-            vec2 b = unpackHalf2x16(kk.y);
-            vec2 cc = unpackHalf2x16(kk.z);
-            vec2 dd = unpackHalf2x16(kk.w);
-            uint o = 8u * i;
-            d += qs[o] * a.x + qs[o + 1u] * a.y + qs[o + 2u] * b.x + qs[o + 3u] * b.y + qs[o + 4u] * cc.x +
-                 qs[o + 5u] * cc.y + qs[o + 6u] * dd.x + qs[o + 7u] * dd.y;
-        }
+            uint kb = (slot_of(t) * kv_dim + kvh * HD) >> 3;
+            for (uint i = 0u; i < (HD >> 3); i++) {
+                uvec4 kk = p.kc.v[kb + i];
+                vec2 a = unpackHalf2x16(kk.x);
+                vec2 b = unpackHalf2x16(kk.y);
+                vec2 cc = unpackHalf2x16(kk.z);
+                vec2 dd = unpackHalf2x16(kk.w);
+                uint o = 8u * i;
+                d += qs[o] * a.x + qs[o + 1u] * a.y + qs[o + 2u] * b.x + qs[o + 3u] * b.y + qs[o + 4u] * cc.x +
+                     qs[o + 5u] * cc.y + qs[o + 6u] * dd.x + qs[o + 7u] * dd.y;
+            }
 #endif
-        s = d * p.scale;
-    }
-    float m = group_max(s);
-    float ev = valid ? exp(s - m) : 0.0;
-    float sum = group_sum(ev);
-    e[lid] = ev;
-    barrier();
-    // Valori: ogni warp un ottavo delle posizioni, ogni thread quattro dimensioni.
-    uint lane = gl_SubgroupInvocationID;
-    uint wq = gl_SubgroupID;
-    if (4u * lane < HD) {
-        vec4 o = vec4(0.0);
-        uint last = min(pos - t0, 255u);
-        uint j = wq;
-        uint s0 = slot_of(t0);
+            s = d * p.scale;
+        }
+        float m = group_max(s);
+        float ev = valid ? exp(s - m) : 0.0;
+        float sum = group_sum(ev);
+        e[lid] = ev;
+        barrier();
+        // Valori: ogni warp un ottavo delle posizioni, ogni thread quattro dimensioni.
+        uint lane = gl_SubgroupInvocationID;
+        uint wq = gl_SubgroupID;
+        if (4u * lane < HD) {
+            vec4 o = vec4(0.0);
+            uint last = min(pos - t0, 255u);
+            uint j = wq;
+            uint s0 = slot_of(t0);
 #ifdef KV8
-        for (; j <= last; j += 8u) {
-            uint vo = (s0 + j) * kv_dim + kvh * HD + 4u * lane;
-            int iw = int(p.vc.v[vo >> 2]);
-            float sc = p.vsc.v[vo >> 5];
-            o += e[j] * sc * vec4(float(bitfieldExtract(iw, 0, 8)), float(bitfieldExtract(iw, 8, 8)), float(bitfieldExtract(iw, 16, 8)), float(iw >> 24));
-        }
+            for (; j <= last; j += 8u) {
+                uint vo = (s0 + j) * kv_dim + kvh * HD + 4u * lane;
+                int iw = int(p.vc.v[vo >> 2]);
+                float sc = p.vsc.v[vo >> 5];
+                o += e[j] * sc * vec4(float(bitfieldExtract(iw, 0, 8)), float(bitfieldExtract(iw, 8, 8)), float(bitfieldExtract(iw, 16, 8)), float(iw >> 24));
+            }
 #else
-        uint vstep = (8u * kv_dim) >> 1;
-        uint vb = (((s0 + j) * kv_dim + kvh * HD) >> 1) + 2u * lane;
-        // Quattro posizioni per giro: prima le letture, poi i conti.
-        for (; j + 24u <= last; j += 32u) {
-            uvec2 v0 = uvec2(p.vc.v[vb], p.vc.v[vb + 1u]);
-            uvec2 v1 = uvec2(p.vc.v[vb + vstep], p.vc.v[vb + vstep + 1u]);
-            uvec2 v2 = uvec2(p.vc.v[vb + 2u * vstep], p.vc.v[vb + 2u * vstep + 1u]);
-            uvec2 v3 = uvec2(p.vc.v[vb + 3u * vstep], p.vc.v[vb + 3u * vstep + 1u]);
-            o += e[j] * vec4(unpackHalf2x16(v0.x), unpackHalf2x16(v0.y));
-            o += e[j + 8u] * vec4(unpackHalf2x16(v1.x), unpackHalf2x16(v1.y));
-            o += e[j + 16u] * vec4(unpackHalf2x16(v2.x), unpackHalf2x16(v2.y));
-            o += e[j + 24u] * vec4(unpackHalf2x16(v3.x), unpackHalf2x16(v3.y));
-            vb += 4u * vstep;
-        }
-        for (; j <= last; j += 8u) {
-            o += e[j] * vec4(unpackHalf2x16(p.vc.v[vb]), unpackHalf2x16(p.vc.v[vb + 1u]));
-            vb += vstep;
-        }
+            uint vstep = (8u * kv_dim) >> 1;
+            uint vb = (((s0 + j) * kv_dim + kvh * HD) >> 1) + 2u * lane;
+            // Quattro posizioni per giro: prima le letture, poi i conti.
+            for (; j + 24u <= last; j += 32u) {
+                uvec2 v0 = uvec2(p.vc.v[vb], p.vc.v[vb + 1u]);
+                uvec2 v1 = uvec2(p.vc.v[vb + vstep], p.vc.v[vb + vstep + 1u]);
+                uvec2 v2 = uvec2(p.vc.v[vb + 2u * vstep], p.vc.v[vb + 2u * vstep + 1u]);
+                uvec2 v3 = uvec2(p.vc.v[vb + 3u * vstep], p.vc.v[vb + 3u * vstep + 1u]);
+                o += e[j] * vec4(unpackHalf2x16(v0.x), unpackHalf2x16(v0.y));
+                o += e[j + 8u] * vec4(unpackHalf2x16(v1.x), unpackHalf2x16(v1.y));
+                o += e[j + 16u] * vec4(unpackHalf2x16(v2.x), unpackHalf2x16(v2.y));
+                o += e[j + 24u] * vec4(unpackHalf2x16(v3.x), unpackHalf2x16(v3.y));
+                vb += 4u * vstep;
+            }
+            for (; j <= last; j += 8u) {
+                o += e[j] * vec4(unpackHalf2x16(p.vc.v[vb]), unpackHalf2x16(p.vc.v[vb + 1u]));
+                vb += vstep;
+            }
 #endif
-        acc[wq][4u * lane] = o.x;
-        acc[wq][4u * lane + 1u] = o.y;
-        acc[wq][4u * lane + 2u] = o.z;
-        acc[wq][4u * lane + 3u] = o.w;
-    }
-    barrier();
-    uint slot = ht * p.nch + c;
-    if (lid < HD) {
+            acc[wq][4u * lane] = o.x;
+            acc[wq][4u * lane + 1u] = o.y;
+            acc[wq][4u * lane + 2u] = o.z;
+            acc[wq][4u * lane + 3u] = o.w;
+        }
+        barrier();
         float r = 0.0;
-        for (uint k = 0u; k < 8u; k++) {
-            r += acc[k][lid];
+        if (lid < HD) {
+            for (uint k = 0u; k < 8u; k++) {
+                r += acc[k][lid];
+            }
         }
-        p.part_o.v[slot * HD + lid] = r;
+        // Unione con i pezzi già fatti (il pezzo ha almeno una posizione valida: m è finito).
+        float nm = max(mrun, m);
+        float ka = mrun > neg_inf() ? exp(mrun - nm) : 0.0;
+        float kb2 = exp(m - nm);
+        lrun = lrun * ka + sum * kb2;
+        orun = orun * ka + r * kb2;
+        mrun = nm;
+        barrier(); // e[] e acc[] servono al pezzo successivo
+    }
+    uint slot = ht * p.nch + cs % p.nch;
+    if (lid < HD) {
+        p.part_o.v[slot * HD + lid] = orun;
     }
     if (lid == 0u) {
-        p.part_ms.v[2u * slot] = m;
-        p.part_ms.v[2u * slot + 1u] = sum;
+        p.part_ms.v[2u * slot] = mrun;
+        p.part_ms.v[2u * slot + 1u] = lrun;
     }
 }
 
@@ -536,6 +556,8 @@ void main() {
 // domande: lo stato del softmax "online" sta nei 16 thread di mezzo warp, e P passa per
 // la memoria condivisa senza barriere di gruppo). Stessi parziali di attn_part (massimo,
 // somma degli esponenziali, somma pesata dei V) per attn_combine. HEAD_DIM 64 o 128.
+// Come attn_part: nch posti dei parziali, il gruppo fa i pezzi cs, cs + nch, ... (lo stato
+// del softmax "online" continua da un pezzo all'altro) e scrive nel posto cs % nch.
 layout(push_constant) uniform P {
     F32R q;
     U4R kc;
@@ -578,15 +600,16 @@ vec4 qvec(uint i, uint d) {
     return vec4(qs[i * HD + d], qs[i * HD + d + 1u], qs[i * HD + d + 2u], qs[i * HD + d + 3u]);
 }
 
-// Domanda i del gruppo: posizione, prima posizione vista, testa fra quelle del blocco.
-void query_of(uint i, uint kvh, uint grp, uint t0, out uint posq, out uint loq, out uint ht, out bool live) {
+// Domanda i del gruppo: posizione, prima posizione vista, testa fra quelle del blocco;
+// live = la domanda esiste (le posizioni fuori da [loq, posq] si mascherano una per una).
+void query_of(uint i, uint kvh, uint grp, out uint posq, out uint loq, out uint ht, out bool live) {
     uint qi = gl_WorkGroupID.y * QN + i;
     uint tb = qi / grp, h = kvh * grp + qi % grp;
     uint used = p.ctl.v[1];
     posq = p.ctl.v[0] + tb - used;
     loq = p.win > 0u && posq + 1u > p.win ? posq + 1u - p.win : 0u;
     ht = tb * p.n_head + h;
-    live = qi < uint(NB_TOK) * grp && tb >= used && t0 <= posq && t0 + 255u >= loq;
+    live = qi < uint(NB_TOK) * grp && tb >= used;
 }
 
 float max16(float x) {
@@ -609,8 +632,7 @@ void main() {
     uint kvh = gl_WorkGroupID.x % p.n_head_kv;
     uint first = p.ctl.v[0];
     uint lo_first = p.win > 0u && first + 1u > p.win ? first + 1u - p.win : 0u;
-    uint c = lo_first / 256u + gl_WorkGroupID.x / p.n_head_kv;
-    uint t0 = c * 256u;
+    uint cs = lo_first / 256u + gl_WorkGroupID.x / p.n_head_kv;
     uint last = p.ctl.v[2];
     uint kv_dim = p.n_head_kv * HD;
     // Le 32 domande nella memoria condivisa (zeri per quelle che non servono).
@@ -618,7 +640,7 @@ void main() {
         uint i = e / HD, d = e % HD;
         uint posq, loq, ht;
         bool live;
-        query_of(i, kvh, grp, t0, posq, loq, ht, live);
+        query_of(i, kvh, grp, posq, loq, ht, live);
         qs[e] = live ? p.q.v[ht * HD + d] : 0.0;
     }
     // Le due domande di questo thread (le stesse in mezzo warp) e il loro stato.
@@ -626,10 +648,12 @@ void main() {
     uint col = lid & 15u; // posizioni col e col + 16 della tessera; dimensioni col * HD/16
     uint pqa, lqa, hta, pqb, lqb, htb;
     bool lva, lvb;
-    query_of(qa, kvh, grp, t0, pqa, lqa, hta, lva);
-    query_of(qb, kvh, grp, t0, pqb, lqb, htb, lvb);
+    query_of(qa, kvh, grp, pqa, lqa, hta, lva);
+    query_of(qb, kvh, grp, pqb, lqb, htb, lvb);
     float ma = neg_inf(), la = 0.0, mb = neg_inf(), lb = 0.0;
     vec4 oa0 = vec4(0.0), oa1 = vec4(0.0), ob0 = vec4(0.0), ob1 = vec4(0.0);
+    for (uint c = cs; c * 256u <= last; c += p.nch) {
+    uint t0 = c * 256u;
     for (uint st = 0u; st < 256u / KT; st++) {
         uint tb0 = t0 + st * KT;
         if (tb0 > last) {
@@ -745,10 +769,12 @@ void main() {
 #endif
         }
     }
+    }
     // Parziali delle due domande.
     uint dpt = HD / 16u;
+    uint cslot = cs % p.nch;
     if (lva) {
-        uint slot = hta * p.nch + c;
+        uint slot = hta * p.nch + cslot;
         uint b = slot * HD + dpt * col;
         p.part_o.v[b] = oa0.x;
         p.part_o.v[b + 1u] = oa0.y;
@@ -766,7 +792,7 @@ void main() {
         }
     }
     if (lvb) {
-        uint slot = htb * p.nch + c;
+        uint slot = htb * p.nch + cslot;
         uint b = slot * HD + dpt * col;
         p.part_o.v[b] = ob0.x;
         p.part_o.v[b + 1u] = ob0.y;
@@ -1338,18 +1364,22 @@ void main() {
     if (p.win > 0u && pos + 1u > p.win) {
         c0 = (pos + 1u - p.win) / 256u;
     }
+    // Posti dei parziali: il pezzo c sta nel posto c % nch; al massimo nch posti da leggere
+    // (con un token alla volta nch copre tutto il contesto: c % nch = c).
+    uint nk = min(nc - c0, p.nch);
+    uint cf = c0 % p.nch;
     uint ms = h * p.nch * 2u;
     float mx = neg_inf();
-    for (uint c = c0; c < nc; c++) {
+    for (uint k = 0u, c = cf; k < nk; k++, c = c + 1u == p.nch ? 0u : c + 1u) {
         mx = max(mx, p.part_ms.v[ms + 2u * c]);
     }
     float tot = 0.0;
-    for (uint c = c0; c < nc; c++) {
+    for (uint k = 0u, c = cf; k < nk; k++, c = c + 1u == p.nch ? 0u : c + 1u) {
         tot += exp(p.part_ms.v[ms + 2u * c] - mx) * p.part_ms.v[ms + 2u * c + 1u];
     }
     for (uint d = gl_LocalInvocationID.x; d < p.head_dim; d += 256u) {
         float o = 0.0;
-        for (uint c = c0; c < nc; c++) {
+        for (uint k = 0u, c = cf; k < nk; k++, c = c + 1u == p.nch ? 0u : c + 1u) {
             o += exp(p.part_ms.v[ms + 2u * c] - mx) * p.part_o.v[(h * p.nch + c) * p.head_dim + d];
         }
         o = o / tot;
@@ -1604,14 +1634,17 @@ void main() {
     if (p.win > 0u && pos + 1u > p.win) {
         c0 = (pos + 1u - p.win) / 256u;
     }
+    // Posti dei parziali come in attn_combine.
+    uint nk = min(nc - c0, p.nch);
+    uint cf = c0 % p.nch;
     uint ms = h * p.nch * 2u;
     float mx = neg_inf();
-    for (uint c = c0; c < nc; c++) {
+    for (uint k = 0u, c = cf; k < nk; k++, c = c + 1u == p.nch ? 0u : c + 1u) {
         mx = max(mx, p.part_ms.v[ms + 2u * c]);
     }
     float tot = 0.0;
     float o = 0.0;
-    for (uint c = c0; c < nc; c++) {
+    for (uint k = 0u, c = cf; k < nk; k++, c = c + 1u == p.nch ? 0u : c + 1u) {
         float e = exp(p.part_ms.v[ms + 2u * c] - mx);
         tot += e * p.part_ms.v[ms + 2u * c + 1u];
         o += e * p.part_o.v[(h * p.nch + c) * p.head_dim + dd];

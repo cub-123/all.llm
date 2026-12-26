@@ -58,6 +58,12 @@ Legenda: ✅ fatto · 🔨 in corso · ⏳ da fare
   `OLLAMA_AUTH=1`), porta 80 che rimanda all'HTTPS, permessi utente/amministratore;
   chiave degli strumenti firmata con la chiave degli aggiornamenti. Provato in `make test`
   (anche le firme ed25519) e con il vero client ollama.
+- ✅ Contesti fino a un milione di posizioni con la domanda a blocchi: i risultati parziali
+  dell'attenzione dei 32 token stanno in 256 posti per testa (il pezzo da 256 posizioni c
+  nel posto c % 256; oltre 65 536 posizioni ogni gruppo unisce più pezzi con il softmax
+  "online"). RTX 4090, Muse-Glimmer: 1 048 576 token senza modulo visivo (prima 893 184),
+  817 408 con (prima 663 552); ago nel pagliaio trovato a 122 206 e 397 587 token; fino a
+  65 536 posizioni risultati identici al bit a prima.
 - ✅ Prova della RAM dalla rete (`POST /api/prova/memoria`): schemi pseudocasuali e
   di indirizzo su tutta la memoria libera con tutte le CPU, temperatura della CPU;
   vecchio PC (Z390, 48 GB a 3000 MT/s): 46,5 GiB provati.

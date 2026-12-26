@@ -52,7 +52,7 @@ fn find_for(arch: &str) -> Option<http::MemFile> {
 
 /// Scelta dell'utente: caricare il modulo visivo con il modello (`POST /api/carica` con
 /// "immagini", casella della pagina; ricordata con l'ultimo modello). Senza, la sua VRAM
-/// resta al contesto (Muse-Glimmer sulla RTX 4090: 893 184 token invece di 663 552).
+/// resta al contesto (Muse-Glimmer sulla RTX 4090: 1 048 576 token, con il modulo visivo 817 408).
 pub static ENABLED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
 
 pub fn enabled() -> bool {
