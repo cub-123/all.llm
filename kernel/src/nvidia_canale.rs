@@ -658,11 +658,20 @@ pub(super) const QMD_GRID_X: [usize; 2] = [39, 12];
 /// griglia dai bit 1248/1280/1312, indirizzo del cbuf 0 >> 6 dal bit 1344. QMD V03 (Ada,
 /// 256 byte, clc6c0qmd.h): griglia dai bit 384/416/448, cbuf 0 dal bit 1024 (17 bit alti),
 /// programma dal bit 1536 (17 bit alti), indirizzi interi.
-pub(super) fn qmd(template: &[u8], code_va: u64, cbuf_va: u64, grid: [u32; 3]) -> [u32; 96] {
+/// Lettura anticipata del codice all'avvio del lancio (campi PROGRAM_PREFETCH del QMD):
+/// senza, ogni SM legge le istruzioni dalla L2 solo quando arriva a eseguirle. Passo
+/// `prefetch-0`/`prefetch-1` per i confronti.
+pub static PREFETCH: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
+/// QMD di un lancio dal modello di NAK: griglia, cbuf 0, indirizzo del codice e, se
+/// `code_len` > 0, lettura anticipata del codice (blocchi da 256 byte, al massimo 511).
+pub(super) fn qmd(template: &[u8], code_va: u64, code_len: u64, cbuf_va: u64, grid: [u32; 3]) -> [u32; 96] {
     let mut q = [0u32; 96];
     for (i, w) in q.iter_mut().enumerate().take(template.len() / 4) {
         *w = u32::from_le_bytes(template[i * 4..i * 4 + 4].try_into().unwrap());
     }
+    let pf = if PREFETCH.load(core::sync::atomic::Ordering::Relaxed) { code_len.div_ceil(256).min(511) as u32 } else { 0 };
+    let pf_addr = code_va >> 8;
     if template.len() == 256 {
         q[12] = grid[0];
         q[13] = (q[13] & !0xffff) | (grid[1] & 0xffff);
@@ -671,6 +680,12 @@ pub(super) fn qmd(template: &[u8], code_va: u64, cbuf_va: u64, grid: [u32; 3]) -
         q[33] = (q[33] & !0x1_ffff) | ((cbuf_va >> 32) as u32 & 0x1_ffff);
         q[48] = code_va as u32;
         q[49] = (q[49] & !0x1_ffff) | ((code_va >> 32) as u32 & 0x1_ffff);
+        if pf > 0 {
+            // QMD V03: PROGRAM_PREFETCH_ADDR_LOWER_SHIFTED (bit 287:256), _UPPER_SHIFTED
+            // (1640:1632), _SIZE (1649:1641), _TYPE (1651:1650) = PREFETCH_LAUNCH.
+            q[8] = pf_addr as u32;
+            q[51] = (q[51] & !0xf_ffff) | ((pf_addr >> 32) as u32 & 0x1ff) | (pf << 9);
+        }
         return q;
     }
     let pa4 = code_va >> 4;
@@ -682,6 +697,13 @@ pub(super) fn qmd(template: &[u8], code_va: u64, cbuf_va: u64, grid: [u32; 3]) -
     let cb6 = cbuf_va >> 6;
     q[42] = cb6 as u32;
     q[43] = (q[43] & !0x7ffff) | ((cb6 >> 32) as u32 & 0x7ffff);
+    if pf > 0 {
+        // QMD V05: PROGRAM_PREFETCH_SIZE (bit 1085:1077), _TYPE (1087:1086) =
+        // PREFETCH_LAUNCH, _ADDR_LOWER_SHIFTED (1919:1888), _UPPER_SHIFTED (1936:1920).
+        q[33] = (q[33] & !(0x7ff << 21)) | (pf << 21);
+        q[59] = pf_addr as u32;
+        q[60] = (q[60] & !0x1_ffff) | ((pf_addr >> 32) as u32 & 0x1_ffff);
+    }
     q
 }
 
@@ -1318,7 +1340,7 @@ impl Prova {
     fn launch(&self, slot: usize, out_va: u64, k: u32) -> [u32; 4] {
         self.params.w64(slot * 256, out_va);
         self.params.w32(slot * 256 + 8, k);
-        let q = qmd(prova_bins().1, self.code_va, self.params_va + slot as u64 * 256, [PROVA_GROUPS, 1, 1]);
+        let q = qmd(prova_bins().1, self.code_va, 0, self.params_va + slot as u64 * 256, [PROVA_GROUPS, 1, 1]);
         for (i, w) in q.iter().enumerate() {
             self.qmds.w32(slot * 512 + i * 4, *w);
         }

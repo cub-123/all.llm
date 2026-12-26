@@ -15,6 +15,7 @@ use super::*;
 
 #[path = "nvidia_canale.rs"]
 mod canale;
+pub(super) use canale::PREFETCH;
 #[path = "nvidia_mem.rs"]
 mod mem;
 #[path = "nvidia_llm.rs"]

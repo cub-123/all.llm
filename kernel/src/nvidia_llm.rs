@@ -159,7 +159,7 @@ impl Program {
         let slot = self.next;
         self.next = (self.next + 1) % self.slots;
         self.params.put(slot * PARAMS_SLOT, &params[..params.len().min(PARAMS_SLOT)]);
-        let q = canale::qmd(self.template, self.code_va, self.params_va + (slot * PARAMS_SLOT) as u64, grid);
+        let q = canale::qmd(self.template, self.code_va, self.code_len, self.params_va + (slot * PARAMS_SLOT) as u64, grid);
         for (i, w) in q.iter().enumerate() {
             self.qmds.w32(slot * QMD_SLOT + i * 4, *w);
         }
@@ -890,7 +890,7 @@ impl Arena {
         let slot = self.used;
         self.used += 1;
         self.params.put(slot * PARAMS_SLOT, params);
-        let q = canale::qmd(code.template, code.va, self.params_va + (slot * PARAMS_SLOT) as u64, grid);
+        let q = canale::qmd(code.template, code.va, code.len, self.params_va + (slot * PARAMS_SLOT) as u64, grid);
         for (i, w) in q.iter().enumerate() {
             self.qmds.w32(slot * QMD_SLOT + i * 4, *w);
         }

@@ -119,6 +119,8 @@ pub fn is_step(name: &str) -> bool {
         || name == "tcmm-0"
         || name == "tcmm-1"
         || name.strip_prefix("posti-").is_some_and(|n| n.parse::<usize>().is_ok())
+        || name == "prefetch-0"
+        || name == "prefetch-1"
 }
 
 /// Esegue un passo del driver e ne registra l'esito (true se riuscito).
@@ -142,6 +144,15 @@ pub fn step(name: &str) -> bool {
         "potenza" => gsp::power_test(),
         n if n.starts_with("strati-") => gsp::set_max_layers(n[7..].parse().unwrap_or(0)),
         n if n.starts_with("posti-") => gsp::set_batch_slots(n[6..].parse().unwrap_or(0)),
+        "prefetch-0" | "prefetch-1" => {
+            let on = name == "prefetch-1";
+            gsp::PREFETCH.store(on, core::sync::atomic::Ordering::Relaxed);
+            Ok(String::from(if on {
+                "al prossimo caricamento lettura anticipata del codice dei programmi all'avvio dei lanci"
+            } else {
+                "al prossimo caricamento niente lettura anticipata del codice dei programmi"
+            }))
+        }
         "salva" => save_firmware(),
         "riavvia-gsp" => reset_gpu(),
         // Al prossimo avvio: GSP-RM avviato, poi il recupero come dopo un avvio non riuscito.
