@@ -415,6 +415,12 @@ fn loaded_device() -> String {
     qwen4::ENGINE4.lock().as_ref().map(qwen4::device).unwrap_or_default()
 }
 
+/// Prima di riavviare GSP-RM (passo riavvia-gsp): niente modelli sulla GPU (si ricaricano
+/// dopo con `autoload`).
+pub fn unload_for_gpu_reset() {
+    unload_all();
+}
+
 /// Toglie il modello caricato (di qualunque motore) e la sua memoria.
 fn unload_all() {
     vision::unload();

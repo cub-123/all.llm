@@ -511,6 +511,42 @@ pub(super) fn run_frts(bar0: u64, f: &Fwsec, frts_offset: u64) -> Result<String,
     Ok(msg)
 }
 
+/// FWSEC con il comando SB (prima di booter_unload, come nouveau nvkm_gsp_fwsec_sb e il
+/// Kernel RM kgspExecuteFwsecSb): stesso buffer dei comandi di FRTS senza la regione, esito
+/// nei 16 bit bassi di NV_PBUS_VBIOS_SCRATCH(0x15).
+pub(super) fn run_sb(bar0: u64, f: &Fwsec) -> Result<String, String> {
+    let dmem = f.ucode.dmem_off as usize;
+    let b = &f.ucode.buf;
+    let c = dmem + f.cmd_in;
+    for (o, v) in [(0x00, 1u32), (0x04, 24), (0x08, 0), (0x0c, 0), (0x10, 0), (0x14, 2), (0x18, 0), (0x1c, 0), (0x20, 0), (0x24, 0), (0x28, 0), (0x2c, 0)] {
+        b.w32(c + o, v);
+    }
+    b.w32(dmem + f.dmapper + 0x2c, 0x19);
+    let gsp = Falcon::gsp(bar0);
+    gsp.reset_falcon()?;
+    let (m0, m1, us) = gsp.run_hs(&f.ucode, Some((0, 0)), 4_000_000)?;
+    let err = rd(bar0, 0x1400 + 0x15 * 4) & 0xffff;
+    let msg = format!("FWSEC-SB in {} µs: mailbox {:#x}/{:#x}, esito {:#x}", us, m0, m1, err);
+    if err != 0 {
+        return Err(msg);
+    }
+    Ok(msg)
+}
+
+/// booter_unload sul SEC2 (mailbox 0xff/0xff come nouveau tu102_gsp_booter_unload): toglie
+/// WPR2 dopo lo scaricamento di GSP-RM.
+pub(super) fn run_booter_unload(bar0: u64, u: &HsUcode) -> Result<String, String> {
+    let sec2 = Falcon::sec2(bar0);
+    sec2.reset_falcon()?;
+    let (m0, m1, us) = sec2.run_hs(u, Some((0xff, 0xff)), 4_000_000)?;
+    let hi = rd(bar0, NV_PFB_PRI_MMU_WPR2_ADDR_HI);
+    let msg = format!("booter_unload in {} µs: mailbox {:#x}/{:#x}, WPR2 alta {:#x}", us, m0, m1, hi);
+    if hi & 0xffff_fff0 != 0 {
+        return Err(msg);
+    }
+    Ok(msg)
+}
+
 /// Booter (formato nouveau: nvfw_bin_hdr, nvfw_hs_header_v2, firme, nvfw_hs_load_header_v2,
 /// immagine) pronto per il falcon SEC2, con la firma scelta dal fusibile (§5.1-5.3).
 pub(super) fn booter_from_file(bar0: u64, file: &[u8]) -> Result<(HsUcode, String), String> {

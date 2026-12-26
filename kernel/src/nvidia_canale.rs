@@ -1336,6 +1336,14 @@ fn sys_words(b: &Buf, n: usize) -> Vec<u32> {
     (0..n).map(|i| b.r32(i * 4)).collect()
 }
 
+/// Dopo lo scaricamento di GSP-RM: niente canale di calcolo e allocatore della VRAM da capo
+/// (i modelli sulla GPU sono già stati tolti).
+pub(super) fn forget() {
+    *GPU.lock() = None;
+    STARTED_GR.store(false, core::sync::atomic::Ordering::SeqCst);
+    *mem::VRAM.lock() = None;
+}
+
 /// Passo "calcolo": canale di calcolo pronto e primo programma eseguito.
 pub(super) fn compute_test() -> Result<String, String> {
     if GPU.lock().is_some() {

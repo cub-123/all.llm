@@ -386,6 +386,10 @@ struct Rpc {
 
 static RPC: Mutex<Option<Rpc>> = Mutex::new(None);
 
+/// Buffer nella RAM di sistema dell'avvio riuscito di GSP-RM (immagine, argomenti, log):
+/// la GSP li usa finché è in funzione, si liberano dopo lo scaricamento (`unload`).
+static BOOT_BUFS: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+
 impl Rpc {
     fn new(bar0: u64, queues: Buf) -> Rpc {
         // Intestazione TX della coda dei comandi (msgqTxCreate con MSGQ_FLAGS_SWAP_RX).
@@ -832,6 +836,67 @@ pub(super) fn booted() -> bool {
     RPC.lock().is_some()
 }
 
+/// La GPU è un'Ada (dopo il primo tentativo del passo gsp).
+pub(super) fn is_ada() -> bool {
+    ADA.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// Funzione RPC UNLOADING_GUEST_DRIVER (rpc_global_enums.h).
+const RPC_UNLOADING_GUEST_DRIVER: u32 = 47;
+
+/// Scaricamento ordinato di GSP-RM su Ada, come nouveau (tu102_gsp_fini) e il Kernel RM prima
+/// di un reset: UNLOADING_GUEST_DRIVER (se GSP-RM è in funzione), attesa della GSP ferma
+/// (MAILBOX0 = 0x80000000), reset del falcon GSP, FWSEC-SB, booter_unload sul SEC2 (toglie
+/// WPR2). Dopo, i passi gsp, info e calcolo rifanno l'avvio senza riavviare il PC. Il canale
+/// di calcolo e i modelli sulla GPU vanno tolti prima (`nvidia::reset_gpu`).
+pub(super) fn unload() -> Result<String, String> {
+    let caps = CAPTURE.lock().clone();
+    let c = caps.first().ok_or("nessuna GPU NVIDIA")?;
+    let bar0 = c.dev.bars[0];
+    if (rd(bar0, NV_PMC_BOOT_42) >> 24) & 0x3f != 0x19 {
+        return Err(String::from("scaricamento di GSP-RM solo su Ada (su Blackwell la GSP la avvia l'FSP)"));
+    }
+    let mut notes: Vec<String> = Vec::new();
+    let t0 = crate::arch::cpu::rdtsc();
+    let taken = RPC.lock().take();
+    if let Some(mut rpc) = taken {
+        // bInPMTransition = 0, bGc6Entering = 0, newLevel = GPU_STATE_FLAGS_FAST_UNLOAD
+        // (bit 6): come il Kernel RM prima di un reset (gpu.c, "skips rmDestruct in GSP").
+        // Con newLevel 0 GSP-RM distrugge tutti gli oggetti e non risponde entro 10 s.
+        let mut p = [0u8; 8];
+        p[4..8].copy_from_slice(&(1u32 << 6).to_le_bytes());
+        match rpc.call(RPC_UNLOADING_GUEST_DRIVER, &p, 8) {
+            Ok(m) => notes.push(format!("UNLOADING_GUEST_DRIVER: risposta {:#x}", m.result)),
+            Err(e) => notes.push(format!("UNLOADING_GUEST_DRIVER: {}", e)),
+        }
+        let halted = crate::drivers::mmio::wait_until(2_000_000, || rd(bar0, GSP_MAILBOX0) == 0x8000_0000);
+        notes.push(format!("GSP {} (MAILBOX0 {:#x})", if halted { "ferma" } else { "non ferma entro 2 s" }, rd(bar0, GSP_MAILBOX0)));
+        crate::phys::free(rpc.queues.pa, rpc.queues.len);
+    }
+    notes.push(fwsec::run_sb(bar0, &fwsec::fwsec_from_prom(bar0)?)?);
+    // La GSP è ferma (falcon reimpostato da FWSEC-SB): i buffer del suo avvio si liberano.
+    let bufs = core::mem::take(&mut *BOOT_BUFS.lock());
+    let freed: u64 = bufs.iter().map(|b| b.1).sum();
+    for (pa, len) in bufs {
+        crate::phys::free(pa, len);
+    }
+    if freed > 0 {
+        notes.push(format!("{} MiB di buffer dell'avvio liberati", freed >> 20));
+    }
+    if rd(bar0, NV_PFB_PRI_MMU_WPR2_ADDR_HI) & 0xffff_fff0 != 0 {
+        let (u, _) = fwsec::booter_from_file(bar0, mem_file(FW_BOOTER_UNLOAD)?)?;
+        let r = fwsec::run_booter_unload(bar0, &u);
+        crate::phys::free(u.buf.pa, u.buf.len);
+        notes.push(r?);
+    } else {
+        notes.push(String::from("WPR2 già spenta"));
+    }
+    STARTED.store(false, core::sync::atomic::Ordering::SeqCst);
+    FRTS_DONE.store(false, core::sync::atomic::Ordering::SeqCst);
+    canale::forget();
+    Ok(format!("GSP-RM scaricato in {} ms: {}", crate::arch::cpu::elapsed_us(t0) / 1000, notes.join("; ")))
+}
+
 /// Passo "gsp": avvio di GSP-RM fino a INIT_DONE.
 pub(super) fn boot() -> Result<String, String> {
     // Già fatto (per esempio dall'avvio automatico): i passi si possono richiedere di nuovo.
@@ -1193,6 +1258,14 @@ pub(super) fn boot() -> Result<String, String> {
         );
         rpc.notes.clear();
         *RPC.lock() = Some(rpc);
+        // (Non la pagina di flush: il registro dell'hub la indica anche dopo lo scaricamento.)
+        let mut keep = alloc::vec![boot_bin.pa, radix.pa, sig.pa, crash.pa, meta.pa, rmargs.pa, libos.pa, notify.pa];
+        let mut lens = alloc::vec![boot_bin.len, radix.len, sig.len, crash.len, meta.len, rmargs.len, libos.len, notify.len];
+        for b in &logs {
+            keep.push(b.pa);
+            lens.push(b.len);
+        }
+        BOOT_BUFS.lock().extend(keep.into_iter().zip(lens));
         return Ok(msg);
     }
 }

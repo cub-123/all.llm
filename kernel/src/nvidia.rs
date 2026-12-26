@@ -102,7 +102,7 @@ pub fn set_pci(pci: Pci) {
 }
 
 /// Passi del driver che si possono chiedere dalla rete (POST /api/nvidia/passo).
-pub const STEP_NAMES: &[&str] = &["firmware", "avvio-stato", "fwsec", "frts", "gsp", "info", "copia", "copia-vram", "calcolo", "memoria", "matvec", "formati", "visione", "barriere", "pstato", "potenza", "modello", "modello-profilo", "modello-energia", "modello-lungo", "misto-0", "misto-1", "flash-0", "flash-1", "salva", "dimentica", "prova-riavvio-gpu", "barriera-0", "barriera-1", "barriera-2", "barriera-3", "barriera-4"];
+pub const STEP_NAMES: &[&str] = &["firmware", "avvio-stato", "fwsec", "frts", "gsp", "info", "copia", "copia-vram", "calcolo", "memoria", "matvec", "formati", "visione", "barriere", "pstato", "potenza", "modello", "modello-profilo", "modello-energia", "modello-lungo", "misto-0", "misto-1", "flash-0", "flash-1", "salva", "dimentica", "prova-riavvio-gpu", "riavvia-gsp", "barriera-0", "barriera-1", "barriera-2", "barriera-3", "barriera-4"];
 
 /// Passo che si può chiedere dalla rete: quelli di `STEP_NAMES`, "strati-N" e "flash-N".
 /// Consumo, stato P, frequenze e temperatura della GPU NVIDIA in breve (per le prove).
@@ -142,9 +142,10 @@ pub fn step(name: &str) -> bool {
         n if n.starts_with("strati-") => gsp::set_max_layers(n[7..].parse().unwrap_or(0)),
         n if n.starts_with("posti-") => gsp::set_batch_slots(n[6..].parse().unwrap_or(0)),
         "salva" => save_firmware(),
+        "riavvia-gsp" => reset_gpu(),
         // Al prossimo avvio: GSP-RM avviato, poi il recupero come dopo un avvio non riuscito.
         "prova-riavvio-gpu" => crate::disco::archive_store(RECOVERY_TEST, b"1")
-            .map(|()| String::from("al prossimo avvio la GPU farà la prova del recupero (riavvio del PC, una volta sola)")),
+            .map(|()| String::from("al prossimo avvio la GPU farà la prova del recupero (GSP-RM scaricato e riavviato; se non basta, riavvio del PC)")),
         "dimentica" => forget_firmware(),
         "misto-0" | "misto-1" => {
             crate::ai::NO_MIX.store(name == "misto-0", core::sync::atomic::Ordering::Relaxed);
@@ -532,9 +533,10 @@ const RECOVERY_TEST: &str = "impostazioni/prova-recupero-gpu";
 
 /// Passi dell'avvio automatico della GPU. Dopo certi riavvii a caldo la scheda conserva stato
 /// del sistema precedente e GSP-RM non si avvia (25/12/2026: INIT_DONE con errore 0xffff, e un
-/// altro riavvio andava bene): in quel caso un riavvio del PC, una volta sola (segno
-/// nell'archivio dell'SSD, tolto al primo avvio riuscito). Il reset della sola scheda
-/// (Secondary Bus Reset) è stato provato: GSP-RM riparte, ma poi non risponde a PROMOTE_CTX.
+/// altro riavvio andava bene). Su Ada prima GSP-RM si scarica in modo ordinato (FWSEC-SB e
+/// booter_unload, `gsp::unload`) e si riprova; se non basta, un riavvio del PC, una volta sola
+/// (segno nell'archivio dell'SSD, tolto al primo avvio riuscito). Il Secondary Bus Reset della
+/// sola scheda (25/12) faceva ripartire GSP-RM, ma poi PROMOTE_CTX non rispondeva.
 fn start_gpu() {
     let t0 = crate::arch::cpu::rdtsc();
     if !step("firmware") {
@@ -549,6 +551,17 @@ fn start_gpu() {
     if ok && test {
         crate::info!("Prova del recupero: GSP-RM avviato, ora si fa come dopo un avvio non riuscito");
         ok = false;
+    }
+    // Ada: prima del riavvio del PC, GSP-RM scaricato in modo ordinato (booter_unload) e un
+    // nuovo tentativo.
+    if !ok && gsp::is_ada() {
+        match gsp::unload() {
+            Ok(m) => {
+                crate::info!("GPU NVIDIA: {}; nuovo tentativo di avvio", m);
+                ok = step("gsp");
+            }
+            Err(e) => crate::warn!("GPU NVIDIA: scaricamento di GSP-RM non riuscito: {}", e),
+        }
     }
     if !ok {
         reboot_once(); // torna solo se il riavvio è già stato fatto o non si può fare (senza SSD)
@@ -570,6 +583,23 @@ fn start_gpu() {
         crate::arch::cpu::elapsed_us(t0) as f64 / 1e6,
         if rebooted { " (dopo il riavvio automatico per la GPU)" } else { "" }
     );
+}
+
+/// Passo "riavvia-gsp" (Ada): modelli tolti dalla GPU, GSP-RM scaricato in modo ordinato
+/// (`gsp::unload`) e riavviato con i passi gsp, info e calcolo, senza riavviare il PC; poi
+/// l'ultimo modello si ricarica (archivio dell'SSD).
+fn reset_gpu() -> Result<String, String> {
+    let t0 = crate::arch::cpu::rdtsc();
+    crate::ai::unload_for_gpu_reset();
+    let mut out = alloc::vec![gsp::unload()?];
+    for (name, f) in [("gsp", gsp::boot as fn() -> Result<String, String>), ("info", gsp::info), ("calcolo", gsp::compute_test)] {
+        match f() {
+            Ok(m) => out.push(format!("{}: {}", name, m.chars().take(160).collect::<String>())),
+            Err(e) => return Err(format!("{}; passo {} non riuscito: {}", out.join("; "), name, e)),
+        }
+    }
+    crate::ai::autoload();
+    Ok(format!("GPU riavviata in {:.1} s senza riavviare il PC: {}", crate::arch::cpu::elapsed_us(t0) as f64 / 1e6, out.join("; ")))
 }
 
 /// Ultimo tentativo: un riavvio del PC, se non è già stato fatto (segno nell'archivio dell'SSD).

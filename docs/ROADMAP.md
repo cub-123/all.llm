@@ -58,6 +58,12 @@ Legenda: ✅ fatto · 🔨 in corso · ⏳ da fare
   `OLLAMA_AUTH=1`), porta 80 che rimanda all'HTTPS, permessi utente/amministratore;
   chiave degli strumenti firmata con la chiave degli aggiornamenti. Provato in `make test`
   (anche le firme ed25519) e con il vero client ollama.
+- ✅ GPU NVIDIA Ada riavviata senza riavviare il PC: GSP-RM scaricato in modo ordinato come
+  il driver NVIDIA prima di un reset (UNLOADING_GUEST_DRIVER con FAST_UNLOAD, GSP ferma,
+  FWSEC-SB, booter_unload che spegne WPR2), poi di nuovo FWSEC-FRTS, booter_load, GSP-RM,
+  canale di calcolo. Passo `riavvia-gsp` (1,5 s, il modello si ricarica da solo) e
+  all'avvio, se GSP-RM non parte, nuovo tentativo prima del riavvio del PC (2,4 s invece di
+  ~30). Il reset del bus (SBR) provato il 25/12 non bastava.
 - ✅ Domanda a blocchi con le unità tensoriali per tutti i formati tranne F16: due
   programmi generici (int8 16×16×32 per Q4_K, Q5_K, IQ4_XS, Q8_0; f16 16×16×16, esatto, per
   Q6_K, Q2_K, Q3_K), confrontati con la CPU nella prova `formati` (errore ~1e-7, anche
