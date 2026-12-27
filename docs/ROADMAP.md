@@ -75,7 +75,8 @@ Legend: ✅ done · 🔨 in progress · ⏳ to do
   questions) and several conversations at once, with the idle ones in system RAM.
 - ⏳ `allm.local` name (mDNS).
 - ⏳ More network drivers (Intel I225/I226, I210/I211, Realtek r8169, virtio-net).
-- ⏳ English web interface.
+- ✅ Web interface and manual in English and Italian (language selector or the browser's
+  language; texts produced by the kernel carry an English variant in "_en" fields).
 
 ## Phase 4 — Model archive and downloads ✅
 

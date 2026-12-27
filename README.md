@@ -25,8 +25,8 @@ hardware:
 
 > **Status (December 2026).** Everything below runs on real hardware and is measured,
 > not estimated. The project is young and developed by one person with AI assistance;
-> expect rough edges (see [Limitations](#limitations)). The web interface and the boot
-> messages are currently in Italian.
+> expect rough edges (see [Limitations](#limitations)). The web interface and its manual
+> are in English and Italian; the boot messages are in Italian.
 
 ## What it does
 
@@ -41,7 +41,7 @@ hardware:
 | **Long context** | 8-bit KV cache and ring buffers for sliding-window layers: Muse-Glimmer runs with its full native context of 1 048 576 tokens on an RTX 4090. |
 | **Network** | Own drivers for Realtek RTL8125/8126/8127 (2.5/5 GbE) and Intel e1000/e1000e (82540/82545/82574); TCP/IP with [smoltcp](https://github.com/smoltcp-rs/smoltcp), DHCP, DNS, NTP; HTTP and HTTPS client (TLS 1.2/1.3 with [rustls](https://github.com/rustls/rustls)) for model downloads. |
 | **APIs** | OpenAI: `/v1/models`, `/v1/chat/completions`, `/v1/responses` (streaming, tools, images, reasoning, usage). Ollama on port 11434: `/api/chat`, `/api/generate`, `/api/tags`, `/api/show`, `/api/ps`, `/api/version`. |
-| **Web interface** | Chat with streamed answers and images, model catalog from Hugging Face and the Ollama registry with a compatibility and speed estimate for this machine, downloads to the SSD, model loading with a chosen context size, system status (CPU, RAM, GPUs with VRAM, temperature, power, clocks), user accounts and API keys, apps. |
+| **Web interface** | In English or Italian (language selector, or the browser's language). Chat with streamed answers and images, model catalog from Hugging Face and the Ollama registry with a compatibility and speed estimate for this machine, downloads to the SSD, model loading with a chosen context size, system status (CPU, RAM, GPUs with VRAM, temperature, power, clocks), user accounts and API keys, apps. |
 | **Model archive** | Downloaded models are stored on the internal SSD (verified with SHA-256) and the last loaded model reloads by itself at boot. Qwen4's 13 GiB n-gram table stays on the SSD and is read row by row with NVMe. |
 | **Conversations** | The KV cache is reused between requests, so only new tokens are processed, also when agents rewrite earlier turns or ask side questions (titles, commit messages). Several conversations can be active together: the idle ones move to system RAM and come back when their client resumes. |
 | **Security** | HTTPS with its own certificate authority, user accounts (PBKDF2 passwords, secure session cookies), per-user API keys, Ollama client keys (ed25519 signatures), signed kernel updates. |
@@ -294,7 +294,9 @@ SSH and GPU setup.
   example Intel I225/I226) are detected but have no driver yet. There is no Wi-Fi.
 - Only the model architectures listed above, only GGUF files.
 - No keyboard input after boot: configuration goes through the web interface and the API.
-- The web interface, the manual and the boot messages are in Italian.
+- The boot messages and the boot log are in Italian, and so are a few rare server messages
+  (diagnostic steps, some error details) also in the English web interface. API error
+  messages for external clients (OpenAI and Ollama formats) are in Italian.
 
 ## Project layout
 

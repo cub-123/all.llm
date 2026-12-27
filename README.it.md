@@ -24,8 +24,8 @@ dal resto del sistema, così da supportare molto hardware diverso:
 
 > **Stato (dicembre 2026).** Tutto quello che segue gira su hardware vero ed è misurato,
 > non stimato. Il progetto è giovane e lo sviluppa una persona con l'aiuto dell'AI: ci sono
-> ancora limiti (vedi [Limiti](#limiti)). L'interfaccia web e i messaggi dell'avvio sono per
-> ora in italiano.
+> ancora limiti (vedi [Limiti](#limiti)). L'interfaccia web e il suo manuale sono in inglese
+> e in italiano; i messaggi dell'avvio sono in italiano.
 
 ## Cosa fa
 
@@ -40,7 +40,7 @@ dal resto del sistema, così da supportare molto hardware diverso:
 | **Contesti lunghi** | Cache KV a 8 bit e anelli per gli strati a finestra: Muse-Glimmer gira con tutto il suo contesto nativo di 1 048 576 token su una RTX 4090. |
 | **Rete** | Driver propri per Realtek RTL8125/8126/8127 (2,5/5 GbE) e Intel e1000/e1000e (82540/82545/82574); TCP/IP con [smoltcp](https://github.com/smoltcp-rs/smoltcp), DHCP, DNS, NTP; client HTTP e HTTPS (TLS 1.2/1.3 con [rustls](https://github.com/rustls/rustls)) per scaricare i modelli. |
 | **API** | OpenAI: `/v1/models`, `/v1/chat/completions`, `/v1/responses` (a flusso, strumenti, immagini, ragionamento, token usati). Ollama sulla porta 11434: `/api/chat`, `/api/generate`, `/api/tags`, `/api/show`, `/api/ps`, `/api/version`. |
-| **Interfaccia web** | Chat con le risposte che compaiono man mano e le immagini, catalogo dei modelli da Hugging Face e dal registro Ollama con la compatibilità e la velocità stimata per questa macchina, download sull'SSD, caricamento dei modelli con il contesto scelto, stato del sistema (CPU, RAM, GPU con VRAM, temperatura, consumo, frequenze), account e chiavi API, app. |
+| **Interfaccia web** | In inglese o in italiano (scelta nella pagina, o la lingua del browser). Chat con le risposte che compaiono man mano e le immagini, catalogo dei modelli da Hugging Face e dal registro Ollama con la compatibilità e la velocità stimata per questa macchina, download sull'SSD, caricamento dei modelli con il contesto scelto, stato del sistema (CPU, RAM, GPU con VRAM, temperatura, consumo, frequenze), account e chiavi API, app. |
 | **Archivio dei modelli** | I modelli scaricati restano sull'SSD interno (verificati con SHA-256) e l'ultimo modello caricato si ricarica da solo all'avvio. La tabella a n-grammi di Qwen4 (13 GiB) resta sull'SSD e si legge riga per riga con l'NVMe. |
 | **Conversazioni** | La cache KV si riusa fra le richieste, quindi si elaborano solo i token nuovi, anche quando gli agenti riscrivono i turni precedenti o fanno domande di passaggio (titoli, messaggi di commit). Più conversazioni possono essere attive insieme: quelle ferme vanno nella RAM di sistema e tornano quando il loro client riprende. |
 | **Sicurezza** | HTTPS con un'autorità di certificazione propria, account (password con PBKDF2, cookie di sessione sicuri), chiavi API per utente, chiavi dei client Ollama (firme ed25519), aggiornamenti del kernel firmati. |
@@ -297,7 +297,9 @@ distanza via SSH e preparazione delle GPU in
   Intel I225/I226) sono riconosciute ma non hanno ancora un driver. Niente Wi-Fi.
 - Solo le architetture di modello elencate sopra, solo file GGUF.
 - Niente tastiera dopo l'avvio: la configurazione passa dall'interfaccia web e dalle API.
-- L'interfaccia web, il manuale e i messaggi dell'avvio sono in italiano.
+- I messaggi e il registro dell'avvio sono in italiano, come alcuni rari messaggi del server
+  (passi diagnostici, alcuni dettagli degli errori) anche nella pagina in inglese. I messaggi
+  d'errore delle API per i client esterni (formati OpenAI e Ollama) sono in italiano.
 
 ## Struttura
 

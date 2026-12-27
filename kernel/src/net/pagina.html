@@ -63,154 +63,176 @@
 <body>
 <div id="appview" hidden>
   <div class="bar2"><b id="apptitle"></b><span id="appinfo" class="dim"></span>
-    <form id="appmodf" style="flex:1;min-width:240px"><input id="appchg" placeholder="Cosa cambiare? Il modello riscrive l'app (per esempio «aggiungi un pulsante per svuotare la lista»)"><button id="appmod">Modifica</button></form>
-    <button class="sec" id="appundo">Annulla l'ultima modifica</button><button class="sec" id="appsrc">Scarica il codice</button><button class="sec" id="appclose">Chiudi</button></div>
+    <form id="appmodf" style="flex:1;min-width:240px"><input id="appchg" placeholder="Cosa cambiare? Il modello riscrive l'app (per esempio «aggiungi un pulsante per svuotare la lista»)" data-en-ph="What should change? The model rewrites the app (for example “add a button to clear the list”)"><button id="appmod" data-en="Change">Modifica</button></form>
+    <button class="sec" id="appundo" data-en="Undo the last change">Annulla l'ultima modifica</button><button class="sec" id="appsrc" data-en="Download the code">Scarica il codice</button><button class="sec" id="appclose" data-en="Close">Chiudi</button></div>
   <iframe id="appframe" sandbox="allow-scripts allow-forms allow-modals allow-downloads" title="App"></iframe>
 </div>
-<header><h1>all<span>.llm</span></h1><p>Sistema operativo AI senza sistema operativo &middot; versione <span id="ver">-</span> &middot; attivo da <span id="up">-</span></p>
+<header><h1>all<span>.llm</span></h1><p><span data-en="AI operating system without an operating system">Sistema operativo AI senza sistema operativo</span> &middot; <span data-en="version">versione</span> <span id="ver">-</span> &middot; <span data-en="up for">attivo da</span> <span id="up">-</span></p>
   <span style="margin-left:auto;display:flex;gap:8px;align-items:baseline;flex-wrap:wrap"><span id="who" class="dim"></span>
-  <button id="account" class="sec" hidden>Account</button><button id="logout" class="sec" hidden>Esci</button>
-  <button id="spegni" class="sec admin-only" title="Spegne il PC (ACPI)">Spegni il PC</button></span></header>
+  <select id="lang" title="Lingua / Language"><option value="it">Italiano</option><option value="en">English</option></select>
+  <button id="account" class="sec" hidden>Account</button><button id="logout" class="sec" hidden data-en="Log out">Esci</button>
+  <button id="spegni" class="sec admin-only" title="Spegne il PC (ACPI)" data-en-title="Turns the PC off (ACPI)" data-en="Shut down the PC">Spegni il PC</button></span></header>
 <main>
   <section id="banner" class="wide" hidden>
-    <b class="warn">Accesso non configurato</b>: chiunque nella rete può usare all.llm e cambiarne le impostazioni.
-    <button id="cfg" style="margin-left:8px">Configura l'accesso</button>
+    <span data-en-html="&lt;b class=&quot;warn&quot;&gt;Access not configured&lt;/b&gt;: anyone on the network can use all.llm and change its settings."><b class="warn">Accesso non configurato</b>: chiunque nella rete può usare all.llm e cambiarne le impostazioni.</span>
+    <button id="cfg" style="margin-left:8px" data-en="Set up access">Configura l'accesso</button>
   </section>
   <section id="gate" class="wide" hidden>
     <div id="g-login" hidden>
-      <h2><span>Accesso</span></h2>
-      <form id="lf" style="flex-wrap:wrap"><input id="lu" placeholder="Nome utente" autocomplete="username" required>
-        <input id="lp" type="password" placeholder="Password" autocomplete="current-password" required><button>Entra</button></form>
+      <h2><span data-en="Sign in">Accesso</span></h2>
+      <form id="lf" style="flex-wrap:wrap"><input id="lu" placeholder="Nome utente" data-en-ph="Username" autocomplete="username" required>
+        <input id="lp" type="password" placeholder="Password" autocomplete="current-password" required><button data-en="Sign in">Entra</button></form>
       <p id="lmsg" class="warn"></p>
-      <p><small>Per usare all.llm da un altro PC (certificato, client ollama, OpenCode): <a href="/manuale" target="_blank">manuale di configurazione</a>.</small></p>
+      <p><small data-en-html="To use all.llm from another PC (certificate, ollama client, OpenCode): &lt;a href=&quot;/manuale&quot; target=&quot;_blank&quot;&gt;setup manual&lt;/a&gt;.">Per usare all.llm da un altro PC (certificato, client ollama, OpenCode): <a href="/manuale" target="_blank">manuale di configurazione</a>.</small></p>
     </div>
     <div id="g-setup" hidden>
-      <h2><span>Configura l'accesso</span><button class="sec" id="g-later">Più tardi</button></h2>
+      <h2><span data-en="Set up access">Configura l'accesso</span><button class="sec" id="g-later" data-en="Later">Più tardi</button></h2>
       <ol>
-        <li>Installa su questo PC il certificato dell'autorità di all.llm: <a href="/ca.crt">allm-ca.crt</a> (o <a href="/ca.pem">allm-ca.pem</a>;
+        <li><span data-en-html="Install the all.llm certificate authority on this PC: &lt;a href=&quot;/ca.crt&quot;&gt;allm-ca.crt&lt;/a&gt; (or &lt;a href=&quot;/ca.pem&quot;&gt;allm-ca.pem&lt;/a&gt;; commands for every system in the &lt;a href=&quot;/manuale#p2&quot; target=&quot;_blank&quot;&gt;manual&lt;/a&gt;). SHA-256 fingerprint, to compare with the one in the all.llm log:">Installa su questo PC il certificato dell'autorità di all.llm: <a href="/ca.crt">allm-ca.crt</a> (o <a href="/ca.pem">allm-ca.pem</a>;
           comandi per ogni sistema nel <a href="/manuale#p2" target="_blank">manuale</a>).
-          Impronta SHA-256, da confrontare con quella nel registro di all.llm:<br><code id="fp"></code></li>
-        <li>Apri la pagina in HTTPS: <a id="hlink"></a> <span id="hok" class="ok" hidden>(fatto)</span></li>
-        <li>Crea l'amministratore con il codice che compare sullo schermo del PC di all.llm (anche nella barra in basso).</li>
+          Impronta SHA-256, da confrontare con quella nel registro di all.llm:</span><br><code id="fp"></code></li>
+        <li><span data-en="Open the page over HTTPS:">Apri la pagina in HTTPS:</span> <a id="hlink"></a> <span id="hok" class="ok" hidden data-en="(done)">(fatto)</span></li>
+        <li data-en="Create the administrator with the code shown on the screen of the all.llm PC (also in the bottom bar).">Crea l'amministratore con il codice che compare sullo schermo del PC di all.llm (anche nella barra in basso).</li>
       </ol>
-      <form id="sf" style="flex-wrap:wrap"><input id="sc" placeholder="Codice (1234-5678)" autocomplete="off" required>
-        <input id="sn" placeholder="Nome" autocomplete="given-name" required>
-        <input id="sg" placeholder="Cognome" autocomplete="family-name" required>
-        <input id="su" placeholder="Nome utente (per esempio mrossi)" autocomplete="username" required>
-        <input id="sp1" type="password" placeholder="Password (almeno 8 caratteri)" autocomplete="new-password" required>
-        <input id="sp2" type="password" placeholder="Ripeti la password" autocomplete="new-password" required><button>Crea</button></form>
+      <form id="sf" style="flex-wrap:wrap"><input id="sc" placeholder="Codice (1234-5678)" data-en-ph="Code (1234-5678)" autocomplete="off" required>
+        <input id="sn" placeholder="Nome" data-en-ph="First name" autocomplete="given-name" required>
+        <input id="sg" placeholder="Cognome" data-en-ph="Last name" autocomplete="family-name" required>
+        <input id="su" placeholder="Nome utente (per esempio mrossi)" data-en-ph="Username (for example jsmith)" autocomplete="username" required>
+        <input id="sp1" type="password" placeholder="Password (almeno 8 caratteri)" data-en-ph="Password (at least 8 characters)" autocomplete="new-password" required>
+        <input id="sp2" type="password" placeholder="Ripeti la password" data-en-ph="Repeat the password" autocomplete="new-password" required><button data-en="Create">Crea</button></form>
       <p id="smsg" class="warn"></p>
     </div>
   </section>
   <section id="acct" class="wide" hidden>
-    <h2><span>Account <span id="a-who" style="text-transform:none"></span></span><button class="sec" id="a-close">Chiudi</button></h2>
-    <p><small>Per usare all.llm da un altro PC (certificato, client ollama, OpenCode):
+    <h2><span>Account <span id="a-who" style="text-transform:none"></span></span><button class="sec" id="a-close" data-en="Close">Chiudi</button></h2>
+    <p><small data-en-html="To use all.llm from another PC (certificate, ollama client, OpenCode): &lt;a href=&quot;/manuale&quot; target=&quot;_blank&quot;&gt;setup manual&lt;/a&gt;.">Per usare all.llm da un altro PC (certificato, client ollama, OpenCode):
       <a href="/manuale" target="_blank">manuale di configurazione</a>.</small></p>
-    <h3>Profilo</h3>
-    <form id="a-prf" style="flex-wrap:wrap"><input id="a-fn" placeholder="Nome" autocomplete="given-name">
-      <input id="a-ln" placeholder="Cognome" autocomplete="family-name"><button>Salva</button></form>
-    <h3>Chiavi API</h3>
-    <p><small>Per i programmi sul tuo PC (API OpenAI e Ollama): intestazione <code>Authorization: Bearer &lt;chiave&gt;</code>.
+    <h3 data-en="Profile">Profilo</h3>
+    <form id="a-prf" style="flex-wrap:wrap"><input id="a-fn" placeholder="Nome" data-en-ph="First name" autocomplete="given-name">
+      <input id="a-ln" placeholder="Cognome" data-en-ph="Last name" autocomplete="family-name"><button data-en="Save">Salva</button></form>
+    <h3 data-en="API keys">Chiavi API</h3>
+    <p><small data-en-html="For programs on your PC (OpenAI and Ollama APIs): header &lt;code&gt;Authorization: Bearer &amp;lt;key&amp;gt;&lt;/code&gt;. The full key is shown only once, right after it is created: copy it immediately.">Per i programmi sul tuo PC (API OpenAI e Ollama): intestazione <code>Authorization: Bearer &lt;chiave&gt;</code>.
       La chiave intera si vede una volta sola, appena creata: copiala subito.</small></p>
     <table id="a-keys"></table>
-    <form id="a-kf" style="margin-top:6px"><input id="a-kn" placeholder="Nome della chiave (per esempio: portatile, Aider)"><button>Crea una chiave</button></form>
+    <form id="a-kf" style="margin-top:6px"><input id="a-kn" placeholder="Nome della chiave (per esempio: portatile, Aider)" data-en-ph="Key name (for example: laptop, Aider)"><button data-en="Create a key">Crea una chiave</button></form>
     <div id="a-new" hidden></div>
-    <h3>Chiavi Ollama (client ollama da terminale)</h3>
-    <p><small>Incolla il contenuto di <code>~/.ollama/id_ed25519.pub</code> (Windows: <code>%USERPROFILE%\.ollama\id_ed25519.pub</code>; se manca,
+    <h3 data-en="Ollama keys (ollama command-line client)">Chiavi Ollama (client ollama da terminale)</h3>
+    <p><small data-en-html="Paste the contents of &lt;code&gt;~/.ollama/id_ed25519.pub&lt;/code&gt; (Windows: &lt;code&gt;%USERPROFILE%\.ollama\id_ed25519.pub&lt;/code&gt;; if it is missing, &lt;code&gt;ollama serve&lt;/code&gt; creates it the first time it runs). Then on your PC: &lt;code&gt;OLLAMA_AUTH=1&lt;/code&gt; and &lt;code&gt;OLLAMA_HOST=https://&lt;span class=&quot;hn&quot;&gt;&lt;/span&gt;:11434&lt;/code&gt;.">Incolla il contenuto di <code>~/.ollama/id_ed25519.pub</code> (Windows: <code>%USERPROFILE%\.ollama\id_ed25519.pub</code>; se manca,
       la crea <code>ollama serve</code> al primo avvio). Poi sul tuo PC: <code>OLLAMA_AUTH=1</code> e <code>OLLAMA_HOST=https://<span class="hn"></span>:11434</code>.</small></p>
     <table id="a-ol"></table>
-    <form id="a-of" style="margin-top:6px"><textarea id="a-ok" rows="2" placeholder="ssh-ed25519 AAAA… (contenuto di id_ed25519.pub)"></textarea><button>Aggiungi</button></form>
+    <form id="a-of" style="margin-top:6px"><textarea id="a-ok" rows="2" placeholder="ssh-ed25519 AAAA… (contenuto di id_ed25519.pub)" data-en-ph="ssh-ed25519 AAAA… (contents of id_ed25519.pub)"></textarea><button data-en="Add">Aggiungi</button></form>
     <h3>Password</h3>
-    <form id="a-pf" style="flex-wrap:wrap"><input type="password" id="a-p0" placeholder="Password attuale" autocomplete="current-password">
-      <input type="password" id="a-p1" placeholder="Nuova password (almeno 8 caratteri)" autocomplete="new-password">
-      <input type="password" id="a-p2" placeholder="Ripeti la nuova password" autocomplete="new-password"><button>Cambia</button></form>
-    <div class="admin-only"><h3>Utenti</h3><table id="a-users"></table>
-      <h3 id="a-uh">Nuovo utente</h3>
-      <form id="a-uf" style="flex-wrap:wrap"><input id="a-ufn" placeholder="Nome" autocomplete="off" required>
-        <input id="a-uln" placeholder="Cognome" autocomplete="off" required>
-        <input id="a-un" placeholder="Nome utente (per esempio mrossi)" autocomplete="off" required>
-        <input id="a-up" type="password" placeholder="Password (almeno 8 caratteri)" autocomplete="new-password">
-        <label><input type="checkbox" id="a-ua" style="flex:none"> amministratore</label><button id="a-ub">Crea l'utente</button>
-        <button type="button" class="sec" id="a-uc" hidden>Annulla</button></form></div>
+    <form id="a-pf" style="flex-wrap:wrap"><input type="password" id="a-p0" placeholder="Password attuale" data-en-ph="Current password" autocomplete="current-password">
+      <input type="password" id="a-p1" placeholder="Nuova password (almeno 8 caratteri)" data-en-ph="New password (at least 8 characters)" autocomplete="new-password">
+      <input type="password" id="a-p2" placeholder="Ripeti la nuova password" data-en-ph="Repeat the new password" autocomplete="new-password"><button data-en="Change">Cambia</button></form>
+    <div class="admin-only"><h3 data-en="Users">Utenti</h3><table id="a-users"></table>
+      <h3 id="a-uh" data-en="New user">Nuovo utente</h3>
+      <form id="a-uf" style="flex-wrap:wrap"><input id="a-ufn" placeholder="Nome" data-en-ph="First name" autocomplete="off" required>
+        <input id="a-uln" placeholder="Cognome" data-en-ph="Last name" autocomplete="off" required>
+        <input id="a-un" placeholder="Nome utente (per esempio mrossi)" data-en-ph="Username (for example jsmith)" autocomplete="off" required>
+        <input id="a-up" type="password" placeholder="Password (almeno 8 caratteri)" data-en-ph="Password (at least 8 characters)" autocomplete="new-password">
+        <label><input type="checkbox" id="a-ua" style="flex:none"> <span data-en="administrator">amministratore</span></label><button id="a-ub" data-en="Create the user">Crea l'utente</button>
+        <button type="button" class="sec" id="a-uc" hidden data-en="Cancel">Annulla</button></form></div>
     <p id="a-msg"></p>
   </section>
   <section class="wide">
-    <h2><span>Chat</span><span style="text-transform:none;letter-spacing:0;display:flex;gap:8px;align-items:baseline;flex-wrap:wrap;justify-content:flex-end"><select id="msel" title="Modello da usare (tra quelli scaricati)" hidden></select><span id="mod" class="dim">nessun modello caricato</span></span></h2>
+    <h2><span>Chat</span><span style="text-transform:none;letter-spacing:0;display:flex;gap:8px;align-items:baseline;flex-wrap:wrap;justify-content:flex-end"><select id="msel" title="Modello da usare (tra quelli scaricati)" data-en-title="Model to use (among the downloaded ones)" hidden></select><span id="mod" class="dim" data-en="no model loaded">nessun modello caricato</span></span></h2>
     <div id="msgs"></div>
     <form id="chat">
-      <textarea id="q" placeholder="Scrivi un messaggio (Invio per inviare, Maiusc+Invio per andare a capo)" rows="2"></textarea>
-      <div style="display:flex;flex-direction:column;gap:6px"><button id="send">Invia</button><button type="button" class="sec" id="new">Nuova</button>
-        <button type="button" class="sec" id="addimg" title="Allega un'immagine (PNG o JPEG) per i modelli con il modulo visivo">Immagine</button>
+      <textarea id="q" placeholder="Scrivi un messaggio (Invio per inviare, Maiusc+Invio per andare a capo)" data-en-ph="Write a message (Enter to send, Shift+Enter for a new line)" rows="2"></textarea>
+      <div style="display:flex;flex-direction:column;gap:6px"><button id="send" data-en="Send">Invia</button><button type="button" class="sec" id="new" data-en="New">Nuova</button>
+        <button type="button" class="sec" id="addimg" title="Allega un'immagine (PNG o JPEG) per i modelli con il modulo visivo" data-en-title="Attach an image (PNG or JPEG) for models with a vision module" data-en="Image">Immagine</button>
         <input type="file" id="imgfile" accept="image/png,image/jpeg" multiple hidden></div>
     </form>
-    <div id="imgs" title="Immagini allegate al prossimo messaggio (clic per toglierle)"></div>
+    <div id="imgs" title="Immagini allegate al prossimo messaggio (clic per toglierle)" data-en-title="Images attached to the next message (click to remove)"></div>
   </section>
-  <section class="wide"><h2><span>App create dall'AI</span><span id="appstato" class="dim" style="text-transform:none;letter-spacing:0"></span></h2>
+  <section class="wide"><h2><span data-en="Apps written by the AI">App create dall'AI</span><span id="appstato" class="dim" style="text-transform:none;letter-spacing:0"></span></h2>
     <div id="applist" class="dim">-</div>
     <form id="appform" style="margin-top:10px">
-      <textarea id="appdesc" rows="2" placeholder="Descrivi l'app da creare: per esempio «una lista della spesa divisa per reparti» o «un quiz di storia con le domande fatte dal modello». La scrive il modello caricato."></textarea>
-      <button id="appnew">Crea l'app</button>
+      <textarea id="appdesc" rows="2" placeholder="Descrivi l'app da creare: per esempio «una lista della spesa divisa per reparti» o «un quiz di storia con le domande fatte dal modello». La scrive il modello caricato." data-en-ph="Describe the app to create: for example “a shopping list grouped by aisle” or “a history quiz with questions written by the model”. The loaded model writes it."></textarea>
+      <button id="appnew" data-en="Create the app">Crea l'app</button>
     </form>
   </section>
-  <section class="wide"><h2><span>Modelli</span><span id="fit" class="dim" style="text-transform:none;letter-spacing:0"></span></h2>
-    <div class="tabs admin-only"><button class="tab on" data-t="ol">Ollama</button><button class="tab" data-t="hf">Hugging Face</button><button class="tab" data-t="url">Indirizzo</button></div>
+  <section class="wide"><h2><span data-en="Models">Modelli</span><span id="fit" class="dim" style="text-transform:none;letter-spacing:0"></span></h2>
+    <div class="tabs admin-only"><button class="tab on" data-t="ol">Ollama</button><button class="tab" data-t="hf">Hugging Face</button><button class="tab" data-t="url" data-en="URL">Indirizzo</button></div>
     <div id="t-hf" class="admin-only" hidden>
-      <form id="hfs"><input id="hfq" value="qwen3" placeholder="Cerca su Hugging Face (per esempio qwen3, llama 3.2, Qwen/Qwen3-8B-GGUF)"><button>Cerca</button></form>
-      <label style="display:block;margin-top:6px"><small><input type="checkbox" id="hfall" style="flex:none;padding:0"> mostra anche i modelli con architettura non supportata</small></label>
+      <form id="hfs"><input id="hfq" value="qwen3" placeholder="Cerca su Hugging Face (per esempio qwen3, llama 3.2, Qwen/Qwen3-8B-GGUF)" data-en-ph="Search Hugging Face (for example qwen3, llama 3.2, Qwen/Qwen3-8B-GGUF)"><button data-en="Search">Cerca</button></form>
+      <label style="display:block;margin-top:6px"><small><input type="checkbox" id="hfall" style="flex:none;padding:0"> <span data-en="also show models with an unsupported architecture">mostra anche i modelli con architettura non supportata</span></small></label>
       <table id="hfr" class="list"></table>
     </div>
     <div id="t-ol" class="admin-only">
-      <form id="olf"><input id="oln" placeholder="Cerca nel registro Ollama: nome o nome:tag (per esempio qwen3 o qwen3:4b)"><button>Cerca</button></form>
+      <form id="olf"><input id="oln" placeholder="Cerca nel registro Ollama: nome o nome:tag (per esempio qwen3 o qwen3:4b)" data-en-ph="Search the Ollama registry: name or name:tag (for example qwen3 or qwen3:4b)"><button data-en="Search">Cerca</button></form>
       <div id="olr"></div>
-      <div class="dim" style="margin-top:10px">Modelli consigliati</div>
+      <div class="dim" style="margin-top:10px" data-en="Recommended models">Modelli consigliati</div>
       <table id="oll" class="list"></table>
     </div>
     <div id="t-url" class="admin-only" hidden>
-      <form id="dl"><input id="url" placeholder="https://…/modello.gguf oppure http://indirizzo:porta/modello.gguf" required><button>Scarica</button></form>
-      <p><small>Qualsiasi file GGUF raggiungibile in HTTP o HTTPS, anche da un PC della rete locale (<code>python3 -m http.server</code>).</small></p>
+      <form id="dl"><input id="url" placeholder="https://…/modello.gguf oppure http://indirizzo:porta/modello.gguf" data-en-ph="https://…/model.gguf or http://address:port/model.gguf" required><button data-en="Download">Scarica</button></form>
+      <p><small data-en-html="Any GGUF file reachable over HTTP or HTTPS, also from a PC on the local network (&lt;code&gt;python3 -m http.server&lt;/code&gt;).">Qualsiasi file GGUF raggiungibile in HTTP o HTTPS, anche da un PC della rete locale (<code>python3 -m http.server</code>).</small></p>
     </div>
     <div id="dlst" class="admin-only" style="margin-top:12px"></div>
-    <h3>Modelli scaricati</h3>
+    <h3 data-en="Downloaded models">Modelli scaricati</h3>
     <p id="arch" class="dim" style="margin:4px 0 8px"></p>
-    <p><label>Contesto al caricamento: <select id="ctx">
-      <option value="0">automatico (il più grande che entra, fino a quello del modello)</option>
-      <option value="4096">4096 token</option><option value="8192">8192 token</option>
-      <option value="16384">16384 token</option><option value="32768">32768 token</option>
-      <option value="65536">65536 token</option><option value="131072">131072 token</option>
-      <option value="262144">262144 token</option><option value="524288">524288 token</option>
-      <option value="1048576">1048576 token</option>
+    <p><label><span data-en="Context when loading:">Contesto al caricamento:</span> <select id="ctx">
+      <option value="0" data-en="automatic (the largest that fits, up to the model's own)">automatico (il più grande che entra, fino a quello del modello)</option>
+      <option value="4096" data-en="4096 tokens">4096 token</option><option value="8192" data-en="8192 tokens">8192 token</option>
+      <option value="16384" data-en="16384 tokens">16384 token</option><option value="32768" data-en="32768 tokens">32768 token</option>
+      <option value="65536" data-en="65536 tokens">65536 token</option><option value="131072" data-en="131072 tokens">131072 token</option>
+      <option value="262144" data-en="262144 tokens">262144 token</option><option value="524288" data-en="524288 tokens">524288 token</option>
+      <option value="1048576" data-en="1048576 tokens">1048576 token</option>
     </select></label>
-    <label style="margin-left:14px" title="Senza il modulo visivo il modello non legge le immagini, ma la sua memoria sulla GPU va al contesto (Muse-Glimmer sulla RTX 4090: 1048576 token, con il modulo visivo 817408)">
-      <input type="checkbox" id="vis" style="flex:none" checked> leggi le immagini (modulo visivo)</label></p>
-    <table id="files"><tr><td class="dim">nessun file</td></tr></table>
-    <p><small>Compatibilità: formato e architettura supportati dal motore, memoria libera e velocità stimata dalla banda della memoria (sulla GPU AMD se pronta, altrimenti sulla CPU).<br>
+    <label style="margin-left:14px" title="Senza il modulo visivo il modello non legge le immagini, ma la sua memoria sulla GPU va al contesto (Muse-Glimmer sulla RTX 4090: 1048576 token, con il modulo visivo 817408)" data-en-title="Without the vision module the model cannot read images, but its GPU memory goes to the context (Muse-Glimmer on the RTX 4090: 1048576 tokens, 817408 with the vision module)">
+      <input type="checkbox" id="vis" style="flex:none" checked> <span data-en="read images (vision module)">leggi le immagini (modulo visivo)</span></label></p>
+    <table id="files"><tr><td class="dim" data-en="no files">nessun file</td></tr></table>
+    <p><small data-en-html="Compatibility: format and architecture supported by the engine, free memory, and speed estimated from the memory bandwidth (on the GPU when it is ready, otherwise on the CPU).&lt;br&gt;API for other programs: OpenAI &lt;code id=&quot;ep1&quot;&gt;http://…/v1&lt;/code&gt; &amp;middot; Ollama &lt;code id=&quot;ep2&quot;&gt;http://…:11434&lt;/code&gt;">Compatibilità: formato e architettura supportati dal motore, memoria libera e velocità stimata dalla banda della memoria (sulla GPU se pronta, altrimenti sulla CPU).<br>
     API per altri programmi: OpenAI <code id="ep1">http://…/v1</code> &middot; Ollama <code id="ep2">http://…:11434</code></small></p>
   </section>
-  <section><h2><span>Processore</span></h2><dl>
+  <section><h2><span data-en="Processor">Processore</span></h2><dl>
     <dt>CPU</dt><dd id="cpu">-</dd>
-    <dt>Core</dt><dd id="core">-</dd>
-    <dt>Calcolo</dt><dd id="gf">-</dd>
-    <dt>Banda memoria</dt><dd id="bw">-</dd>
+    <dt data-en="Cores">Core</dt><dd id="core">-</dd>
+    <dt data-en="Compute">Calcolo</dt><dd id="gf">-</dd>
+    <dt data-en="Memory bandwidth">Banda memoria</dt><dd id="bw">-</dd>
   </dl></section>
-  <section><h2><span>Memoria</span></h2><dl>
+  <section><h2><span data-en="Memory">Memoria</span></h2><dl>
     <dt>RAM</dt><dd id="ram">-</dd>
-    <dt>Libera per i modelli</dt><dd id="free" class="big">-</dd>
+    <dt data-en="Free for models">Libera per i modelli</dt><dd id="free" class="big">-</dd>
   </dl></section>
   <section><h2><span>GPU</span></h2><div id="gpus" class="dim">-</div></section>
-  <section><h2><span>Rete e sistema</span></h2><dl>
-    <dt>Scheda</dt><dd id="nic">-</dd>
-    <dt>Collegamento</dt><dd id="link">-</dd>
-    <dt>Indirizzo IP</dt><dd id="ip">-</dd>
+  <section><h2><span data-en="Network and system">Rete e sistema</span></h2><dl>
+    <dt data-en="Network card">Scheda</dt><dd id="nic">-</dd>
+    <dt data-en="Link">Collegamento</dt><dd id="link">-</dd>
+    <dt data-en="IP address">Indirizzo IP</dt><dd id="ip">-</dd>
     <dt>Firmware</dt><dd id="fw">-</dd>
-    <dt>Ora (UTC)</dt><dd id="ora">-</dd>
+    <dt data-en="Time (UTC)">Ora (UTC)</dt><dd id="ora">-</dd>
   </dl></section>
 </main>
 <script>
 const $ = id => document.getElementById(id);
-const gib = b => (b / 1073741824).toFixed(1).replace('.', ',') + ' GiB';
-const mbs = b => (b / 1e6 >= 100 ? (b / 1e6).toFixed(0) : (b / 1e6).toFixed(1).replace('.', ',')) + ' MB/s';
-const durata = s => s < 1 ? 'meno di 1 s' : s < 60 ? Math.round(s) + ' s' : s < 3600 ? Math.floor(s / 60) + ' min ' + Math.round(s % 60) + ' s' : Math.floor(s / 3600) + ' h ' + Math.round((s % 3600) / 60) + ' min';
-const mib = b => b >= 1073741824 ? (b / 1073741824).toFixed(1).replace('.', ',') + ' GiB' : (b / 1048576).toFixed(0) + ' MiB';
+// Lingua della pagina: quella scelta (cookie allm_lingua, letto anche dal kernel per il
+// manuale), altrimenti quella del browser. I testi fissi hanno la versione inglese negli
+// attributi data-en (testo), data-en-html, data-en-ph (placeholder) e data-en-title; quelli
+// del codice sono coppie T(italiano, inglese); quelli del kernel hanno un campo "_en" (K).
+const LANG = (document.cookie.match(/(?:^|; )allm_lingua=(it|en)/) || [])[1] || (/^it\b/i.test(navigator.language || '') ? 'it' : 'en');
+const EN = LANG === 'en';
+const T = (it, en) => EN ? en : it;
+const K = (o, f) => o ? (EN && o[f + '_en'] != null ? o[f + '_en'] : o[f]) : '';
+const errOf = (j, r) => (EN && j && j.errore_en) || (j && j.errore) || (r && r.statusText) || '';
+// Virgola decimale in italiano, punto in inglese (anche nei testi del kernel: NUM).
+const DEC = x => EN ? x : x.replace('.', ',');
+const NUM = x => EN ? String(x).replace(/(\d),(\d)/g, '$1.$2') : x;
+document.documentElement.lang = LANG;
+if (EN) {
+  document.querySelectorAll('[data-en]').forEach(e => e.textContent = e.dataset.en);
+  document.querySelectorAll('[data-en-html]').forEach(e => e.innerHTML = e.dataset.enHtml);
+  document.querySelectorAll('[data-en-ph]').forEach(e => e.placeholder = e.dataset.enPh);
+  document.querySelectorAll('[data-en-title]').forEach(e => e.title = e.dataset.enTitle);
+}
+$('lang').value = LANG;
+$('lang').onchange = () => { document.cookie = 'allm_lingua=' + $('lang').value + '; path=/; max-age=31536000; SameSite=Lax'; location.reload(); };
+const gib = b => DEC((b / 1073741824).toFixed(1)) + ' GiB';
+const mbs = b => (b / 1e6 >= 100 ? (b / 1e6).toFixed(0) : DEC((b / 1e6).toFixed(1))) + ' MB/s';
+const durata = s => s < 1 ? T('meno di 1 s', 'less than 1 s') : s < 60 ? Math.round(s) + ' s' : s < 3600 ? Math.floor(s / 60) + ' min ' + Math.round(s % 60) + ' s' : Math.floor(s / 3600) + ' h ' + Math.round((s % 3600) / 60) + ' min';
+const mib = b => b >= 1073741824 ? DEC((b / 1073741824).toFixed(1)) + ' GiB' : (b / 1048576).toFixed(0) + ' MiB';
 // Modello diviso in più file ("nome-00002-of-00003.gguf"): [pezzo, pezzi] oppure null.
 const parte = n => { const m = /-(\d{5})-of-(\d{5})\.gguf$/.exec(n); return m && +m[2] > 1 ? [+m[1], +m[2]] : null; };
 // Moduli visivi (mmproj): non si caricano da soli, li prende il modello di testo adatto.
@@ -226,63 +248,63 @@ async function aggiorna() {
     stato = s;
     $('ver').textContent = s.versione; $('up').textContent = dur(s.attivo_da_s);
     $('cpu').textContent = s.cpu;
-    $('core').textContent = s.cpu_logiche + ' logiche' + (s.core_p + s.core_e ? ' (' + s.core_p + ' P + ' + s.core_e + ' E)' : '') + ', ' + s.simd;
+    $('core').textContent = s.cpu_logiche + T(' logiche', ' logical') + (s.core_p + s.core_e ? ' (' + s.core_p + ' P + ' + s.core_e + ' E)' : '') + ', ' + s.simd;
     $('gf').textContent = s.gflops + ' GFLOPS'; $('bw').textContent = s.banda_memoria_gbs + ' GB/s';
     $('ram').textContent = gib(s.ram_byte); $('free').textContent = gib(s.memoria_libera_byte);
-    $('nic').textContent = s.rete; $('link').textContent = s.collegamento; $('ip').textContent = s.ip || 'in attesa del DHCP';
+    $('nic').textContent = s.rete; $('link').textContent = EN ? NUM(s.collegamento).replace('nessun collegamento', 'no link') : s.collegamento; $('ip').textContent = s.ip || T('in attesa del DHCP', 'waiting for DHCP');
     $('fw').textContent = s.firmware;
-    $('ora').innerHTML = esc(s.ora.replace('T', ' ').replace('Z', '')) + ' <small>' + (s.ora_da_rete ? 'dalla rete (NTP)' : '<span class="warn">dal firmware</span>') + '</small>';
+    $('ora').innerHTML = esc(s.ora.replace('T', ' ').replace('Z', '')) + ' <small>' + (s.ora_da_rete ? T('dalla rete (NTP)', 'from the network (NTP)') : '<span class="warn">' + T('dal firmware', 'from the firmware') + '</span>') + '</small>';
     const g = s.gpu_elenco || [];
     $('gpus').innerHTML = g.length ? g.map(x => {
       let mem;
-      if (x.integrata) mem = '<div class="dim">Memoria condivisa con la RAM</div>';
+      if (x.integrata) mem = '<div class="dim">' + T('Memoria condivisa con la RAM', 'Memory shared with the RAM') + '</div>';
       else if (x.vram_byte) {
         const used = x.vram_usata_byte, pct = Math.min(100, 100 * used / x.vram_byte);
-        mem = '<div class="bar"><i style="width:' + pct.toFixed(1) + '%"></i></div><div>VRAM: ' + (used ? gib(used) + ' usati' +
-          (x.vram_modello_byte ? ' (modello ' + gib(x.vram_modello_byte) + ')' : '') + ', ' + gib(x.vram_byte - used) + ' liberi su ' + gib(x.vram_byte)
-          : gib(x.vram_byte) + ' <small class="dim">(uso non noto: GPU non governata dal driver)</small>') + '</div>';
-      } else mem = '<div class="dim">VRAM da rilevare' + (x.attiva ? '' : ' (scheda non ancora attivata)') + '</div>';
+        mem = '<div class="bar"><i style="width:' + pct.toFixed(1) + '%"></i></div><div>VRAM: ' + (used ? gib(used) + T(' usati', ' used') +
+          (x.vram_modello_byte ? T(' (modello ', ' (model ') + gib(x.vram_modello_byte) + ')' : '') + ', ' + gib(x.vram_byte - used) + T(' liberi su ', ' free of ') + gib(x.vram_byte)
+          : gib(x.vram_byte) + ' <small class="dim">' + T('(uso non noto: GPU non governata dal driver)', '(usage unknown: the GPU is not driven by all.llm)') + '</small>') + '</div>';
+      } else mem = '<div class="dim">' + T('VRAM da rilevare', 'VRAM not detected yet') + (x.attiva ? '' : T(' (scheda non ancora attivata)', ' (card not activated yet)')) + '</div>';
       // Sensori (solo per le GPU governate dal driver di all.llm): solo i valori noti.
       const se = x.sensori, p = [];
       if (se) {
-        const w = v => (v >= 100 ? v.toFixed(0) : v.toFixed(1).replace('.', ',')) + ' W';
+        const w = v => (v >= 100 ? v.toFixed(0) : DEC(v.toFixed(1))) + ' W';
         if (se.temperatura_c != null) p.push(se.temperatura_c + ' °C');
         if (se.consumo_w != null) p.push(w(se.consumo_w));
-        if (se.ventola_pct != null) p.push('ventola ' + se.ventola_pct + '%');
-        if (se.stato_p != null) p.push('stato P' + se.stato_p);
-        if (se.grafica_mhz != null) p.push('grafica ' + se.grafica_mhz + ' MHz');
-        if (se.memoria_mhz != null) p.push('memoria ' + se.memoria_mhz + ' MHz');
-        if (se.utilizzo_pct != null) p.push('occupata ' + se.utilizzo_pct + '%');
-        if (se.limite_w != null) p.push('limite ' + Math.round(se.limite_w) + ' W');
+        if (se.ventola_pct != null) p.push(T('ventola ', 'fan ') + se.ventola_pct + '%');
+        if (se.stato_p != null) p.push(T('stato P', 'P-state P') + se.stato_p);
+        if (se.grafica_mhz != null) p.push(T('grafica ', 'graphics ') + se.grafica_mhz + ' MHz');
+        if (se.memoria_mhz != null) p.push(T('memoria ', 'memory ') + se.memoria_mhz + ' MHz');
+        if (se.utilizzo_pct != null) p.push(T('occupata ', 'busy ') + se.utilizzo_pct + '%');
+        if (se.limite_w != null) p.push(T('limite ', 'limit ') + Math.round(se.limite_w) + ' W');
       }
       const sens = p.length ? '<div>' + p.join(' &middot; ') + '</div>' : '';
-      return '<div class="gpu"><b>' + esc(x.nome) + '</b><small>' + esc(x.famiglia) + ' &middot; PCI ' + x.pci + '</small>' + mem + sens + '<small>' + esc(x.stato) + '</small></div>';
-    }).join('') : 'nessuna GPU';
+      return '<div class="gpu"><b>' + esc(x.nome) + '</b><small>' + esc(K(x, 'famiglia')) + ' &middot; PCI ' + x.pci + '</small>' + mem + sens + '<small>' + esc(K(x, 'stato')) + '</small></div>';
+    }).join('') : T('nessuna GPU', 'no GPU');
     const host = location.hostname, pr = acc.configurato ? 'https://' : location.protocol + '//';
     $('ep1').textContent = pr + host + '/v1'; $('ep2').textContent = pr + host + ':11434';
     loaded = s.modello;
     // La casella segue la scelta in uso (quella dell'ultimo caricamento), se non la si sta cambiando.
     if (typeof s.immagini === 'boolean' && document.activeElement != $('vis') && !visToccata) $('vis').checked = s.immagini;
     const cl = s.caricamento;
-    $('mod').textContent = cl ? 'caricamento di ' + cl.file + ' dall\'SSD: ' + Math.floor(100 * cl.letti / Math.max(cl.totale, 1)) + ' % di ' + gib(cl.totale) :
-      loaded ? loaded.nome + ' · contesto ' + loaded.contesto + (loaded.dispositivo ? ' · su ' + loaded.dispositivo : '') + (loaded.token_al_secondo ? ' · ' + loaded.token_al_secondo + ' token/s' : '') + (s.visione ? ' · legge le immagini' : '') :
-      caricando ? 'caricamento di ' + caricando + '…' : 'nessun modello caricato: scaricalo e caricalo qui sotto';
+    $('mod').textContent = cl ? T('caricamento di ', 'loading ') + cl.file + T(' dall\'SSD: ', ' from the SSD: ') + Math.floor(100 * cl.letti / Math.max(cl.totale, 1)) + T(' % di ', ' % of ') + gib(cl.totale) :
+      loaded ? loaded.nome + T(' · contesto ', ' · context ') + loaded.contesto + (loaded.dispositivo ? T(' · su ', ' · on ') + K(loaded, 'dispositivo') : '') + (loaded.token_al_secondo ? ' · ' + loaded.token_al_secondo + ' token/s' : '') + (s.visione ? T(' · legge le immagini', ' · reads images') : '') :
+      caricando ? T('caricamento di ', 'loading ') + caricando + '…' : T('nessun modello caricato: scaricalo e caricalo qui sotto', 'no model loaded: download one and load it below');
     if (loaded || cl === null && caricando && Date.now() - caricandoDa > 15000) caricando = '';
     // Scelta del modello sopra la chat: si ricostruisce solo se l'elenco cambia.
     const models = s.file.filter(f => f.nome.endsWith('.gguf') && !mmproj(f.nome) && !(parte(f.nome) && parte(f.nome)[0] > 1)).map(f => f.nome);
     const key = models.join('\n') + '|' + (loaded ? loaded.file : '');
     if (key != mselKey && document.activeElement != $('msel')) {
       mselKey = key;
-      $('msel').innerHTML = (loaded ? '' : '<option value="">scegli un modello…</option>') +
+      $('msel').innerHTML = (loaded ? '' : '<option value="">' + T('scegli un modello…', 'choose a model…') + '</option>') +
         models.map(m => '<option' + (loaded && loaded.file == m ? ' selected' : '') + '>' + esc(m) + '</option>').join('');
       $('msel').hidden = !models.length;
     }
     const a = s.archivio;
-    $('arch').innerHTML = a ? 'Archivio sull\'SSD (' + esc(a.disco) + '): ' + gib(a.byte - a.usati) + ' liberi su ' + gib(a.byte) +
-      ' &middot; i modelli scaricati restano dopo un riavvio; se ne carica uno alla volta nella RAM' :
-      'Nessun SSD con all.llm installato: i file scaricati restano nella RAM fino al riavvio';
-    $('fit').textContent = 'memoria libera ' + gib(s.memoria_libera_byte) +
-      (s.memoria_blocco_max_byte < 0.9 * s.memoria_libera_byte ? ' (blocco più grande ' + gib(s.memoria_blocco_max_byte) + ')' : '') + ' · banda ' + s.banda_memoria_gbs + ' GB/s';
+    $('arch').innerHTML = a ? T('Archivio sull\'SSD (', 'Archive on the SSD (') + esc(a.disco) + '): ' + gib(a.byte - a.usati) + T(' liberi su ', ' free of ') + gib(a.byte) +
+      T(' &middot; i modelli scaricati restano dopo un riavvio; se ne carica uno alla volta nella RAM', ' &middot; downloaded models stay after a reboot; one at a time is loaded into RAM') :
+      T('Nessun SSD con all.llm installato: i file scaricati restano nella RAM fino al riavvio', 'No SSD with all.llm installed: downloaded files stay in RAM until the next reboot');
+    $('fit').textContent = T('memoria libera ', 'free memory ') + gib(s.memoria_libera_byte) +
+      (s.memoria_blocco_max_byte < 0.9 * s.memoria_libera_byte ? T(' (blocco più grande ', ' (largest block ') + gib(s.memoria_blocco_max_byte) + ')' : '') + T(' · banda ', ' · bandwidth ') + s.banda_memoria_gbs + ' GB/s';
     const d = s.download;
     if (d) {
       const pct = d.totale ? (100 * d.byte / d.totale) : 0;
@@ -290,24 +312,26 @@ async function aggiorna() {
       let vel = '';
       if (d.stato == 'in corso' && d.velocita_bps > 0) {
         const left = d.totale > d.byte ? (d.totale - d.byte) / d.velocita_bps : 0;
-        vel = ' &middot; ' + mbs(d.velocita_bps) + (left ? ' &middot; mancano ' + durata(left) : '');
+        vel = ' &middot; ' + mbs(d.velocita_bps) + (left ? T(' &middot; mancano ' + durata(left), ' &middot; ' + durata(left) + ' left') : '');
       } else if (d.stato == 'completato' && d.media_bps > 0) {
-        vel = ' &middot; in ' + durata(d.secondi) + ' (' + mbs(d.media_bps) + ' di media)';
+        vel = ' &middot; in ' + durata(d.secondi) + ' (' + mbs(d.media_bps) + T(' di media)', ' on average)');
       }
-      $('dlst').innerHTML = '<div>' + esc(d.url) + ' &mdash; <b class="' + (d.stato == 'fallito' ? 'warn' : 'ok') + '">' + d.stato + '</b> ' +
-        (d.totale ? mib(d.byte) + ' / ' + mib(d.totale) : '') + vel + (d.errore ? ' &mdash; ' + esc(d.errore) : '') + '</div>' +
+      const dstato = EN ? ({'ricerca del server': 'looking up the server', 'connessione': 'connecting', 'intestazione': 'waiting for the response',
+        'in corso': 'in progress', 'completato': 'completed', 'fallito': 'failed'}[d.stato] || d.stato) : d.stato;
+      $('dlst').innerHTML = '<div>' + esc(d.url) + ' &mdash; <b class="' + (d.stato == 'fallito' ? 'warn' : 'ok') + '">' + esc(dstato) + '</b> ' +
+        (d.totale ? mib(d.byte) + ' / ' + mib(d.totale) : '') + vel + (d.errore ? ' &mdash; ' + esc(K(d, 'errore')) : '') + '</div>' +
         (d.stato == 'in corso' ? '<progress max="100" value="' + pct + '"></progress>' : '');
     }
     $('files').innerHTML = s.file.length ? s.file.map(f => {
       const active = loaded && loaded.file == f.nome, n = esc(JSON.stringify(f.nome)), pz = parte(f.nome);
       // Pezzi successivi di un modello diviso: si caricano ed eliminano dal primo.
       if (pz && pz[0] > 1) return '<tr><td>' + esc(f.nome) + ' <span class="tag' + (f.ssd ? ' ok' : '') + '">' + (f.ssd ? 'SSD' : 'RAM') + '</span></td><td>' + mib(f.byte) +
-        '</td><td><small>SHA-256 ' + f.sha256.slice(0, 16) + '…</small></td><td class="r"><small>pezzo ' + pz[0] + ' di ' + pz[1] + '</small></td></tr>';
+        '</td><td><small>SHA-256 ' + f.sha256.slice(0, 16) + '…</small></td><td class="r"><small>' + T('pezzo ', 'part ') + pz[0] + T(' di ', ' of ') + pz[1] + '</small></td></tr>';
       return '<tr><td>' + esc(f.nome) + ' <span class="tag' + (f.ssd ? ' ok' : '') + '">' + (f.ssd ? 'SSD' : 'RAM') + '</span></td><td>' + mib(f.byte) + '</td><td><small>SHA-256 ' + f.sha256.slice(0, 16) + '…</small></td><td class="r">' +
-        (mmproj(f.nome) ? (s.visione == f.nome ? '<span class="ok">modulo visivo in uso</span> ' : '<small class="dim">modulo visivo</small> ') :
-         f.nome.endsWith('.gguf') ? (active ? '<span class="ok">in uso</span> <button class="sec" onclick="carica(' + n + ')">Ricarica</button> ' : '<button class="sec" onclick="carica(' + n + ')">Carica</button> ') : '') +
-        (isAdmin() ? '<button class="sec" onclick="elimina(' + n + ')">Elimina</button>' : '') + '</td></tr>';
-    }).join('') : '<tr><td class="dim">nessun file: scegline uno qui sopra</td></tr>';
+        (mmproj(f.nome) ? (s.visione == f.nome ? '<span class="ok">' + T('modulo visivo in uso', 'vision module in use') + '</span> ' : '<small class="dim">' + T('modulo visivo', 'vision module') + '</small> ') :
+         f.nome.endsWith('.gguf') ? (active ? '<span class="ok">' + T('in uso', 'in use') + '</span> <button class="sec" onclick="carica(' + n + ')">' + T('Ricarica', 'Reload') + '</button> ' : '<button class="sec" onclick="carica(' + n + ')">' + T('Carica', 'Load') + '</button> ') : '') +
+        (isAdmin() ? '<button class="sec" onclick="elimina(' + n + ')">' + T('Elimina', 'Delete') + '</button>' : '') + '</td></tr>';
+    }).join('') : '<tr><td class="dim">' + T('nessun file: scegline uno qui sopra', 'no files: choose one above') + '</td></tr>';
   } catch (e) {}
 }
 
@@ -317,25 +341,25 @@ async function carica(nome) {
   if (!nome) return;
   caricando = nome; caricandoDa = Date.now(); visToccata = false;
   await fetch('/api/carica', {method:'POST', body: JSON.stringify({file: nome, contesto: +$('ctx').value, immagini: $('vis').checked})});
-  $('mod').textContent = 'caricamento di ' + nome + '…';
+  $('mod').textContent = T('caricamento di ', 'loading ') + nome + '…';
   mselKey = '';
 }
 async function elimina(nome) {
   const f = (stato.file || []).find(x => x.nome == nome);
-  if (!confirm('Eliminare ' + nome + (parte(nome) ? ' (tutti i ' + parte(nome)[1] + ' pezzi)' : '') + (f && f.ssd ? ' dall\'SSD?' : ' dalla memoria?') + (loaded && loaded.file == nome ? ' Il modello in uso verrà scaricato.' : ''))) return;
+  if (!confirm(T('Eliminare ', 'Delete ') + nome + (parte(nome) ? T(' (tutti i ' + parte(nome)[1] + ' pezzi)', ' (all ' + parte(nome)[1] + ' parts)') : '') + (f && f.ssd ? T(' dall\'SSD?', ' from the SSD?') : T(' dalla memoria?', ' from memory?')) + (loaded && loaded.file == nome ? T(' Il modello in uso verrà scaricato.', ' The model in use will be unloaded.') : ''))) return;
   await fetch('/api/elimina', {method:'POST', body: nome}); setTimeout(aggiorna, 300);
 }
 async function scarica(req) {
   const r = await fetch('/api/scarica', {method:'POST', body: JSON.stringify(req)});
   const j = await r.json().catch(() => ({}));
-  $('dlst').innerHTML = r.ok ? '<div class="dim">download richiesto…</div>' : '<div class="warn">' + esc(j.errore || r.statusText) + '</div>';
+  $('dlst').innerHTML = r.ok ? '<div class="dim">' + T('download richiesto…', 'download requested…') + '</div>' : '<div class="warn">' + esc(errOf(j, r)) + '</div>';
   setTimeout(aggiorna, 500);
 }
 
 // --- Catalogo ---
-const params = n => n >= 1e9 ? (n / 1e9).toFixed(1).replace('.', ',') + ' mld di parametri' : n >= 1e6 ? Math.round(n / 1e6) + ' mln di parametri' : '';
-const migliaia = n => n >= 1e6 ? (n / 1e6).toFixed(1).replace('.', ',') + ' mln' : n >= 1e3 ? Math.round(n / 1e3) + ' mila' : String(n);
-function compatTag(ok, motivo) { return '<span class="tag ' + (ok ? 'ok' : 'warn') + '">' + (ok ? 'compatibile' : 'non compatibile') + '</span><small>' + esc(motivo) + '</small>'; }
+const params = n => n >= 1e9 ? DEC((n / 1e9).toFixed(1)) + T(' mld di parametri', 'B parameters') : n >= 1e6 ? Math.round(n / 1e6) + T(' mln di parametri', 'M parameters') : '';
+const migliaia = n => n >= 1e6 ? DEC((n / 1e6).toFixed(1)) + T(' mln', 'M') : n >= 1e3 ? Math.round(n / 1e3) + T(' mila', 'k') : String(n);
+function compatTag(ok, motivo) { return '<span class="tag ' + (ok ? 'ok' : 'warn') + '">' + (ok ? T('compatibile', 'compatible') : T('non compatibile', 'not compatible')) + '</span><small>' + esc(motivo) + '</small>'; }
 function scheda(t) {
   document.querySelectorAll('.tab').forEach(x => x.classList.toggle('on', x.dataset.t === t));
   ['hf', 'ol', 'url'].forEach(k => $('t-' + k).hidden = k !== t);
@@ -343,56 +367,56 @@ function scheda(t) {
 document.querySelectorAll('.tab').forEach(b => b.onclick = () => scheda(b.dataset.t));
 async function cercaHf() {
   const q = $('hfq').value.trim(); if (!q) return;
-  $('hfr').innerHTML = '<tr><td class="dim">ricerca su Hugging Face…</td></tr>';
+  $('hfr').innerHTML = '<tr><td class="dim">' + T('ricerca su Hugging Face…', 'searching Hugging Face…') + '</td></tr>';
   try {
     const r = await fetch('/api/catalogo/hf?q=' + encodeURIComponent(q)), j = await r.json();
-    if (!r.ok) throw new Error(j.errore || r.statusText);
+    if (!r.ok) throw new Error(errOf(j, r));
     window.hfRepos = j; mostraHf();
     // Nome esatto di un repository: se ne aprono subito i file.
     const esatto = j.findIndex(m => m.repo.toLowerCase() === q.toLowerCase());
     if (esatto >= 0 && j[esatto].supportata !== false) fileHf(esatto);
-  } catch (e) { $('hfr').innerHTML = '<tr><td class="warn">Errore: ' + esc(e.message) + '</td></tr>'; }
+  } catch (e) { $('hfr').innerHTML = '<tr><td class="warn">' + T('Errore: ', 'Error: ') + esc(e.message) + '</td></tr>'; }
 }
 function mostraHf() {
   const j = window.hfRepos || [], all = $('hfall').checked, hidden = j.filter(m => m.supportata === false).length;
   const rows = j.map((m, i) => {
       if (m.supportata === false && !all) return '';
-      const st = m.supportata === true ? '<span class="tag ok">' + esc(m.architettura) + '</span>' : m.supportata === null ? '<span class="tag">architettura da verificare</span>' : '<span class="tag warn">' + esc(m.architettura) + ' non supportata</span>';
+      const st = m.supportata === true ? '<span class="tag ok">' + esc(m.architettura) + '</span>' : m.supportata === null ? '<span class="tag">' + T('architettura da verificare', 'architecture to be checked') + '</span>' : '<span class="tag warn">' + esc(m.architettura) + T(' non supportata', ' not supported') + '</span>';
       return '<tr><td><b>' + esc(m.repo) + '</b><br>' + st + '<small>' + params(m.parametri) + (m.download ? ' · ' + migliaia(m.download) + ' download' : '') + '</small></td>' +
         '<td class="r"><button class="sec" onclick="fileHf(' + i + ')"' + (m.supportata === false ? ' disabled' : '') + '>File</button></td></tr><tr class="sub"><td colspan="2" id="hff' + i + '"></td></tr>';
     }).join('');
-  $('hfr').innerHTML = (rows || '<tr><td class="dim">nessun modello GGUF eseguibile trovato</td></tr>') +
-    (hidden && !all ? '<tr><td class="dim" colspan="2"><small>' + hidden + ' risultati nascosti: architettura non ancora supportata dal motore</small></td></tr>' : '');
+  $('hfr').innerHTML = (rows || '<tr><td class="dim">' + T('nessun modello GGUF eseguibile trovato', 'no runnable GGUF model found') + '</td></tr>') +
+    (hidden && !all ? '<tr><td class="dim" colspan="2"><small>' + hidden + T(' risultati nascosti: architettura non ancora supportata dal motore', ' results hidden: architecture not yet supported by the engine') + '</small></td></tr>' : '');
 }
 $('hfall').onchange = mostraHf;
 async function fileHf(i) {
   const m = window.hfRepos[i], cell = $('hff' + i);
   if (cell.innerHTML) { cell.innerHTML = ''; return; }
-  cell.innerHTML = '<span class="dim">elenco dei file…</span>';
+  cell.innerHTML = '<span class="dim">' + T('elenco dei file…', 'listing files…') + '</span>';
   try {
     const r = await fetch('/api/catalogo/hf/file?repo=' + encodeURIComponent(m.repo) + '&arch=' + encodeURIComponent(m.architettura)), j = await r.json();
-    if (!r.ok) throw new Error(j.errore || r.statusText);
+    if (!r.ok) throw new Error(errOf(j, r));
     window.hfFiles = window.hfFiles || {}; window.hfFiles[i] = j;
-    cell.innerHTML = j.length ? '<table>' + j.map((f, k) => '<tr><td>' + esc(f.file) + (f.parti ? ' <small>(' + f.parti.length + ' file)</small>' : '') + '<br>' + compatTag(f.compatibile, f.motivo) + '</td><td class="r">' + esc(f.quant) + '</td><td class="r">' + mib(f.byte) + '</td><td class="r">' +
-      '<button onclick="scaricaHf(' + i + ',' + k + ')"' + (f.compatibile ? '' : ' class="sec"') + '>Scarica</button></td></tr>').join('') + '</table>' : '<span class="dim">nessun file GGUF nella cartella principale</span>';
-  } catch (e) { cell.innerHTML = '<span class="warn">Errore: ' + esc(e.message) + '</span>'; }
+    cell.innerHTML = j.length ? '<table>' + j.map((f, k) => '<tr><td>' + esc(f.file) + (f.parti ? ' <small>(' + f.parti.length + T(' file)', ' files)') + '</small>' : '') + '<br>' + compatTag(f.compatibile, K(f, 'motivo')) + '</td><td class="r">' + esc(f.quant) + '</td><td class="r">' + mib(f.byte) + '</td><td class="r">' +
+      '<button onclick="scaricaHf(' + i + ',' + k + ')"' + (f.compatibile ? '' : ' class="sec"') + '>' + T('Scarica', 'Download') + '</button></td></tr>').join('') + '</table>' : '<span class="dim">' + T('nessun file GGUF nella cartella principale', 'no GGUF files in the main folder') + '</span>';
+  } catch (e) { cell.innerHTML = '<span class="warn">' + T('Errore: ', 'Error: ') + esc(e.message) + '</span>'; }
 }
 function scaricaHf(i, k) {
   const m = window.hfRepos[i], f = window.hfFiles[i][k];
-  if (!f.compatibile && !confirm(f.file + ': ' + f.motivo + '. Scaricarlo comunque?')) return;
+  if (!f.compatibile && !confirm(f.file + ': ' + K(f, 'motivo') + T('. Scaricarlo comunque?', '. Download it anyway?'))) return;
   scarica({fonte: 'hf', repo: m.repo, file: f.file, sha256: f.sha256, parti: f.parti});
 }
 async function ollama() {
   try {
     const j = await (await fetch('/api/catalogo/ollama')).json();
     window.olList = j;
-    $('oll').innerHTML = j.map((m, i) => '<tr><td><b>' + esc(m.modello) + ':' + esc(m.tag) + '</b> <small>' + esc(m.descrizione) + '</small><br>' + compatTag(m.compatibile, m.motivo) + '</td><td class="r">circa ' + mib(m.byte) + '</td>' +
-      '<td class="r"><button onclick="scaricaOl(' + i + ')"' + (m.compatibile ? '' : ' class="sec"') + '>Scarica</button></td></tr>').join('');
-  } catch (e) { $('oll').innerHTML = '<tr><td class="warn">Errore: ' + esc(e.message) + '</td></tr>'; }
+    $('oll').innerHTML = j.map((m, i) => '<tr><td><b>' + esc(m.modello) + ':' + esc(m.tag) + '</b> <small>' + esc(K(m, 'descrizione')) + '</small><br>' + compatTag(m.compatibile, K(m, 'motivo')) + '</td><td class="r">' + T('circa ', 'about ') + mib(m.byte) + '</td>' +
+      '<td class="r"><button onclick="scaricaOl(' + i + ')"' + (m.compatibile ? '' : ' class="sec"') + '>' + T('Scarica', 'Download') + '</button></td></tr>').join('');
+  } catch (e) { $('oll').innerHTML = '<tr><td class="warn">' + T('Errore: ', 'Error: ') + esc(e.message) + '</td></tr>'; }
 }
 function scaricaOl(i) {
   const m = window.olList[i];
-  if (!m.compatibile && !confirm(m.modello + ':' + m.tag + ': ' + m.motivo + '. Scaricarlo comunque?')) return;
+  if (!m.compatibile && !confirm(m.modello + ':' + m.tag + ': ' + K(m, 'motivo') + T('. Scaricarlo comunque?', '. Download it anyway?'))) return;
   scarica({fonte: 'ollama', modello: m.modello, tag: m.tag});
 }
 $('hfs').onsubmit = e => { e.preventDefault(); cercaHf(); };
@@ -401,24 +425,24 @@ $('olf').onsubmit = async e => {
   e.preventDefault();
   const [n, t] = $('oln').value.trim().toLowerCase().split(':');
   if (!n) return;
-  $('olr').innerHTML = '<div class="dim">ricerca di ' + esc(n) + ' nel registro Ollama…</div>';
+  $('olr').innerHTML = '<div class="dim">' + T('ricerca di ' + esc(n) + ' nel registro Ollama…', 'searching the Ollama registry for ' + esc(n) + '…') + '</div>';
   try {
     const r = await fetch('/api/catalogo/ollama/cerca?modello=' + encodeURIComponent(n) + '&tag=' + encodeURIComponent(t || 'latest'));
     const j = await r.json();
-    if (!r.ok) throw new Error(j.errore || r.statusText);
+    if (!r.ok) throw new Error(errOf(j, r));
     window.olFound = j;
-    const info = [j.parametri && j.parametri + ' di parametri', j.famiglia && 'architettura ' + j.famiglia, j.formato, j.multimodale && 'con immagini (non usate)'].filter(Boolean).join(' · ');
-    let h = '<table class="list"><tr><td><b>' + esc(j.modello) + ':' + esc(j.tag) + '</b> <small>' + esc(info) + '</small><br>' + compatTag(j.compatibile, j.motivo) +
-      '</td><td class="r">' + mib(j.byte) + '</td><td class="r"><button onclick="scaricaOlTrovato(-1)"' + (j.compatibile ? '' : ' class="sec"') + '>Scarica</button></td></tr>';
-    if (j.versioni.length) h += '<tr><td colspan="3" class="dim">Altre versioni di ' + esc(j.modello) + ':</td></tr>' + j.versioni.filter(v => v.tag !== j.tag).map((v, k) =>
-      '<tr><td>' + esc(j.modello) + ':' + esc(v.tag) + ' <small>' + esc(v.formato) + '</small><br>' + compatTag(v.compatibile, v.motivo) + '</td><td class="r">circa ' + mib(v.byte) +
-      '</td><td class="r"><button onclick="scaricaOlTrovato(' + j.versioni.indexOf(v) + ')"' + (v.compatibile ? '' : ' class="sec"') + '>Scarica</button></td></tr>').join('');
+    const info = [j.parametri && j.parametri + T(' di parametri', ' parameters'), j.famiglia && T('architettura ', 'architecture ') + j.famiglia, j.formato, j.multimodale && T('con immagini (non usate)', 'with images (not used)')].filter(Boolean).join(' · ');
+    let h = '<table class="list"><tr><td><b>' + esc(j.modello) + ':' + esc(j.tag) + '</b> <small>' + esc(info) + '</small><br>' + compatTag(j.compatibile, K(j, 'motivo')) +
+      '</td><td class="r">' + mib(j.byte) + '</td><td class="r"><button onclick="scaricaOlTrovato(-1)"' + (j.compatibile ? '' : ' class="sec"') + '>' + T('Scarica', 'Download') + '</button></td></tr>';
+    if (j.versioni.length) h += '<tr><td colspan="3" class="dim">' + T('Altre versioni di ', 'Other versions of ') + esc(j.modello) + ':</td></tr>' + j.versioni.filter(v => v.tag !== j.tag).map((v, k) =>
+      '<tr><td>' + esc(j.modello) + ':' + esc(v.tag) + ' <small>' + esc(v.formato) + '</small><br>' + compatTag(v.compatibile, K(v, 'motivo')) + '</td><td class="r">' + T('circa ', 'about ') + mib(v.byte) +
+      '</td><td class="r"><button onclick="scaricaOlTrovato(' + j.versioni.indexOf(v) + ')"' + (v.compatibile ? '' : ' class="sec"') + '>' + T('Scarica', 'Download') + '</button></td></tr>').join('');
     $('olr').innerHTML = h + '</table>';
   } catch (err) { $('olr').innerHTML = '<div class="warn">' + esc(err.message) + '</div>'; }
 };
 function scaricaOlTrovato(k) {
   const j = window.olFound, v = k < 0 ? j : j.versioni[k];
-  if (!v.compatibile && !confirm(j.modello + ':' + v.tag + ': ' + v.motivo + '. Scaricarlo comunque?')) return;
+  if (!v.compatibile && !confirm(j.modello + ':' + v.tag + ': ' + K(v, 'motivo') + T('. Scaricarlo comunque?', '. Download it anyway?'))) return;
   scarica({fonte: 'ollama', modello: j.modello, tag: v.tag});
 }
 
@@ -431,7 +455,7 @@ const _fetch = window.fetch.bind(window);
 // Una risposta 401 vuol dire sessione scaduta: si torna al modulo di accesso.
 window.fetch = async (u, o) => { const r = await _fetch(u, o); if (r.status === 401 && acc.configurato) accesso(); return r; };
 const post = (u, b) => _fetch(u, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(b)});
-const quando = t => t ? new Date(t * 1000).toLocaleString('it-IT', {dateStyle: 'short', timeStyle: 'short'}) : 'mai (dall\'avvio)';
+const quando = t => t ? new Date(t * 1000).toLocaleString(T('it-IT', 'en-GB'), {dateStyle: 'short', timeStyle: 'short'}) : T('mai (dall\'avvio)', 'never (since boot)');
 async function accesso() {
   try { acc = await (await _fetch('/api/accesso')).json(); } catch (e) { return; }
   const locked = acc.configurato && !acc.utente;
@@ -441,9 +465,9 @@ async function accesso() {
   $('g-login').hidden = !locked;
   $('g-setup').hidden = acc.configurato || !setupOpen;
   $('gate').hidden = $('g-login').hidden && $('g-setup').hidden;
-  $('who').textContent = acc.utente ? chi(acc.utente) + (acc.utente.admin ? ' · amministratore' : '') : '';
+  $('who').textContent = acc.utente ? chi(acc.utente) + (acc.utente.admin ? T(' · amministratore', ' · administrator') : '') : '';
   $('account').hidden = $('logout').hidden = !acc.utente;
-  $('fp').textContent = acc.impronta || 'certificato non ancora pronto';
+  $('fp').textContent = acc.impronta || T('certificato non ancora pronto', 'certificate not ready yet');
   const https = 'https://' + location.hostname + '/';
   $('hlink').href = https; $('hlink').textContent = https; $('hok').hidden = location.protocol !== 'https:';
   $('sf').hidden = location.protocol !== 'https:';
@@ -456,17 +480,17 @@ $('lf').onsubmit = async e => {
   e.preventDefault();
   const r = await post('/api/accesso', {utente: $('lu').value.trim(), password: $('lp').value});
   const j = await r.json().catch(() => ({}));
-  if (!r.ok) { $('lmsg').textContent = j.errore || r.statusText; return; }
+  if (!r.ok) { $('lmsg').textContent = errOf(j, r); return; }
   $('lp').value = ''; $('lmsg').textContent = '';
   await accesso(); aggiorna(); if (isAdmin()) ollama();
 };
 $('sf').onsubmit = async e => {
   e.preventDefault();
-  if ($('sp1').value !== $('sp2').value) { $('smsg').textContent = 'Le due password non coincidono'; return; }
+  if ($('sp1').value !== $('sp2').value) { $('smsg').textContent = T('Le due password non coincidono', 'The two passwords do not match'); return; }
   const r = await post('/api/accesso/configura', {codice: $('sc').value.trim(), nome: $('sn').value.trim(), cognome: $('sg').value.trim(),
     utente: $('su').value.trim(), password: $('sp1').value});
   const j = await r.json().catch(() => ({}));
-  if (!r.ok) { $('smsg').textContent = j.errore || r.statusText; return; }
+  if (!r.ok) { $('smsg').textContent = errOf(j, r); return; }
   $('sp1').value = $('sp2').value = $('sc').value = ''; $('smsg').textContent = ''; setupOpen = false;
   await accesso(); apriAccount();
 };
@@ -478,89 +502,90 @@ async function apriAccount() {
   $('acct').hidden = false; $('a-new').hidden = true; msg('');
   const r = await _fetch('/api/utente'); if (!r.ok) return;
   const j = await r.json();
-  $('a-who').textContent = chi(j.utente) + (j.utente.admin ? ' · amministratore' : '');
+  $('a-who').textContent = chi(j.utente) + (j.utente.admin ? T(' · amministratore', ' · administrator') : '');
   $('a-fn').value = j.utente.nome; $('a-ln').value = j.utente.cognome;
-  if (!j.utente.nome || !j.utente.cognome) msg('Completa il profilo con nome e cognome');
-  $('a-keys').innerHTML = j.chiavi.length ? '<tr><td class="dim">Nome</td><td class="dim">Chiave</td><td class="dim">Creata</td><td class="dim">Ultimo uso</td><td></td></tr>' +
+  if (!j.utente.nome || !j.utente.cognome) msg(T('Completa il profilo con nome e cognome', 'Complete your profile with your first and last name'));
+  $('a-keys').innerHTML = j.chiavi.length ? '<tr><td class="dim">' + T('Nome', 'Name') + '</td><td class="dim">' + T('Chiave', 'Key') + '</td><td class="dim">' + T('Creata', 'Created') + '</td><td class="dim">' + T('Ultimo uso', 'Last used') + '</td><td></td></tr>' +
     j.chiavi.map(k => '<tr><td>' + esc(k.nome) + '</td><td><code>' + esc(k.prefisso) + '…</code></td><td>' + quando(k.creata) + '</td><td>' + quando(k.usata) +
-      '</td><td class="r"><button class="sec" onclick="revoca(\'chiavi\',\'' + k.id + '\')">Revoca</button></td></tr>').join('') : '<tr><td class="dim">nessuna chiave</td></tr>';
+      '</td><td class="r"><button class="sec" onclick="revoca(\'chiavi\',\'' + k.id + '\')">' + T('Revoca', 'Revoke') + '</button></td></tr>').join('') : '<tr><td class="dim">' + T('nessuna chiave', 'no keys') + '</td></tr>';
   $('a-ol').innerHTML = j.ollama.length ? j.ollama.map(k => '<tr><td>' + esc(k.nome) + '</td><td><code>' + esc(k.chiave) + '</code></td><td>' + quando(k.creata) + '</td><td>' + quando(k.usata) +
-      '</td><td class="r"><button class="sec" onclick="revoca(\'ollama\',\'' + k.id + '\')">Elimina</button></td></tr>').join('') : '<tr><td class="dim">nessuna chiave Ollama</td></tr>';
+      '</td><td class="r"><button class="sec" onclick="revoca(\'ollama\',\'' + k.id + '\')">' + T('Elimina', 'Delete') + '</button></td></tr>').join('') : '<tr><td class="dim">' + T('nessuna chiave Ollama', 'no Ollama keys') + '</td></tr>';
   if (j.utente.admin) utenti();
 }
 async function revoca(tipo, id) {
-  if (!confirm(tipo == 'chiavi' ? 'Revocare la chiave? I programmi che la usano smetteranno di funzionare.' : 'Eliminare la chiave Ollama?')) return;
+  if (!confirm(tipo == 'chiavi' ? T('Revocare la chiave? I programmi che la usano smetteranno di funzionare.', 'Revoke the key? Programs that use it will stop working.') : T('Eliminare la chiave Ollama?', 'Delete the Ollama key?'))) return;
   const r = await post('/api/utente/' + tipo + '/elimina', {id}); const j = await r.json().catch(() => ({}));
-  if (!r.ok) return msg(j.errore || r.statusText);
+  if (!r.ok) return msg(errOf(j, r));
   apriAccount();
 }
 $('a-kf').onsubmit = async e => {
   e.preventDefault();
   const r = await post('/api/utente/chiavi', {nome: $('a-kn').value.trim()}); const j = await r.json().catch(() => ({}));
-  if (!r.ok) return msg(j.errore || r.statusText);
+  if (!r.ok) return msg(errOf(j, r));
   $('a-kn').value = ''; await apriAccount();
   const h = location.hostname, k = j.chiave;
-  $('a-new').innerHTML = '<p class="ok">Chiave creata: copiala adesso, poi non sarà più visibile.</p><div class="key" id="a-key">' + esc(k) + '</div>' +
-    '<button class="sec" onclick="navigator.clipboard.writeText(\'' + k + '\').then(() => msg(\'Chiave copiata\', 1))">Copia</button>' +
-    '<p><small>Esempi (il certificato dell\'autorità di all.llm va installato sul PC, o indicato a curl con <code>--cacert allm-ca.pem</code>):</small></p>' +
-    '<pre>curl https://' + h + '/v1/chat/completions -H "Authorization: Bearer ' + k + '" \\\n  -H "Content-Type: application/json" -d \'{"messages":[{"role":"user","content":"Ciao!"}]}\'</pre>' +
-    '<pre># programmi compatibili OpenAI (Aider, OpenCode, Continue, librerie openai)\nOPENAI_BASE_URL=https://' + h + '/v1\nOPENAI_API_KEY=' + k + '</pre>';
+  window.nuovaChiave = k;
+  $('a-new').innerHTML = '<p class="ok">' + T('Chiave creata: copiala adesso, poi non sarà più visibile.', 'Key created: copy it now, it will not be shown again.') + '</p><div class="key" id="a-key">' + esc(k) + '</div>' +
+    '<button class="sec" onclick="navigator.clipboard.writeText(window.nuovaChiave).then(() => msg(T(\'Chiave copiata\', \'Key copied\'), 1))">' + T('Copia', 'Copy') + '</button>' +
+    '<p><small>' + T('Esempi (il certificato dell\'autorità di all.llm va installato sul PC, o indicato a curl con <code>--cacert allm-ca.pem</code>):', 'Examples (the all.llm authority certificate must be installed on the PC, or given to curl with <code>--cacert allm-ca.pem</code>):') + '</small></p>' +
+    '<pre>curl https://' + h + '/v1/chat/completions -H "Authorization: Bearer ' + k + '" \\\n  -H "Content-Type: application/json" -d \'{"messages":[{"role":"user","content":"' + T('Ciao!', 'Hello!') + '"}]}\'</pre>' +
+    '<pre># ' + T('programmi compatibili OpenAI (Aider, OpenCode, Continue, librerie openai)', 'OpenAI-compatible programs (Aider, OpenCode, Continue, openai libraries)') + '\nOPENAI_BASE_URL=https://' + h + '/v1\nOPENAI_API_KEY=' + k + '</pre>';
   $('a-new').hidden = false;
 };
 $('a-of').onsubmit = async e => {
   e.preventDefault();
   const t = $('a-ok').value.trim();
   const r = await post('/api/utente/ollama', {chiave: t, nome: t.split(/\s+/)[2] || ''}); const j = await r.json().catch(() => ({}));
-  if (!r.ok) return msg(j.errore || r.statusText);
-  $('a-ok').value = ''; await apriAccount(); msg('Chiave Ollama aggiunta', 1);
+  if (!r.ok) return msg(errOf(j, r));
+  $('a-ok').value = ''; await apriAccount(); msg(T('Chiave Ollama aggiunta', 'Ollama key added'), 1);
 };
 $('a-prf').onsubmit = async e => {
   e.preventDefault();
   const r = await post('/api/utente/profilo', {nome: $('a-fn').value.trim(), cognome: $('a-ln').value.trim()}); const j = await r.json().catch(() => ({}));
-  if (!r.ok) return msg(j.errore || r.statusText);
-  await accesso(); await apriAccount(); msg('Profilo salvato', 1);
+  if (!r.ok) return msg(errOf(j, r));
+  await accesso(); await apriAccount(); msg(T('Profilo salvato', 'Profile saved'), 1);
 };
 $('a-pf').onsubmit = async e => {
   e.preventDefault();
-  if ($('a-p1').value !== $('a-p2').value) return msg('Le due password non coincidono');
+  if ($('a-p1').value !== $('a-p2').value) return msg(T('Le due password non coincidono', 'The two passwords do not match'));
   const r = await post('/api/utente/password', {attuale: $('a-p0').value, nuova: $('a-p1').value}); const j = await r.json().catch(() => ({}));
-  if (!r.ok) return msg(j.errore || r.statusText);
-  $('a-p0').value = $('a-p1').value = $('a-p2').value = ''; msg('Password cambiata', 1);
+  if (!r.ok) return msg(errOf(j, r));
+  $('a-p0').value = $('a-p1').value = $('a-p2').value = ''; msg(T('Password cambiata', 'Password changed'), 1);
 };
 async function utenti() {
   const r = await _fetch('/api/utenti'); if (!r.ok) return;
   const j = await r.json();
   window.utentiElenco = j.utenti;
   $('a-users').innerHTML = j.utenti.map((u, i) => { const n = esc(JSON.stringify(u.utente));
-    return '<tr><td><b>' + esc(chi(u)) + '</b> ' + (u.admin ? '<span class="tag ok">amministratore</span>' : '<span class="tag">utente</span>') + (u.attivo ? '' : ' <span class="tag warn">disattivato</span>') +
-      ' <small>' + u.chiavi + ' chiavi API, ' + u.ollama + ' chiavi Ollama</small></td><td class="r">' +
-      '<button class="sec" onclick=\'modifica(' + n + ', {attivo: ' + !u.attivo + '})\'>' + (u.attivo ? 'Disattiva' : 'Attiva') + '</button> ' +
-      '<button class="sec" onclick=\'modifica(' + n + ', {admin: ' + !u.admin + '})\'>' + (u.admin ? 'Rendi utente' : 'Rendi amministratore') + '</button> ' +
-      '<button class="sec" onclick="modificaUtente(' + i + ')">Modifica</button> ' +
-      '<button class="sec" onclick=\'eliminaUtente(' + n + ')\'>Elimina</button></td></tr>'; }).join('');
+    return '<tr><td><b>' + esc(chi(u)) + '</b> ' + (u.admin ? '<span class="tag ok">' + T('amministratore', 'administrator') + '</span>' : '<span class="tag">' + T('utente', 'user') + '</span>') + (u.attivo ? '' : ' <span class="tag warn">' + T('disattivato', 'disabled') + '</span>') +
+      ' <small>' + u.chiavi + T(' chiavi API, ', ' API keys, ') + u.ollama + T(' chiavi Ollama', ' Ollama keys') + '</small></td><td class="r">' +
+      '<button class="sec" onclick=\'modifica(' + n + ', {attivo: ' + !u.attivo + '})\'>' + (u.attivo ? T('Disattiva', 'Disable') : T('Attiva', 'Enable')) + '</button> ' +
+      '<button class="sec" onclick=\'modifica(' + n + ', {admin: ' + !u.admin + '})\'>' + (u.admin ? T('Rendi utente', 'Make user') : T('Rendi amministratore', 'Make administrator')) + '</button> ' +
+      '<button class="sec" onclick="modificaUtente(' + i + ')">' + T('Modifica', 'Edit') + '</button> ' +
+      '<button class="sec" onclick=\'eliminaUtente(' + n + ')\'>' + T('Elimina', 'Delete') + '</button></td></tr>'; }).join('');
 }
 async function modifica(utente, campi) {
   const r = await post('/api/utenti/modifica', Object.assign({utente}, campi)); const j = await r.json().catch(() => ({}));
-  if (!r.ok) return msg(j.errore || r.statusText);
-  msg('Fatto', 1); utenti(); accesso();
+  if (!r.ok) return msg(errOf(j, r));
+  msg(T('Fatto', 'Done'), 1); utenti(); accesso();
 }
 // "Modifica": i dati dell'utente vanno nel modulo qui sotto (password vuota = invariata).
 let modificando = null;
 function moduloUtente(u) {
   modificando = u ? u.utente : null;
-  $('a-uh').textContent = u ? 'Modifica di ' + chi(u) : 'Nuovo utente';
+  $('a-uh').textContent = u ? T('Modifica di ', 'Editing ') + chi(u) : T('Nuovo utente', 'New user');
   $('a-ufn').value = u ? u.nome : ''; $('a-uln').value = u ? u.cognome : ''; $('a-un').value = u ? u.utente : ''; $('a-up').value = '';
   $('a-un').readOnly = !!u; $('a-ua').checked = !!(u && u.admin); $('a-ua').parentNode.hidden = !!u;
-  $('a-up').placeholder = u ? 'Nuova password (vuota: invariata)' : 'Password (almeno 8 caratteri)';
-  $('a-ub').textContent = u ? 'Salva' : 'Crea l\'utente'; $('a-uc').hidden = !u;
+  $('a-up').placeholder = u ? T('Nuova password (vuota: invariata)', 'New password (empty: unchanged)') : T('Password (almeno 8 caratteri)', 'Password (at least 8 characters)');
+  $('a-ub').textContent = u ? T('Salva', 'Save') : T('Crea l\'utente', 'Create the user'); $('a-uc').hidden = !u;
   if (u) $('a-ufn').focus();
 }
 function modificaUtente(i) { moduloUtente(window.utentiElenco[i]); }
 $('a-uc').onclick = () => moduloUtente(null);
 async function eliminaUtente(utente) {
-  if (!confirm('Eliminare l\'account ' + utente + ' con tutte le sue chiavi?')) return;
+  if (!confirm(T('Eliminare l\'account ' + utente + ' con tutte le sue chiavi?', 'Delete the account ' + utente + ' and all its keys?'))) return;
   const r = await post('/api/utenti/elimina', {utente}); const j = await r.json().catch(() => ({}));
-  if (!r.ok) return msg(j.errore || r.statusText);
+  if (!r.ok) return msg(errOf(j, r));
   utenti();
 }
 $('a-uf').onsubmit = async e => {
@@ -569,10 +594,12 @@ $('a-uf').onsubmit = async e => {
   if ($('a-up').value) dati.password = $('a-up').value;
   if (!modificando) dati.admin = $('a-ua').checked;
   const r = await post(modificando ? '/api/utenti/modifica' : '/api/utenti', dati); const j = await r.json().catch(() => ({}));
-  if (!r.ok) return msg(j.errore || r.statusText);
-  msg(modificando ? 'Utente modificato' : 'Utente creato', 1); moduloUtente(null); utenti(); accesso();
+  if (!r.ok) return msg(errOf(j, r));
+  msg(modificando ? T('Utente modificato', 'User updated') : T('Utente creato', 'User created'), 1); moduloUtente(null); utenti(); accesso();
 };
 
+// Errore nel formato OpenAI ({"error": {"message", "message_en"}}).
+const apiErr = (e, r) => (e && e.error && ((EN && e.error.message_en) || e.error.message)) || (r && r.statusText) || '';
 function bubble(cls, text) {
   const d = document.createElement('div'); d.className = 'msg ' + cls; d.textContent = text;
   $('msgs').appendChild(d); $('msgs').scrollTop = $('msgs').scrollHeight; return d;
@@ -613,7 +640,7 @@ async function invia() {
   try {
     const res = await fetch('/v1/chat/completions', {method: 'POST', headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({messages: history, stream: true, temperature: 0.7})});
-    if (!res.ok) { const e = await res.json().catch(() => ({})); throw new Error((e.error && e.error.message) || res.statusText); }
+    if (!res.ok) { const e = await res.json().catch(() => ({})); throw new Error(apiErr(e, res)); }
     const reader = res.body.getReader(), dec = new TextDecoder(); let buf = '';
     for (;;) {
       const {done, value} = await reader.read(); if (done) break;
@@ -624,16 +651,16 @@ async function invia() {
         if (!ev.startsWith('data: ')) continue;
         const data = ev.slice(6); if (data === '[DONE]') continue;
         const j = JSON.parse(data);
-        if (j.error) throw new Error(j.error.message);
+        if (j.error) throw new Error(apiErr(j));
         const c = j.choices && j.choices[0].delta && j.choices[0].delta.content;
         if (c) { if (!first) first = performance.now(); reply += c; n++; out.textContent = reply; $('msgs').scrollTop = $('msgs').scrollHeight; }
       }
     }
     history.push({role: 'assistant', content: reply});
     const secs = (performance.now() - (first || t0)) / 1000;
-    meta.textContent = n + ' pezzi di testo · ' + (n / Math.max(secs, 0.001)).toFixed(1) + ' al secondo · prima risposta dopo ' + (((first || performance.now()) - t0) / 1000).toFixed(1) + ' s';
+    meta.textContent = n + T(' pezzi di testo · ', ' text pieces · ') + DEC((n / Math.max(secs, 0.001)).toFixed(1)) + T(' al secondo · prima risposta dopo ', ' per second · first reply after ') + DEC((((first || performance.now()) - t0) / 1000).toFixed(1)) + ' s';
   } catch (e) {
-    out.textContent = 'Errore: ' + e.message; out.classList.add('warn'); history.pop();
+    out.textContent = T('Errore: ', 'Error: ') + e.message; out.classList.add('warn'); history.pop();
   }
   out.appendChild(meta);
   busy = false; $('send').disabled = false; $('q').focus();
@@ -652,15 +679,15 @@ $('msel').onchange = () => {
 $('dl').onsubmit = e => { e.preventDefault(); scarica({url: $('url').value.trim()}); };
 // Spegnimento del PC.
 $('spegni').onclick = async () => {
-  if (!confirm('Spegnere il PC? Per riaccenderlo servirà il pulsante di accensione.')) return;
+  if (!confirm(T('Spegnere il PC? Per riaccenderlo servirà il pulsante di accensione.', 'Shut down the PC? You will need the power button to turn it back on.'))) return;
   try {
     const r = await fetch('/api/spegni', {method: 'POST'});
     const j = await r.json().catch(() => ({}));
-    if (!r.ok) { alert(j.errore || r.statusText); return; }
+    if (!r.ok) { alert(errOf(j, r)); return; }
     clearInterval(timer);
-    document.body.innerHTML = '<header><h1>all<span>.llm</span></h1></header><main><section><h2><span>PC spento</span></h2>' +
-      '<p>Lo spegnimento è stato chiesto. Per riaccendere il PC usa il pulsante di accensione.</p></section></main>';
-  } catch (e) { alert('Errore: ' + e.message); }
+    document.body.innerHTML = '<header><h1>all<span>.llm</span></h1></header><main><section><h2><span>' + T('PC spento', 'PC off') + '</span></h2>' +
+      '<p>' + T('Lo spegnimento è stato chiesto. Per riaccendere il PC usa il pulsante di accensione.', 'Shutdown requested. Use the power button to turn the PC back on.') + '</p></section></main>';
+  } catch (e) { alert(T('Errore: ', 'Error: ') + e.message); }
 };
 // --- App create dall'AI ---
 // L'app gira in un iframe con sandbox (senza allow-same-origin: niente cookie, sessione né
@@ -687,75 +714,75 @@ async function apps() {
   // Fine di un lavoro: esito, e l'app aperta si ricarica se è quella modificata.
   if (appJob && L && !L.in_corso) {
     if (L.ok && appCur && L.id === appCur.id) apriApp(appCur.id);
-    $('appinfo').textContent = appCur ? 'versione ' + appCur.versione : '';
+    $('appinfo').textContent = appCur ? T('versione ', 'version ') + appCur.versione : '';
   }
   appJob = L && L.in_corso ? L : null;
-  $('appstato').innerHTML = L ? (L.in_corso ? 'il modello sta scrivendo (' + L.token + ' token)…'
-    : '<span class="' + (L.ok ? 'ok' : 'warn') + '">' + esc(L.esito) + '</span>') : (j.ssd ? '' : 'senza SSD le app restano fino al riavvio');
-  if (appJob && appCur && L.id === appCur.id) $('appinfo').textContent = 'il modello sta riscrivendo l\'app (' + L.token + ' token)…';
+  $('appstato').innerHTML = L ? (L.in_corso ? T('il modello sta scrivendo (', 'the model is writing (') + L.token + ' token)…'
+    : '<span class="' + (L.ok ? 'ok' : 'warn') + '">' + esc(K(L, 'esito')) + '</span>') : (j.ssd ? '' : T('senza SSD le app restano fino al riavvio', 'without an SSD, apps last until the next reboot'));
+  if (appJob && appCur && L.id === appCur.id) $('appinfo').textContent = T('il modello sta riscrivendo l\'app (', 'the model is rewriting the app (') + L.token + ' token)…';
   $('appnew').disabled = !!appJob || !j.modello; $('appmod').disabled = !!appJob || !j.modello;
-  $('appnew').title = j.modello ? '' : 'carica prima un modello';
+  $('appnew').title = j.modello ? '' : T('carica prima un modello', 'load a model first');
   $('applist').innerHTML = j.app.length ? '<table class="list">' + j.app.map(a =>
-      '<tr><td><b>' + esc(a.nome) + '</b><br><small>' + esc(a.descrizione) + '</small></td><td class="dim">versione ' + a.versione +
+      '<tr><td><b>' + esc(a.nome) + '</b><br><small>' + esc(a.descrizione) + '</small></td><td class="dim">' + T('versione ', 'version ') + a.versione +
       (a.autore ? ' · ' + esc(a.autore) : '') + '<br>' + quando(a.aggiornata) + '</td><td class="r"><button class="sec" onclick="apriApp(\'' + esc(a.id) +
-      '\')">Apri</button> <button class="sec" onclick="eliminaApp(\'' + esc(a.id) + '\')">Elimina</button></td></tr>').join('') + '</table>'
-    : '<span class="dim">Nessuna app: descrivine una qui sotto e la scrive il modello caricato.</span>';
+      '\')">' + T('Apri', 'Open') + '</button> <button class="sec" onclick="eliminaApp(\'' + esc(a.id) + '\')">' + T('Elimina', 'Delete') + '</button></td></tr>').join('') + '</table>'
+    : '<span class="dim">' + T('Nessuna app: descrivine una qui sotto e la scrive il modello caricato.', 'No apps yet: describe one below and the loaded model writes it.') + '</span>';
   clearTimeout(appPoll);
   if (appJob) appPoll = setTimeout(apps, 1500);
 }
 async function apriApp(id) {
   const r = await fetch('/api/app/' + encodeURIComponent(id)); const j = await r.json().catch(() => ({}));
-  if (!r.ok) { alert(j.errore || r.statusText); return; }
+  if (!r.ok) { alert(errOf(j, r)); return; }
   appCur = j.app; appCode = j.codice;
-  $('apptitle').textContent = appCur.nome; $('appinfo').textContent = 'versione ' + appCur.versione;
+  $('apptitle').textContent = appCur.nome; $('appinfo').textContent = T('versione ', 'version ') + appCur.versione;
   $('appundo').disabled = !appCur.annullabile;
   // Un'app che naviga il proprio riquadro verso un'altra pagina viene chiusa (il riquadro
   // si carica una volta sola).
   let loads = 0;
   $('appframe').onload = () => {
-    if (++loads > 1 && appCur) { $('appframe').onload = null; $('appframe').srcdoc = ''; $('appinfo').textContent = 'app chiusa: ha provato ad aprire un\'altra pagina'; }
+    if (++loads > 1 && appCur) { $('appframe').onload = null; $('appframe').srcdoc = ''; $('appinfo').textContent = T('app chiusa: ha provato ad aprire un\'altra pagina', 'app closed: it tried to open another page'); }
   };
   $('appframe').srcdoc = appDoc(appCode); $('appview').hidden = false;
-  if (location.hash !== '#app=' + id) history.replaceState(null, '', '#app=' + id);
+  if (location.hash !== '#app=' + id) window.history.replaceState(null, '', '#app=' + id);
 }
-$('appclose').onclick = () => { $('appview').hidden = true; $('appframe').onload = null; $('appframe').srcdoc = ''; appCur = null; history.replaceState(null, '', location.pathname); };
+$('appclose').onclick = () => { $('appview').hidden = true; $('appframe').onload = null; $('appframe').srcdoc = ''; appCur = null; window.history.replaceState(null, '', location.pathname); };
 $('appsrc').onclick = () => {
   const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([appCode], {type: 'text/html'}));
   a.download = appCur.id + '.html'; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 5000);
 };
 $('appundo').onclick = async () => {
-  if (!appCur || !confirm('Tornare alla versione precedente di «' + appCur.nome + '»?')) return;
+  if (!appCur || !confirm(T('Tornare alla versione precedente di «' + appCur.nome + '»?', 'Go back to the previous version of “' + appCur.nome + '”?'))) return;
   const r = await post('/api/app/' + encodeURIComponent(appCur.id) + '/annulla', {}); const j = await r.json().catch(() => ({}));
-  if (!r.ok) { alert(j.errore || r.statusText); return; }
+  if (!r.ok) { alert(errOf(j, r)); return; }
   apriApp(appCur.id); apps();
 };
 async function eliminaApp(id) {
-  if (!confirm('Eliminare l\'app e i suoi dati?')) return;
+  if (!confirm(T('Eliminare l\'app e i suoi dati?', 'Delete the app and its data?'))) return;
   const r = await post('/api/app/' + encodeURIComponent(id) + '/elimina', {}); const j = await r.json().catch(() => ({}));
-  if (!r.ok) alert(j.errore || r.statusText);
+  if (!r.ok) alert(errOf(j, r));
   apps();
 }
 $('appform').onsubmit = async e => {
   e.preventDefault(); const d = $('appdesc').value.trim(); if (!d) return;
   const r = await post('/api/app', {descrizione: d}); const j = await r.json().catch(() => ({}));
-  if (!r.ok) { alert(j.errore || r.statusText); return; }
+  if (!r.ok) { alert(errOf(j, r)); return; }
   $('appdesc').value = ''; apps();
 };
 $('appmodf').onsubmit = async e => {
   e.preventDefault(); const q = $('appchg').value.trim(); if (!q || !appCur) return;
   const r = await post('/api/app/' + encodeURIComponent(appCur.id) + '/modifica', {richiesta: q}); const j = await r.json().catch(() => ({}));
-  if (!r.ok) { alert(j.errore || r.statusText); return; }
+  if (!r.ok) { alert(errOf(j, r)); return; }
   $('appchg').value = ''; apps();
 };
 // Richieste dell'app aperta (solo dal suo iframe).
 async function appChat(a, onTok) {
   const msgs = (Array.isArray(a.messages) ? a.messages : []).filter(x => x && typeof x.content === 'string')
     .map(x => ({role: ['system', 'user', 'assistant'].includes(x.role) ? x.role : 'user', content: x.content}));
-  if (!msgs.length) throw new Error('messaggi mancanti');
+  if (!msgs.length) throw new Error(T('messaggi mancanti', 'missing messages'));
   const body = {messages: msgs, stream: !!a.stream, temperature: typeof a.temperature === 'number' ? a.temperature : 0.7,
     max_tokens: Math.min(Math.max(+a.maxTokens || 1024, 1), 8192)};
   const res = await fetch('/v1/chat/completions', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
-  if (!res.ok) { const e = await res.json().catch(() => ({})); throw new Error((e.error && e.error.message) || res.statusText); }
+  if (!res.ok) { const e = await res.json().catch(() => ({})); throw new Error(apiErr(e, res)); }
   if (!a.stream) { const j = await res.json(); return (j.choices[0].message.content) || ''; }
   const reader = res.body.getReader(), dec = new TextDecoder(); let buf = '', text = '';
   for (;;) {
@@ -764,7 +791,7 @@ async function appChat(a, onTok) {
     while ((i = buf.indexOf('\n\n')) >= 0) {
       const ev = buf.slice(0, i); buf = buf.slice(i + 2);
       if (!ev.startsWith('data: ')) continue; const data = ev.slice(6); if (data === '[DONE]') continue;
-      const j = JSON.parse(data); if (j.error) throw new Error(j.error.message);
+      const j = JSON.parse(data); if (j.error) throw new Error(apiErr(j));
       const c = j.choices && j.choices[0] && j.choices[0].delta && j.choices[0].delta.content;
       if (c) { text += c; onTok(c); }
     }
@@ -779,7 +806,7 @@ window.addEventListener('message', async e => {
   const m = e.data; if (!m || m.allm !== 1 || typeof m.id !== 'number') return;
   const send = x => f.contentWindow && f.contentWindow.postMessage(Object.assign({id: m.id}, x), '*');
   const base = '/api/app/' + encodeURIComponent(appCur.id), a = m.args || {};
-  const json = async r => { const j = await r.json().catch(() => ({})); if (!r.ok || j.ok === false) throw new Error(j.errore || r.statusText); return j; };
+  const json = async r => { const j = await r.json().catch(() => ({})); if (!r.ok || j.ok === false) throw new Error(errOf(j, r)); return j; };
   try {
     let result = null;
     if (m.op === 'get') result = (await json(await fetch(base + '/dati?chiave=' + encodeURIComponent(a.key)))).valore;
@@ -787,7 +814,7 @@ window.addEventListener('message', async e => {
     else if (m.op === 'keys') result = (await json(await fetch(base + '/dati'))).chiavi;
     else if (m.op === 'info') result = {modello: $('mod').textContent, utente: acc.utente ? chi(acc.utente) : ''};
     else if (m.op === 'chat') result = await appChat(a, t => send({token: t}));
-    else throw new Error('operazione sconosciuta');
+    else throw new Error(T('operazione sconosciuta', 'unknown operation'));
     send({ok: true, result});
   } catch (err) { send({ok: false, error: String(err.message || err)}); }
 });

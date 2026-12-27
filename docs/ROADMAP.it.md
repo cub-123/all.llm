@@ -78,7 +78,8 @@ Legenda: ✅ fatto · 🔨 in corso · ⏳ da fare
   sistema.
 - ⏳ Nome `allm.local` (mDNS).
 - ⏳ Altri driver di rete (Intel I225/I226, I210/I211, Realtek r8169, virtio-net).
-- ⏳ Interfaccia web in inglese.
+- ✅ Interfaccia web e manuale in inglese e in italiano (scelta nella pagina o lingua del
+  browser; i testi prodotti dal kernel hanno la variante inglese nei campi "_en").
 
 ## Fase 4 — Archivio dei modelli e download ✅
 
