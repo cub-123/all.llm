@@ -86,6 +86,15 @@ Legenda: ✅ fatto · 🔨 in corso · ⏳ da fare
   vario (sorgenti e documentazione): 556 token 1720 token/s (prima 1090), 13 000 token
   1500 (952), 50 000 token 1063 (761); domanda di 78 token in 0,07 s (0,10); ago nel
   pagliaio a 2844, 11 984 e 39 340 token (39 340 in 34 s, prima 49).
+- ✅ Qwen4, il resto del blocco per tutti i token insieme: lettura HC (`hc_up_b`: righe di
+  W_up nella memoria condivisa, a in Q8_0 come la CPU, un token per lane), DeltaNet in tre
+  parti (`gdn_prep_b` conv e norme in parallelo, `gdn_scan_b` ricorrenza con 4 gruppi per
+  testa senza barriere nel ciclo, `gdn_out_b` norma d'uscita già in Q8_K per il prodotto),
+  preparazione QSA (`qsa_prep_b`, chiavi dell'indicizzatore per blocco da 4 celle,
+  `qsa_tail_b` per la coda), metà dei prodotti tensoriali oltre l'ultimo token non
+  inviate. Blocco da 128 token 59 → 41,5 ms di GPU; differenza dei logit con la CPU 2,95
+  → 2,11. Testo vario: 556 token 1745 → 2315 token/s, 13 000 token 1496 → 1899, 50 000
+  token 1064 → 1252; domanda di 78 token 0,07 → 0,05 s; ago a 39 340 token in 28 s.
 - ✅ Domanda a blocchi con le unità tensoriali per tutti i formati tranne F16: due
   programmi generici (int8 16×16×32 per Q4_K, Q5_K, IQ4_XS, Q8_0; f16 16×16×16, esatto, per
   Q6_K, Q2_K, Q3_K), confrontati con la CPU nella prova `formati` (errore ~1e-7, anche

@@ -18,7 +18,7 @@ use super::*;
 use allm_llm::qwen4::{Mixer, Model4};
 
 /// Programmi del motore di Qwen4 (tools/gpu-programmi-nvidia.sh).
-static PROG4: [(&str, Bins); 45] = [
+static PROG4: [(&str, Bins); 50] = [
     // Esperti in Q2_K, Q3_K, IQ4_XS, Q5_K (kformati.glsl).
     programma!("matvec_q5k_sel"),
     programma!("moe_down_q5k"),
@@ -35,7 +35,6 @@ static PROG4: [(&str, Bins); 45] = [
     programma!("hc_up_f32"),
     programma!("matvec_f32"),
     programma!("gdn_step"),
-    programma!("gdn_step_b"),
     programma!("gdn_ring_b"),
     programma!("hc_prep_b"),
     programma!("qsa_prep"),
@@ -66,6 +65,13 @@ static PROG4: [(&str, Bins); 45] = [
     programma!("moe_down_b_iq4xs"),
     programma!("moe_sel_b_q5k"),
     programma!("moe_down_b_q5k"),
+    // Domanda a blocchi: lettura HC, DeltaNet e preparazione QSA di tutti i token insieme.
+    programma!("hc_up_b"),
+    programma!("gdn_prep_b"),
+    programma!("gdn_scan_b"),
+    programma!("gdn_out_b"),
+    programma!("qsa_prep_b"),
+    programma!("qsa_tail_b"),
 ];
 
 /// Parti dell'attenzione per testa nei programmi (NCH di qwen4.comp).
@@ -98,6 +104,9 @@ struct Proto {
     /// Lancio unico per tutti i token del blocco (programmi _b, prodotti tensoriali): niente
     /// copie per token.
     batched: bool,
+    /// Lancio unico che serve solo con più di `from` token (metà dei prodotti tensoriali dal
+    /// token `from`): con blocchi più corti non si invia.
+    from: usize,
 }
 
 /// Tappa della lista del blocco: i lanci di ogni token, barriera alla fine (`wait`) e, per
@@ -105,8 +114,9 @@ struct Proto {
 /// chiavi dell'indicizzatore), anche fra un token e l'altro (`seq`); `last_only`: solo per
 /// l'ultimo token (lettura finale e logit).
 struct Stage {
-    /// Lanci unici per tutto il blocco (prima di quelli per token: sono indipendenti).
-    once: Vec<u32>,
+    /// Lanci unici per tutto il blocco (prima di quelli per token: sono indipendenti), con
+    /// il numero di token oltre il quale servono (`Proto::from`).
+    once: Vec<([u32; 4], usize)>,
     /// Lanci per token (vuoto se la tappa ha solo lanci unici).
     launches: Vec<Vec<u32>>,
     wait: bool,
@@ -120,7 +130,11 @@ impl Stage {
     /// Comandi della tappa per n token (la barriera `b` alla fine e, nelle tappe
     /// sequenziali, fra un token e l'altro).
     fn emit(&self, n: usize, b: &[u32], cmds: &mut Vec<u32>) {
-        cmds.extend_from_slice(&self.once);
+        for (w, from) in &self.once {
+            if n > *from {
+                cmds.extend_from_slice(w);
+            }
+        }
         if !self.launches.is_empty() {
             let toks = if self.last_only { n - 1..n } else { 0..n };
             for t in toks {
@@ -171,7 +185,7 @@ fn build_block(gpu: &mut Gpu, bufs: &mut Vec<Buf>, codes: &[Code], protos: &[Pro
         let last_only = i >= out_from;
         let mut once = Vec::new();
         for pr in group.iter().filter(|p| p.batched) {
-            once.extend_from_slice(&arena.launch(code(pr.prog), &pr.params, pr.grid)?);
+            once.push((arena.launch(code(pr.prog), &pr.params, pr.grid)?, pr.from));
         }
         let per_token = group.iter().any(|p| !p.batched);
         let mut launches = Vec::with_capacity(NB4);
@@ -518,6 +532,8 @@ fn build(
     let raw = wt(&mut vram_w, f(conv_ch + c.gdn_hv * c.gdn_s))?;
     let ba = wt(&mut vram_w, f(2 * c.gdn_hv))?;
     let gy = wt(&mut vram_w, f(c.gdn_hv * c.gdn_s))?;
+    // DeltaNet a blocchi: q, k, v, β e decadimento di ogni token (gdn_prep_b → gdn_scan_b).
+    let gp = wt(&mut vram_w, f(2 * c.gdn_hk * c.gdn_s + c.gdn_hv * c.gdn_s + 2 * c.gdn_hv))?;
     let qg = wt(&mut vram_w, f(c.n_head * 2 * c.head_dim))?;
     let kk = wt(&mut vram_w, f(c.n_head_kv * c.head_dim))?;
     let vv = wt(&mut vram_w, f(c.n_head_kv * c.head_dim))?;
@@ -602,7 +618,7 @@ fn build(
     let call_w = |cmds: &mut Vec<Launch>, arena: &mut Arena, name: &str, args: Args, groups: u32, wait: bool| -> Result<(), String> {
         let label = PROG4.iter().find(|p| p.0 == name).map(|p| p.0).unwrap_or("?");
         cmds.push((arena.launch(prog(name), &args.0, [groups.max(1), 1, 1])?, wait, label, groups));
-        protos.borrow_mut().push(Proto { prog: label, params: args.0, ptrs: args.1, grid: [groups.max(1), 1, 1], wait, batched: false });
+        protos.borrow_mut().push(Proto { prog: label, params: args.0, ptrs: args.1, grid: [groups.max(1), 1, 1], wait, batched: false, from: 0 });
         Ok(())
     };
     // Lancio solo della lista di un token (per il blocco ci sono lanci _b a parte).
@@ -611,15 +627,16 @@ fn build(
         cmds.push((arena.launch(prog(name), &args.0, [groups.max(1), 1, 1])?, wait, label, groups));
         Ok(())
     };
-    // Lancio solo del blocco, unico per tutti i token.
-    let call_block = |name: &str, args: Args, grid: [u32; 3], wait: bool| {
+    // Lancio solo del blocco, unico per tutti i token (`from`: serve solo con più token).
+    let call_block_from = |name: &str, args: Args, grid: [u32; 3], wait: bool, from: usize| {
         let label = PROG4.iter().find(|p| p.0 == name).map(|p| p.0).unwrap_or("?");
-        protos.borrow_mut().push(Proto { prog: label, params: args.0, ptrs: args.1, grid, wait, batched: true });
+        protos.borrow_mut().push(Proto { prog: label, params: args.0, ptrs: args.1, grid, wait, batched: true, from });
     };
+    let call_block = |name: &str, args: Args, grid: [u32; 3], wait: bool| call_block_from(name, args, grid, wait, 0);
     // Lancio solo del blocco, ripetuto per ogni token.
     let call_tokens = |name: &str, args: Args, groups: u32, wait: bool| {
         let label = PROG4.iter().find(|p| p.0 == name).map(|p| p.0).unwrap_or("?");
-        protos.borrow_mut().push(Proto { prog: label, params: args.0, ptrs: args.1, grid: [groups.max(1), 1, 1], wait, batched: false });
+        protos.borrow_mut().push(Proto { prog: label, params: args.0, ptrs: args.1, grid: [groups.max(1), 1, 1], wait, batched: false, from: 0 });
     };
     // Prodotti Q8_0 densi: nella lista di un token matvec_q8_u2; nel blocco, se le copie per
     // token di ingresso e uscita sono consecutive (passo = colonne / righe), x in Q8_K per
@@ -692,7 +709,7 @@ fn build(
                 .ptr(part)
                 .ptr(cnt)
                 .ptr(a(w.sc));
-            call_block("matmul_q8_tc", args, [TC_GX, groups, ks], wait && h + 1 == halves as u64);
+            call_block_from("matmul_q8_tc", args, [TC_GX, groups, ks], wait && h + 1 == halves as u64, t0 as usize);
         }
         if wait {
             site_n.set(0);
@@ -779,7 +796,22 @@ fn build(
             call_block("hc_prep_b", pargs, [c.hc as u32, NB4 as u32, 1], true);
             tc_or_tokens(&wd, 0, lo[*li], true, false, None)?;
             let args = Args::new().ptr(a(lo[*li])).ptr(a(wu.qs)).ptr(a(wu.sc)).ptr(a(other)).ptr(a(gamma)).ptr(a(scale)).ptr(a(x));
-            call_w(cmds, arena, "hc_up", args, (d / 8) as u32, true)?;
+            call_single(cmds, arena, "hc_up", args, (d / 8) as u32, true)?;
+            // Nel blocco: un lancio per tutti i token (gruppi da 32 valori × 32 token).
+            let args = Args::new()
+                .ptr(a(lo[*li]))
+                .ptr(a(wu.qs))
+                .ptr(a(wu.sc))
+                .ptr(a(other))
+                .ptr(a(gamma))
+                .ptr(a(scale))
+                .ptr(a(x))
+                .ptr(ctl_va)
+                .u(stride(lo[*li]))
+                .u(stride(other))
+                .u(stride(scale))
+                .u(stride(x));
+            call_block("hc_up_b", args, [(d / 32) as u32, (NB4 / 32) as u32, 1], true);
         } else if h.fused.ty == GgmlType::Q8_0 && h.up.ty == GgmlType::Q8_0 {
             let wd = quant_mat(gpu, rpc, st, vram, &h.fused, Kind::Q8)?;
             let wu = quant_mat(gpu, rpc, st, vram, &h.up, Kind::Q8)?;
@@ -882,14 +914,43 @@ fn build(
                     .ptr(a(gy))
                     .ptr(ctl_va)
                     .f(c.eps);
-                call_single(&mut cmds, &mut arena, "gdn_step", args.clone(), c.gdn_hv as u32, true)?;
-                // Nel blocco: tutti i token in un lancio (stato nei registri), poi l'anello.
-                let bargs = args.u(stride(raw)).u(stride(ba)).u(stride(gy));
-                call_block("gdn_step_b", bargs, [c.gdn_hv as u32, 1, 1], true);
+                call_single(&mut cmds, &mut arena, "gdn_step", args, c.gdn_hv as u32, true)?;
+                // Nel blocco: conv, norme, β e decadimento di tutti i token in parallelo; poi la
+                // ricorrenza (4 gruppi per testa, stato nei registri) insieme all'anello della
+                // conv; poi norma e gate di tutti i token, già in Q8_K per il prodotto d'uscita.
+                let pargs = Args::new()
+                    .ptr(a(raw))
+                    .ptr(a(ba))
+                    .ptr(a(cw))
+                    .ptr(a(base))
+                    .ptr(a(dtb))
+                    .ptr(a(av))
+                    .ptr(a(gp))
+                    .ptr(ctl_va)
+                    .u(stride(raw))
+                    .u(stride(ba))
+                    .u(stride(gp));
+                call_block("gdn_prep_b", pargs, [(2 * c.gdn_hk + c.gdn_hv) as u32, NB4 as u32, 1], true);
+                let sargs = Args::new().ptr(a(gp)).ptr(a(gp)).ptr(a(base + gdn_hist)).ptr(a(gy)).ptr(ctl_va).u(stride(gp)).u(stride(gy));
+                call_block("gdn_scan_b", sargs, [(c.gdn_hv * 4) as u32, 1, 1], false);
                 let rargs = Args::new().ptr(a(raw)).ptr(a(base)).ptr(ctl_va).u(stride(raw));
                 call_block("gdn_ring_b", rargs, [(conv_ch / 256) as u32, 1, 1], true);
+                let oargs = Args::new()
+                    .ptr(a(raw))
+                    .ptr(a(nw))
+                    .ptr(a(gy))
+                    .ptr(a(bx.0))
+                    .ptr(a(bx.1))
+                    .ptr(a(bx.2))
+                    .ptr(ctl_va)
+                    .f(c.eps)
+                    .u(stride(raw))
+                    .u(stride(gy));
+                call_block("gdn_out_b", oargs, [(c.gdn_hv / 2) as u32, NB4 as u32, 1], true);
                 let wo = quant_mat(gpu, rpc, st, vram, out, Kind::Q8)?;
-                dense(&mut cmds, &mut arena, &wo, gy, y, true, true)?;
+                let (ar, g) = q8(&wo, a(gy), a(y));
+                call_single(&mut cmds, &mut arena, "matvec_q8_u2", ar.clone(), g, true)?;
+                tc_or_tokens(&wo, 0, y, true, false, Some((ar, g)))?;
                 gi += 1;
             }
             Mixer::Qsa { q, k, v, q_norm, k_norm, out, idx_q, idx_k, idx_qn, idx_kn } => {
@@ -932,7 +993,21 @@ fn build(
                     .ptr(a(pooled))
                     .ptr(ctl_va)
                     .f(c.eps);
-                call_w(&mut cmds, &mut arena, "qsa_prep", args, (c.n_head + c.n_head_kv + c.idx_heads + 1) as u32, true)?;
+                let groups = (c.n_head + c.n_head_kv + c.idx_heads + 1) as u32;
+                call_single(&mut cmds, &mut arena, "qsa_prep", args.clone(), groups, true)?;
+                // Nel blocco: tutti i token e i blocchi da 4 celle completati in un lancio; la
+                // coda dell'indicizzatore dopo la barriera, insieme a qsa_score.
+                let bargs = args
+                    .u((PAGE / 4) as u32)
+                    .u(stride(qg))
+                    .u(stride(kk))
+                    .u(stride(vv))
+                    .u(stride(iq))
+                    .u(stride(ik))
+                    .u(stride(qh))
+                    .u(stride(iqh));
+                call_block("qsa_prep_b", bargs, [groups, NB4 as u32, 1], true);
+                call_block("qsa_tail_b", Args::new().ptr(a(ik)).ptr(a(tail)).ptr(ctl_va).u(stride(ik)), [1, 1, 1], false);
                 let args = Args::new().ptr(a(pooled)).ptr(a(iqh)).ptr(a(score)).ptr(ctl_va);
                 call_w(&mut cmds, &mut arena, "qsa_score", args, (ctx / c.idx_block).div_ceil(256) as u32, true)?;
                 let args = Args::new().ptr(a(score)).ptr(a(cells)).ptr(ctl_va);
@@ -1371,7 +1446,9 @@ impl NvQwen4 {
             let mut c2: Vec<u32> = Vec::new();
             c2.extend_from_slice(&sem2(0));
             for k in 0..8 {
-                c2.extend_from_slice(&st.once);
+                for (w, _) in &st.once {
+                    c2.extend_from_slice(w);
+                }
                 c2.extend_from_slice(&b);
                 c2.extend_from_slice(&sem2(k + 1));
             }

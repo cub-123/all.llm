@@ -50,8 +50,9 @@ hardware diverso:
 >   token/s con Qwen3-8B sul portatile, 907 con Muse-Glimmer sulla RTX 4090 (746 su
 >   una domanda di 122 000 token, 597 su una di 400 000). Qwen4-35B-A3B (MoE con
 >   DeltaNet) elabora la domanda a blocchi di 128 token con i token raggruppati per
->   esperto (ogni esperto usato si legge una volta per blocco): su un testo vario 1500
->   token/s sulla RTX 4090 con una domanda di 13 000 token, 1063 con una di 50 000.
+>   esperto (ogni esperto usato si legge una volta per blocco) e lettura HC, DeltaNet e
+>   attenzione preparate per tutto il blocco: su un testo vario 1900 token/s sulla RTX 4090
+>   con una domanda di 13 000 token, 1250 con una di 50 000.
 >   Con i firmware GSP sul disco di avvio la GPU è pronta da sola all'accensione.
 > - **Modelli**: dalla pagina web si sceglie il modello da **Hugging Face** o dal
 >   **registro Ollama** (HTTPS con verifica dei certificati), vedendo prima se è

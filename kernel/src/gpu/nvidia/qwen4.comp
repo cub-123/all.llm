@@ -425,6 +425,117 @@ void main() {
     }
 }
 
+#elif defined(PROG_HC_UP_B)
+// Lettura HC nella domanda a blocchi, seconda parte, per tutti i token: un gruppo per
+// (32 valori i, 32 token). Righe s·D + i di W_up (Q8_0 riordinata) e a = silu(lo / 4) dei
+// token in Q8_0 (blocchi da 32, scala arrotondata a f16 e arrotondamento lontano da zero,
+// come la CPU) nella memoria condivisa; ogni warp 4 valori i (16 righe), ogni lane un
+// token: prodotti dp4a senza somme fra lane. ctl[14] del token 0 = numero dei token.
+layout(push_constant) uniform P {
+    F32R lo;
+    U4R qs;
+    F32R sc;
+    F32R r;
+    F32R gamma;
+    F32R scale;
+    F32W x;
+    U32R ctl;
+    uint lo_stride; // passi (float) fra le copie per token
+    uint r_stride;
+    uint scale_stride;
+    uint x_stride;
+} p;
+
+#define TI 32u
+#define TT 32u
+shared uvec4 sw[TI * HC * (RANK / 16u)];
+shared float ssc[TI * HC * (RANK / 32u)];
+// a in Q8_0: parola m (4 valori) del token tt al posto m · TT + tt; scale per blocco.
+shared uint sa[(RANK / 4u) * TT];
+shared float sd[(RANK / 32u) * TT];
+
+void main() {
+    uint i0 = gl_WorkGroupID.x * TI, t0 = gl_WorkGroupID.y * TT;
+    uint n = p.ctl.v[14];
+    if (t0 >= n) {
+        return;
+    }
+    uint lid = gl_LocalInvocationID.x, lane = gl_SubgroupInvocationID, wp = gl_SubgroupID;
+    // Riga locale lr = s · TI + ii → riga s · D + i0 + ii.
+    for (uint k = lid; k < TI * HC * (RANK / 16u); k += WG) {
+        uint lr = k / (RANK / 16u);
+        sw[k] = p.qs.v[((lr / TI) * D + i0 + lr % TI) * (RANK / 16u) + k % (RANK / 16u)];
+    }
+    for (uint k = lid; k < TI * HC * (RANK / 32u); k += WG) {
+        uint lr = k / (RANK / 32u);
+        ssc[k] = p.sc.v[((lr / TI) * D + i0 + lr % TI) * (RANK / 32u) + k % (RANK / 32u)];
+    }
+    for (uint tt = wp; tt < TT; tt += gl_NumSubgroups) {
+        uint t = t0 + tt;
+        bool live = t < n;
+        for (uint b = 0u; b < RANK / 32u; b++) {
+            float v = live ? silu(p.lo.v[t * p.lo_stride + b * 32u + lane] / float(HC)) : 0.0;
+            float d = subgroupMax(abs(v)) / 127.0;
+            float id = d != 0.0 ? 1.0 / d : 0.0;
+            float xr = v * id;
+            int q = int(sign(xr) * floor(abs(xr) + 0.5));
+            uint word = (uint(q) & 0xffu) << (8u * (lane & 3u));
+            word |= subgroupShuffleXor(word, 1u);
+            word |= subgroupShuffleXor(word, 2u);
+            if ((lane & 3u) == 0u) {
+                sa[(b * 8u + (lane >> 2)) * TT + tt] = word;
+            }
+            if (lane == 0u) {
+                sd[b * TT + tt] = unpackHalf2x16(packHalf2x16(vec2(d, 0.0))).x;
+            }
+        }
+    }
+    barrier();
+    // Righe del warp: ii = 4 · wp + q, flusso s: riga locale s · TI + ii.
+    vec4 u0 = vec4(0.0), u1 = vec4(0.0), u2 = vec4(0.0), u3 = vec4(0.0);
+    for (uint b = 0u; b < RANK / 32u; b++) {
+        uint a0 = sa[(b * 8u) * TT + lane], a1 = sa[(b * 8u + 1u) * TT + lane];
+        uint a2 = sa[(b * 8u + 2u) * TT + lane], a3 = sa[(b * 8u + 3u) * TT + lane];
+        uint a4 = sa[(b * 8u + 4u) * TT + lane], a5 = sa[(b * 8u + 5u) * TT + lane];
+        uint a6 = sa[(b * 8u + 6u) * TT + lane], a7 = sa[(b * 8u + 7u) * TT + lane];
+        float da = sd[b * TT + lane];
+        [[unroll]] for (uint s = 0u; s < HC; s++) {
+            vec4 add = vec4(0.0);
+            [[unroll]] for (uint q = 0u; q < 4u; q++) {
+                uint lr = s * TI + 4u * wp + q;
+                uvec4 w0 = sw[lr * (RANK / 16u) + 2u * b], w1 = sw[lr * (RANK / 16u) + 2u * b + 1u];
+                int acc = dotPacked4x8EXT(int(w0.x), int(a0)) + dotPacked4x8EXT(int(w0.y), int(a1)) +
+                          dotPacked4x8EXT(int(w0.z), int(a2)) + dotPacked4x8EXT(int(w0.w), int(a3)) +
+                          dotPacked4x8EXT(int(w1.x), int(a4)) + dotPacked4x8EXT(int(w1.y), int(a5)) +
+                          dotPacked4x8EXT(int(w1.z), int(a6)) + dotPacked4x8EXT(int(w1.w), int(a7));
+                add[q] = ssc[lr * (RANK / 32u) + b] * da * float(acc);
+            }
+            if (s == 0u) {
+                u0 += add;
+            } else if (s == 1u) {
+                u1 += add;
+            } else if (s == 2u) {
+                u2 += add;
+            } else {
+                u3 += add;
+            }
+        }
+    }
+    uint t = t0 + lane;
+    if (t < n) {
+        [[unroll]] for (uint q = 0u; q < 4u; q++) {
+            uint i = i0 + 4u * wp + q;
+            float xs = 0.0;
+            [[unroll]] for (uint s = 0u; s < HC; s++) {
+                float u = s == 0u ? u0[q] : s == 1u ? u1[q] : s == 2u ? u2[q] : u3[q];
+                uint row = s * D + i;
+                xs += p.r.v[t * p.r_stride + row] * p.scale.v[t * p.scale_stride + s] * p.gamma.v[row] * sigmoid(u);
+            }
+            p.x.v[t * p.x_stride + i] = xs / float(HC);
+        }
+    }
+}
+
 #elif defined(PROG_MATVEC_F32)
 // y = W x con W in f32 (righe di `cols` valori, multiplo di 4). Un warp per riga.
 layout(push_constant) uniform P {
@@ -550,122 +661,8 @@ void main() {
     }
 }
 
-#elif defined(PROG_GDN_STEP_B)
-// gdn_step per tutti i token del blocco in un lancio (ctl[14] del token 0 = numero dei
-// token, consecutivi da ctl[0]): lo stato della testa resta nei registri (thread = colonna
-// e metà righe, 64 valori) e si legge e scrive una volta sola. La conv prende i valori
-// grezzi delle posizioni del blocco dalle copie per token di `raw` e quelle prima del
-// blocco dall'anello, che qui si legge soltanto (lo aggiorna gdn_ring_b dopo la barriera:
-// i canali q e k di una testa chiave li leggono due gruppi).
-layout(push_constant) uniform P {
-    F32R raw;
-    F32R ba;
-    F32R conv;
-    F32R hist;
-    F32R dtb;
-    F32R a;
-    F32R norm;
-    F32 state;
-    F32W y;
-    U32R ctl;
-    float eps;
-    uint raw_stride; // float fra le copie per token
-    uint ba_stride;
-    uint y_stride;
-} p;
-
-shared float qv[S];
-shared float kv[S];
-shared float vv[S];
-shared float red[256];
-shared float dl[S];
-
-// Conv del canale `ch` per il token `k` del blocco (posizione `pos`): le 3 posizioni prima
-// dal blocco (copie per token di raw) o, se cadono prima del blocco, dall'anello (posto =
-// posizione % 4; prima della posizione 0 l'anello vale zero dopo `reset`). Gli indici si
-// contano dal token, non dalla posizione: pos − 3 in senso intero avvolgerebbe.
-float conv_b(uint ch, uint k, uint pos) {
-    float s = 0.0;
-    [[unroll]] for (uint m = 0u; m < 4u; m++) {
-        uint back = 3u - m;
-        float v = k >= back ? p.raw.v[(k - back) * p.raw_stride + ch] : p.hist.v[((pos - back) & 3u) * NR + ch];
-        s += p.conv.v[ch * 4u + m] * v;
-    }
-    return s;
-}
-
-void main() {
-    uint j = gl_WorkGroupID.x;
-    uint i = j % HK;
-    uint lid = gl_LocalInvocationID.x;
-    uint t = lid & (S - 1u);
-    uint half_ = lid >> 7;
-    uint pos0 = p.ctl.v[0];
-    uint n = p.ctl.v[14];
-    uint chq = i * S + t, chk = HK * S + i * S + t, chv = 2u * HK * S + j * S + t;
-    uint base = j * S * S + t + half_ * 64u * S;
-    float st[64];
-    [[unroll]] for (uint r = 0u; r < 64u; r++) {
-        st[r] = p.state.v[base + r * S];
-    }
-    for (uint k = 0u; k < n; k++) {
-        uint pos = pos0 + k;
-        uint ro = k * p.raw_stride;
-        if (lid < S) {
-            qv[t] = silu(conv_b(chq, k, pos));
-            vv[t] = silu(conv_b(chv, k, pos));
-        } else {
-            kv[t] = silu(conv_b(chk, k, pos));
-        }
-        barrier();
-        float qq = group_sum(lid < S ? qv[t] * qv[t] : 0.0);
-        float kk = group_sum(lid >= S ? kv[t] * kv[t] : 0.0);
-        barrier();
-        if (lid < S) {
-            qv[t] = qv[t] / sqrt(qq + 1e-6) * (1.0 / sqrt(float(S)));
-        } else {
-            kv[t] = kv[t] / sqrt(kk + 1e-6);
-        }
-        barrier();
-        uint bo = k * p.ba_stride;
-        float beta = sigmoid(p.ba.v[bo + j]);
-        float x = p.ba.v[bo + HV + j] + p.dtb.v[j];
-        float sp = x > 20.0 ? x : log(1.0 + exp(x));
-        float decay = exp(sp * p.a.v[j]);
-        float part = 0.0;
-        [[unroll]] for (uint r = 0u; r < 64u; r++) {
-            part += st[r] * decay * kv[half_ * 64u + r];
-        }
-        red[lid] = part;
-        barrier();
-        if (lid < S) {
-            dl[t] = (vv[t] - (red[t] + red[t + S])) * beta;
-        }
-        barrier();
-        float d = dl[t];
-        float o = 0.0;
-        [[unroll]] for (uint r = 0u; r < 64u; r++) {
-            float sn = st[r] * decay + kv[half_ * 64u + r] * d;
-            st[r] = sn;
-            o += sn * qv[half_ * 64u + r];
-        }
-        red[lid] = o;
-        barrier();
-        float ov = lid < S ? red[t] + red[t + S] : 0.0;
-        float ms = group_sum(ov * ov) / float(S);
-        if (lid < S) {
-            float rr = 1.0 / sqrt(ms + p.eps);
-            p.y.v[k * p.y_stride + j * S + t] = ov * rr * p.norm.v[t] * sigmoid(p.raw.v[ro + 2u * HK * S + HV * S + j * S + t]);
-        }
-        barrier(); // qv, kv, vv, red e dl servono al token successivo
-    }
-    [[unroll]] for (uint r = 0u; r < 64u; r++) {
-        p.state.v[base + r * S] = st[r];
-    }
-}
-
 #elif defined(PROG_GDN_RING_B)
-// Dopo gdn_step_b: le ultime (fino a 4) posizioni grezze del blocco nell'anello della conv
+// Dopo gdn_prep_b: le ultime (fino a 4) posizioni grezze del blocco nell'anello della conv
 // (posto = posizione % 4), un thread per canale.
 layout(push_constant) uniform P {
     F32R raw;
@@ -684,6 +681,174 @@ void main() {
     for (uint k = n > 4u ? n - 4u : 0u; k < n; k++) {
         p.hist.v[((pos0 + k) & 3u) * NR + ch] = p.raw.v[k * p.raw_stride + ch];
     }
+}
+
+#elif defined(PROG_GDN_PREP_B)
+// DeltaNet nella domanda a blocchi, prima parte (tutto quello che non dipende dallo stato):
+// un gruppo da 128 thread per (unità, token): unità 0..15 q della testa chiave (conv, SiLU,
+// norma L2, · 1/√S), 16..31 k (conv, SiLU, norma L2), 32..63 v della testa valore (conv,
+// SiLU) con β e decadimento. Uscita per token in gp: q (HK·S), k (HK·S), v (HV·S), β (HV),
+// decadimento (HV). Conv: le 3 posizioni prima dalle copie per token di `raw` o, se cadono
+// prima del blocco, dall'anello (posto = posizione % 4), che qui si legge soltanto (lo
+// aggiorna gdn_ring_b dopo la barriera); gli indici si contano dal token: pos − 3 in senso
+// intero avvolgerebbe.
+layout(push_constant) uniform P {
+    F32R raw;
+    F32R ba;
+    F32R conv;
+    F32R hist;
+    F32R dtb;
+    F32R a;
+    F32W gp;
+    U32R ctl;
+    uint raw_stride;
+    uint ba_stride;
+    uint gp_stride;
+} p;
+
+float conv_b(uint ch, uint k, uint pos) {
+    float s = 0.0;
+    [[unroll]] for (uint m = 0u; m < 4u; m++) {
+        uint back = 3u - m;
+        float v = k >= back ? p.raw.v[(k - back) * p.raw_stride + ch] : p.hist.v[((pos - back) & 3u) * NR + ch];
+        s += p.conv.v[ch * 4u + m] * v;
+    }
+    return s;
+}
+
+void main() {
+    uint u = gl_WorkGroupID.x, k = gl_WorkGroupID.y;
+    if (k >= p.ctl.v[14]) {
+        return;
+    }
+    uint pos = p.ctl.v[0] + k;
+    uint lid = gl_LocalInvocationID.x;
+    uint go = k * p.gp_stride;
+    if (u < 2u * HK) {
+        // q (u < HK) o k della testa chiave u % HK: canali i·S.. o HK·S + i·S..
+        float v = silu(conv_b(u * S + lid, k, pos));
+        float ss = group_sum(v * v);
+        float r = v / sqrt(ss + 1e-6);
+        p.gp.v[go + u * S + lid] = u < HK ? r * (1.0 / sqrt(float(S))) : r;
+    } else {
+        uint j = u - 2u * HK;
+        p.gp.v[go + 2u * HK * S + j * S + lid] = silu(conv_b(2u * HK * S + j * S + lid, k, pos));
+        if (lid == 0u) {
+            uint bo = k * p.ba_stride;
+            float x = p.ba.v[bo + HV + j] + p.dtb.v[j];
+            float sp = x > 20.0 ? x : log(1.0 + exp(x));
+            p.gp.v[go + 2u * HK * S + HV * S + j] = sigmoid(p.ba.v[bo + j]);
+            p.gp.v[go + 2u * HK * S + HV * S + HV + j] = exp(sp * p.a.v[j]);
+        }
+    }
+}
+
+#elif defined(PROG_GDN_SCAN_B)
+// DeltaNet nella domanda a blocchi, ricorrenza: un gruppo per (testa valore, 32 colonne);
+// thread = colonna (lid / 8) e 16 righe (lid % 8): lo stato resta nei registri e le somme
+// sulle 128 righe sono fra gli 8 lane della colonna (niente barriere); i dati del token
+// successivo si leggono mentre si calcola quello in corso. Uscita senza norma in y (la
+// mette gdn_out_b).
+layout(push_constant) uniform P {
+    V4R gp4;
+    F32R gp;
+    F32 state;
+    F32W y;
+    U32R ctl;
+    uint gp_stride;
+    uint y_stride;
+} p;
+
+void main() {
+    uint j = gl_WorkGroupID.x >> 2, cg = gl_WorkGroupID.x & 3u;
+    uint i = j % HK;
+    uint lid = gl_LocalInvocationID.x;
+    uint c = cg * 32u + (lid >> 3), rg = lid & 7u;
+    uint n = p.ctl.v[14];
+    uint sb = j * S * S + rg * 16u * S + c;
+    float st[16];
+    [[unroll]] for (uint r = 0u; r < 16u; r++) {
+        st[r] = p.state.v[sb + r * S];
+    }
+    // Dati del token k: q e k delle 16 righe (vec4), v della colonna, β, decadimento.
+    uint qo = (i * S + rg * 16u) >> 2, ko = (HK * S + i * S + rg * 16u) >> 2;
+    uint vo = 2u * HK * S + j * S + c, bo = 2u * HK * S + HV * S + j;
+    vec4 q0 = p.gp4.v[qo], q1 = p.gp4.v[qo + 1u], q2 = p.gp4.v[qo + 2u], q3 = p.gp4.v[qo + 3u];
+    vec4 k0 = p.gp4.v[ko], k1 = p.gp4.v[ko + 1u], k2 = p.gp4.v[ko + 2u], k3 = p.gp4.v[ko + 3u];
+    float vv = p.gp.v[vo], beta = p.gp.v[bo], decay = p.gp.v[bo + HV];
+    for (uint k = 0u; k < n; k++) {
+        uint g4 = (k + 1u < n ? k + 1u : k) * (p.gp_stride >> 2), g1 = g4 << 2;
+        vec4 nq0 = p.gp4.v[g4 + qo], nq1 = p.gp4.v[g4 + qo + 1u], nq2 = p.gp4.v[g4 + qo + 2u], nq3 = p.gp4.v[g4 + qo + 3u];
+        vec4 nk0 = p.gp4.v[g4 + ko], nk1 = p.gp4.v[g4 + ko + 1u], nk2 = p.gp4.v[g4 + ko + 2u], nk3 = p.gp4.v[g4 + ko + 3u];
+        float nv = p.gp.v[g1 + vo], nb = p.gp.v[g1 + bo], nd = p.gp.v[g1 + bo + HV];
+        float kr[16] = float[16](k0.x, k0.y, k0.z, k0.w, k1.x, k1.y, k1.z, k1.w, k2.x, k2.y, k2.z, k2.w, k3.x, k3.y, k3.z, k3.w);
+        float qr[16] = float[16](q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w, q2.x, q2.y, q2.z, q2.w, q3.x, q3.y, q3.z, q3.w);
+        float part = 0.0;
+        [[unroll]] for (uint r = 0u; r < 16u; r++) {
+            part += st[r] * kr[r];
+        }
+        part += subgroupShuffleXor(part, 1u);
+        part += subgroupShuffleXor(part, 2u);
+        part += subgroupShuffleXor(part, 4u);
+        float d = (vv - decay * part) * beta;
+        float o = 0.0;
+        [[unroll]] for (uint r = 0u; r < 16u; r++) {
+            st[r] = st[r] * decay + kr[r] * d;
+            o += st[r] * qr[r];
+        }
+        o += subgroupShuffleXor(o, 1u);
+        o += subgroupShuffleXor(o, 2u);
+        o += subgroupShuffleXor(o, 4u);
+        if (rg == 0u) {
+            p.y.v[k * p.y_stride + j * S + c] = o;
+        }
+        q0 = nq0; q1 = nq1; q2 = nq2; q3 = nq3;
+        k0 = nk0; k1 = nk1; k2 = nk2; k3 = nk3;
+        vv = nv; beta = nb; decay = nd;
+    }
+    [[unroll]] for (uint r = 0u; r < 16u; r++) {
+        p.state.v[sb + r * S] = st[r];
+    }
+}
+
+#elif defined(PROG_GDN_OUT_B)
+// DeltaNet nella domanda a blocchi, uscita: un gruppo per (2 teste valore, token): norma
+// RMS della testa con il peso e il gate sigmoide (come gdn_step), in y (f32) e in Q8_K
+// nella x del blocco (token t dal byte t · HV · S) per il prodotto d'uscita.
+layout(push_constant) uniform P {
+    F32R raw;
+    F32R norm;
+    F32 y;
+    U32W xq;
+    F32W xd;
+    I32W xs;
+    U32R ctl;
+    float eps;
+    uint raw_stride;
+    uint y_stride;
+} p;
+
+#include "q8k.glsl"
+
+void main() {
+    uint pr = gl_WorkGroupID.x, t = gl_WorkGroupID.y;
+    if (t >= p.ctl.v[14]) {
+        return;
+    }
+    uint lid = gl_LocalInvocationID.x;
+    uint j = pr * 2u + (lid >> 7), c = lid & (S - 1u);
+    uint yo = t * p.y_stride + j * S + c;
+    float o = p.y.v[yo];
+    float s = subgroupAdd(o * o);
+    if (subgroupElect()) {
+        tmp[gl_SubgroupID] = s;
+    }
+    barrier();
+    uint h0 = (lid >> 7) * 4u;
+    float ss = tmp[h0] + tmp[h0 + 1u] + tmp[h0 + 2u] + tmp[h0 + 3u];
+    float v = o / sqrt(ss / float(S) + p.eps) * p.norm.v[c] * sigmoid(p.raw.v[t * p.raw_stride + 2u * HK * S + HV * S + j * S + c]);
+    p.y.v[yo] = v;
+    quant_block(t * (HV * S / 256u) + pr, v, true, p.xq, p.xd, p.xs);
 }
 
 #elif defined(PROG_QSA_PREP)
@@ -710,6 +875,16 @@ layout(push_constant) uniform P {
     F32W pooled;
     U32R ctl;
     float eps;
+#ifdef BATCH
+    uint ctl_stride; // parole fra i ctl dei token
+    uint qg_stride;  // passi (float) fra le copie per token
+    uint k_stride;
+    uint v_stride;
+    uint iq_stride;
+    uint ik_stride;
+    uint qh_stride;
+    uint iqh_stride;
+#endif
 } p;
 
 shared float hv[HD];
@@ -741,6 +916,63 @@ float norm_rope(float val, uint n, float w, uvec3 pos) {
     return r;
 }
 
+#ifdef BATCH
+// Tutti i token del blocco: gruppo (g, t) per g < 22 come qsa_prep per il token t (posizioni
+// dal suo ctl); g = 22: blocco da 4 celle y dell'indicizzatore dal blocco della prima
+// posizione: se completo, media delle chiavi grezze (arrotondate a f16) dei token del blocco
+// o, per le posizioni prima, della coda, poi norma e RoPE alla prima cella → pooled. La coda
+// la aggiorna qsa_tail_b dopo la barriera (qui si legge soltanto).
+void main() {
+    uint g = gl_WorkGroupID.x, y = gl_WorkGroupID.y;
+    uint lid = gl_LocalInvocationID.x;
+    uint n = p.ctl.v[14], pos0 = p.ctl.v[0];
+    if (g < NH + NKV + IH) {
+        uint t = y;
+        if (t >= n) {
+            return;
+        }
+        uint co = t * p.ctl_stride;
+        uint pos = p.ctl.v[co];
+        uvec3 p3 = uvec3(p.ctl.v[co + 8u], p.ctl.v[co + 9u], p.ctl.v[co + 10u]);
+        if (g < NH) {
+            float r = norm_rope(p.qg.v[t * p.qg_stride + g * 2u * HD + lid], HD, p.qn.v[lid], p3);
+            p.qh.v[t * p.qh_stride + g * HD + lid] = r;
+        } else if (g < NH + NKV) {
+            uint h = g - NH;
+            float r = norm_rope(p.k.v[t * p.k_stride + h * HD + lid], HD, p.kn.v[lid], p3);
+            uint o = pos * NKV * HD + h * HD + lid;
+            p.kc.v[o] = float16_t(r);
+            p.vc.v[o] = float16_t(p.v.v[t * p.v_stride + h * HD + lid]);
+        } else {
+            uint h = g - NH - NKV;
+            float x = lid < ID ? p.iq.v[t * p.iq_stride + h * ID + lid] : 0.0;
+            float r = norm_rope(x, ID, lid < ID ? p.iqn.v[lid] : 0.0, p3);
+            if (lid < ID) {
+                p.iqh.v[t * p.iqh_stride + h * ID + lid] = r;
+            }
+        }
+    } else {
+        uint b = pos0 / BLK + y;
+        if (b * BLK + BLK - 1u > pos0 + n - 1u) {
+            return;
+        }
+        float m = 0.0;
+        if (lid < ID) {
+            for (uint s = 0u; s < BLK; s++) {
+                uint ps = b * BLK + s;
+                m += ps >= pos0 ? float(float16_t(p.ik.v[(ps - pos0) * p.ik_stride + lid])) : p.tail.v[(ps % BLK) * ID + lid];
+            }
+            m /= float(BLK);
+        }
+        uint co = (b * BLK + BLK - 1u - pos0) * p.ctl_stride;
+        uvec3 pb3 = uvec3(p.ctl.v[co + 11u], p.ctl.v[co + 12u], p.ctl.v[co + 13u]);
+        float r = norm_rope(m, ID, lid < ID ? p.ikn.v[lid] : 0.0, pb3);
+        if (lid < ID) {
+            p.pooled.v[b * ID + lid] = r;
+        }
+    }
+}
+#else
 void main() {
     uint g = gl_WorkGroupID.x;
     uint lid = gl_LocalInvocationID.x;
@@ -785,6 +1017,28 @@ void main() {
                 p.pooled.v[b * ID + lid] = r;
             }
         }
+    }
+}
+#endif
+
+#elif defined(PROG_QSA_TAIL_B)
+// Dopo qsa_prep_b: chiavi grezze (f16) delle posizioni del blocco da 4 celle in corso alla
+// fine della domanda nella coda (posto = posizione % 4), come le lascia qsa_prep.
+layout(push_constant) uniform P {
+    F32R ik;
+    F32W tail;
+    U32R ctl;
+    uint ik_stride;
+} p;
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    if (lid >= ID) {
+        return;
+    }
+    uint pos0 = p.ctl.v[0], last = pos0 + p.ctl.v[14] - 1u;
+    for (uint ps = max(pos0, last / BLK * BLK); ps <= last; ps++) {
+        p.tail.v[(ps % BLK) * ID + lid] = float(float16_t(p.ik.v[(ps - pos0) * p.ik_stride + lid]));
     }
 }
 

@@ -74,7 +74,7 @@ done
 NAK_DEFINES="-DPROG_MATVEC_F16 -DROWS=4 -DBATCH" nak "$dir/inferenza.comp" "$out/matvec_f16_b"
 NAK_DEFINES="-DUNROLL=2 -DBATCH" nak "$dir/matvec_q8.comp" "$out/matvec_q8_b"
 # Qwen4-35B-A3B (qwen4exp): gpu/nvidia/qwen4.comp; varianti _f32 con i pesi in f32 (dal BF16).
-for prog in q4_embed hc_down hc_prep_b hc_up matvec_f32 gdn_step gdn_step_b gdn_ring_b qsa_prep qsa_score qsa_attn qsa_combine moe_route matvec_q4k_sel moe_down ple_mix; do
+for prog in q4_embed hc_down hc_prep_b hc_up matvec_f32 gdn_step gdn_ring_b qsa_prep qsa_score qsa_attn qsa_combine moe_route matvec_q4k_sel moe_down ple_mix; do
     def=$(tr '[:lower:]' '[:upper:]' <<<"$prog")
     NAK_DEFINES="-DPROG_$def" nak "$dir/qwen4.comp" "$out/$prog"
 done
@@ -93,6 +93,14 @@ done
 # Domanda a blocchi di Qwen4, esperti raggruppati: scelta per tutti i token, gruppi per
 # esperto, gate/up e down letti una volta per blocco (un programma per formato), uscita.
 NAK_DEFINES="-DPROG_MOE_ROUTE -DBATCH" nak "$dir/qwen4.comp" "$out/moe_route_b"
+# Lettura HC, DeltaNet e preparazione QSA della domanda a blocchi.
+for prog in hc_up_b gdn_scan_b gdn_out_b; do
+    def=$(tr '[:lower:]' '[:upper:]' <<<"$prog")
+    NAK_DEFINES="-DPROG_$def" nak "$dir/qwen4.comp" "$out/$prog"
+done
+NAK_DEFINES="-DPROG_GDN_PREP_B -DWG=128" nak "$dir/qwen4.comp" "$out/gdn_prep_b"
+NAK_DEFINES="-DPROG_QSA_PREP -DBATCH" nak "$dir/qwen4.comp" "$out/qsa_prep_b"
+NAK_DEFINES="-DPROG_QSA_TAIL_B -DWG=128" nak "$dir/qwen4.comp" "$out/qsa_tail_b"
 for prog in moe_group_b moe_fin_b moe_sel_b_q4k moe_down_b_q4k; do
     def=$(tr '[:lower:]' '[:upper:]' <<<"$prog")
     NAK_DEFINES="-DPROG_$def" nak "$dir/qwen4.comp" "$out/$prog"
