@@ -329,7 +329,11 @@ pub(super) fn fwsec_from_prom(bar0: u64) -> Result<Fwsec, String> {
         return Err(format!("nessuna firma FWSEC per il fusibile {:#x} (versioni {:#x})", fuse_raw, sig_versions));
     }
     let idx = (sig_versions & (v - 1)).count_ones() as usize;
-    let sig = &rom[d + 44 + idx * 384..d + 44 + (idx + 1) * 384];
+    // Dentro le firme del descrittore e dentro la ROM (il VBIOS è un dato della scheda).
+    let sig = rom
+        .get(d + 44 + idx * 384..d + 44 + (idx + 1) * 384)
+        .filter(|_| idx < nsig)
+        .ok_or_else(|| format!("firma FWSEC {} fuori dal descrittore ({} firme)", idx, nsig))?;
     buf.put(dmem + pkc_off as usize, sig);
     let note = format!(
         "immagini {}; espansione {:#x}; tabella falcon a {:#x} ({} voci), voce {} (app {:#x}), descrittore v3 a {:#x}: IMEM {:#x}, DMEM {:#x}, firma in DMEM a {:#x}, microcodice {}, engine {:#x}; fusibile {:#x} = {:#x} -> firma {} di {}; DMEM mapper a {:#x}, comandi a {:#x}",

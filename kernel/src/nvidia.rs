@@ -619,6 +619,10 @@ fn start_gpu() {
 /// l'ultimo modello si ricarica (archivio dell'SSD).
 fn reset_gpu() -> Result<String, String> {
     let t0 = crate::arch::cpu::rdtsc();
+    // Solo Ada: altrove il modello non va tolto (non si potrebbe ricaricare sulla GPU).
+    if !gsp::is_ada() {
+        return Err(String::from("riavvio di GSP-RM senza riavviare il PC solo sulle Ada (RTX 40)"));
+    }
     crate::ai::unload_for_gpu_reset();
     let mut out = alloc::vec![gsp::unload()?];
     for (name, f) in [("gsp", gsp::boot as fn() -> Result<String, String>), ("info", gsp::info), ("calcolo", gsp::compute_test)] {
@@ -700,8 +704,15 @@ const NVDM_TYPE_CAPS_QUERY: u8 = 0x16;
 const NVDM_TYPE_CLOCK_BOOST: u8 = 0x20;
 
 fn wr(bar0: u64, off: u64, v: u32) {
-    unsafe { core::ptr::write_volatile((bar0 + off) as *mut u32, v) }
+    // I registri stanno nei 16 MiB del BAR0 (gli indirizzi dei comandi del sequencer vengono
+    // dal firmware: niente scritture fuori).
+    if off < BAR0_LEN {
+        unsafe { core::ptr::write_volatile((bar0 + off) as *mut u32, v) }
+    }
 }
+
+/// Dimensione del BAR0 (registri) delle GPU NVIDIA supportate.
+const BAR0_LEN: u64 = 16 << 20;
 
 /// Manda un messaggio all'FSP in un solo pacchetto: intestazione MCTP (inizio e
 /// fine del messaggio, sequenza 0), intestazione NVDM (tipo PCI del fornitore,
@@ -789,6 +800,9 @@ pub(crate) fn rd_bar0(bar0: u64, off: u64) -> u32 {
 }
 
 fn rd(bar0: u64, off: u64) -> u32 {
+    if off >= BAR0_LEN {
+        return 0xffff_ffff;
+    }
     unsafe { read_volatile((bar0 + off) as *const u32) }
 }
 
@@ -954,7 +968,8 @@ fn bit_tokens(rom: &[u8]) -> Option<(u16, Vec<(u8, u8, u16, u16)>)> {
 pub fn explore(pci: &Pci) {
     let caps = CAPTURE.lock().clone();
     let mut report = Vec::new();
-    for c in caps {
+    // La prima scheda dell'elenco è quella del driver (`capture`): chip e VBIOS sono i suoi.
+    for (ci, c) in caps.into_iter().enumerate() {
         let d = c.dev;
         let line = |report: &mut Vec<String>, s: String| {
             crate::info!("{}", s);
@@ -1042,7 +1057,7 @@ pub fn explore(pci: &Pci) {
         let range = rd(bar0, NV_PFB_PRI_MMU_LOCAL_MEMORY_RANGE);
         let range_mib = ((range >> 4) & 0x3f) << (range & 0xf);
         let gfw = rd(bar0, NV_PGC6_AON_SECURE_SCRATCH_GROUP_05_0_GFW_BOOT);
-        {
+        if ci == 0 {
             let mut c = CHIP.lock();
             if c.is_empty() {
                 *c = chip_name(arch, imp);
@@ -1139,7 +1154,9 @@ pub fn explore(pci: &Pci) {
             }
             None => line(&mut report, String::from("Tabella BIT non trovata")),
         }
-        *VBIOS.lock() = rom;
+        if ci == 0 {
+            *VBIOS.lock() = rom;
+        }
     }
     *REPORT.lock() = report.join("\n");
 }

@@ -1360,7 +1360,12 @@ fn sys_words(b: &Buf, n: usize) -> Vec<u32> {
 
 /// Dopo lo scaricamento di GSP-RM: niente canale di calcolo e allocatore della VRAM da capo
 /// (i modelli sulla GPU sono già stati tolti).
+/// Il programma di prova del passo "calcolo" ha dato i valori giusti: il canale si può usare
+/// per i modelli (un canale che ha fallito la prova resta solo per le indagini).
+pub static CHANNEL_OK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 pub(super) fn forget() {
+    CHANNEL_OK.store(false, core::sync::atomic::Ordering::SeqCst);
     *GPU.lock() = None;
     STARTED_GR.store(false, core::sync::atomic::Ordering::SeqCst);
     *mem::VRAM.lock() = None;
@@ -1405,6 +1410,7 @@ pub(super) fn compute_test() -> Result<String, String> {
     })();
     let events = core::mem::take(&mut gpu.events);
     *GPU.lock() = Some(gpu);
+    CHANNEL_OK.store(res.is_ok(), core::sync::atomic::Ordering::SeqCst);
     let ev = if events.is_empty() { String::new() } else { format!("; eventi: {}", events.join(" | ")) };
     match res {
         Ok(m) => {

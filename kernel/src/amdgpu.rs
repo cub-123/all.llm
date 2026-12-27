@@ -149,8 +149,9 @@ fn vbios_info(rom: &[u8]) -> String {
         return format!("VBIOS di {} KiB senza tabelle ATOM", rom.len() >> 10);
     }
     let text = |o: usize| -> String {
-        let end = rom[o.min(rom.len())..].iter().position(|&c| c == 0 || c == b'\r' || c == b'\n').unwrap_or(0).min(80);
-        String::from_utf8_lossy(&rom[o..o + end]).trim().into()
+        let s = rom.get(o..).unwrap_or(&[]);
+        let end = s.iter().position(|&c| c == 0 || c == b'\r' || c == b'\n').unwrap_or(0).min(80);
+        String::from_utf8_lossy(&s[..end]).trim().into()
     };
     let boot_msg = text(u16at(hdr + 0x10));
     let data_tables = u16at(hdr + 0x20);
@@ -1319,6 +1320,11 @@ pub fn step(name: &str) -> bool {
         "modello" => crate::ai::gpu_test(),
         "modello-bias" => crate::ai::gpu_test_bias(),
         "salva" => step_save(),
+        // Le prove che riscrivono la VRAM non vanno con un modello caricato sulla scheda (il
+        // token successivo eseguirebbe lo schema di prova come comandi).
+        "vram" | "sporca" if llm::MODEL_VRAM[SEL.load(core::sync::atomic::Ordering::Relaxed)].load(core::sync::atomic::Ordering::Relaxed) != 0 => {
+            Err(String::from("c'è un modello caricato su questa scheda: prima scaricalo (eliminalo dalla memoria o carica un altro modello sulla CPU)"))
+        }
         "vram" => step_vram_test(),
         "sporca" => step_dirty(),
         "vram-campioni" => step_vram_samples(),
@@ -2630,7 +2636,15 @@ fn le32(b: &[u8], o: usize) -> u32 {
 /// Tabella PowerPlay v1 (Tonga/Polaris, pptable_v1_0.h).
 fn read_powerplay(a: &crate::atom::Atom) -> Result<PowerPlay, String> {
     let (pp, frev, _crev) = a.data_table(crate::atom::data::POWERPLAY_INFO).ok_or("tabella PowerPlay assente")?;
-    let b = a.bios();
+    // Gli spostamenti vengono dal VBIOS (dati della scheda): una copia con 128 KiB di zeri in
+    // fondo fa leggere 0 invece di andare oltre la fine (gli indici arrivano al massimo a
+    // pp + 64 KiB + 255 voci).
+    let mut padded = a.bios().to_vec();
+    padded.resize(padded.len() + (128 << 10), 0);
+    let b = &padded[..];
+    if pp >= a.bios().len() {
+        return Err(String::from("tabella PowerPlay fuori dal VBIOS"));
+    }
     if frev < 7 {
         return Err(format!("tabella PowerPlay di formato {} non gestito", frev));
     }

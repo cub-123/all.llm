@@ -737,7 +737,9 @@ impl Atom {
                 break;
             }
             e.ops += 1;
-            if e.ops % 4096 == 0 && crate::arch::cpu::elapsed_us(t0) > 5_000_000 {
+            // Il tempo si guarda a ogni operazione: con le attese (fino a 255 ms) e le chiamate
+            // ad altre tabelle, ogni 4096 operazioni voleva dire minuti di ciclo principale fermo.
+            if crate::arch::cpu::elapsed_us(t0) > 5_000_000 {
                 result = Err(format!("tabella {} ferma in un ciclo a {:#x}", index, ptr));
                 break;
             }

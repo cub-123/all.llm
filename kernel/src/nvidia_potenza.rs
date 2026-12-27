@@ -131,6 +131,15 @@ pub(super) fn init(rpc: &mut Rpc, out: &mut Vec<String>) {
     });
 }
 
+/// GSP-RM scaricato (riavvio senza riavviare il PC): la pagina dei sensori non la aggiorna più
+/// nessuno; il GSP-RM nuovo ne riceverà un'altra (`init_sensors`).
+pub(super) fn forget_sensors() {
+    let pa = RUSD_PA.swap(0, Relaxed);
+    if pa != 0 {
+        crate::phys::free(pa, PAGE);
+    }
+}
+
 fn init_sensors(rpc: &mut Rpc) -> Result<(), String> {
     if RUSD_PA.load(Relaxed) != 0 {
         return Ok(());

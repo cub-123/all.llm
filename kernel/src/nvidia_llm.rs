@@ -1277,7 +1277,7 @@ impl Drop for NvModel {
 
 /// Il canale di calcolo è pronto (passo "calcolo" fatto): si possono caricare modelli.
 pub fn ready() -> bool {
-    GPU.lock().is_some()
+    GPU.lock().is_some() && canale::CHANNEL_OK.load(core::sync::atomic::Ordering::SeqCst)
 }
 
 fn sys_buf(gpu: &mut Gpu, len: u64) -> Result<(Buf, u64), String> {
@@ -1367,8 +1367,13 @@ fn plan(m: &Model, ctx: usize, exact: bool, free: u64) -> Result<NvPlan, String>
     // Margine per programmi, buffer di lavoro, tabelle e frammentazione.
     let avail = free.saturating_sub(256 << 20);
     let tied = m.output.data.as_ptr() == m.tok_embd.data.as_ptr();
-    let out_w = mat_bytes(&m.output) + (64 << 10);
-    let embd_w = if tied { Some(0) } else { Some(mat_bytes(&m.tok_embd)).filter(|&b| b > 0) };
+    // L'embedding in Q2_K, Q3_K, IQ4_XS o Q5_K va nella VRAM come copia in Q8_0 (vedi
+    // `build_inner`), anche come uscita se le matrici sono legate.
+    let q8 = matches!(m.tok_embd.ty, GgmlType::Q2K | GgmlType::Q3K | GgmlType::IQ4XS | GgmlType::Q5K);
+    let n_embd_vals = (m.tok_embd.rows * m.tok_embd.cols) as u64;
+    let embd_bytes = if q8 { n_embd_vals + n_embd_vals / 8 } else { mat_bytes(&m.tok_embd) };
+    let out_w = if tied { embd_bytes } else { mat_bytes(&m.output) } + (64 << 10);
+    let embd_w = if tied { Some(0) } else { Some(embd_bytes).filter(|&b| b > 0) };
     let layers: Vec<Option<u64>> = m.layers.iter().map(layer_bytes).collect();
     let kv_dim = (c.n_head_kv * c.head_dim) as u64;
     // K e V per strato e posizione: f16, oppure int8 con una scala f32 ogni 32 valori.
@@ -2051,7 +2056,9 @@ fn build_inner(
     let special = c.embd_norm || c.swa > 0 || c.rope_swa_only || c.logit_scale != 1.0 || c.softcap > 0.0
         || m.layers.iter().any(|l| l.attn_gate.is_some() || l.attn_post_norm.is_some() || l.ffn_post_norm.is_some());
     // Q2_K, Q3_K, IQ4_XS: niente programmi a piastrelle.
-    let single = output.kind.single_only() || layers_g.iter().any(|l| l.w.iter().any(|w| w.kind.single_only()));
+    // (anche il gate dell'attenzione di Muse-Glimmer, che non sta in `w`)
+    let single = output.kind.single_only()
+        || layers_g.iter().any(|l| l.w.iter().any(|w| w.kind.single_only()) || l.gate.as_ref().is_some_and(|w| w.kind.single_only()));
     let _ = special;
     let (batch, batch_note) = match (cpu_embed, tok) {
         _ if single => (None, String::from("non ancora per i formati Q2_K, Q3_K, Q5_K e IQ4_XS")),
@@ -2303,6 +2310,13 @@ fn build_batch_inner(b: &BatchCtx, gpu: &mut Gpu, vram: &mut VramSet, sysl: &mut
         for (w, dst, site) in proj {
             let (n, args, gr) = mm(&w, xb, dst, site);
             call(&mut cmds, &mut arena, n, args, gr, false)?;
+        }
+        // I bias si sommano a Q, K, V: prima devono finire i prodotti che li scrivono (i lanci
+        // dello stesso lavoro si sovrappongono), come nella lista di un token.
+        if lg.bias.iter().any(Option::is_some) {
+            if let Some(last) = cmds.last_mut() {
+                last.1 = true;
+            }
         }
         for (dst, bias) in [(q, lg.bias[0]), (k, lg.bias[1]), (v, lg.bias[2])] {
             if let Some((at, len)) = bias {

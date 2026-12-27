@@ -241,11 +241,17 @@ impl Buf {
     fn w8(&self, off: usize, v: u8) {
         self.bytes()[off] = v;
     }
+    // Scritture a parole solo dentro il buffer (le posizioni possono venire da dati della
+    // scheda, come il VBIOS).
     fn w32(&self, off: usize, v: u32) {
-        unsafe { core::ptr::write_volatile((self.pa + off as u64) as *mut u32, v) }
+        if off + 4 <= self.len as usize {
+            unsafe { core::ptr::write_volatile((self.pa + off as u64) as *mut u32, v) }
+        }
     }
     fn w64(&self, off: usize, v: u64) {
-        unsafe { core::ptr::write_volatile((self.pa + off as u64) as *mut u64, v) }
+        if off + 8 <= self.len as usize {
+            unsafe { core::ptr::write_volatile((self.pa + off as u64) as *mut u64, v) }
+        }
     }
     fn r32(&self, off: usize) -> u32 {
         unsafe { core::ptr::read_volatile((self.pa + off as u64) as *const u32) }
@@ -522,6 +528,12 @@ impl Rpc {
 
     /// RPC sincrono: manda e aspetta la risposta con la stessa funzione.
     fn call(&mut self, function: u32, params: &[u8], counted: usize) -> Result<Msg, String> {
+        self.call_if(function, params, counted, &|_| true)
+    }
+
+    /// Come `call`, ma la risposta deve soddisfare anche `ours` (le risposte della stessa
+    /// funzione arrivate in ritardo a una richiesta precedente si scartano).
+    fn call_if(&mut self, function: u32, params: &[u8], counted: usize, ours: &dyn Fn(&Msg) -> bool) -> Result<Msg, String> {
         // Un RPC più grande di un elemento della coda si manda a pezzi: il primo con la
         // funzione vera, gli altri come record di continuazione; la risposta torna con lo
         // stesso numero di record (come il Kernel RM per i controlli).
@@ -542,7 +554,7 @@ impl Rpc {
         } else {
             self.send(function, params, counted, true)?;
         }
-        let m = self.wait_reply(function)?;
+        let m = self.wait_reply(function, ours)?;
         if records == 0 {
             return Ok(m);
         }
@@ -567,14 +579,18 @@ impl Rpc {
         let mut got = 0;
         let t0 = crate::arch::cpu::rdtsc();
         while got < records {
+            // Il tempo si controlla a ogni giro: anche un flusso continuo di eventi non deve
+            // tenere fermo il ciclo principale.
+            if crate::arch::cpu::elapsed_us(t0) > 10_000_000 {
+                return Err(format!("RPC {}: {} record di continuazione su {} entro 10 s", m.function, got, records));
+            }
             match self.recv() {
-                None => {
-                    if crate::arch::cpu::elapsed_us(t0) > 10_000_000 {
-                        return Err(format!("RPC {}: {} record di continuazione su {} entro 10 s", m.function, got, records));
+                None => crate::arch::cpu::delay_us(50),
+                Some(Err(e)) => {
+                    if self.notes.len() < 32 {
+                        self.notes.push(e);
                     }
-                    crate::arch::cpu::delay_us(50);
                 }
-                Some(Err(e)) => self.notes.push(e),
                 Some(Ok(c)) if c.function == FN_CONTINUATION_RECORD => {
                     data.extend_from_slice(c.params());
                     got += 1;
@@ -593,24 +609,34 @@ impl Rpc {
         Ok(m)
     }
 
-    /// Aspetta la risposta all'RPC `function` (gli eventi che arrivano nel frattempo
-    /// finiscono nelle note).
-    fn wait_reply(&mut self, function: u32) -> Result<Msg, String> {
+    /// Aspetta la risposta all'RPC `function` che soddisfa `ours` (gli eventi che arrivano
+    /// nel frattempo finiscono nelle note; le risposte della stessa funzione che non sono
+    /// nostre, arrivate dopo il tempo massimo di una richiesta precedente, si scartano).
+    fn wait_reply(&mut self, function: u32, ours: &dyn Fn(&Msg) -> bool) -> Result<Msg, String> {
         let t0 = crate::arch::cpu::rdtsc();
         loop {
+            // Il tempo si controlla a ogni giro: anche un flusso continuo di eventi non deve
+            // tenere fermo il ciclo principale.
+            if crate::arch::cpu::elapsed_us(t0) > 10_000_000 {
+                return Err(format!(
+                    "nessuna risposta all'RPC {} entro 10 s (MAILBOX0 {:#x}, lockdown {})",
+                    function,
+                    rd(self.bar0, GSP_MAILBOX0),
+                    self.lockdown
+                ));
+            }
             match self.recv() {
-                None => {
-                    if crate::arch::cpu::elapsed_us(t0) > 10_000_000 {
-                        return Err(format!(
-                            "nessuna risposta all'RPC {} entro 10 s (MAILBOX0 {:#x}, lockdown {})",
-                            function,
-                            rd(self.bar0, GSP_MAILBOX0),
-                            self.lockdown
-                        ));
+                None => crate::arch::cpu::delay_us(50),
+                Some(Err(e)) => {
+                    if self.notes.len() < 32 {
+                        self.notes.push(e);
                     }
-                    crate::arch::cpu::delay_us(50);
                 }
-                Some(Err(e)) => self.notes.push(e),
+                Some(Ok(m)) if m.function == function && !ours(&m) => {
+                    if self.notes.len() < 32 {
+                        self.notes.push(format!("risposta all'RPC {} di una richiesta precedente scartata", function));
+                    }
+                }
                 Some(Ok(m)) if m.function == function => {
                     if m.result != 0 {
                         return Err(format!("RPC {} rifiutato da GSP-RM (rpc_result {:#x})", function, m.result));
@@ -635,7 +661,12 @@ impl Rpc {
             p.extend_from_slice(&v.to_le_bytes());
         }
         p.extend_from_slice(params);
-        let m = self.call(FN_GSP_RM_CONTROL, &p, p.len())?;
+        // La risposta riporta client, oggetto e comando della richiesta.
+        let ours = |m: &Msg| {
+            let r = m.params();
+            le32(r, 0) as u32 == h_client && le32(r, 4) as u32 == h_object && le32(r, 8) as u32 == cmd
+        };
+        let m = self.call_if(FN_GSP_RM_CONTROL, &p, p.len(), &ours)?;
         let r = m.params();
         let status = le32(r, 0x0c) as u32;
         if status != 0 {
@@ -741,7 +772,8 @@ fn system_info(d: &PciDevice, p: &PciInfo, notify_pa: u64, boost: bool, pci_mirr
 fn run_sequencer(bar0: u64, params: &[u8]) -> Result<usize, String> {
     let w = |i: usize| le32(params, i * 4) as u32;
     let (size, end) = (w(0) as usize, w(1) as usize);
-    if size == 0 || end >= size {
+    // I comandi devono stare nel messaggio ricevuto (le parole oltre la fine varrebbero 0).
+    if size == 0 || end >= size || 10 + end > params.len() / 4 {
         return Err(String::from("sequencer: buffer non valido"));
     }
     let mut save = [0u32; 8];
@@ -859,6 +891,7 @@ pub(super) fn unload() -> Result<String, String> {
     }
     let mut notes: Vec<String> = Vec::new();
     let t0 = crate::arch::cpu::rdtsc();
+    let mut queues = None;
     let taken = RPC.lock().take();
     if let Some(mut rpc) = taken {
         // bInPMTransition = 0, bGc6Entering = 0, newLevel = GPU_STATE_FLAGS_FAST_UNLOAD
@@ -872,9 +905,16 @@ pub(super) fn unload() -> Result<String, String> {
         }
         let halted = crate::drivers::mmio::wait_until(2_000_000, || rd(bar0, GSP_MAILBOX0) == 0x8000_0000);
         notes.push(format!("GSP {} (MAILBOX0 {:#x})", if halted { "ferma" } else { "non ferma entro 2 s" }, rd(bar0, GSP_MAILBOX0)));
-        crate::phys::free(rpc.queues.pa, rpc.queues.len);
+        // Le code si liberano solo dopo il reset del falcon (FWSEC-SB): una GSP ancora in
+        // funzione ci scriverebbe dentro. Se qualcosa va storto restano (memoria persa).
+        queues = Some((rpc.queues.pa, rpc.queues.len));
     }
     notes.push(fwsec::run_sb(bar0, &fwsec::fwsec_from_prom(bar0)?)?);
+    if let Some((pa, len)) = queues {
+        crate::phys::free(pa, len);
+    }
+    // La pagina dei sensori la scriveva il GSP-RM di prima: quello nuovo ne avrà una sua.
+    potenza::forget_sensors();
     // La GSP è ferma (falcon reimpostato da FWSEC-SB): i buffer del suo avvio si liberano.
     let bufs = core::mem::take(&mut *BOOT_BUFS.lock());
     let freed: u64 = bufs.iter().map(|b| b.1).sum();
@@ -904,7 +944,7 @@ pub(super) fn boot() -> Result<String, String> {
     if RPC.lock().is_some() {
         return Ok(String::from("GSP-RM già avviato"));
     }
-    if STARTED.swap(true, core::sync::atomic::Ordering::SeqCst) {
+    if STARTED.load(core::sync::atomic::Ordering::SeqCst) {
         return Err(String::from("avvio del GSP già tentato: dopo un tentativo serve un riavvio del PC"));
     }
     let caps = CAPTURE.lock().clone();
@@ -958,6 +998,11 @@ pub(super) fn boot() -> Result<String, String> {
     let gsp = mem_file(FW_GSP)?;
     let gsecs = elf_sections(gsp)?;
     let fwimage = elf_section(&gsecs, ".fwimage")?;
+    // Controlli finiti (chip, FSP, firmware): da qui si tocca la GPU, e un secondo tentativo
+    // richiede un riavvio del PC.
+    if STARTED.swap(true, core::sync::atomic::Ordering::SeqCst) {
+        return Err(String::from("avvio del GSP già tentato: dopo un tentativo serve un riavvio del PC"));
+    }
     let gsig = elf_section(&gsecs, if fsp { ".fwsignature_gb20x" } else { ".fwsignature_ad10x" })?;
     let bl = mem_file(FW_BOOTLOADER)?;
     let (desc, data_off, data_size) = (le32(bl, 12) as usize, le32(bl, 16) as usize, le32(bl, 20) as usize);
@@ -1204,6 +1249,7 @@ pub(super) fn boot() -> Result<String, String> {
         let h = |k: usize| rpc.queues.r32(STATQ + k * 4);
         h(0) == 0 && h(1) == QUEUE_SIZE as u32 && h(2) == MSG_SIZE as u32 && h(6) >= 0x20 && h(7) >= 0x20 && h(7) < h(1)
             && h(3) == (h(1) - h(7)) / h(2)
+            && h(3) > 0
     };
     if !crate::drivers::mmio::wait_until(15_000_000, linked) {
         return Err(diag(&rpc, "la GSP non prepara la coda di stato"));
@@ -1314,7 +1360,6 @@ pub(super) fn info() -> Result<String, String> {
     let fb = le64(&si, 0x4c8);
     mem::VRAM_TOTAL.store(fb, core::sync::atomic::Ordering::Relaxed);
     let (hic, hid, his) = (le32(&si, 0x640) as u32, le32(&si, 0x644) as u32, le32(&si, 0x648) as u32);
-    rpc.internal = Some((hic, his));
     let uuid: String = si[0x24..0x34].iter().map(|b| format!("{:02x}", b)).collect();
     let nreg = (le32(&si, 0x158) as usize).min(16);
     let regions: Vec<String> = (0..nreg)
@@ -1367,6 +1412,8 @@ pub(super) fn info() -> Result<String, String> {
     rpc.alloc(H_CLIENT, H_CLIENT, H_DEVICE, 0x80, &dev).map_err(|e| format!("device: {}", e))?;
     rpc.alloc(H_CLIENT, H_DEVICE, H_SUBDEVICE, 0x2080, &[0u8; 4]).map_err(|e| format!("subdevice: {}", e))?;
     out.push(String::from("oggetti RM: client, device e subdevice creati"));
+    // Da qui il passo è fatto (una seconda chiamata risponde "già pronti").
+    rpc.internal = Some((hic, his));
 
     match rpc.control(H_CLIENT, H_SUBDEVICE, 0x2080_3601, &[0u8; 0x48]) {
         Ok(c) => out.push(format!("firmware GSP-RM {}", cstr(&c[6..0x46]))),

@@ -284,8 +284,9 @@ impl Vmm {
             let v = va + p * PAGE;
             let pt = self.table(lvl_pt(), v)?;
             put64(pt + index(lvl_pt(), v) * 8, entry(pa + p * PAGE, flags));
+            // Anche se una pagina dopo fallisce, quelle già scritte vanno invalidate nel TLB.
+            self.dirty = true;
         }
-        self.dirty = true;
         Ok(())
     }
 
