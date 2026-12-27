@@ -33,8 +33,14 @@ impl NetConsole {
         super::ipv4().unwrap_or(self.src.ip)
     }
 
-    /// Aggiunge testo; i pacchetti partono con `flush`.
+    /// Aggiunge testo; i pacchetti partono con `flush`. Con l'accesso configurato la console
+    /// di rete tace: il broadcast UDP arriva a chiunque sulla rete locale (il registro resta
+    /// all'amministratore in `/api/registro`).
     pub fn push(&mut self, s: &str) {
+        if self.enabled && crate::accessi::configured() {
+            self.enabled = false;
+            self.buf.clear();
+        }
         if self.enabled {
             self.buf.extend_from_slice(s.as_bytes());
             if self.buf.len() >= 16 * 1024 {

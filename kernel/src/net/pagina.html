@@ -215,7 +215,7 @@ const mib = b => b >= 1073741824 ? (b / 1073741824).toFixed(1).replace('.', ',')
 const parte = n => { const m = /-(\d{5})-of-(\d{5})\.gguf$/.exec(n); return m && +m[2] > 1 ? [+m[1], +m[2]] : null; };
 // Moduli visivi (mmproj): non si caricano da soli, li prende il modello di testo adatto.
 const mmproj = n => /^mmproj/i.test(n) && n.endsWith('.gguf');
-const esc = s => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 function dur(s) { const h = Math.floor(s/3600), m = Math.floor(s/60)%60; return (h ? h+' h ' : '') + m + ' min ' + (s%60) + ' s'; }
 let loaded = null, busy = false, history = [], stato = {};
 
@@ -674,11 +674,12 @@ const APP_BRIDGE = "<script>(()=>{let n=0;const w=new Map();addEventListener('me
   "window.allm=Object.freeze({chat:(messages,o={})=>call('chat',{messages,temperature:o.temperature,maxTokens:o.maxTokens,stream:typeof o.onToken==='function'},o.onToken)," +
   "storage:Object.freeze({get:k=>call('get',{key:String(k)}),set:(k,v)=>call('set',{key:String(k),value:v===undefined?null:v}),remove:k=>call('set',{key:String(k),value:null}),keys:()=>call('keys',{})})," +
   "info:()=>call('info',{})})})();<\/script>";
+// La regola CSP e il ponte vanno sempre per primi: un <head> già aperto prima ignorerebbe
+// gli elementi che seguono, mentre doctype, <html> e <head> dell'app dopo il nostro </head>
+// si ignorano e il loro contenuto finisce nella nostra intestazione, dopo la regola.
 function appDoc(code) {
-  const head = '<meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="' + APP_CSP + '">' + APP_BRIDGE;
-  const m = code.match(/<head[^>]*>/i);
-  return m ? code.slice(0, m.index + m[0].length) + head + code.slice(m.index + m[0].length)
-           : '<!DOCTYPE html><html><head>' + head + '</head><body>' + code + '</body></html>';
+  return '<!DOCTYPE html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="' + APP_CSP + '">' +
+    APP_BRIDGE + '</head>' + code;
 }
 async function apps() {
   let j; try { const r = await fetch('/api/app'); if (!r.ok) return; j = await r.json(); } catch (e) { return; }
@@ -708,10 +709,16 @@ async function apriApp(id) {
   appCur = j.app; appCode = j.codice;
   $('apptitle').textContent = appCur.nome; $('appinfo').textContent = 'versione ' + appCur.versione;
   $('appundo').disabled = !appCur.annullabile;
+  // Un'app che naviga il proprio riquadro verso un'altra pagina viene chiusa (il riquadro
+  // si carica una volta sola).
+  let loads = 0;
+  $('appframe').onload = () => {
+    if (++loads > 1 && appCur) { $('appframe').onload = null; $('appframe').srcdoc = ''; $('appinfo').textContent = 'app chiusa: ha provato ad aprire un\'altra pagina'; }
+  };
   $('appframe').srcdoc = appDoc(appCode); $('appview').hidden = false;
   if (location.hash !== '#app=' + id) history.replaceState(null, '', '#app=' + id);
 }
-$('appclose').onclick = () => { $('appview').hidden = true; $('appframe').srcdoc = ''; appCur = null; history.replaceState(null, '', location.pathname); };
+$('appclose').onclick = () => { $('appview').hidden = true; $('appframe').onload = null; $('appframe').srcdoc = ''; appCur = null; history.replaceState(null, '', location.pathname); };
 $('appsrc').onclick = () => {
   const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([appCode], {type: 'text/html'}));
   a.download = appCur.id + '.html'; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 5000);
@@ -766,7 +773,9 @@ async function appChat(a, onTok) {
 }
 window.addEventListener('message', async e => {
   const f = $('appframe');
-  if (!appCur || !f.contentWindow || e.source !== f.contentWindow) return;
+  // Solo il riquadro isolato (origine opaca "null"): una pagina aperta nel riquadro al
+  // suo posto avrebbe un'origine vera.
+  if (!appCur || !f.contentWindow || e.source !== f.contentWindow || e.origin !== 'null') return;
   const m = e.data; if (!m || m.allm !== 1 || typeof m.id !== 'number') return;
   const send = x => f.contentWindow && f.contentWindow.postMessage(Object.assign({id: m.id}, x), '*');
   const base = '/api/app/' + encodeURIComponent(appCur.id), a = m.args || {};

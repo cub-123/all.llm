@@ -290,6 +290,10 @@ pub(super) fn chat(
         (p.tokens, p.embd, v, p.pos3.map(|t| (t, next)))
     };
     let d = e.model.cfg.d;
+    // I vettori del modulo visivo devono avere la larghezza del modello.
+    if img_vec.iter().any(|v| v.len() % d != 0) {
+        return Err(String::from("modulo visivo con una larghezza diversa da quella del modello"));
+    }
     let img_of = |i: usize| -> Option<&[f32]> { img_pos.get(i).copied().flatten().map(|(k, row)| &img_vec[k][row * d..(row + 1) * d]) };
     let ctx = ctx_of(e);
     if ids.len() + 1 >= ctx {

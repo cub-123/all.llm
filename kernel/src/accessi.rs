@@ -79,6 +79,9 @@ static SETUP: Mutex<Option<(String, u32)>> = Mutex::new(None);
 static FAILS: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
 /// C'è almeno un amministratore: da qui serve l'accesso.
 static CONFIGURED: AtomicBool = AtomicBool::new(false);
+/// Il file degli account c'era ma non si è potuto leggere: l'accesso resta chiuso (nessuno
+/// entra) finché non si crea un nuovo amministratore con il codice dello schermo.
+static LOCKED: AtomicBool = AtomicBool::new(false);
 /// Account cambiati: il ciclo principale li salva sull'SSD.
 static DIRTY: AtomicBool = AtomicBool::new(false);
 
@@ -100,7 +103,7 @@ pub enum How {
 }
 
 pub fn configured() -> bool {
-    CONFIGURED.load(Ordering::Relaxed)
+    CONFIGURED.load(Ordering::Relaxed) || LOCKED.load(Ordering::Relaxed)
 }
 
 // --- Utilità ---
@@ -171,6 +174,11 @@ fn parse_ollama_key(text: &str) -> Result<(String, [u8; 32]), String> {
     let mut it = text.split_whitespace();
     let first = it.next().unwrap_or("");
     let b64 = if first == "ssh-ed25519" { it.next().unwrap_or("") } else { first };
+    // 51 byte = esattamente 68 caratteri base64 senza "=": niente altro (il testo finisce
+    // nel file degli account).
+    if b64.len() != 68 || !b64.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'+' || c == b'/') {
+        return Err(String::from("chiave non valida: serve il contenuto di ~/.ollama/id_ed25519.pub"));
+    }
     let blob = allm_llm::immagine::base64(b64).map_err(|_| String::from("chiave non valida: base64 sbagliato"))?;
     // Formato SSH: stringa "ssh-ed25519" e stringa di 32 byte, ognuna con la lunghezza su 4 byte.
     if blob.len() != 51 || blob[..4] != [0, 0, 0, 11] || &blob[4..15] != b"ssh-ed25519" || blob[15..19] != [0, 0, 0, 32] {
@@ -204,7 +212,7 @@ fn to_json(users: &[User]) -> String {
             let ol: Vec<String> = u
                 .ollama
                 .iter()
-                .map(|k| format!("{{\"id\":\"{}\",\"nome\":\"{}\",\"chiave\":\"{}\",\"creata\":{}}}", k.id, json_escape(&k.name), k.blob, k.created))
+                .map(|k| format!("{{\"id\":\"{}\",\"nome\":\"{}\",\"chiave\":\"{}\",\"creata\":{}}}", k.id, json_escape(&k.name), json_escape(&k.blob), k.created))
                 .collect();
             format!(
                 "{{\"utente\":\"{}\",\"nome\":\"{}\",\"cognome\":\"{}\",\"admin\":{},\"attivo\":{},\"sale\":\"{}\",\"hash\":\"{}\",\"iter\":{},\"chiavi\":[{}],\"ollama\":[{}]}}",
@@ -300,10 +308,18 @@ pub fn init() {
                 update_configured(&users);
                 *USERS.lock() = users;
             }
-            Err(e) => crate::warn!("Accesso: account sull'SSD non leggibili ({}): all.llm resta aperto", e),
+            Err(e) => {
+                // Mai aperto per un file rovinato: chiuso finché non si crea un amministratore.
+                LOCKED.store(true, Ordering::Relaxed);
+                crate::warn!("Accesso: account sull'SSD non leggibili ({}): accesso chiuso, si crea un nuovo amministratore con il codice sullo schermo", e);
+            }
         }
+    } else if crate::disco::archive_files(ARCHIVE_NAME).iter().any(|f| f.name == ARCHIVE_NAME) {
+        // Il file c'è ma non si è potuto leggere (troppo grande o errore del disco).
+        LOCKED.store(true, Ordering::Relaxed);
+        crate::warn!("Accesso: account sull'SSD non leggibili: accesso chiuso, si crea un nuovo amministratore con il codice sullo schermo");
     }
-    if !configured() {
+    if !CONFIGURED.load(Ordering::Relaxed) {
         let code = new_code();
         crate::info!("Accesso non configurato: all.llm è aperto a tutta la rete finché non si crea l'amministratore (codice sullo schermo del PC)");
         show_code(&code);
@@ -570,7 +586,7 @@ pub fn logout(cookies: &str) -> Out {
 
 /// `POST /api/accesso/configura`: codice dello schermo, nome e password del primo amministratore.
 pub fn setup(body: &[u8]) -> Out {
-    if configured() {
+    if CONFIGURED.load(Ordering::Relaxed) {
         return err("409 Conflict", "l'accesso è già configurato");
     }
     let j = crate::json::parse(core::str::from_utf8(body).unwrap_or("")).ok();
@@ -657,7 +673,7 @@ fn keys_json(u: &User) -> String {
                 "{{\"id\":\"{}\",\"nome\":\"{}\",\"chiave\":\"{}…\",\"creata\":{},\"usata\":{}}}",
                 k.id,
                 json_escape(&k.name),
-                &k.blob[k.blob.len().saturating_sub(12)..],
+                json_escape(&k.blob.chars().rev().take(12).collect::<Vec<_>>().into_iter().rev().collect::<String>()),
                 k.created,
                 k.used
             )
@@ -734,7 +750,9 @@ pub fn account(who: &Who, method: &str, path: &str, body: &[u8]) -> Out {
                 Ok(x) => x,
                 Err(e) => return err("400 Bad Request", &e),
             };
-            let name = if label_ok(&name) { String::from(name.trim()) } else { String::from(text.split_whitespace().nth(2).unwrap_or("ollama")) };
+            // Nome scelto, o il commento della chiave (al massimo 64 caratteri).
+            let comment: String = text.split_whitespace().nth(2).unwrap_or("ollama").chars().take(64).collect();
+            let name = if label_ok(&name) { String::from(name.trim()) } else { comment };
             if u.ollama.iter().any(|k| k.blob == blob) {
                 return err("409 Conflict", "chiave già registrata");
             }
@@ -863,14 +881,19 @@ pub fn admin(method: &str, path: &str, body: &[u8]) -> Out {
 }
 
 /// `POST /api/accesso/chiave-firmata`: chiave API del primo amministratore per gli strumenti
-/// del PC di sviluppo, firmata con la chiave degli aggiornamenti (`chiave-api|nome|nonce`).
+/// del PC di sviluppo, firmata con la chiave degli aggiornamenti
+/// (`chiave-api|nome|impronta|nonce`). L'impronta SHA-256 (esadecimale minuscolo) è quella del
+/// certificato dell'autorità di cui si fida lo strumento: se una macchina in mezzo gli ha dato
+/// la sua, la firma non corrisponde a quella di all.llm e la richiesta inoltrata si rifiuta.
 pub fn signed_key(body: &[u8]) -> Out {
     let j = crate::json::parse(core::str::from_utf8(body).unwrap_or("")).ok();
     let (name, firma) = (field(&j, "nome"), field(&j, "firma"));
     if !label_ok(&name) {
         return err("400 Bad Request", "serve un nome per la chiave");
     }
-    if let Err(e) = crate::disco::verify(&format!("chiave-api|{}", name), &firma) {
+    let Some(ca) = crate::net::certificati::fingerprint() else { return busy() };
+    let ca: String = ca.chars().filter(|c| *c != ':').collect::<String>().to_ascii_lowercase();
+    if let Err(e) = crate::disco::verify(&format!("chiave-api|{}|{}", name, ca), &firma) {
         return err("403 Forbidden", &e);
     }
     if !configured() {

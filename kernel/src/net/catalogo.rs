@@ -434,7 +434,12 @@ pub fn ollama_tags(html: &[u8], name: &str) -> Vec<(String, u64)> {
             continue;
         }
         // Dimensione: il primo "<numero>GB" o "<numero>MB" prima della versione successiva.
-        let block = &rest[..rest.find(&prefix).unwrap_or(rest.len()).min(3000)];
+        // (al massimo 3000 byte, tagliati su un confine di carattere: la pagina è UTF-8)
+        let mut cut = rest.find(&prefix).unwrap_or(rest.len()).min(3000);
+        while !rest.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        let block = &rest[..cut];
         let size = size_in(block);
         if size > 0 {
             out.push((String::from(tag), size));

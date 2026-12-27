@@ -23,6 +23,9 @@ const MAX_APPS: usize = 100;
 const MAX_CODE: usize = 512 << 10;
 const MAX_DATA: usize = 1 << 20;
 const MAX_KEY: usize = 200;
+/// Testi brevi delle app (nome, descrizione, richiesta di modifica), in caratteri.
+const MAX_NAME: usize = 100;
+const MAX_TEXT: usize = 4000;
 /// Token al massimo per un'app scritta dal modello (circa 40 KB di codice).
 const MAX_TOKENS: usize = 12_000;
 
@@ -332,8 +335,8 @@ pub fn api(who: &Who, method: &str, path: &str, query: &str, body: &[u8], action
             if !codice.is_empty() {
                 return set_code(None, &nome, &descrizione, &codice, &who.name);
             }
-            if descrizione.len() < 5 {
-                return err("400 Bad Request", "descrivi l'app da creare");
+            if descrizione.len() < 5 || descrizione.chars().count() > MAX_TEXT || nome.chars().count() > MAX_NAME {
+                return err("400 Bad Request", "descrivi l'app da creare (al massimo 4000 caratteri, nome al massimo 100)");
             }
             if let Some(o) = can_start() {
                 return o;
@@ -354,19 +357,27 @@ pub fn api(who: &Who, method: &str, path: &str, query: &str, body: &[u8], action
         }
         ("POST", [id, "modifica"]) => {
             let richiesta = field(&j, "richiesta");
-            if richiesta.len() < 3 {
-                return err("400 Bad Request", "scrivi la modifica da fare");
+            if richiesta.len() < 3 || richiesta.chars().count() > MAX_TEXT {
+                return err("400 Bad Request", "scrivi la modifica da fare (al massimo 4000 caratteri)");
             }
-            if !APPS.try_lock().is_some_and(|a| a.iter().any(|a| a.id == *id)) {
-                return err("404 Not Found", "app non trovata");
+            if let Some(o) = owner_only(id, who) {
+                return o;
             }
             if let Some(o) = can_start() {
                 return o;
             }
             start(AppJob::Modify { id: String::from(*id), richiesta }, id, "modifica", actions)
         }
-        ("POST", [id, "codice"]) => set_code(Some(id), &field(&j, "nome"), &field(&j, "descrizione"), &field(&j, "codice"), &who.name),
+        ("POST", [id, "codice"]) => {
+            if let Some(o) = owner_only(id, who) {
+                return o;
+            }
+            set_code(Some(id), &field(&j, "nome"), &field(&j, "descrizione"), &field(&j, "codice"), &who.name)
+        }
         ("POST", [id, "annulla"]) => {
+            if let Some(o) = owner_only(id, who) {
+                return o;
+            }
             let Some(mut apps) = APPS.try_lock() else { return busy() };
             let Some(a) = apps.iter_mut().find(|a| a.id == *id) else { return err("404 Not Found", "app non trovata") };
             let Some(p) = a.precedente.take() else { return err("409 Conflict", "niente da annullare") };
@@ -423,6 +434,17 @@ pub fn api(who: &Who, method: &str, path: &str, query: &str, body: &[u8], action
     }
 }
 
+/// Il codice di un'app lo cambiano solo chi l'ha creata e gli amministratori (gli altri
+/// utenti la usano e ne condividono i dati): `Some` con l'errore se `who` non può.
+fn owner_only(id: &str, who: &Who) -> Option<Out> {
+    let Some(apps) = APPS.try_lock() else { return Some(busy()) };
+    let Some(a) = apps.iter().find(|a| a.id == id) else { return Some(err("404 Not Found", "app non trovata")) };
+    if !who.admin && !a.autore.is_empty() && a.autore != who.name {
+        return Some(err("403 Forbidden", "l'app la può cambiare chi l'ha creata o un amministratore"));
+    }
+    None
+}
+
 /// Un lavoro del modello si può cominciare?
 fn can_start() -> Option<Out> {
     if job_running() {
@@ -445,6 +467,9 @@ fn start(job: AppJob, id: &str, cosa: &'static str, actions: &mut Vec<http::Acti
 fn set_code(id: Option<&str>, nome: &str, descrizione: &str, codice: &str, autore: &str) -> Out {
     if codice.len() > MAX_CODE || !codice.to_ascii_lowercase().contains("<") {
         return err("400 Bad Request", "codice HTML mancante o oltre 512 KiB");
+    }
+    if nome.chars().count() > MAX_NAME || descrizione.chars().count() > MAX_TEXT {
+        return err("400 Bad Request", "nome (al massimo 100 caratteri) o descrizione (4000) troppo lunghi");
     }
     let Some(mut apps) = APPS.try_lock() else { return busy() };
     let now = crate::sysinfo::unix_now();

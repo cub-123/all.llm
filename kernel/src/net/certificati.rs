@@ -108,6 +108,31 @@ const OID_EXT_KEY_USAGE: &[u8] = &[0x55, 0x1d, 0x25];
 const OID_SAN: &[u8] = &[0x55, 0x1d, 0x11];
 const OID_SKI: &[u8] = &[0x55, 0x1d, 0x0e];
 const OID_AKI: &[u8] = &[0x55, 0x1d, 0x23];
+const OID_NAME_CONSTRAINTS: &[u8] = &[0x55, 0x1d, 0x1e];
+
+/// Nomi che l'autorità può firmare (nameConstraints, RFC 5280 §4.2.1.10): solo indirizzi
+/// IPv4 privati, di loopback e link-local e i nomi locali di all.llm. Chi installa
+/// l'autorità fra quelle fidate non rischia nulla per i siti di Internet anche se la sua
+/// chiave (sull'SSD) venisse letta.
+fn name_constraints() -> Vec<u8> {
+    let nets: [([u8; 4], [u8; 4]); 5] = [
+        ([10, 0, 0, 0], [255, 0, 0, 0]),
+        ([172, 16, 0, 0], [255, 240, 0, 0]),
+        ([192, 168, 0, 0], [255, 255, 0, 0]),
+        ([127, 0, 0, 0], [255, 0, 0, 0]),
+        ([169, 254, 0, 0], [255, 255, 0, 0]),
+    ];
+    let mut subtrees = Vec::new();
+    for (a, m) in nets {
+        let mut am = a.to_vec();
+        am.extend_from_slice(&m);
+        subtrees.extend_from_slice(&seq(&[&tlv(0x87, &am)]));
+    }
+    for n in [&b"allm"[..], b"allm.local", b"localhost"] {
+        subtrees.extend_from_slice(&seq(&[&tlv(0x82, n)]));
+    }
+    seq(&[&tlv(0xa0, &subtrees)])
+}
 const OID_SERVER_AUTH: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01];
 
 fn name(cn: &str) -> Vec<u8> {
@@ -186,6 +211,7 @@ fn new_ca() -> Ca {
         ext(OID_BASIC, true, &seq(&[&[0x01, 0x01, 0xff], &uint(&[0])])), // CA, nessun livello sotto il server
         ext(OID_KEY_USAGE, true, &tlv(0x03, &[0x01, 0x86])),              // firma, certificati, CRL
         ext(OID_SKI, false, &octets(&kid)),
+        ext(OID_NAME_CONSTRAINTS, true, &name_constraints()),
     ];
     let der = certificate(&name, &name, &pk, CA_FROM, CA_TO, &exts, &key);
     Ca { key, der, kid, name }

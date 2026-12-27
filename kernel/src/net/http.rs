@@ -169,6 +169,8 @@ struct Conn {
     /// Byte TLS da spedire e quanti già spediti.
     raw_out: Vec<u8>,
     raw_sent: usize,
+    /// TSC dell'ultima attività del client (0 = connessione non ancora aperta).
+    seen: u64,
 }
 
 /// Ultimo errore TLS di un client (per `/api/stato`; solo `try_lock`).
@@ -218,7 +220,9 @@ fn manual_page() -> Vec<u8> {
         })
         .unwrap_or_default();
     let fp = super::certificati::fingerprint().unwrap_or_else(|| String::from("non ancora pronta"));
-    let page = MANUAL.replace("__IMPRONTA__", &fp).replace("__MODELLI__", &format!("[{}]", models.join(",")));
+    // Dentro uno <script>: anche "<" in forma \u003c (un nome non deve poter chiudere il tag).
+    let list = format!("[{}]", models.join(",")).replace('<', "\\u003c");
+    let page = MANUAL.replace("__IMPRONTA__", &fp).replace("__MODELLI__", &list);
     response("200 OK", "text/html; charset=utf-8", page.as_bytes())
 }
 
@@ -277,8 +281,17 @@ pub fn query_param(query: &str, key: &str) -> String {
     String::new()
 }
 
+/// Nome del file dall'ultima parte di un indirizzo, con solo caratteri sicuri (lettere,
+/// cifre, `._+-`; gli altri diventano `_`) e al massimo 128: i nomi finiscono nella pagina,
+/// nel manuale e nell'archivio.
 fn file_name(path: &str) -> String {
-    String::from(path.rsplit('/').next().unwrap_or(path).split('?').next().unwrap_or(""))
+    let last = path.rsplit('/').next().unwrap_or(path).split('?').next().unwrap_or("");
+    let n: String = last
+        .chars()
+        .take(128)
+        .map(|c| if c.is_ascii_alphanumeric() || "._+-".contains(c) { c } else { '_' })
+        .collect();
+    String::from(n.trim_start_matches('.'))
 }
 
 /// Corpo di POST /api/scarica: URL, file di Hugging Face o modello Ollama.
@@ -326,6 +339,13 @@ fn download_action(body: &[u8]) -> Result<Action, String> {
             let (name, tag) = (field("modello"), field("tag"));
             if name.is_empty() {
                 return Err(String::from("serve il nome del modello"));
+            }
+            // Come la ricerca: nome con `/` (utente/modello), tag senza.
+            let ok = |s: &str, slash: bool| {
+                s.len() <= 96 && s.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c) || (slash && c == b'/')) && !s.contains("..")
+            };
+            if !ok(&name, true) || !ok(&tag, false) {
+                return Err(String::from("nome o tag del modello non validi"));
             }
             Ok(Action::OllamaPull { name, tag: if tag.is_empty() { String::from("latest") } else { tag } })
         }
@@ -411,39 +431,67 @@ struct Req {
     auth: String,
     cookie: String,
     host: String,
+    /// Intestazione Origin (la mandano i browser): vuota se assente.
+    origin: String,
+}
+
+/// Intestazioni al massimo (oltre: 431) e corpo al massimo (oltre: 413; anche immagini in
+/// base64 nelle richieste delle API).
+const MAX_HEAD: usize = 64 << 10;
+const MAX_BODY: usize = 32 << 20;
+
+/// Esito dell'analisi di quanto è arrivato di una richiesta.
+enum Parsed {
+    /// Manca ancora qualcosa.
+    Incomplete,
+    /// Da rifiutare con questa risposta (stato, testo).
+    Bad(&'static str, &'static str),
+    Done(Req),
 }
 
 /// Richiesta completa? (metodo, percorso, query, corpo e le intestazioni che servono).
-fn parse(req: &[u8]) -> Option<Req> {
-    let end = find(req, b"\r\n\r\n")?;
-    let head = core::str::from_utf8(&req[..end]).ok()?;
+/// La fine delle intestazioni si cerca solo nei primi `MAX_HEAD` byte e la lunghezza del
+/// corpo dichiarata si controlla prima di qualsiasi conto: i dati vengono dalla rete.
+fn parse(req: &[u8]) -> Parsed {
+    let Some(end) = find(&req[..req.len().min(MAX_HEAD)], b"\r\n\r\n") else {
+        return if req.len() >= MAX_HEAD { Parsed::Bad("431 Request Header Fields Too Large", "Intestazioni troppo grandi") } else { Parsed::Incomplete };
+    };
+    let bad = Parsed::Bad("400 Bad Request", "Richiesta non valida");
+    let Ok(head) = core::str::from_utf8(&req[..end]) else { return bad };
     let mut lines = head.split("\r\n");
-    let mut first = lines.next()?.split(' ');
-    let method = String::from(first.next()?);
-    let target = first.next()?;
+    let Some(line) = lines.next() else { return bad };
+    let mut first = line.split(' ');
+    let (Some(method), Some(target)) = (first.next(), first.next()) else { return bad };
+    let method = String::from(method);
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     let (path, query) = (String::from(path), String::from(query));
     let mut len = 0usize;
-    let (mut auth, mut cookie, mut host) = (String::new(), String::new(), String::new());
+    let (mut auth, mut cookie, mut host, mut origin) = (String::new(), String::new(), String::new(), String::new());
     for l in lines {
         if let Some((k, v)) = l.split_once(':') {
             let k = k.trim();
             if k.eq_ignore_ascii_case("content-length") {
-                len = v.trim().parse().unwrap_or(0);
+                match v.trim().parse::<usize>() {
+                    Ok(n) if n <= MAX_BODY => len = n,
+                    Ok(_) => return Parsed::Bad("413 Payload Too Large", "Richiesta troppo grande"),
+                    Err(_) => return bad,
+                }
             } else if k.eq_ignore_ascii_case("authorization") {
                 auth = String::from(v.trim());
             } else if k.eq_ignore_ascii_case("cookie") {
                 cookie = String::from(v.trim());
             } else if k.eq_ignore_ascii_case("host") {
                 host = String::from(v.trim());
+            } else if k.eq_ignore_ascii_case("origin") {
+                origin = String::from(v.trim());
             }
         }
     }
     let body_start = end + 4;
     if req.len() < body_start + len {
-        return None; // corpo non ancora arrivato tutto
+        return Parsed::Incomplete; // corpo non ancora arrivato tutto
     }
-    Some(Req { method, path, query, body: req[body_start..body_start + len].to_vec(), auth, cookie, host })
+    Parsed::Done(Req { method, path, query, body: req[body_start..body_start + len].to_vec(), auth, cookie, host, origin })
 }
 
 /// Chi può fare una richiesta.
@@ -507,9 +555,30 @@ fn auth_error(code: &str, path: &str, msg: &str) -> Vec<u8> {
 }
 
 /// Controllo dell'accesso, poi la richiesta.
+/// API dei modelli (OpenAI e Ollama): restano aperte anche alle pagine di altri siti (CORS),
+/// come i servizi che imitano; con l'accesso configurato vogliono comunque una chiave.
+fn model_api(path: &str) -> bool {
+    path.starts_with("/v1/") || matches!(path, "/api/chat" | "/api/generate" | "/api/tags" | "/api/show" | "/api/ps" | "/api/version")
+}
+
+/// Richiesta di un browser da una pagina di un altro sito (Origin diverso dall'indirizzo
+/// chiesto): per tutto quello che non è un'API dei modelli si rifiuta, altrimenti un sito
+/// qualsiasi aperto da un PC della rete potrebbe comandare all.llm (scaricare, eliminare,
+/// spegnere) o leggerne lo stato. curl e gli strumenti non mandano Origin.
+fn foreign_origin(r: &Req) -> bool {
+    if r.origin.is_empty() {
+        return false;
+    }
+    let o = r.origin.split_once("://").map_or("", |(_, h)| h).trim_end_matches('/');
+    !o.eq_ignore_ascii_case(r.host.as_str())
+}
+
 fn serve(r: &Req, path: &str, secure: bool, status: &str, conn: (usize, u64), actions: &mut Vec<Action>) -> Reply {
     use crate::accessi::{self, Ident};
     let m = r.method.as_str();
+    if !model_api(path) && foreign_origin(r) {
+        return Reply::Now(response("403 Forbidden", "text/plain; charset=utf-8", "richiesta da un altro sito rifiutata".as_bytes()));
+    }
     let n = need(m, path);
     let configured = accessi::configured();
     if n != Need::Plain && !secure && (configured || path == "/api/accesso/configura") {
@@ -953,6 +1022,7 @@ impl Server {
                     started: false,
                     raw_out: Vec::new(),
                     raw_sent: 0,
+                    seen: 0,
                 });
             }
         }
@@ -1027,7 +1097,14 @@ impl Server {
                 c.raw_out.clear();
                 c.raw_sent = 0;
                 let _ = s.listen(c.port);
+                c.seen = 0;
                 continue;
+            }
+            if !s.is_active() {
+                continue; // in ascolto
+            }
+            if c.seen == 0 {
+                c.seen = crate::arch::cpu::rdtsc();
             }
             // Byte in arrivo: con il TLS sempre (handshake, avvisi), in chiaro fino alla risposta.
             let idle = !c.waiting && c.resp.is_empty();
@@ -1037,6 +1114,9 @@ impl Server {
                     fresh.extend_from_slice(b);
                     (b.len(), ())
                 });
+                if !fresh.is_empty() {
+                    c.seen = crate::arch::cpu::rdtsc();
+                }
                 if !fresh.is_empty() && !c.started {
                     c.started = true;
                     if fresh[0] == 0x16 && c.port != 80 {
@@ -1069,26 +1149,41 @@ impl Server {
                 }
             }
             if idle {
-                if let Some(req) = parse(&c.req) {
-                    // Sulla porta di Ollama "/" risponde come Ollama.
-                    let p = if c.port == 11434 && req.path == "/" { "/ollama" } else { req.path.as_str() };
-                    let r = if p == "/ollama" {
-                        Reply::Now(response("200 OK", "text/plain; charset=utf-8", b"Ollama is running"))
-                    } else {
-                        serve(&req, p, c.tls.is_some(), status, (idx, c.epoch), actions)
-                    };
-                    match r {
-                        Reply::Now(r) => c.resp = r,
-                        Reply::Later => c.waiting = true,
+                match parse(&c.req) {
+                    Parsed::Done(req) => {
+                        // Sulla porta di Ollama "/" risponde come Ollama.
+                        let p = if c.port == 11434 && req.path == "/" { "/ollama" } else { req.path.as_str() };
+                        let r = if p == "/ollama" {
+                            Reply::Now(response("200 OK", "text/plain; charset=utf-8", b"Ollama is running"))
+                        } else {
+                            serve(&req, p, c.tls.is_some(), status, (idx, c.epoch), actions)
+                        };
+                        match r {
+                            Reply::Now(r) => c.resp = r,
+                            Reply::Later => c.waiting = true,
+                        }
+                        c.sent = 0;
                     }
-                    c.sent = 0;
-                } else if c.req.len() > 32 << 20 {
-                    // 32 MiB: anche immagini in base64 nelle richieste delle API.
-                    c.resp = response("413 Payload Too Large", "text/plain", b"Richiesta troppo grande");
-                    c.sent = 0;
-                } else if !s.may_recv() && (!c.req.is_empty() || c.tls.as_ref().is_some_and(|t| t.closed)) {
-                    s.abort();
-                    continue;
+                    Parsed::Bad(code, text) => {
+                        c.resp = response(code, "text/plain; charset=utf-8", text.as_bytes());
+                        c.sent = 0;
+                    }
+                    Parsed::Incomplete if c.req.len() > MAX_HEAD + MAX_BODY => {
+                        c.resp = response("413 Payload Too Large", "text/plain; charset=utf-8", b"Richiesta troppo grande");
+                        c.sent = 0;
+                    }
+                    Parsed::Incomplete => {
+                        // Connessione ferma a metà richiesta (o mai iniziata): dopo 30 s si
+                        // chiude, così poche connessioni non tengono occupati tutti i posti.
+                        if s.is_active() && crate::arch::cpu::elapsed_us(c.seen) > 30_000_000 {
+                            s.abort();
+                            continue;
+                        }
+                        if !s.may_recv() && (!c.req.is_empty() || c.tls.as_ref().is_some_and(|t| t.closed)) {
+                            s.abort();
+                            continue;
+                        }
+                    }
                 }
             }
             let done = !c.resp.is_empty() && c.sent == c.resp.len() && (!c.streaming || c.stream_done);

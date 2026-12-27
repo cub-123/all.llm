@@ -158,11 +158,18 @@ fn save_live(e: &mut Engine, prev: &[u64], notes: &mut Vec<String>) -> Result<bo
     Ok(true)
 }
 
-/// Errore della GPU durante una richiesta: si continua sulla CPU.
+/// Errore della GPU durante una richiesta: la GPU si toglie e il modello si ricarica (lo
+/// stato della CPU ha la cache KV solo per gli strati che faceva la CPU: continuare lì darebbe
+/// errori a ogni richiesta). Il caricamento è un lavoro del ciclo principale: riprova la GPU e,
+/// se non va, carica il modello sulla CPU.
 fn gpu_fail(e: &mut Engine, err: String) -> String {
-    crate::warn!("GPU: {}; si continua sulla CPU", err);
+    crate::warn!("GPU: {}; il modello si ricarica", err);
     e.gpu = None;
-    format!("errore della GPU ({}): riprova, ora risponde la CPU", err)
+    let name = http::MODEL_FILE.lock().clone();
+    if let Some(name) = name {
+        net::push_job(http::Action::Load(name, http::MODEL_CTX.load(Ordering::Relaxed)));
+    }
+    format!("errore della GPU ({}): il modello si ricarica, riprova tra poco", err)
 }
 
 /// Lunghezza del prefisso comune.
@@ -564,6 +571,16 @@ fn publish_info(e: &Engine, tps: f64) {
 /// Carica un file GGUF già scaricato in memoria. `ctx_req`: contesto chiesto (0 = il
 /// più grande che entra nella memoria, fino a quello nativo del modello).
 pub fn load(file_name: &str, ctx_req: usize) -> Result<String, String> {
+    let r = load_inner(file_name, ctx_req);
+    // Caricamento fallito dopo aver già tolto il modello di prima: la pagina e /api/ps non
+    // devono più mostrarlo.
+    if r.is_err() && ENGINE.lock().is_none() && qwen4::ENGINE4.lock().is_none() {
+        unload_all();
+    }
+    r
+}
+
+fn load_inner(file_name: &str, ctx_req: usize) -> Result<String, String> {
     // Modello diviso in più file: si parte dal primo pezzo e servono tutti.
     let files: Vec<http::MemFile> = {
         let fl = http::FILES.lock();
@@ -1112,15 +1129,33 @@ impl Out {
     /// Aggiunge un token; false se il client non vuole altro testo.
     pub fn push(&mut self, tok: &Tokenizer, t: u32, on_text: &mut OnText) -> bool {
         self.bytes.extend_from_slice(&tok.token_bytes(t));
-        let valid = match core::str::from_utf8(&self.bytes[self.emitted..]) {
-            Ok(s) => s.len(),
-            Err(err) => err.valid_up_to(),
-        };
-        if valid == 0 {
+        // Testo valido fino a dove si può; una sequenza non valida (non solo incompleta alla
+        // fine) diventa U+FFFD e si salta, altrimenti fermerebbe tutto il resto dell'uscita.
+        let mut s = String::new();
+        loop {
+            match core::str::from_utf8(&self.bytes[self.emitted..]) {
+                Ok(v) => {
+                    s.push_str(v);
+                    self.emitted = self.bytes.len();
+                    break;
+                }
+                Err(err) => {
+                    let ok = err.valid_up_to();
+                    s.push_str(core::str::from_utf8(&self.bytes[self.emitted..self.emitted + ok]).unwrap_or(""));
+                    self.emitted += ok;
+                    match err.error_len() {
+                        Some(bad) => {
+                            s.push('\u{fffd}');
+                            self.emitted += bad;
+                        }
+                        None => break, // carattere incompleto: aspetta il token dopo
+                    }
+                }
+            }
+        }
+        if s.is_empty() {
             return true;
         }
-        let s = String::from(core::str::from_utf8(&self.bytes[self.emitted..self.emitted + valid]).unwrap_or(""));
-        self.emitted += valid;
         let (vis, reason) = self.parser.push(&s);
         self.give(&vis, &reason, on_text)
     }
@@ -1170,10 +1205,19 @@ pub fn chat(
     let (ids, img_pos, img_vec) = if images.is_empty() {
         (e.tok.encode(&prompt, e.tok.add_bos), Vec::new(), Vec::new())
     } else {
+        // Le immagini sulla GPU vanno solo con la NVIDIA: un errore della richiesta, non della
+        // GPU (che resta).
+        if e.gpu.as_ref().is_some_and(|g| !matches!(g, Gpu::Nvidia(_))) {
+            return Err(String::from("immagini non ancora supportate con il modello sulla GPU AMD"));
+        }
         let (p, v) = vision::prompt(&e.tok, &prompt, e.tok.add_bos, &e.model.cfg.arch, images)?;
         (p.tokens, p.embd, v)
     };
     let n_embd = e.model.cfg.n_embd;
+    // I vettori del modulo visivo devono avere la larghezza del modello.
+    if img_vec.iter().any(|v| v.len() % n_embd != 0) {
+        return Err(String::from("modulo visivo con una larghezza diversa da quella del modello"));
+    }
     let img_of = |i: usize| -> Option<&[f32]> { img_pos.get(i).copied().flatten().map(|(k, row)| &img_vec[k][row * n_embd..(row + 1) * n_embd]) };
     // Riuso della cache KV: si riparte dal primo punto diverso dalla conversazione
     // precedente (almeno l'ultimo token si rielabora, servono i suoi logit). Con l'anello
@@ -1183,6 +1227,12 @@ pub fn chat(
     // (il client può rendere la risposta precedente in modo diverso da come il modello
     // l'ha generata: OpenCode con le chiamate agli strumenti), altrimenti da capo.
     let keys = prompt_keys(&ids, &img_pos, &image_hashes(images));
+    // Sulla GPU il contesto può essere più corto (cache KV nella VRAM). Controllo prima di
+    // toccare le conversazioni in cache: una domanda troppo lunga non deve perderle.
+    let ctx = e.gpu.as_ref().map_or(e.state.ctx, |g| g.ctx().min(e.state.ctx));
+    if ids.len() + 1 >= ctx {
+        return Err(format!("conversazione troppo lunga: {} token, contesto {}", ids.len(), ctx));
+    }
     let mut prev = core::mem::take(&mut *e.cached.lock());
     let side_prev = core::mem::take(&mut e.side_keys);
     // Più conversazioni insieme: se la domanda continua meglio una conversazione messa da
@@ -1201,7 +1251,9 @@ pub fn chat(
             let back = swap_in.map(|i| e.saved.remove(i));
             match save_live(e, &prev, &mut conv_notes) {
                 Ok(saved) => conv_saved = saved,
-                Err(err) => return Err(gpu_fail(e, err)),
+                // Di solito manca un blocco contiguo di RAM: la conversazione lasciata non si
+                // tiene (si rielaborerà se torna), la GPU resta.
+                Err(err) => conv_notes.push(format!("conversazione lasciata non messa da parte: {}", err)),
             }
             if let Some(s) = back {
                 let t0 = cpu::rdtsc();
@@ -1264,11 +1316,6 @@ pub fn chat(
         }
         side = Some((start, end));
     }
-    // Sulla GPU il contesto può essere più corto (cache KV nella VRAM).
-    let ctx = e.gpu.as_ref().map_or(e.state.ctx, |g| g.ctx().min(e.state.ctx));
-    if ids.len() + 1 >= ctx {
-        return Err(format!("conversazione troppo lunga: {} token, contesto {}", ids.len(), ctx));
-    }
     let max_tokens = max_tokens.min(ctx - ids.len() - 1);
     let par = SmpPar;
     let simd = simd();
@@ -1290,11 +1337,7 @@ pub fn chat(
         match res {
             Ok(true) => Ok(()),
             Ok(false) => e.model.forward_in(&mut e.state, img.map_or(allm_llm::model::Input::Token(t), allm_llm::model::Input::Embd), &par, simd),
-            Err(err) => {
-                crate::warn!("GPU: {}; si continua sulla CPU", err);
-                e.gpu = None;
-                Err(format!("errore della GPU ({}): riprova, ora risponde la CPU", err))
-            }
+            Err(err) => Err(gpu_fail(e, err)),
         }
     };
     let mut notes: Vec<String> = Vec::new();
@@ -1315,9 +1358,7 @@ pub fn chat(
                 gpu_prompt_img(g, &e.model, &ids[start..], start, &img_of, &mut e.state.logits)
             };
             if let Err(err) = r {
-                crate::warn!("GPU: {}; si continua sulla CPU", err);
-                e.gpu = None;
-                return Err(format!("errore della GPU ({}): riprova, ora risponde la CPU", err));
+                return Err(gpu_fail(e, err));
             }
         }
         _ => {
@@ -1462,9 +1503,18 @@ pub fn run_job(job: http::Action) {
         http::Action::Chat { conn, epoch, body, api } => serve_chat(conn, epoch, &body, api),
         http::Action::App(job) => crate::app::run(job),
         http::Action::Delete(name) => {
-            if loaded_file().as_deref() == Some(name.as_str()) {
+            // Un file in uso (il modello, uno dei suoi pezzi, il modulo visivo) prima si toglie
+            // dalla memoria: il motore ne legge ancora i pesi.
+            let in_use = |n: &str| -> bool {
+                if vision::loaded_file().as_deref() == Some(n) {
+                    return true;
+                }
+                let Some(l) = loaded_file() else { return false };
+                l == n || http::split_part(&l).is_some_and(|(_, cnt)| (2..=cnt).any(|k| http::split_name(&l, k) == n))
+            };
+            if in_use(&name) {
                 unload_all();
-                crate::kprintln!("         Modello {} scaricato dalla memoria", name);
+                crate::kprintln!("         Modello scaricato dalla memoria per eliminare {}", name);
             }
             // Del primo pezzo di un modello diviso si eliminano tutti i pezzi.
             let names: Vec<String> = match http::split_part(&name) {
@@ -1536,6 +1586,67 @@ struct Request {
     stream: bool,
     /// OpenAI `stream_options.include_usage`: pezzo finale con i token (choices vuoto).
     include_usage: bool,
+    /// Sequenze di arresto (OpenAI `stop`, Ollama `options.stop`).
+    stop: Vec<String>,
+}
+
+/// Stato HTTP di un errore della chat: la domanda oltre il contesto è un errore del client
+/// (400, come OpenAI), il resto del server.
+fn chat_status(err: &str) -> &'static str {
+    if err.starts_with("conversazione troppo lunga") { "400 Bad Request" } else { "500 Internal Server Error" }
+}
+
+/// Sequenze di arresto: il testo visibile si ferma prima della prima che compare; la parte
+/// finale che potrebbe esserne l'inizio si trattiene finché non si sa.
+struct StopFilter<'s> {
+    stops: &'s [String],
+    held: String,
+    hit: bool,
+}
+
+impl<'s> StopFilter<'s> {
+    fn new(stops: &'s [String]) -> Self {
+        StopFilter { stops, held: String::new(), hit: false }
+    }
+    /// Testo da dare al client per il pezzo `t` (vuoto se trattenuto o dopo l'arresto).
+    fn feed(&mut self, t: &str) -> String {
+        if self.hit {
+            return String::new();
+        }
+        if self.stops.is_empty() {
+            return String::from(t);
+        }
+        self.held.push_str(t);
+        if let Some(i) = self.stops.iter().filter_map(|s| self.held.find(s.as_str())).min() {
+            self.hit = true;
+            let out = String::from(&self.held[..i]);
+            self.held.clear();
+            return out;
+        }
+        let mut keep = 0;
+        for s in self.stops {
+            for k in (1..s.len().min(self.held.len() + 1)).rev() {
+                if s.is_char_boundary(k) && self.held.ends_with(&s[..k]) {
+                    keep = keep.max(k);
+                    break;
+                }
+            }
+        }
+        let cut = self.held.len() - keep;
+        let out = String::from(&self.held[..cut]);
+        self.held.drain(..cut);
+        out
+    }
+    /// Fine della generazione senza arresto: la parte trattenuta.
+    fn flush(&mut self) -> String {
+        core::mem::take(&mut self.held)
+    }
+    /// Testo intero troncato alla prima sequenza.
+    fn cut(stops: &[String], text: &mut String) {
+        if let Some(i) = stops.iter().filter_map(|s| text.find(s.as_str())).min() {
+            text.truncate(i);
+        }
+    }
 }
 
 /// Immagine di una richiesta: data URI (`data:image/png;base64,...`) o base64 semplice.
@@ -1726,6 +1837,7 @@ fn parse_responses(req: &Json) -> Result<Request, String> {
         top_p: num("top_p").unwrap_or(0.95) as f32,
         stream: req.get("stream").and_then(Json::as_bool).unwrap_or(false),
         include_usage: false,
+        stop: Vec::new(),
     })
 }
 
@@ -1807,16 +1919,28 @@ fn parse_request(body: &[u8], api: http::Api) -> Result<Request, String> {
         images,
         tools,
         effort,
+        // Senza limite (o con num_predict -1/-2 di Ollama): fino al contesto, al massimo 32768
+        // (come l'API Responses; prima 1024, poco per i modelli che ragionano).
         max_tokens: if ollama {
-            opt("num_predict").filter(|v| *v > 0.0).unwrap_or(1024.0) as usize
+            opt("num_predict").filter(|v| *v > 0.0).unwrap_or(32768.0) as usize
         } else {
-            num(&req, "max_tokens").or_else(|| num(&req, "max_completion_tokens")).unwrap_or(1024.0) as usize
+            num(&req, "max_tokens").or_else(|| num(&req, "max_completion_tokens")).unwrap_or(32768.0) as usize
         },
         temperature: if ollama { opt("temperature") } else { num(&req, "temperature") }.unwrap_or(0.7) as f32,
         top_p: if ollama { opt("top_p") } else { num(&req, "top_p") }.unwrap_or(0.95) as f32,
         // Ollama manda a flusso se non indicato diversamente, OpenAI no.
         stream: req.get("stream").and_then(Json::as_bool).unwrap_or(ollama),
         include_usage: req.get("stream_options").and_then(|o| o.get("include_usage")).and_then(Json::as_bool).unwrap_or(false),
+        stop: {
+            // Stringa o elenco di stringhe (OpenAI ne accetta al massimo 4).
+            let v = if ollama { opts.and_then(|o| o.get("stop")) } else { req.get("stop") };
+            let list: Vec<String> = match v {
+                Some(Json::Str(s)) => alloc::vec![s.clone()],
+                Some(Json::Arr(a)) => a.iter().filter_map(Json::as_str).map(String::from).collect(),
+                _ => Vec::new(),
+            };
+            list.into_iter().filter(|s| !s.is_empty()).take(16).collect()
+        },
     })
 }
 
@@ -2045,12 +2169,9 @@ fn serve_responses(conn: usize, epoch: u64, req: Request, id: u64, model_j: &str
         );
     };
     if !req.stream {
-        let r = match chat(&req.messages, &req.images, &req.tools, req.effort, req.max_tokens, req.temperature, req.top_p, |t, _| {
-            crate::kprint!("{}", t);
-            true
-        }) {
+        let r = match chat(&req.messages, &req.images, &req.tools, req.effort, req.max_tokens, req.temperature, req.top_p, |_, _| true) {
             Ok(r) => r,
-            Err(e) => return net::respond(conn, epoch, api_error(http::Api::OpenAiResponses, "500 Internal Server Error", &e)),
+            Err(e) => return net::respond(conn, epoch, api_error(http::Api::OpenAiResponses, chat_status(&e), &e)),
         };
         log(&r);
         let mut out: Vec<String> = Vec::new();
@@ -2104,7 +2225,6 @@ fn serve_responses(conn: usize, epoch: u64, req: Request, id: u64, model_j: &str
         }
     };
     let result = chat(&req.messages, &req.images, &req.tools, req.effort, req.max_tokens, req.temperature, req.top_p, |t, reasoning| {
-        crate::kprint!("{}", t);
         let mut s = String::new();
         if !open || items.last().is_some_and(|it| it.0 != reasoning) {
             if open {
@@ -2218,8 +2338,7 @@ fn serve_chat(conn: usize, epoch: u64, body: &[u8], api: http::Api) {
         if api == http::Api::OpenAiChat {
             net::stream_push(conn, epoch, openai_chunk("{\"role\":\"assistant\",\"content\":\"\"}", "null").as_bytes());
         }
-        let result = chat(&req.messages, &req.images, &req.tools, req.effort, req.max_tokens, req.temperature, req.top_p, |t, reasoning| {
-            crate::kprint!("{}", t);
+        let emit = |t: &str, reasoning: bool| -> bool {
             let piece = http::json_escape(t);
             // Ragionamento: reasoning_content (OpenAI), thinking (Ollama).
             let (ok, ol) = if reasoning { ("reasoning_content", "thinking") } else { ("content", "content") };
@@ -2243,7 +2362,21 @@ fn serve_chat(conn: usize, epoch: u64, body: &[u8], api: http::Api) {
             };
             // Il client se n'è andato: si smette di generare.
             net::stream_push(conn, epoch, line.as_bytes())
+        };
+        let mut stop = StopFilter::new(&req.stop);
+        let result = chat(&req.messages, &req.images, &req.tools, req.effort, req.max_tokens, req.temperature, req.top_p, |t, reasoning| {
+            if reasoning {
+                return emit(t, true);
+            }
+            let s = stop.feed(t);
+            (s.is_empty() || emit(&s, false)) && !stop.hit
         });
+        if !stop.hit {
+            let rest = stop.flush();
+            if !rest.is_empty() {
+                emit(&rest, false);
+            }
+        }
         let end = match (&result, api) {
             (Ok(r), http::Api::OpenAiChat) => {
                 let mut s = String::new();
@@ -2319,14 +2452,18 @@ fn serve_chat(conn: usize, epoch: u64, body: &[u8], api: http::Api) {
         return;
     }
 
-    // Risposta unica.
-    let r = match chat(&req.messages, &req.images, &req.tools, req.effort, req.max_tokens, req.temperature, req.top_p, |t, _| {
-        crate::kprint!("{}", t);
-        true
+    // Risposta unica (con le sequenze di arresto la generazione si ferma alla prima).
+    let mut stop = StopFilter::new(&req.stop);
+    let mut r = match chat(&req.messages, &req.images, &req.tools, req.effort, req.max_tokens, req.temperature, req.top_p, |t, reasoning| {
+        reasoning || {
+            stop.feed(t);
+            !stop.hit
+        }
     }) {
         Ok(r) => r,
-        Err(e) => return net::respond(conn, epoch, api_error(api, "500 Internal Server Error", &e)),
+        Err(e) => return net::respond(conn, epoch, api_error(api, chat_status(&e), &e)),
     };
+    StopFilter::cut(&req.stop, &mut r.text);
     crate::kprintln!("\n\x1b[90m[chat {}: {} token, {:.1} token/s, domanda {} token di cui {} riusati]\x1b[0m", id, r.completion_tokens, r.tokens_per_s, r.prompt_tokens, r.reused);
     let text = http::json_escape(&r.text);
     let finish = if r.finish == "length" { "length" } else { "stop" };
