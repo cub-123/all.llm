@@ -187,6 +187,12 @@ does not put Internet sites at risk, even if its private key, stored unencrypted
 SSD, were read by someone with access to the disk. A PC that receives a public IPv4
 address gets a certificate that clients will reject.
 
+An administrator can replace the authority (for example one created by an older version
+without name constraints, or one whose key may have been read) with
+`POST /api/accesso/autorita`: all.llm creates a new one within a few seconds, stores it on
+the SSD in place of the old one and issues a new server certificate. Every client then has
+to install the new `/ca.crt`; API keys and accounts stay valid.
+
 | System | Install the certificate authority |
 |---|---|
 | Windows (PowerShell) | `Import-Certificate -FilePath .\allm-ca.crt -CertStoreLocation Cert:\CurrentUser\Root` |

@@ -188,6 +188,12 @@ mette a rischio i siti di Internet, nemmeno se la sua chiave privata, conservata
 sull'SSD, venisse letta da chi ha accesso al disco. Un PC che riceve un indirizzo IPv4
 pubblico ha un certificato che i client rifiutano.
 
+L'amministratore può sostituire l'autorità (per esempio una creata da una versione
+precedente senza vincoli sui nomi, o una la cui chiave potrebbe essere stata letta) con
+`POST /api/accesso/autorita`: all.llm ne crea una nuova entro pochi secondi, la salva
+sull'SSD al posto della vecchia e rilascia un nuovo certificato del server. Poi ogni client
+deve installare di nuovo `/ca.crt`; chiavi API e account restano validi.
+
 | Sistema | Installare l'autorità di certificazione |
 |---|---|
 | Windows (PowerShell) | `Import-Certificate -FilePath .\allm-ca.crt -CertStoreLocation Cert:\CurrentUser\Root` |

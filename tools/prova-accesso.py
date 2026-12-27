@@ -29,8 +29,8 @@ def main():
     os.makedirs(a.dir, exist_ok=True)
     ip = a.ip
 
-    def curl(url, method="GET", data=None, headers=(), jar=None, save_jar=None):
-        cmd = ["curl", "-s", "--max-time", "20", "--cacert", a.ca,
+    def curl(url, method="GET", data=None, headers=(), jar=None, save_jar=None, ca=None):
+        cmd = ["curl", "-s", "--max-time", "20", "--cacert", ca or a.ca,
                "--connect-to", f"{ip}:443:{a.https}", "--connect-to", f"{ip}:11434:{a.ollama}",
                "--connect-to", f"{ip}:80:{a.http}", "-X", method, "-w", "\n%{http_code}"]
         for h in headers:
@@ -196,8 +196,41 @@ def main():
     expect("stato dopo l'uscita", code, 401)
     code, _, _ = curl(f"{S}/v1/models", headers=[auth])
     expect("chiave API dopo l'uscita della sessione", code, 200)
+
+    # Autorità: vincoli sui nomi; nuova autorità chiesta dall'amministratore (la vecchia non
+    # vale più, la chiave API sì).
+    def constraints(pem):
+        r = subprocess.run(["openssl", "x509", "-in", pem, "-noout", "-ext", "nameConstraints"], capture_output=True, text=True)
+        return r.stdout
+    c = constraints(a.ca)
+    if "Permitted" not in c or "IP:10.0.0.0/255.0.0.0" not in c or "DNS:allm.local" not in c or "IP:8." in c:
+        fail(f"autorità senza i vincoli sui nomi previsti: {c!r}")
+    old_pem = open(a.ca).read().strip()
+    code, _, _ = curl(f"{S}/api/accesso/autorita", "POST", {}, headers=["Authorization: Bearer allm-" + "0" * 48])
+    expect("nuova autorità con una chiave sconosciuta", code, 401)
+    code, _, _ = curl(f"{S}/api/accesso/autorita", "POST", {}, headers=[auth])
+    expect("nuova autorità chiesta dall'amministratore", code, 202)
+    new_ca = os.path.join(a.dir, "ca-nuova.pem")
+    for _ in range(40):
+        time.sleep(0.5)
+        code, body, _ = curl(f"{H}/ca.pem")
+        if code == 200 and "BEGIN CERTIFICATE" in body and body.strip() != old_pem:
+            open(new_ca, "w").write(body.strip() + "\n")
+            break
+    else:
+        fail("l'autorità non è cambiata entro 20 s")
+    if "IP:192.168.0.0/255.255.0.0" not in constraints(new_ca):
+        fail("nuova autorità senza i vincoli sui nomi")
+    for _ in range(20):
+        code, _, _ = curl(f"{S}/v1/models", headers=[auth], ca=new_ca)
+        if code == 200:
+            break
+        time.sleep(0.5)
+    expect("HTTPS con la nuova autorità", code, 200)
+    code, _, _ = curl(f"{S}/v1/models", headers=[auth])
+    expect("HTTPS con la vecchia autorità (va rifiutato)", code, 0)
     print("OK accesso: configurazione con il codice dello schermo (solo HTTPS, nome, cognome, nome utente), sessioni, chiave API, "
-          "permessi dell'utente, chiave Ollama ed25519, rinvio all'HTTPS e rifiuto in chiaro")
+          "permessi dell'utente, chiave Ollama ed25519, rinvio all'HTTPS e rifiuto in chiaro, autorità con vincoli sui nomi e sostituibile")
 
 
 if __name__ == "__main__":

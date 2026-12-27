@@ -13,7 +13,7 @@
 use super::tls::Clock;
 use crate::sha256::Sha256;
 use alloc::{format, string::String, sync::Arc, vec, vec::Vec};
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use p256::ecdsa::{Signature, SigningKey};
 use rustls::ServerConfig;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivateSec1KeyDer};
@@ -37,6 +37,17 @@ static IP_SEEN: AtomicU64 = AtomicU64::new(0);
 static FAILED_IP: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 const ARCHIVE_NAME: &str = "impostazioni/tls-autorita";
+/// Nuova autorità chiesta dall'amministratore (`POST /api/accesso/autorita`): la crea `tick`.
+static RENEW: AtomicBool = AtomicBool::new(false);
+
+/// Dal gestore HTTP (niente stampe né lock): al prossimo giro del ciclo principale all.llm crea
+/// una nuova autorità (con i vincoli sui nomi), la salva sull'SSD al posto della vecchia e
+/// rifà il certificato del server. Serve per sostituire un'autorità creata da una versione
+/// precedente, o una la cui chiave potrebbe essere stata letta. Tutti i client devono poi
+/// installare il nuovo certificato.
+pub fn request_renew() {
+    RENEW.store(true, Ordering::SeqCst);
+}
 const MAGIC: &[u8; 8] = b"ALLMCA01";
 
 // --- DER ---
@@ -306,6 +317,12 @@ fn load_or_create_ca() -> Ca {
         crate::warn!("HTTPS: autorità di certificazione sull'SSD non valida: ne creo una nuova");
     }
     let ca = new_ca();
+    store_ca(&ca);
+    ca
+}
+
+/// Salva l'autorità nell'archivio dell'SSD (al posto di quella che c'era), se c'è l'SSD.
+fn store_ca(ca: &Ca) {
     if crate::disco::has_system() {
         let mut b = MAGIC.to_vec();
         b.extend_from_slice(ca.key.to_bytes().as_slice());
@@ -317,7 +334,6 @@ fn load_or_create_ca() -> Ca {
     } else {
         crate::info!("HTTPS: autorità di certificazione {} (senza SSD: nuova a ogni avvio)", ca.name);
     }
-    ca
 }
 
 /// CN del soggetto: primo UTF8String preceduto dall'OID commonName nel certificato.
@@ -331,6 +347,15 @@ fn cn_of(der: &[u8]) -> Option<String> {
 /// Dal ciclo principale, una volta al secondo: con l'indirizzo IP (e l'ora della rete, o
 /// dopo 20 s senza) prepara autorità e certificato del server; lo rifà se l'IP cambia.
 pub fn tick() {
+    if RENEW.swap(false, Ordering::SeqCst) {
+        let ca = new_ca();
+        crate::ok!("HTTPS: nuova autorità di certificazione {} chiesta dall'amministratore: va installata di nuovo su tutti i client", ca.name);
+        store_ca(&ca);
+        *CA.lock() = Some(Arc::new(ca));
+        // Il certificato del server si rifà subito qui sotto con la nuova autorità.
+        *SERVER.lock() = None;
+        FAILED_IP.store(0, Ordering::Relaxed);
+    }
     let Some(ip) = super::ipv4() else { return };
     if SERVER.lock().as_ref().is_some_and(|(_, a)| *a == ip) || FAILED_IP.load(Ordering::Relaxed) == u32::from_be_bytes(ip) {
         return;

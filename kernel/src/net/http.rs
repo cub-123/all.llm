@@ -710,6 +710,15 @@ fn handle(
         ("POST", "/api/accesso/configura") => out(crate::accessi::setup(body)),
         ("POST", "/api/esci") => out(crate::accessi::logout(ctx.cookie)),
         ("POST", "/api/accesso/chiave-firmata") => out(crate::accessi::signed_key(body)),
+        // Nuova autorità di certificazione (solo amministratore: `need` di base).
+        ("POST", "/api/accesso/autorita") => {
+            super::certificati::request_renew();
+            response(
+                "202 Accepted",
+                "application/json",
+                "{\"ok\":true,\"nota\":\"nuova autorità entro qualche secondo: scarica /ca.crt e installalo di nuovo su tutti i client\"}".as_bytes(),
+            )
+        }
         (m, p) if p == "/api/utente" || p.starts_with("/api/utente/") => match &ctx.who {
             Some(w) => out(crate::accessi::account(w, m, p, body)),
             None => auth_error("401 Unauthorized", p, "accesso richiesto"),
