@@ -7,24 +7,24 @@ on:
 
 jobs:
   build-test:
-    name: Compilazione e prova in QEMU
+    name: Build and test in QEMU
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
 
-      - name: Pacchetti di sistema
+      - name: System packages
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf mtools gdisk socat netpbm
 
-      - name: Abilita KVM
+      - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm || true
 
-      - name: Toolchain Rust (da rust-toolchain.toml)
+      - name: Rust toolchain (from rust-toolchain.toml)
         run: |
           channel=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)
           rustup toolchain install "$channel" --profile minimal --component rust-src
@@ -38,16 +38,16 @@ jobs:
             llm/target
           key: ${{ runner.os }}-cargo-${{ hashFiles('rust-toolchain.toml', 'kernel/Cargo.lock') }}
 
-      - name: Prove del motore di inferenza (Linux)
+      - name: Inference engine tests (Linux)
         run: cd llm && cargo test --release
 
-      - name: Compila e prova
+      - name: Build and test (make test)
         run: make test
 
-      - name: Installazione sull'SSD e aggiornamenti dalla rete
+      - name: SSD installation and network updates (make test-ssd)
         run: make test-ssd
 
-      - name: Pubblica immagine e risultati
+      - name: Upload image and results
         if: always()
         uses: actions/upload-artifact@v7
         with:
