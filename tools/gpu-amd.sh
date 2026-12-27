@@ -63,7 +63,7 @@ firmware)
         if [ -f "$src/$f.zst" ]; then zstd -qdcf "$src/$f.zst" > "$dir/$f"; else cp "$src/$f" "$dir/$f"; fi
         shas+=("$(sha256sum "$dir/$f" | cut -d' ' -f1)")
     done
-    host_ip="${api#http://}"; host_ip="${host_ip%%[:/]*}"
+    host_ip="${api#*://}"; host_ip="${host_ip%%[:/]*}"
     bind="${ALLM_SERVE_BIND:-$(ip -4 route get "$host_ip" | sed -n 's/.* src \([0-9.]*\).*/\1/p')}"
     url="http://${ALLM_SERVE_HOST:-$bind}:$port/"
     python3 -m http.server "$port" --bind "$bind" --directory "$dir" >/dev/null 2>&1 &

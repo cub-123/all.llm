@@ -51,6 +51,8 @@ boot() { # boot NOME [chiavetta]
         -display none -serial file:"$log" -monitor "unix:$mon,server,nowait" -no-reboot &
     qpid=$!
 }
+# Uscita per un errore imprevisto (set -e): niente QEMU né server web lasciati accesi.
+trap 'st=$?; if [ "$st" -ne 0 ]; then echo "PROVA SSD interrotta (uscita $st)" >&2; kill "${qpid:-}" "${web:-}" 2>/dev/null || true; fi' EXIT
 fail() {
     echo "PROVA SSD FALLITA: $1" >&2
     [ -n "${log:-}" ] && sed 's/\x1b\[[0-9;]*m//g' "$log" | tr -d '\r' | grep -v '^$' | tail -25 >&2
@@ -156,7 +158,8 @@ done
 kill $web 2>/dev/null || true
 got=$(stato_file prova-archivio.gguf)
 [ "$got" = "True $arc_sha" ] || fail "stato del file nell'archivio: '$got'"
-curl -sf --max-time 5 "$api/api/stato" | grep -q '"archivio":{"byte"' || fail "archivio assente da /api/stato"
+stato_json=$(curl -sf --max-time 5 "$api/api/stato" || true)
+grep -q '"archivio":{"byte"' <<<"$stato_json" || fail "archivio assente da /api/stato"
 echo "quit" | socat - "UNIX-CONNECT:$mon" >/dev/null 2>&1 || true
 wait "$qpid" 2>/dev/null || true
 echo "OK archivio: ${#modelli[@]} file scaricati e scritti sull'SSD (SHA-256 verificato)"

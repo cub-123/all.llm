@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Prova all.llm su un PC remoto con Linux, via SSH, senza chiavetta.
 #
-# Il PC remoto deve avere `allm-prova` installato (vedi docs/PROVA-SU-HARDWARE.md).
+# Il PC remoto deve avere `allm-prova` installato (vedi docs/HARDWARE-TESTING.it.md).
 # Lo script copia build/allm.efi, fa riavviare il PC remoto in all.llm, attende
 # che torni su Linux e scarica il registro di avvio in build/remoto/.
 #
@@ -106,7 +106,10 @@ model_test() {
     local remote_ip="${host#*@}" myip name dir web stato
     myip=$(ip -4 route get "$remote_ip" | sed -n 's/.* src \([0-9.]*\).*/\1/p')
     name=$(basename "$ALLM_MODELLO")
-    dir=$(cd "$(dirname "$ALLM_MODELLO")" && pwd)
+    # Cartella temporanea con il solo modello (build/ contiene anche la chiave degli
+    # aggiornamenti nell'immagine della chiavetta di installazione).
+    dir=$(mktemp -d)
+    ln -s "$(cd "$(dirname "$ALLM_MODELLO")" && pwd)/$name" "$dir/"
     echo "all.llm è raggiungibile a http://$aip/ - invio del modello $name da $myip"
     python3 -m http.server 18000 --bind "$myip" --directory "$dir" >/dev/null 2>&1 &
     web=$!
@@ -120,6 +123,7 @@ model_test() {
         sleep 0.5
     done
     kill $web 2>/dev/null || true
+    rm -rf "$dir"
     echo "Download: ${stato:-nessuna risposta da all.llm} ($(curl -sf --max-time 5 "http://$aip/api/stato" | python3 -c "import json,sys; d=json.load(sys.stdin)['download']; print(round(d.get('media_bps',0)/1e6), 'MB/s in', d.get('secondi'), 's')" 2>/dev/null))"
     [ "$stato" = "completato" ] || return 0
     curl -sf --max-time 5 -X POST --data "$name" "http://$aip/api/carica" >/dev/null || true

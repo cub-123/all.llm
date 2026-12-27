@@ -42,6 +42,8 @@ if [ -n "${ALLM_INSTALLA:-}" ]; then
 fi
 # Chiave per gli aggiornamenti dalla rete (resta sul disco installato).
 if [ -n "${ALLM_CHIAVE:-}" ]; then
+    # L'immagine contiene la chiave: leggibile solo dal proprietario.
+    chmod 600 "$out"
     mcopy -i "$out@@1M" "$ALLM_CHIAVE" ::/allm/chiave
 fi
 echo "Immagine creata: $out (${size_mib} MiB, partizione EFI FAT32 di $((sectors / 2048)) MiB)"

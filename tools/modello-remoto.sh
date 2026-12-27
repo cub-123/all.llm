@@ -12,18 +12,22 @@ api="${1:?uso: modello-remoto.sh http://IP percorso/modello.gguf}"
 file="${2:?indica il file .gguf}"
 port="${ALLM_SERVE_PORT:-18001}"
 name=$(basename "$file")
-host_ip="${api#http://}"; host_ip="${host_ip%%[:/]*}"
+host_ip="${api#*://}"; host_ip="${host_ip%%[:/]*}"
 bind=$(ip -4 route get "$host_ip" | sed -n 's/.* src \([0-9.]*\).*/\1/p')
 source "$(dirname "$0")/accesso.sh"
 allm_setup "$api"
 api="$ALLM_API"
 sha=$(sha256sum "$file" | cut -d' ' -f1)
-python3 -m http.server "$port" --bind "$bind" --directory "$(dirname "$file")" >/dev/null 2>&1 &
+# Una cartella temporanea con il solo modello: la cartella del file può contenere altro
+# (in build/ anche l'immagine della chiavetta con la chiave degli aggiornamenti).
+dir=$(mktemp -d)
+ln -s "$(cd "$(dirname "$file")" && pwd)/$name" "$dir/"
+python3 -m http.server "$port" --bind "$bind" --directory "$dir" >/dev/null 2>&1 &
 web=$!
-trap 'kill $web 2>/dev/null || true' EXIT
+trap 'kill $web 2>/dev/null || true; rm -rf "$dir"' EXIT
 sleep 1
 stato() { acurl -s --max-time 5 "$api/api/stato" || true; }
-if ! stato | grep -q "\"nome\":\"$name\""; then
+if ! grep -q "\"nome\":\"$name\"" <<<"$(stato)"; then
     body=$(python3 -c 'import json,sys; print(json.dumps({"url":sys.argv[1],"sha256":sys.argv[2],"nome":sys.argv[3]}))' "http://$bind:$port/$name" "$sha" "$name")
     acurl -s --max-time 10 -X POST -d "$body" "$api/api/scarica" >/dev/null
     echo "Download di $name ($(($(stat -c %s "$file") >> 20)) MiB)..."

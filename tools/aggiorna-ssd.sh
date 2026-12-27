@@ -51,16 +51,19 @@ esac
 [ -f "$efi" ] || { echo "Manca $efi: esegui prima 'make'" >&2; exit 1; }
 
 # Indirizzo con cui all.llm raggiunge questo PC (in QEMU: ALLM_SERVE_HOST=10.0.2.2).
-host_ip="${api#http://}"; host_ip="${host_ip%%[:/]*}"
+host_ip="${api#*://}"; host_ip="${host_ip%%[:/]*}"
 bind="${ALLM_SERVE_BIND:-$(ip -4 route get "$host_ip" | sed -n 's/.* src \([0-9.]*\).*/\1/p')}"
 url_host="${ALLM_SERVE_HOST:-$bind}"
 sha=$(sha256sum "$efi" | cut -d' ' -f1)
 version="${ALLM_VERSIONE:-$(git describe --always --dirty 2>/dev/null || echo locale) $(date +%d/%m\ %H:%M)}"
 version="${version:0:31}"
-dir=$(cd "$(dirname "$efi")" && pwd)
+# Si serve una cartella temporanea con il solo kernel: build/ contiene anche l'immagine della
+# chiavetta di installazione, con la chiave degli aggiornamenti.
+dir=$(mktemp -d)
+ln -s "$(cd "$(dirname "$efi")" && pwd)/$(basename "$efi")" "$dir/"
 python3 -m http.server "$port" --bind "$bind" --directory "$dir" >/dev/null 2>&1 &
 web=$!
-trap 'kill $web 2>/dev/null || true' EXIT
+trap 'kill $web 2>/dev/null || true; rm -rf "$dir"' EXIT
 sleep 1
 
 f=$(firma "aggiorna|$mode|$secs|$version|$sha|$nonce")

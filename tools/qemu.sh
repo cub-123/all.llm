@@ -173,8 +173,14 @@ boot_and_wait() {
     local qargs=("${args[@]}")
     qargs=("${qargs[@]/file=$img/file=$disk}")
     rm -f "${log%.log}.pcap"
+    # Traffico registrato solo per la prova principale (console di rete in UDP): con un modello
+    # vero il file conterrebbe tutto il download (decine di GB).
+    local dump=()
+    if [ "$log" = "$build/serial.log" ]; then
+        dump=(-object "filter-dump,id=dump0,netdev=net0,file=${log%.log}.pcap")
+    fi
     qemu-system-x86_64 "${qargs[@]}" -display none -vga std -serial "file:$log" \
-        -object "filter-dump,id=dump0,netdev=net0,file=${log%.log}.pcap" \
+        "${dump[@]}" \
         -monitor "unix:$mon,server,nowait" -no-reboot &
     local qpid=$!
     result=timeout

@@ -66,4 +66,4 @@ for part in $(lsblk -n -l -o NAME "$dev" | tail -n +2); do
 done
 sudo dd if="$img" of="$dev" bs=4M conv=fsync status=progress
 sync
-echo "Fatto. Ora puoi avviare il PC dalla chiavetta (vedi docs/PROVA-SU-HARDWARE.md)."
+echo "Fatto. Ora puoi avviare il PC dalla chiavetta (vedi docs/HARDWARE-TESTING.it.md)."
