@@ -181,11 +181,11 @@ registers Ollama keys. Users can chat and load models; downloads, deletions, GPU
 system settings and other users' accounts belong to the administrator.
 
 The certificate authority is created by the PC itself on first boot and can only sign
-local names: private IPv4 addresses (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16), loopback,
-link-local, `allm`, `allm.local` and `localhost` (X.509 name constraints). Trusting it
-does not put Internet sites at risk, even if its private key, stored unencrypted on the
-SSD, were read by someone with access to the disk. A PC that receives a public IPv4
-address gets a certificate that clients will reject.
+the local names `allm`, `allm.local` and `localhost` besides IP addresses (X.509 name
+constraints): it cannot sign the domain name of any Internet site, even if its private
+key, stored unencrypted on the SSD, were read by someone with access to the disk. IP
+addresses are not constrained because BoringSSL (used by Bun, and therefore by the
+OpenCode service) rejects certificate chains with IP address constraints.
 
 An administrator can replace the authority (for example one created by an older version
 without name constraints, or one whose key may have been read) with

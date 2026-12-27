@@ -203,8 +203,9 @@ def main():
         r = subprocess.run(["openssl", "x509", "-in", pem, "-noout", "-ext", "nameConstraints"], capture_output=True, text=True)
         return r.stdout
     c = constraints(a.ca)
-    if "Permitted" not in c or "IP:10.0.0.0/255.0.0.0" not in c or "DNS:allm.local" not in c or "IP:8." in c:
-        fail(f"autorità senza i vincoli sui nomi previsti: {c!r}")
+    # Solo nomi DNS: con vincoli sugli IP BoringSSL (Bun, servizio di OpenCode) rifiuta la catena.
+    if "Permitted" not in c or "DNS:allm.local" not in c or "DNS:localhost" not in c or "IP:" in c:
+        fail(f"autorità senza i vincoli sui nomi previsti (solo DNS): {c!r}")
     old_pem = open(a.ca).read().strip()
     code, _, _ = curl(f"{S}/api/accesso/autorita", "POST", {}, headers=["Authorization: Bearer allm-" + "0" * 48])
     expect("nuova autorità con una chiave sconosciuta", code, 401)
@@ -219,7 +220,7 @@ def main():
             break
     else:
         fail("l'autorità non è cambiata entro 20 s")
-    if "IP:192.168.0.0/255.255.0.0" not in constraints(new_ca):
+    if "DNS:allm" not in constraints(new_ca) or "IP:" in constraints(new_ca):
         fail("nuova autorità senza i vincoli sui nomi")
     for _ in range(20):
         code, _, _ = curl(f"{S}/v1/models", headers=[auth], ca=new_ca)
@@ -229,6 +230,15 @@ def main():
     expect("HTTPS con la nuova autorità", code, 200)
     code, _, _ = curl(f"{S}/v1/models", headers=[auth])
     expect("HTTPS con la vecchia autorità (va rifiutato)", code, 0)
+    # Facoltativo: un eseguibile Bun (ALLM_BUN, anche quello del servizio di OpenCode con
+    # BUN_BE_BUN=1) verifica la catena con BoringSSL, più severo di OpenSSL sui vincoli.
+    bun = os.environ.get("ALLM_BUN")
+    if bun:
+        js = f"fetch('https://{a.https}/ca.pem').then(r => console.log('stato', r.status)).catch(e => console.log('errore', e.code || e.message))"
+        r = subprocess.run([bun, "-e", js], capture_output=True, text=True, timeout=60,
+                           env=dict(os.environ, BUN_BE_BUN="1", NODE_EXTRA_CA_CERTS=new_ca))
+        if "stato 200" not in r.stdout:
+            fail(f"Bun (BoringSSL) rifiuta la nuova autorità: {r.stdout.strip()} {r.stderr.strip()[:200]}")
     print("OK accesso: configurazione con il codice dello schermo (solo HTTPS, nome, cognome, nome utente), sessioni, chiave API, "
           "permessi dell'utente, chiave Ollama ed25519, rinvio all'HTTPS e rifiuto in chiaro, autorità con vincoli sui nomi e sostituibile")
 

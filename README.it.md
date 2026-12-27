@@ -181,12 +181,12 @@ conservate solo come SHA-256) e registra le sue chiavi Ollama. Gli utenti usano 
 caricano i modelli; scaricamenti, eliminazioni, GPU, sistema e account degli altri sono
 dell'amministratore.
 
-L'autorità di certificazione la crea il PC stesso al primo avvio e può firmare solo nomi
-locali: indirizzi IPv4 privati (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16), di loopback e
-link-local, `allm`, `allm.local` e `localhost` (vincoli sui nomi X.509). Fidarsi di lei non
-mette a rischio i siti di Internet, nemmeno se la sua chiave privata, conservata in chiaro
-sull'SSD, venisse letta da chi ha accesso al disco. Un PC che riceve un indirizzo IPv4
-pubblico ha un certificato che i client rifiutano.
+L'autorità di certificazione la crea il PC stesso al primo avvio e oltre agli indirizzi IP
+può firmare solo i nomi locali `allm`, `allm.local` e `localhost` (vincoli sui nomi X.509):
+non può firmare il nome di nessun sito di Internet, nemmeno se la sua chiave privata,
+conservata in chiaro sull'SSD, venisse letta da chi ha accesso al disco. Gli indirizzi IP
+non hanno vincoli perché BoringSSL (usato da Bun, quindi dal servizio di OpenCode) rifiuta
+le catene con vincoli sugli indirizzi IP.
 
 L'amministratore può sostituire l'autorità (per esempio una creata da una versione
 precedente senza vincoli sui nomi, o una la cui chiave potrebbe essere stata letta) con

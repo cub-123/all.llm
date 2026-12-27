@@ -121,24 +121,14 @@ const OID_SKI: &[u8] = &[0x55, 0x1d, 0x0e];
 const OID_AKI: &[u8] = &[0x55, 0x1d, 0x23];
 const OID_NAME_CONSTRAINTS: &[u8] = &[0x55, 0x1d, 0x1e];
 
-/// Nomi che l'autorità può firmare (nameConstraints, RFC 5280 §4.2.1.10): solo indirizzi
-/// IPv4 privati, di loopback e link-local e i nomi locali di all.llm. Chi installa
-/// l'autorità fra quelle fidate non rischia nulla per i siti di Internet anche se la sua
-/// chiave (sull'SSD) venisse letta.
+/// Nomi che l'autorità può firmare (nameConstraints, RFC 5280 §4.2.1.10): solo i nomi locali
+/// di all.llm. Chi installa l'autorità fra quelle fidate non rischia nulla per i siti di
+/// Internet anche se la sua chiave (sull'SSD) venisse letta. Niente vincoli sugli indirizzi
+/// IP: BoringSSL (Bun, quindi il servizio di OpenCode) rifiuta tutta la catena con
+/// UNSUPPORTED_CONSTRAINT_TYPE se l'autorità ne ha (provato il 27/12/2026); i vincoli sui
+/// nomi DNS li gestiscono tutti (OpenSSL, BoringSSL, Go, rustls, browser).
 fn name_constraints() -> Vec<u8> {
-    let nets: [([u8; 4], [u8; 4]); 5] = [
-        ([10, 0, 0, 0], [255, 0, 0, 0]),
-        ([172, 16, 0, 0], [255, 240, 0, 0]),
-        ([192, 168, 0, 0], [255, 255, 0, 0]),
-        ([127, 0, 0, 0], [255, 0, 0, 0]),
-        ([169, 254, 0, 0], [255, 255, 0, 0]),
-    ];
     let mut subtrees = Vec::new();
-    for (a, m) in nets {
-        let mut am = a.to_vec();
-        am.extend_from_slice(&m);
-        subtrees.extend_from_slice(&seq(&[&tlv(0x87, &am)]));
-    }
     for n in [&b"allm"[..], b"allm.local", b"localhost"] {
         subtrees.extend_from_slice(&seq(&[&tlv(0x82, n)]));
     }
