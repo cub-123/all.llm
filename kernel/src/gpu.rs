@@ -34,6 +34,10 @@ fn known_name(vendor: u16, device: u16) -> Option<&'static str> {
         (0x10de, 0x1e82) | (0x10de, 0x1e87) => "NVIDIA GeForce RTX 2080",
         (0x10de, 0x1e81) => "NVIDIA GeForce RTX 2080 SUPER",
         (0x10de, 0x1e04) | (0x10de, 0x1e07) => "NVIDIA GeForce RTX 2080 Ti",
+        (0x10de, 0x13c0) => "NVIDIA GeForce GTX 980",
+        (0x10de, 0x13c2) => "NVIDIA GeForce GTX 970",
+        (0x10de, 0x17c2) => "NVIDIA GeForce GTX TITAN X",
+        (0x10de, 0x17c8) => "NVIDIA GeForce GTX 980 Ti",
         (0x10de, 0x2204) => "NVIDIA GeForce RTX 3090",
         (0x10de, 0x2684) => "NVIDIA GeForce RTX 4090",
         (0x10de, 0x2b85) => "NVIDIA GeForce RTX 5090",
@@ -51,8 +55,50 @@ fn mmio32(base: u64, off: u64) -> u32 {
     unsafe { read_volatile((base + off) as *const u32) }
 }
 
+/// Valore letto da un registro NVIDIA che esiste (0xbadf.... = errore del bus interno,
+/// 0xffffffff = scheda che non risponde).
+fn nv_ok(v: u32) -> bool {
+    v != 0xffff_ffff && v & 0xfff0_0000 != 0xbad0_0000
+}
+
+/// VRAM delle Maxwell GM20x (GTX 900, chipset 0x120-0x12f in PMC_BOOT_0), come nouveau
+/// (gf100_ram_ctor con gm107_ram_probe_fbp e gm200_ram_probe_fbp_amount): per ogni FBP
+/// acceso (0x022438 FBP, 0x021d38 spenti) e ogni sua FBPA non disattivata (0x022458 per
+/// FBP, 0x021c14 disattivate) i MiB in 0x11020c + FBPA · 0x1000.
+fn nvidia_vram_gm200(bar0: u64) -> u64 {
+    let fbps = mmio32(bar0, 0x022438);
+    let fbpas = mmio32(bar0, 0x022458);
+    let fbpao = mmio32(bar0, 0x021c14);
+    let off = mmio32(bar0, 0x021d38);
+    if !(nv_ok(fbps) && nv_ok(fbpas) && nv_ok(fbpao) && nv_ok(off)) || !(1..=16).contains(&fbps) || !(1..=4).contains(&fbpas) {
+        return 0;
+    }
+    let mut mib = 0u64;
+    for fbp in 0..fbps {
+        if off & (1 << fbp) != 0 {
+            continue;
+        }
+        for k in 0..fbpas {
+            let fbpa = fbp * fbpas + k;
+            if fbpa >= 32 || fbpao & (1 << fbpa) != 0 {
+                continue;
+            }
+            let v = mmio32(bar0, 0x11020c + fbpa as u64 * 0x1000);
+            if !nv_ok(v) || v > 16384 {
+                return 0;
+            }
+            mib += v as u64;
+        }
+    }
+    mib << 20
+}
+
 /// VRAM di una GPU NVIDIA dai registri del BAR0 (come nouveau).
 fn nvidia_vram(bar0: u64, device: u16) -> u64 {
+    let chipset = (mmio32(bar0, 0) >> 20) & 0x1ff;
+    if (0x120..=0x12f).contains(&chipset) {
+        return nvidia_vram_gm200(bar0);
+    }
     let ampere_or_later = device >= 0x2200 && !(0x2320..=0x234f).contains(&device);
     if ampere_or_later {
         // GA102 e successive: MiB in 0x1183a4.
@@ -125,6 +171,8 @@ pub fn probe(bus: &Pci, devices: &[PciDevice]) -> Vec<GpuInfo> {
             .unwrap_or_else(|| format!("{} {:04x}", pci::vendor_name(d.vendor), d.device));
         let note = if integrated {
             "usa la RAM di sistema"
+        } else if d.vendor == 0x10de && !pci::nvidia_supported(d.device) {
+            "non supportata dal driver di all.llm (serve una RTX 20xx o più recente)"
         } else if d.vendor == 0x10de || d.vendor == 0x1002 {
             "driver di all.llm non avviato: l'inferenza usa la CPU"
         } else {
@@ -150,8 +198,13 @@ pub fn json(gpus: &[GpuInfo]) -> String {
     let items: Vec<String> = gpus
         .iter()
         .map(|g| {
-            // VRAM usata e sensori: noti solo per le GPU governate dal driver di all.llm.
-            let nv = if g.vendor == 0x10de { crate::nvidia::page_info() } else { None };
+            // VRAM usata e sensori: noti solo per le GPU governate dal driver di all.llm (per
+            // la NVIDIA una sola scheda, quella del driver: le altre restano come all'avvio).
+            let nv = if g.vendor == 0x10de && crate::nvidia::driver_pci().as_deref() == Some(g.pci.as_str()) {
+                crate::nvidia::page_info()
+            } else {
+                None
+            };
             let amd_driver = g.vendor == 0x1002 && crate::amdgpu::is_driver_pci(&g.pci);
             // Con il driver avviato la scheda è attiva e la VRAM la dice il driver (GSP-RM o
             // i registri: le schede AMD attivate da all.llm all'avvio non l'avevano ancora).

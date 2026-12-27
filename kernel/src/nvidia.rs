@@ -94,6 +94,10 @@ pub fn qwen4_load(m: &allm_llm::qwen4::Model4, ctx: usize, exact: bool) -> Resul
 }
 
 static CAPTURE: Mutex<Vec<Capture>> = Mutex::new(Vec::new());
+/// Indirizzo PCI della scheda governata dal driver (bus << 8 | dispositivo << 3 | funzione,
+/// più 1 << 16 se c'è): la prima scheda di una famiglia supportata. Atomico: lo legge la
+/// pagina dal gestore HTTP.
+static DRIVER_PCI: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 static PCI: Mutex<Option<Pci>> = Mutex::new(None);
 /// Esiti dei passi del driver (per il rapporto).
 static STEPS: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -348,10 +352,23 @@ pub fn capture(devices: &[PciDevice]) {
         let (rom, bar_len) = crate::efi::pci_rom_and_bars(d.segment, d.bus, d.dev, d.func).unwrap_or((Vec::new(), [0; 6]));
         out.push(Capture { dev: *d, rom, bar_len });
     }
+    // Il driver lavora sulla prima scheda dell'elenco: prima quelle delle famiglie
+    // supportate (una GTX 900 in uno slot precedente non deve prendere il posto della RTX).
+    out.sort_by_key(|c| !crate::pci::nvidia_supported(c.dev.device));
+    if let Some(c) = out.first().filter(|c| crate::pci::nvidia_supported(c.dev.device)) {
+        let d = c.dev;
+        DRIVER_PCI.store(1 << 16 | (d.bus as u32) << 8 | (d.dev as u32) << 3 | d.func as u32, core::sync::atomic::Ordering::Relaxed);
+    }
     if !out.is_empty() {
         read_boot_firmware();
     }
     *CAPTURE.lock() = out;
+}
+
+/// Indirizzo PCI ("bb:dd.f") della scheda NVIDIA governata dal driver, se c'è.
+pub fn driver_pci() -> Option<String> {
+    let v = DRIVER_PCI.load(core::sync::atomic::Ordering::Relaxed);
+    (v & 1 << 16 != 0).then(|| format!("{:02x}:{:02x}.{}", (v >> 8) & 0xff, (v >> 3) & 0x1f, v & 7))
 }
 
 /// Cartella dei firmware GSP sul volume di avvio (ESP o chiavetta), con `chip.txt` che
@@ -996,6 +1013,11 @@ pub fn explore(pci: &Pci) {
             );
         }
         line(&mut report, format!("Comando PCI {:#06x}, {}, collegamento {}", cmd & 0xffff, power, link));
+        if !crate::pci::nvidia_supported(d.device) {
+            // Prima di Turing (niente GSP): i registri dell'esplorazione non esistono.
+            line(&mut report, format!("{}: famiglia non supportata dal driver, registri non letti", crate::pci::nvidia_arch(d.device)));
+            continue;
+        }
         if pci.read32(d.segment, d.bus, d.dev, d.func, 0) & 0xffff == 0xffff {
             crate::warn!("La GPU non risponde nello spazio di configurazione (spenta, D3cold): serve l'accensione via ACPI");
             report.push(String::from("GPU spenta (D3cold)"));

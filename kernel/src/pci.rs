@@ -285,9 +285,16 @@ pub fn nvidia_arch(device: u16) -> &'static str {
         0x2680..=0x28ff => "Ada Lovelace (RTX 40xx)",
         0x2900..=0x2aff => "Blackwell datacenter",
         0x2b00..=0x2fff => "Blackwell (RTX 50xx)",
-        0x1b00..=0x1dff => "Pascal/Volta",
+        0x1b00..=0x1dff | 0x15f0..=0x15ff => "Pascal/Volta",
+        0x1340..=0x13ff | 0x1400..=0x143f | 0x17c0..=0x17ff => "Maxwell (GTX 900)",
         _ => "famiglia non riconosciuta",
     }
+}
+
+/// GPU NVIDIA di una famiglia governata dal driver di all.llm (con GSP-RM: da Turing in
+/// poi), dall'ID dispositivo.
+pub fn nvidia_supported(device: u16) -> bool {
+    device >= 0x1e00
 }
 
 /// Famiglia probabile di una GPU AMD, dall'ID dispositivo.
@@ -311,7 +318,8 @@ pub fn amd_arch(device: u16) -> &'static str {
 /// Stato del supporto previsto in all.llm per un dispositivo.
 pub fn support_note(d: &PciDevice) -> Option<&'static str> {
     match (d.vendor, d.device, d.class, d.subclass) {
-        (0x10de, _, 0x03, _) => Some("GPU NVIDIA: driver previsto nella fase GPU"),
+        (0x10de, dev, 0x03, _) if nvidia_supported(dev) => Some("GPU NVIDIA: driver di all.llm (GSP-RM)"),
+        (0x10de, _, 0x03, _) => Some("GPU NVIDIA: famiglia non supportata dal driver di all.llm (serve una RTX 20xx o più recente)"),
         (0x1002, _, 0x03, _) => Some("GPU AMD: driver previsto nella fase GPU"),
         (0x1af4, 0x1000 | 0x1041, _, _) => Some("rete virtio: driver previsto (fase 3)"),
         (0x8086, 0x100e | 0x100f | 0x10d3, _, _) => Some("rete Intel e1000/e1000e: driver attivo (console di rete)"),
