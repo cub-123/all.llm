@@ -202,7 +202,7 @@ impl Fetch {
     /// Scaricamento sull'SSD non riuscito: lo spazio prenotato torna libero.
     fn drop_disk(&mut self) {
         if let Some(d) = self.disk.take() {
-            crate::disco::archive_cancel();
+            crate::disco::archive_cancel(d.off);
             crate::phys::free(d.buf, DISK_BUF as u64);
         }
     }
@@ -296,6 +296,9 @@ impl Fetch {
                     let take = pos.map(|p| p + 1).unwrap_or(data.len());
                     self.chunk_line.extend_from_slice(&data[..take]);
                     data = &data[take..];
+                    if pos.is_none() && self.chunk_line.len() > 1024 {
+                        return Err(String::from("codifica chunked non valida (riga troppo lunga)"));
+                    }
                     if pos.is_some() {
                         let line = String::from_utf8_lossy(&self.chunk_line).into_owned();
                         self.chunk_line.clear();
@@ -357,7 +360,7 @@ impl Fetch {
                 if name.to_ascii_lowercase().ends_with(".gguf") && crate::disco::archive_ready() {
                     let off = crate::disco::archive_reserve(len)?;
                     let Some(buf) = crate::phys::alloc(DISK_BUF as u64, 4096, None) else {
-                        crate::disco::archive_cancel();
+                        crate::disco::archive_cancel(off);
                         return Err(String::from("memoria insufficiente per il buffer dell'SSD"));
                     };
                     self.disk = Some(DiskOut { off, buf, fill: 0, written: 0 });

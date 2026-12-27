@@ -27,6 +27,10 @@ pub const DATA_TYPE: Guid = Guid::new(0x8f1b2c3d, 0x4a5e, 0x4f60, [0x9a, 0x1b, 0
 pub const SYS_MAGIC: &[u8; 8] = b"ALLMSYS1";
 pub const SYS_SIZE: u64 = 128 << 20;
 pub const HEADER_SIZE: usize = 4096;
+/// Copia di riserva dell'intestazione, nello spazio libero prima del posto A: si scrive prima
+/// della principale, così un'interruzione a metà scrittura lascia sempre una copia valida
+/// (le installazioni di prima non ce l'hanno: vale la principale).
+const HEADER_BACKUP: u64 = 512 << 10;
 /// Inizio dei posti A e B nella partizione sistema e dimensione massima di un kernel.
 pub const SLOT_OFFSET: [u64; 2] = [1 << 20, 33 << 20];
 pub const SLOT_MAX: u64 = 32 << 20;
@@ -50,7 +54,10 @@ pub fn crc32(data: &[u8]) -> u32 {
 }
 
 pub fn random_u64() -> u64 {
-    for _ in 0..32 {
+    // RDRAND solo se la CPU ce l'ha (prima di Ivy Bridge e dei primi Zen non c'è: l'istruzione
+    // darebbe un'eccezione, già all'avvio dei PC installati).
+    let has = core::arch::x86_64::__cpuid_count(1, 0).ecx & (1 << 30) != 0;
+    for _ in 0..if has { 32 } else { 0 } {
         let (v, ok): (u64, u8);
         unsafe { core::arch::asm!("rdrand {}", "setc {}", out(reg) v, out(reg_byte) ok, options(nomem, nostack)) };
         if ok != 0 {
@@ -410,18 +417,27 @@ pub fn chain_boot() -> BootInfo {
     };
     let bs = sys.block_size() as usize;
     let mut hb = vec![0u8; HEADER_SIZE.max(bs)];
-    if sys.read(0, &mut hb).is_err() {
-        return BootInfo::default();
+    let mut h = None;
+    for at in [0, HEADER_BACKUP / bs as u64] {
+        if h.is_none() && sys.read(at, &mut hb).is_ok() {
+            h = SysHeader::parse(&hb);
+        }
     }
-    let Some(mut h) = SysHeader::parse(&hb) else {
+    let Some(mut h) = h else {
         return BootInfo::default();
+    };
+    let put = |h: &SysHeader| {
+        let b = h.to_bytes();
+        let _ = sys.write(HEADER_BACKUP / bs as u64, &b);
+        let _ = sys.flush();
+        let _ = sys.write(0, &b);
+        let _ = sys.flush();
     };
     let mut info = BootInfo { installed: true, ..Default::default() };
     let (slot, secs) = if h.flags & FLAG_PROVA != 0 {
         // Una volta sola: si toglie il flag prima di avviare.
         h.flags &= !FLAG_PROVA;
-        let _ = sys.write(0, &h.to_bytes());
-        let _ = sys.flush();
+        put(&h);
         (1, Some(h.prova_secondi.clamp(30, 3600) as u64))
     } else if h.slots[0].len > 0 {
         if h.tentativi >= MAX_TRIES {
@@ -433,8 +449,7 @@ pub fn chain_boot() -> BootInfo {
         }
         // Il kernel del posto A azzera il contatore quando l'avvio è riuscito.
         h.tentativi += 1;
-        let _ = sys.write(0, &h.to_bytes());
-        let _ = sys.flush();
+        put(&h);
         (0, None)
     } else {
         return info;
@@ -862,7 +877,12 @@ pub fn init_disks(pci: &crate::pci::Pci, devs: &[crate::pci::PciDevice]) {
             continue;
         };
         let mut hb = vec![0u8; HEADER_SIZE.max(bs as usize)];
-        let header = if n.read(sys.first, &mut hb).is_ok() { SysHeader::parse(&hb) } else { None };
+        let mut header = None;
+        for at in [0, HEADER_BACKUP / bs] {
+            if header.is_none() && n.read(sys.first + at, &mut hb).is_ok() {
+                header = SysHeader::parse(&hb);
+            }
+        }
         let Some(header) = header else {
             crate::warn!("Partizione sistema senza intestazione valida");
             continue;
@@ -926,7 +946,7 @@ pub fn write_slot(slot: usize, data: &[u8], version: &str, prova: Option<u32>) -
         hdr.slots[slot] = Slot {
             len: data.len() as u64,
             sha256: got,
-            version: String::from(&version[..version.len().min(31)]),
+            version: version.chars().take(31).filter(|c| c.is_ascii()).collect(),
             unix: crate::sysinfo::unix_now(),
         };
         match prova {
@@ -939,13 +959,21 @@ pub fn write_slot(slot: usize, data: &[u8], version: &str, prova: Option<u32>) -
                 hdr.tentativi = 0;
             }
         }
-        let mut hb = hdr.to_bytes();
-        hb.resize(HEADER_SIZE.max(bs as usize), 0);
-        sd.nvme.write(sd.first, &hb)?;
-        sd.nvme.flush()?;
+        put_header(sd, &hdr)?;
         sd.header = hdr;
         Ok(())
     })
+}
+
+/// Scrive l'intestazione della partizione sistema: prima la copia di riserva, poi la principale.
+fn put_header(sd: &mut SysDisk, hdr: &SysHeader) -> Result<(), String> {
+    let bs = sd.nvme.lba_size as usize;
+    let mut hb = hdr.to_bytes();
+    hb.resize(HEADER_SIZE.max(bs), 0);
+    sd.nvme.write(sd.first + HEADER_BACKUP / bs as u64, &hb)?;
+    sd.nvme.flush()?;
+    sd.nvme.write(sd.first, &hb)?;
+    sd.nvme.flush()
 }
 
 // Archivio dei firmware (per ora quelli della GPU AMD) nella partizione
@@ -1102,7 +1130,9 @@ struct DataPart {
     seq: u64,
     files: Vec<ArcFile>,
     /// Spazio prenotato da uno scaricamento in corso.
-    reserved: Option<(u64, u64)>,
+    /// Spazi prenotati per i file in scrittura (posizione, byte): più d'uno insieme (un modello
+    /// che si scarica mentre si salvano gli account o le app).
+    reserved: Vec<(u64, u64)>,
     /// Pagine DMA per le letture di righe.
     rows: u64,
 }
@@ -1176,7 +1206,7 @@ impl DataPart {
         }
         let rows = crate::phys::alloc_zeroed((ROW_PAGES * 4096) as u64, 4096, None)?;
         let (seq, files) = best.unwrap_or((0, Vec::new()));
-        let dp = DataPart { first, bytes, seq, files, reserved: None, rows };
+        let dp = DataPart { first, bytes, seq, files, reserved: Vec::new(), rows };
         let hidden = dp.files.iter().filter(|f| arc_hidden(&f.name)).count();
         crate::ok!(
             "Archivio dei modelli sull'SSD: {} file, {} usati su {}{}",
@@ -1213,7 +1243,7 @@ impl DataPart {
     /// Primo spazio libero da `len` byte (allineato a 1 MiB).
     fn find_space(&self, len: u64) -> Option<u64> {
         let mut used: Vec<(u64, u64)> = self.files.iter().map(|f| (f.off, f.len)).collect();
-        used.extend(self.reserved);
+        used.extend(self.reserved.iter().copied());
         used.sort_unstable();
         let mut at = ARC_START;
         for (o, l) in used {
@@ -1257,21 +1287,22 @@ pub fn archive_block() -> u64 {
 /// Spazio per un file da `len` byte: restituisce la sua posizione nella partizione.
 pub fn archive_reserve(len: u64) -> Result<u64, String> {
     with_data(|_, dp| {
-        if dp.files.len() >= ARC_MAX {
+        // Ogni prenotazione diventerà una voce della tabella.
+        if dp.files.len() + dp.reserved.len() >= ARC_MAX {
             return Err(format!("l'archivio dell'SSD contiene già {} file", ARC_MAX));
         }
         let at = dp.find_space(len).ok_or_else(|| {
             format!("spazio insufficiente sull'SSD: il file è di {}, liberi {}", human(len), human(dp.bytes - ARC_START - dp.used()))
         })?;
-        dp.reserved = Some((at, len));
+        dp.reserved.push((at, len));
         Ok(at)
     })
 }
 
-/// Rinuncia allo spazio prenotato (scaricamento fallito).
-pub fn archive_cancel() {
+/// Rinuncia allo spazio prenotato in `off` (scrittura fallita).
+pub fn archive_cancel(off: u64) {
     let _ = with_data(|_, dp| {
-        dp.reserved = None;
+        dp.reserved.retain(|r| r.0 != off);
         Ok(())
     });
 }
@@ -1292,7 +1323,7 @@ pub fn archive_write(at: u64, phys: u64, bytes: usize) -> Result<(), String> {
 pub fn archive_commit(name: &str, off: u64, len: u64, sha: [u8; 32]) -> Result<(), String> {
     with_data(|n, dp| {
         n.flush()?;
-        dp.reserved = None;
+        dp.reserved.retain(|r| r.0 != off);
         dp.files.retain(|f| f.name != name);
         let name = String::from(&name[..name.floor_char_boundary(ARC_NAME)]);
         dp.files.push(ArcFile { name, off, len, sha256: sha, unix: crate::sysinfo::unix_now() });
@@ -1371,7 +1402,7 @@ pub fn archive_store(name: &str, data: &[u8]) -> Result<(), String> {
     let off = archive_reserve(data.len() as u64)?;
     const BUF: usize = 4 << 20;
     let Some(buf) = crate::phys::alloc(BUF as u64, 4096, None) else {
-        archive_cancel();
+        archive_cancel(off);
         return Err(String::from("memoria insufficiente per il buffer dell'SSD"));
     };
     let res = (|| {
@@ -1392,7 +1423,7 @@ pub fn archive_store(name: &str, data: &[u8]) -> Result<(), String> {
     })();
     crate::phys::free(buf, BUF as u64);
     if res.is_err() {
-        archive_cancel();
+        archive_cancel(off);
     }
     res
 }
@@ -1457,17 +1488,18 @@ pub fn archive_json() -> String {
 
 /// Avvio riuscito (rete attiva da un po'): azzera il contatore dei tentativi.
 pub fn confirm_boot() {
+    // Solo il kernel del posto A conferma i suoi avvii: il kernel di base (partito perché A
+    // non arrivava in fondo) o quello di prova non devono rimettere in gioco un A rotto.
+    if boot_info().slot != Some(0) {
+        return;
+    }
     let _ = with_system(|sd| {
         if sd.header.tentativi == 0 {
             return Ok(());
         }
         let mut hdr = sd.header.clone();
         hdr.tentativi = 0;
-        let bs = sd.nvme.lba_size as usize;
-        let mut hb = hdr.to_bytes();
-        hb.resize(HEADER_SIZE.max(bs), 0);
-        sd.nvme.write(sd.first, &hb)?;
-        sd.nvme.flush()?;
+        put_header(sd, &hdr)?;
         sd.header = hdr;
         crate::ok!("Avvio confermato: contatore dei tentativi del posto A azzerato");
         Ok(())

@@ -91,8 +91,11 @@ pub fn request_max() -> &'static str {
         }
         let r = __cpuid_count(1, 0);
         let family = (r.eax >> 8) & 0xf;
+        // Modello completo: MSR_PLATFORM_INFO c'è da Nehalem (modello 0x1A) in poi; leggerlo
+        // prima darebbe un'eccezione.
+        let model = ((r.eax >> 4) & 0xf) | (((r.eax >> 16) & 0xf) << 4);
         let speedstep = r.ecx & (1 << 7) != 0;
-        if family == 6 && speedstep {
+        if family == 6 && model >= 0x1a && speedstep {
             let max_ratio = (rdmsr(MSR_PLATFORM_INFO) >> 8) & 0xff;
             if max_ratio != 0 {
                 wrmsr(IA32_PERF_CTL, max_ratio << 8);

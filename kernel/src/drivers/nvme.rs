@@ -70,6 +70,9 @@ pub struct Nvme {
     pub blocks: u64,
     pub model: String,
     pub pci: String,
+    /// Un comando è scaduto: il controller è stato spento (si fermano i trasferimenti in
+    /// corso) e non si usa più fino al riavvio.
+    dead: bool,
 }
 
 unsafe impl Send for Nvme {}
@@ -159,6 +162,7 @@ impl Nvme {
             blocks: 0,
             model: String::new(),
             pci: format!("{:02x}:{:02x}.{}", dev.bus, dev.dev, dev.func),
+            dead: false,
         };
 
         // Identificazione del controller (modello, massimo trasferimento).
@@ -188,7 +192,22 @@ impl Nvme {
         Ok(n)
     }
 
+    /// Comando senza risposta: il controller si spegne (CC.EN = 0 annulla tutti i comandi e i
+    /// loro trasferimenti, che altrimenti scriverebbero in memoria già restituita da chi ha
+    /// avuto l'errore) e non si usa più: le risposte arrivate dopo sarebbero prese per quelle
+    /// dei comandi successivi.
+    fn give_up(&mut self, opc: u8) -> String {
+        self.dead = true;
+        let regs = self.regs;
+        regs.w32(CC, regs.r32(CC) & !1);
+        let _ = wait_until(self.timeout_us, || regs.r32(CSTS) & 1 == 0);
+        format!("comando {:#04x} senza risposta: disco NVMe fermato fino al riavvio", opc)
+    }
+
     fn submit(&mut self, admin: bool, opc: u8, nsid: u32, prp1: u64, prp2: u64, cdw: [u32; 6]) -> Result<u32, String> {
+        if self.dead {
+            return Err(String::from("disco NVMe fermato dopo un errore: serve un riavvio"));
+        }
         self.cid = self.cid.wrapping_add(1);
         let cid = self.cid;
         let regs = self.regs;
@@ -210,7 +229,7 @@ impl Nvme {
         let phase = q.phase;
         let done = wait_until(timeout, || unsafe { (read_volatile(&raw const (*entry)[3]) >> 16) & 1 == phase });
         if !done {
-            return Err(format!("comando {:#04x} senza risposta", opc));
+            return Err(self.give_up(opc));
         }
         fence(Ordering::Acquire);
         let e = unsafe { read_volatile(entry) };
@@ -295,6 +314,9 @@ impl Nvme {
     }
 
     fn direct(&mut self, write: bool, ios: &[Io]) -> Result<(), String> {
+        if self.dead {
+            return Err(String::from("disco NVMe fermato dopo un errore: serve un riavvio"));
+        }
         let bs = self.lba_size as usize;
         // Comandi da al massimo `max_direct` byte (meno una pagina se l'indirizzo non è allineato).
         let mut cmds: alloc::vec::Vec<Io> = alloc::vec::Vec::new();
@@ -354,7 +376,7 @@ impl Nvme {
                 let phase = q.phase;
                 let done = wait_until(self.timeout_us, || unsafe { (read_volatile(&raw const (*entry)[3]) >> 16) & 1 == phase });
                 if !done {
-                    return Err(format!("comando {:#04x} senza risposta", opc));
+                    return Err(self.give_up(opc));
                 }
                 fence(Ordering::Acquire);
                 let e = unsafe { read_volatile(entry) };

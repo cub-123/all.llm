@@ -947,5 +947,12 @@ fn log_memory_map_to_file(map: &efi::MemoryMap) {
 fn panic(info: &core::panic::PanicInfo) -> ! {
     console::emergency(format_args!("\n\x1b[1;91m*** ERRORE FATALE: {} ***\x1b[0m\n", info));
     console::emergency(format_args!("Sistema fermo. Fai una foto di questa schermata e premi il tasto reset.\n"));
+    // Come dopo un'eccezione: un PC installato (o in modalità prova) si riavvia da solo,
+    // così un kernel di prova difettoso lascia il posto a quello buono.
+    if disco::installed() || PROVA_ATTIVA.load(core::sync::atomic::Ordering::Relaxed) {
+        console::emergency(format_args!("\x1b[93mRiavvio automatico tra {} s.\x1b[0m\n", disco::EXCEPTION_REBOOT_S));
+        cpu::delay_us(disco::EXCEPTION_REBOOT_S * 1_000_000);
+        power::reboot();
+    }
     arch::halt_forever()
 }
