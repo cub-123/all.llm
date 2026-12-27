@@ -139,7 +139,7 @@ impl<'a> Vision<'a> {
         let merge = g.get_u64("clip.vision.spatial_merge_size").unwrap_or(2) as usize;
         let eps = g.get_f32("clip.vision.attention.layer_norm_epsilon").unwrap_or(1e-6);
         let out_dim = u("projection_dim")?;
-        if n_embd % n_head != 0 || (n_embd / n_head) % 4 != 0 || merge != 2 {
+        if n_embd == 0 || n_head == 0 || patch == 0 || n_layer > 1024 || n_embd % n_head != 0 || (n_embd / n_head) % 4 != 0 || merge != 2 {
             return Err(String::from("modulo visivo con dimensioni non supportate"));
         }
         if g.get_u64("clip.vision.n_wa_pattern").is_some_and(|v| v != 0) || g.tensor("v.deepstack.0.fc1.weight").is_some() {
@@ -161,7 +161,7 @@ impl<'a> Vision<'a> {
         let pos = vector(g, "v.position_embd.weight")?;
         let n_pos = pos.len() / n_embd;
         let pos_side = (libm_sqrt(n_pos as f32) + 0.5) as usize;
-        if pos_side * pos_side != n_pos {
+        if pos_side == 0 || pos_side * pos_side != n_pos || pos.len() != n_pos * n_embd {
             return Err(String::from("posizioni apprese non quadrate"));
         }
         let mut layers = Vec::with_capacity(n_layer);

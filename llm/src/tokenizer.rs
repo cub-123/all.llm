@@ -403,6 +403,73 @@ impl Tokenizer {
                 None => return, // vocabolario incompleto: si salta
             }
         }
+        // Fusioni con una coda a priorità e una lista collegata (come llama.cpp): sempre la
+        // coppia di rango più basso, a parità la più a sinistra (l'indice del simbolo di
+        // sinistra non cambia e conserva l'ordine). Prima si cercava la coppia migliore a ogni
+        // fusione: tempo quadratico, ore per un pezzo lungo un megabyte.
+        use alloc::collections::BinaryHeap;
+        use core::cmp::Reverse;
+        let n = syms.len();
+        let mut next: Vec<usize> = (1..=n).collect();
+        let mut prev: Vec<usize> = (0..n).map(|i| i.wrapping_sub(1)).collect();
+        let mut alive = alloc::vec![true; n];
+        let rank = |a: u32, b: u32| self.merges.get(&(((a as u64) << 32) | b as u64)).copied();
+        // (rango, sinistra, simbolo di sinistra, destra, simbolo di destra)
+        let mut heap: BinaryHeap<Reverse<(u32, usize, u32, usize, u32)>> = BinaryHeap::new();
+        for i in 0..n.saturating_sub(1) {
+            if let Some(r) = rank(syms[i], syms[i + 1]) {
+                heap.push(Reverse((r, i, syms[i], i + 1, syms[i + 1])));
+            }
+        }
+        while let Some(Reverse((_, l, ls, r, rs))) = heap.pop() {
+            // Coppia ancora valida: tutti e due vivi, vicini e con gli stessi simboli.
+            if !alive[l] || !alive[r] || next[l] != r || syms[l] != ls || syms[r] != rs {
+                continue;
+            }
+            let mut merged = self.tokens[ls as usize].clone();
+            merged.push_str(&self.tokens[rs as usize]);
+            let Some(&id) = self.vocab.get(&merged) else { break };
+            syms[l] = id;
+            alive[r] = false;
+            next[l] = next[r];
+            if next[l] < n {
+                prev[next[l]] = l;
+            }
+            if prev[l] < n {
+                let p = prev[l];
+                if let Some(rk) = rank(syms[p], id) {
+                    heap.push(Reverse((rk, p, syms[p], l, id)));
+                }
+            }
+            if next[l] < n {
+                let q = next[l];
+                if let Some(rk) = rank(id, syms[q]) {
+                    heap.push(Reverse((rk, l, id, q, syms[q])));
+                }
+            }
+        }
+        out.extend((0..n).filter(|&i| alive[i]).map(|i| syms[i]));
+    }
+
+    /// Versione di prima, quadratica (solo per la prova di equivalenza).
+    #[cfg(test)]
+    pub(crate) fn bpe_ref(&self, piece: &str, out: &mut Vec<u32>) {
+        let mut buf = [0u8; 4];
+        if self.qwen4 || self.o200k {
+            let whole: String = piece.bytes().map(|b| self.byte_enc[b as usize]).collect();
+            if let Some(&id) = self.vocab.get(&whole) {
+                out.push(id);
+                return;
+            }
+        }
+        let mut syms: Vec<u32> = Vec::with_capacity(piece.len());
+        for b in piece.bytes() {
+            let s = self.byte_enc[b as usize].encode_utf8(&mut buf);
+            match self.vocab.get(&*s) {
+                Some(&id) => syms.push(id),
+                None => return, // vocabolario incompleto: si salta
+            }
+        }
         loop {
             let mut best: Option<(u32, usize)> = None;
             for i in 0..syms.len().saturating_sub(1) {
@@ -424,6 +491,12 @@ impl Tokenizer {
             }
         }
         out.extend_from_slice(&syms);
+    }
+
+    /// Pezzi della pre-tokenizzazione (per la prova di equivalenza).
+    #[cfg(test)]
+    pub(crate) fn bpe_new(&self, piece: &str, out: &mut Vec<u32>) {
+        self.bpe(piece, out)
     }
 
     /// Testo -> token. I token speciali scritti nel testo (es. `<|im_start|>`)

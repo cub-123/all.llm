@@ -351,6 +351,9 @@ impl Scratch {
 pub fn matvec(par: &dyn Parallel, simd: Simd, w: &Tensor, x: &[f32], y: &mut [f32], scratch: &mut Scratch) {
     let rows = w.rows;
     let n = par.threads().max(1);
+    // Le scritture sotto sono con puntatori: un tensore più grande del buffer (forme non
+    // controllate) corromperebbe la memoria.
+    assert!(y.len() >= rows && x.len() >= w.cols && scratch.rows.len() >= n, "matvec: dimensioni non valide");
     let per = rows.div_ceil(n);
     let yp = SyncPtr(y.as_mut_ptr());
     if w.ty == GgmlType::Q8_0 || w.ty == GgmlType::IQ4NL {

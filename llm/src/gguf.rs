@@ -129,12 +129,14 @@ pub struct TensorInfo {
 }
 
 impl TensorInfo {
+    /// Elementi del tensore (0 se il prodotto delle dimensioni non sta in 64 bit: il file è
+    /// rovinato e `parse` lo rifiuta).
     pub fn elements(&self) -> u64 {
-        self.dims.iter().product()
+        self.dims.iter().try_fold(1u64, |a, &d| a.checked_mul(d)).unwrap_or(0)
     }
     pub fn bytes(&self) -> Option<u64> {
         let (bs, bb) = self.ty.block()?;
-        Some(self.elements() / bs as u64 * bb as u64)
+        (self.elements() / bs as u64).checked_mul(bb as u64)
     }
 }
 
@@ -174,11 +176,12 @@ struct Reader<'a> {
 
 impl<'a> Reader<'a> {
     fn take(&mut self, n: usize) -> Result<&'a [u8], Error> {
-        if self.pos + n > self.buf.len() {
+        // Le lunghezze vengono dal file: la somma non deve poter avvolgere.
+        let Some(end) = self.pos.checked_add(n).filter(|&e| e <= self.buf.len()) else {
             return err("file GGUF troncato");
-        }
-        let s = &self.buf[self.pos..self.pos + n];
-        self.pos += n;
+        };
+        let s = &self.buf[self.pos..end];
+        self.pos = end;
         Ok(s)
     }
     fn u8(&mut self) -> Result<u8, Error> {
@@ -214,10 +217,18 @@ impl<'a> Reader<'a> {
                 }
                 let ety = self.u32()?;
                 let n = self.u64()? as usize;
-                if n > self.buf.len() {
+                // Ogni elemento occupa almeno un byte (8 una stringa vuota o un array).
+                let min = match ety {
+                    0 | 1 | 7 => 1,
+                    2 | 3 => 2,
+                    4..=6 => 4,
+                    _ => 8,
+                };
+                if n > (self.buf.len() - self.pos) / min {
                     return err("array GGUF di lunghezza non valida");
                 }
-                let mut v = Vec::with_capacity(n);
+                // Spazio riservato limitato: cresce solo con gli elementi davvero letti.
+                let mut v = Vec::with_capacity(n.min(1 << 16));
                 for _ in 0..n {
                     v.push(self.value(ety, depth + 1)?);
                 }
@@ -310,8 +321,8 @@ impl<'a> Gguf<'a> {
         for _ in 0..n_tensors {
             let name = r.string()?;
             let nd = r.u32()? as usize;
-            if nd > 4 {
-                return err("tensore con troppe dimensioni");
+            if nd == 0 || nd > 4 {
+                return err("tensore senza dimensioni o con troppe dimensioni");
             }
             let mut dims = Vec::with_capacity(nd);
             for _ in 0..nd {
@@ -319,7 +330,14 @@ impl<'a> Gguf<'a> {
             }
             let ty = GgmlType::from_u32(r.u32()?);
             let offset = r.u64()?;
-            tensors.push(TensorInfo { name, dims, ty, offset, shard: 0 });
+            let t = TensorInfo { name, dims, ty, offset, shard: 0 };
+            // Righe intere di blocchi e un numero di elementi rappresentabile.
+            if let Some((bs, _)) = ty.block() {
+                if t.dims[0] % bs as u64 != 0 || (t.elements() == 0 && t.dims.iter().all(|&d| d != 0)) {
+                    return Err(Error(alloc::format!("tensore {} con dimensioni non valide", t.name)));
+                }
+            }
+            tensors.push(t);
         }
         let align = metadata
             .iter()
@@ -332,7 +350,7 @@ impl<'a> Gguf<'a> {
         }
         for t in &tensors {
             if let Some(b) = t.bytes() {
-                if start + t.offset + b > file_len {
+                if start.checked_add(t.offset).and_then(|x| x.checked_add(b)).is_none_or(|e| e > file_len) {
                     return Err(Error(alloc::format!("il tensore {} esce dal file", t.name)));
                 }
             }
@@ -381,7 +399,7 @@ impl<'a> Gguf<'a> {
         let b = t.bytes().unwrap_or(0);
         let at = self.file_offset(t);
         for (start, bytes) in &self.shards[t.shard].parts {
-            if at >= *start && at + b <= start + bytes.len() as u64 {
+            if at >= *start && at.checked_add(b).is_some_and(|e| e <= start + bytes.len() as u64) {
                 let o = (at - start) as usize;
                 return &bytes[o..o + b as usize];
             }

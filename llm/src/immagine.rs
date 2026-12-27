@@ -493,13 +493,18 @@ struct JHuff {
 }
 
 impl JHuff {
-    fn new(counts: &[u8; 16], vals: &[u8]) -> JHuff {
+    /// Tabella dai conteggi dei codici per lunghezza; errore se i codici non stanno nei loro
+    /// bit (tabella non valida: riempirebbe la tabella veloce oltre la fine).
+    fn new(counts: &[u8; 16], vals: &[u8]) -> Result<JHuff, String> {
         let mut fast = vec![0u16; 512];
         let (mut maxcode, mut valptr, mut mincode) = ([-1i32; 18], [0i32; 17], [0i32; 17]);
         let mut code = 0i32;
         let mut k = 0i32;
         for l in 1..=16usize {
             let n = counts[l - 1] as i32;
+            if code + n > 1 << l {
+                return Err(String::from("JPEG: tabella di Huffman non valida"));
+            }
             valptr[l] = k;
             mincode[l] = code;
             for i in 0..n {
@@ -518,7 +523,7 @@ impl JHuff {
             code <<= 1;
         }
         maxcode[17] = i32::MAX;
-        JHuff { fast, maxcode, valptr, mincode, vals: vals.to_vec() }
+        Ok(JHuff { fast, maxcode, valptr, mincode, vals: vals.to_vec() })
     }
 }
 
@@ -709,7 +714,7 @@ fn jpeg(b: &[u8]) -> Result<Rgb, String> {
                     if i + 17 + n > d.len() {
                         return Err(String::from("JPEG: DHT troncata"));
                     }
-                    let t = JHuff::new(&counts, &d[i + 17..i + 17 + n]);
+                    let t = JHuff::new(&counts, &d[i + 17..i + 17 + n])?;
                     if tc == 0 {
                         dc[th] = Some(t);
                     } else {
@@ -721,6 +726,9 @@ fn jpeg(b: &[u8]) -> Result<Rgb, String> {
             }
             0xdd => {
                 let (len, d) = seg(p)?;
+                if d.len() < 2 {
+                    return Err(String::from("JPEG: DRI troncato"));
+                }
                 restart_iv = (d[0] as usize) << 8 | d[1] as usize;
                 p += len;
             }
@@ -733,6 +741,9 @@ fn jpeg(b: &[u8]) -> Result<Rgb, String> {
             }
             0xc0 | 0xc1 | 0xc2 => {
                 let (len, d) = seg(p)?;
+                if !comps.is_empty() {
+                    return Err(String::from("JPEG con più di un SOF"));
+                }
                 progressive = m == 0xc2;
                 if d.len() < 6 || d[0] != 8 {
                     return Err(String::from("JPEG: solo 8 bit per campione"));
@@ -770,6 +781,9 @@ fn jpeg(b: &[u8]) -> Result<Rgb, String> {
                 let (len, d) = seg(p)?;
                 if comps.is_empty() {
                     return Err(String::from("JPEG: SOS prima di SOF"));
+                }
+                if d.is_empty() {
+                    return Err(String::from("JPEG: SOS non valido"));
                 }
                 let ns = d[0] as usize;
                 if ns == 0 || d.len() < 1 + 2 * ns + 3 {
@@ -827,7 +841,10 @@ fn jpeg(b: &[u8]) -> Result<Rgb, String> {
                                     if !progressive {
                                         let (dt, at) = (dc[c.td].as_ref().ok_or("JPEG: tabella DC mancante")?, ac[c.ta].as_ref().ok_or("JPEG: tabella AC mancante")?);
                                         let t = bits.decode(dt)? as u32;
-                                        c.dc_pred += bits.signed(t);
+                                        if t > 16 {
+                                            return Err(String::from("JPEG: differenza DC non valida"));
+                                        }
+                                        c.dc_pred = c.dc_pred.wrapping_add(bits.signed(t));
                                         blk[0] = c.dc_pred as i16;
                                         let mut k = 1;
                                         while k < 64 {
@@ -852,7 +869,10 @@ fn jpeg(b: &[u8]) -> Result<Rgb, String> {
                                         if ah == 0 {
                                             let dt = dc[c.td].as_ref().ok_or("JPEG: tabella DC mancante")?;
                                             let t = bits.decode(dt)? as u32;
-                                            c.dc_pred += bits.signed(t);
+                                            if t > 16 {
+                                                return Err(String::from("JPEG: differenza DC non valida"));
+                                            }
+                                            c.dc_pred = c.dc_pred.wrapping_add(bits.signed(t));
                                             blk[0] = (c.dc_pred * (1 << al)) as i16;
                                         } else if bits.bit() == 1 {
                                             blk[0] |= 1 << al;

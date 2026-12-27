@@ -647,7 +647,7 @@ fn build(
     let mut table = Vec::with_capacity(ctx * c.head_dim);
     for pos in 0..ctx {
         for i in 0..c.head_dim / 2 {
-            let (co, si) = allm_llm::model::rope_cos_sin(c.rope_theta, c.head_dim, pos, i);
+            let (co, si) = allm_llm::model::rope_cos_sin_f(c.rope_theta, c.head_dim, pos, i, &c.rope_factors);
             table.push(co);
             table.push(si);
         }

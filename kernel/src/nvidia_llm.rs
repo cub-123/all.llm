@@ -1668,7 +1668,7 @@ fn build_inner(
     let xd = vram.take(n_max / 256 * 4)?;
     let xs = vram.take(n_max / 16 * 4)?;
     // Tabella RoPE: (cos, sin) per posizione e coppia, come la CPU.
-    let table = allm_llm::model::rope_table(c.rope_theta, c.head_dim, ctx);
+    let table = allm_llm::model::rope_table(c.rope_theta, c.head_dim, ctx, &c.rope_factors);
     let rope = vram.take(table.len() as u64)?;
     st.put(gpu, rpc, rope, &table)?;
     drop(table);

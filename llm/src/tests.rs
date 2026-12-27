@@ -533,3 +533,79 @@ fn gguf_prima_stringa() {
     assert_eq!(crate::gguf::first_string(&b, "general.architecture").as_deref(), Some("qwen3"));
     assert_eq!(crate::gguf::first_string(&b[..40], "general.name"), None);
 }
+
+#[test]
+fn file_malformati_senza_panico() {
+    // Immagini e GGUF arrivano dalla rete: i casi trovati dalla revisione danno un errore.
+    let soi = [0xffu8, 0xd8];
+    // DRI di lunghezza 2 (senza dati).
+    let dri = [&soi[..], &[0xff, 0xdd, 0x00, 0x02][..]].concat();
+    assert!(crate::immagine::decode(&dri).is_err());
+    // SOS di lunghezza 2 dopo un SOF.
+    let sof = [0xff, 0xc0, 0x00, 0x0b, 8, 0, 8, 0, 8, 1, 1, 0x11, 0];
+    let sos = [&soi[..], &sof[..], &[0xff, 0xda, 0x00, 0x02][..]].concat();
+    assert!(crate::immagine::decode(&sos).is_err());
+    // Tre codici da 1 bit: tabella di Huffman non valida.
+    let mut dht = alloc::vec![0xff, 0xc4, 0x00, 3 + 17 + 3, 0x00, 3];
+    dht.extend_from_slice(&[0u8; 15]);
+    dht.extend_from_slice(&[1, 2, 3]);
+    assert!(crate::immagine::decode(&[&soi[..], &dht[..]].concat()).is_err());
+    // Due SOF.
+    assert!(crate::immagine::decode(&[&soi[..], &sof[..], &sof[..]].concat()).is_err());
+    // GGUF: stringa lunga quasi 2^64 e tensore senza dimensioni.
+    let mut g = b"GGUF".to_vec();
+    g.extend_from_slice(&3u32.to_le_bytes());
+    g.extend_from_slice(&0u64.to_le_bytes());
+    g.extend_from_slice(&1u64.to_le_bytes());
+    g.extend_from_slice(&u64::MAX.to_le_bytes());
+    assert!(Gguf::parse(&g).is_err());
+    assert_eq!(crate::gguf::first_string(&g, "x"), None);
+    let mut g = b"GGUF".to_vec();
+    g.extend_from_slice(&3u32.to_le_bytes());
+    g.extend_from_slice(&1u64.to_le_bytes());
+    g.extend_from_slice(&0u64.to_le_bytes());
+    g.extend_from_slice(&1u64.to_le_bytes());
+    g.push(b't');
+    g.extend_from_slice(&0u32.to_le_bytes());
+    assert!(Gguf::parse(&g).is_err());
+}
+
+#[test]
+fn bpe_uguale_a_prima() {
+    // Il BPE con la coda a priorità dà gli stessi token della versione quadratica di prima,
+    // con i vocabolari veri (se i modelli ci sono in build/modelli: si legge solo l'inizio).
+    use std::io::Read;
+    let mut text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../README.it.md")).unwrap_or_default();
+    text.push_str(&std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/tokenizer.rs")).unwrap_or_default());
+    text.push_str(" 你好世界，这是一个测试。 Ελληνικά русский текст ");
+    let mut pieces: Vec<String> = text.split_whitespace().map(|w| format!(" {}", w)).collect();
+    for r in ["a", "=", " ", "ab", "\u{4e00}"] {
+        pieces.push(r.repeat(3000));
+    }
+    let mut provati = 0;
+    for f in ["Qwen3-0.6B-Q8_0", "qwen2.5-0.5b", "Muse-Glimmer-1.5-30B-INT4-Q4_K", "Qwen4-35B-A3B-Q4_K_S"] {
+        let path = format!("{}/../build/modelli/{}.gguf", env!("CARGO_MANIFEST_DIR"), f);
+        let Ok(mut file) = std::fs::File::open(&path) else { continue };
+        let len = file.metadata().unwrap().len();
+        let mut head = vec![0u8; 96 << 20];
+        let n = file.read(&mut head).unwrap();
+        let mut got = n;
+        while got < head.len() {
+            match file.read(&mut head[got..]) {
+                Ok(0) | Err(_) => break,
+                Ok(k) => got += k,
+            }
+        }
+        head.truncate(got);
+        let g = Gguf::parse_parts(len, vec![(0, &head[..])]).unwrap();
+        let tok = Tokenizer::load(&g).unwrap();
+        for p in &pieces {
+            let (mut a, mut b) = (Vec::new(), Vec::new());
+            tok.bpe_ref(p, &mut a);
+            tok.bpe_new(p, &mut b);
+            assert_eq!(a, b, "{}: pezzo {:?}", f, &p[..p.len().min(40)]);
+        }
+        provati += 1;
+    }
+    eprintln!("BPE confrontato con {} vocabolari", provati);
+}

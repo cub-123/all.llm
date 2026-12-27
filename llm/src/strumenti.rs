@@ -598,6 +598,11 @@ impl OutParser {
         if self.muse_open {
             return Some(t) == tok.eos || tok.token_bytes(t) == b"<|eot|>";
         }
+        // Llama 3.1: <|python_tag|> è un token di controllo ma apre una chiamata a uno
+        // strumento (la legge il parser), non chiude la risposta.
+        if tok.token_bytes(t) == b"<|python_tag|>" {
+            return false;
+        }
         tok.is_end(t)
     }
 

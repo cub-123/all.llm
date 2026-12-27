@@ -232,7 +232,7 @@ impl<'a> Model4<'a> {
         let ple_layers = arr("ple.layers")?;
         let cfg = Config4 {
             name: String::from(g.get_str("general.name").unwrap_or("")),
-            n_layer: u("block_count")? - nextn,
+            n_layer: u("block_count")?.checked_sub(nextn).filter(|&n| n > 0 && n <= 1024).ok_or("numero di strati non valido")?,
             d: u("embedding_length")?,
             n_vocab: tok_embd.rows,
             ctx_train: u("context_length").unwrap_or(32768),
@@ -272,6 +272,20 @@ impl<'a> Model4<'a> {
         let c = &cfg;
         if c.hc != 4 || c.gdn_conv != 4 || c.ple_heads * c.ple_dim != c.d || c.ple_voc.len() != c.ple_heads || c.ple_mult.len() < 3 {
             return Err(String::from("dimensioni di Qwen4 inattese"));
+        }
+        // Valori usati come divisori o indici (il file viene dalla rete).
+        let nz = [c.d, c.n_head, c.n_head_kv, c.head_dim, c.full_interval, c.idx_heads, c.idx_dim, c.idx_block, c.gdn_hk, c.gdn_hv, c.gdn_s, c.n_exp, c.n_used, c.exp_ff, c.ple_dim];
+        if nz.contains(&0)
+            || c.n_head_kv > c.n_head
+            || c.n_head % c.n_head_kv != 0
+            || c.gdn_hv % c.gdn_hk != 0
+            || c.n_used > c.n_exp
+            || c.rope_dims > c.head_dim
+            || c.ple_off.len() != c.ple_heads
+            || c.ple_voc.contains(&0)
+            || c.ple_layer >= c.n_layer
+        {
+            return Err(String::from("dimensioni di Qwen4 non valide"));
         }
         let hc = |pfx: &str, inject: bool| -> Result<Hc<'a>, String> {
             let norm = vector(g, &format!("{}_norm.weight", pfx))?;
@@ -342,7 +356,8 @@ impl<'a> Model4<'a> {
         }
         let table_rows = ti.dims[1..].iter().product::<u64>() as usize;
         let table = Tensor { ty: ti.ty, rows: table_rows, cols: ti.dims[0] as usize, data: g.tensor_data(ti) };
-        if table.rows as u64 <= *c.ple_off.last().unwrap_or(&0) + c.ple_voc.last().copied().unwrap_or(0) - 1 {
+        // Ogni testa dell'hash usa le righe da off a off + voc - 1.
+        if c.ple_off.iter().zip(&c.ple_voc).any(|(&o, &v)| o.checked_add(v).is_none_or(|e| e > table.rows as u64)) {
             return Err(String::from("tabella a n-grammi più corta degli indici dell'hash"));
         }
         let ple = Ple {

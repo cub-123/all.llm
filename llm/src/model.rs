@@ -49,6 +49,9 @@ pub struct Config {
     /// Logit moltiplicati per `logit_scale`, poi `cap · tanh(x / cap)` se `softcap` > 0.
     pub logit_scale: f32,
     pub softcap: f32,
+    /// Fattori delle frequenze della RoPE (`rope_freqs.weight` di Llama 3.1/3.2/3.3, uno per
+    /// coppia: la frequenza si divide per il fattore, come llama.cpp); vuoto se non ci sono.
+    pub rope_factors: Vec<f32>,
 }
 
 impl Config {
@@ -118,11 +121,37 @@ pub(crate) fn vector(g: &Gguf, name: &str) -> Result<Vec<f32>, String> {
     Ok(v)
 }
 
+/// Tensore facoltativo: None se manca, errore se c'è ma non si può usare (un formato non
+/// supportato non deve far girare il modello senza quel tensore).
+pub(crate) fn opt_tensor<'a>(g: &Gguf<'a>, name: &str) -> Result<Option<Tensor<'a>>, String> {
+    if g.tensor(name).is_none() { Ok(None) } else { tensor(g, name).map(Some) }
+}
+
+pub(crate) fn opt_vector(g: &Gguf, name: &str) -> Result<Option<Vec<f32>>, String> {
+    if g.tensor(name).is_none() { Ok(None) } else { vector(g, name).map(Some) }
+}
+
+/// Forma attesa di una matrice (righe × colonne) e di un vettore: i file vengono dalla rete
+/// e i prodotti scrivono `rows` risultati nei buffer dimensionati dai metadati.
+pub(crate) fn check_shape(t: &Tensor, rows: usize, cols: usize, name: &str) -> Result<(), String> {
+    if t.rows != rows || t.cols != cols {
+        return Err(format!("tensore {}: {} × {} invece di {} × {}", name, t.rows, t.cols, rows, cols));
+    }
+    Ok(())
+}
+
+pub(crate) fn check_len(v: &[f32], n: usize, name: &str) -> Result<(), String> {
+    if v.len() != n {
+        return Err(format!("tensore {}: {} valori invece di {}", name, v.len(), n));
+    }
+    Ok(())
+}
+
 impl<'a> Model<'a> {
     pub fn load(g: &Gguf<'a>) -> Result<Self, String> {
         let arch = String::from(g.get_str("general.architecture").ok_or("architettura non indicata")?);
         let rope = match arch.as_str() {
-            "llama" | "mistral" | "granite" | "muse-glimmer" => Rope::Normal,
+            "llama" | "mistral" | "muse-glimmer" => Rope::Normal,
             "qwen2" | "qwen3" | "qwen2moe" | "qwen3moe" | "phi3" | "gemma" | "gemma2" | "gemma3" | "stablelm" => {
                 Rope::Neox
             }
@@ -136,6 +165,9 @@ impl<'a> Model<'a> {
         let n_embd = u("embedding_length")?;
         let n_head = u("attention.head_count")?;
         let n_head_kv = g.get_u64(&k("attention.head_count_kv")).map(|v| v as usize).unwrap_or(n_head);
+        if n_embd == 0 || n_embd > 1 << 16 || n_head == 0 || n_head > 1024 || n_head_kv == 0 || n_head_kv > n_head {
+            return Err(String::from("dimensioni del modello non valide"));
+        }
         let head_dim = g.get_u64(&k("attention.key_length")).map(|v| v as usize).unwrap_or(n_embd / n_head);
         let tok_embd = tensor(g, "token_embd.weight")?;
         let cfg = Config {
@@ -162,13 +194,20 @@ impl<'a> Model<'a> {
             post_norm_eps: 1e-8,
             logit_scale: g.get_f32(&k("logit_scale")).unwrap_or(1.0),
             softcap: g.get_f32(&k("final_logit_softcapping")).unwrap_or(0.0),
+            rope_factors: opt_vector(g, "rope_freqs.weight")?.unwrap_or_default(),
             arch,
         };
+        if !cfg.rope_factors.is_empty() && (cfg.rope_factors.len() != cfg.head_dim / 2 || cfg.rope_factors.iter().any(|&f| !(f > 0.0))) {
+            return Err(String::from("rope_freqs.weight con dimensioni o valori non validi"));
+        }
         if cfg.swa > 0 && cfg.swa_layers.len() < cfg.n_layer {
             return Err(String::from("schema degli strati a finestra mancante o incompleto"));
         }
-        if cfg.n_head % cfg.n_head_kv != 0 || cfg.head_dim % 2 != 0 || cfg.head_dim > 512 {
+        if cfg.n_head % cfg.n_head_kv != 0 || cfg.head_dim == 0 || cfg.head_dim % 2 != 0 || cfg.head_dim > 512 {
             return Err(String::from("dimensioni delle teste di attenzione non valide"));
+        }
+        if cfg.n_layer == 0 || cfg.n_layer > 1024 || cfg.n_ff == 0 || cfg.n_ff > 1 << 20 || tok_embd.cols != n_embd {
+            return Err(String::from("dimensioni del modello non valide"));
         }
         let mut layers = Vec::with_capacity(cfg.n_layer);
         for i in 0..cfg.n_layer {
@@ -179,23 +218,45 @@ impl<'a> Model<'a> {
                 wk: tensor(g, &b("attn_k.weight"))?,
                 wv: tensor(g, &b("attn_v.weight"))?,
                 wo: tensor(g, &b("attn_output.weight"))?,
-                q_norm: vector(g, &b("attn_q_norm.weight")).ok(),
-                k_norm: vector(g, &b("attn_k_norm.weight")).ok(),
-                q_bias: vector(g, &b("attn_q.bias")).ok(),
-                k_bias: vector(g, &b("attn_k.bias")).ok(),
-                v_bias: vector(g, &b("attn_v.bias")).ok(),
+                q_norm: opt_vector(g, &b("attn_q_norm.weight"))?,
+                k_norm: opt_vector(g, &b("attn_k_norm.weight"))?,
+                q_bias: opt_vector(g, &b("attn_q.bias"))?,
+                k_bias: opt_vector(g, &b("attn_k.bias"))?,
+                v_bias: opt_vector(g, &b("attn_v.bias"))?,
                 ffn_norm: vector(g, &b("ffn_norm.weight"))?,
                 w_gate: tensor(g, &b("ffn_gate.weight"))?,
                 w_up: tensor(g, &b("ffn_up.weight"))?,
                 w_down: tensor(g, &b("ffn_down.weight"))?,
-                attn_gate: tensor(g, &b("attn_gate.weight")).ok(),
-                attn_post_norm: vector(g, &b("post_attention_norm.weight")).ok(),
-                ffn_post_norm: vector(g, &b("post_ffw_norm.weight")).ok(),
+                attn_gate: opt_tensor(g, &b("attn_gate.weight"))?,
+                attn_post_norm: opt_vector(g, &b("post_attention_norm.weight"))?,
+                ffn_post_norm: opt_vector(g, &b("post_ffw_norm.weight"))?,
             });
+            // Forme contro i metadati.
+            let l = &layers[i];
+            let (d, qd, kvd, ff, hd) = (n_embd, cfg.n_head * cfg.head_dim, cfg.n_head_kv * cfg.head_dim, cfg.n_ff, cfg.head_dim);
+            check_len(&l.attn_norm, d, &b("attn_norm"))?;
+            check_shape(&l.wq, qd, d, &b("attn_q"))?;
+            check_shape(&l.wk, kvd, d, &b("attn_k"))?;
+            check_shape(&l.wv, kvd, d, &b("attn_v"))?;
+            check_shape(&l.wo, d, qd, &b("attn_output"))?;
+            for (v, n, name) in [(&l.q_norm, hd, "attn_q_norm"), (&l.k_norm, hd, "attn_k_norm"), (&l.q_bias, qd, "attn_q.bias"), (&l.k_bias, kvd, "attn_k.bias"), (&l.v_bias, kvd, "attn_v.bias"), (&l.attn_post_norm, d, "post_attention_norm"), (&l.ffn_post_norm, d, "post_ffw_norm")] {
+                if let Some(v) = v {
+                    check_len(v, n, &b(name))?;
+                }
+            }
+            check_len(&l.ffn_norm, d, &b("ffn_norm"))?;
+            check_shape(&l.w_gate, ff, d, &b("ffn_gate"))?;
+            check_shape(&l.w_up, ff, d, &b("ffn_up"))?;
+            check_shape(&l.w_down, d, ff, &b("ffn_down"))?;
+            if let Some(gw) = &l.attn_gate {
+                check_shape(gw, qd, d, &b("attn_gate"))?;
+            }
         }
         let out_norm = vector(g, "output_norm.weight")?;
+        check_len(&out_norm, n_embd, "output_norm")?;
         // Molti modelli piccoli riusano la matrice di embedding come uscita.
-        let output = tensor(g, "output.weight").unwrap_or(tok_embd);
+        let output = opt_tensor(g, "output.weight")?.unwrap_or(tok_embd);
+        check_shape(&output, cfg.n_vocab, n_embd, "output")?;
         Ok(Model { cfg, tok_embd, layers, out_norm, output })
     }
 
@@ -405,9 +466,9 @@ pub(crate) fn sin_cos_f64(x: f64) -> (f64, f64) {
 /// Tabella della RoPE per i motori su GPU: (cos, sin) di ogni posizione `0..ctx` e coppia
 /// `0..head_dim/2`, in f32, una posizione dopo l'altra; gli stessi valori di `rope_cos_sin`
 /// (frequenze calcolate una volta: con contesti da un milione di posizioni conta).
-pub fn rope_table(theta: f32, head_dim: usize, ctx: usize) -> Vec<u8> {
+pub fn rope_table(theta: f32, head_dim: usize, ctx: usize, factors: &[f32]) -> Vec<u8> {
     let half = head_dim / 2;
-    let freqs: Vec<f64> = (0..half).map(|i| powf(theta, -2.0 * i as f32 / head_dim as f32) as f64).collect();
+    let freqs: Vec<f64> = (0..half).map(|i| rope_freq(theta, head_dim, i, factors)).collect();
     let mut t = Vec::with_capacity(ctx * half * 8);
     for pos in 0..ctx {
         for f in &freqs {
@@ -422,15 +483,28 @@ pub fn rope_table(theta: f32, head_dim: usize, ctx: usize) -> Vec<u8> {
 /// Coseno e seno della RoPE per la coppia `i` alla posizione `pos` (gli stessi
 /// valori della CPU, per le tabelle dei motori su GPU).
 pub fn rope_cos_sin(theta: f32, head_dim: usize, pos: usize, i: usize) -> (f32, f32) {
-    let freq = powf(theta, -2.0 * i as f32 / head_dim as f32) as f64;
-    let (s, c) = sin_cos_f64(pos as f64 * freq);
+    rope_cos_sin_f(theta, head_dim, pos, i, &[])
+}
+
+/// Frequenza della coppia `i`, divisa per il suo fattore se ci sono (`rope_factors`).
+fn rope_freq(theta: f32, head_dim: usize, i: usize, factors: &[f32]) -> f64 {
+    let f = powf(theta, -2.0 * i as f32 / head_dim as f32) as f64;
+    match factors.get(i) {
+        Some(&k) => f / k as f64,
+        None => f,
+    }
+}
+
+/// Come `rope_cos_sin`, con i fattori delle frequenze.
+pub fn rope_cos_sin_f(theta: f32, head_dim: usize, pos: usize, i: usize, factors: &[f32]) -> (f32, f32) {
+    let (s, c) = sin_cos_f64(pos as f64 * rope_freq(theta, head_dim, i, factors));
     (c as f32, s as f32)
 }
 
-fn rope(v: &mut [f32], n_heads: usize, head_dim: usize, pos: usize, theta: f32, kind: Rope) {
+fn rope(v: &mut [f32], n_heads: usize, head_dim: usize, pos: usize, theta: f32, kind: Rope, factors: &[f32]) {
     let half = head_dim / 2;
     for i in 0..half {
-        let (c, s) = rope_cos_sin(theta, head_dim, pos, i);
+        let (c, s) = rope_cos_sin_f(theta, head_dim, pos, i, factors);
         for h in 0..n_heads {
             let base = h * head_dim;
             let (a, b) = match kind {
@@ -532,8 +606,8 @@ impl Model<'_> {
                 }
             }
             if c.has_rope(l) {
-                rope(&mut st.q, c.n_head, c.head_dim, pos, c.rope_theta, c.rope);
-                rope(&mut st.k, c.n_head_kv, c.head_dim, pos, c.rope_theta, c.rope);
+                rope(&mut st.q, c.n_head, c.head_dim, pos, c.rope_theta, c.rope, &c.rope_factors);
+                rope(&mut st.k, c.n_head_kv, c.head_dim, pos, c.rope_theta, c.rope, &c.rope_factors);
             }
 
             let base = l * st.ctx * kv_dim;
