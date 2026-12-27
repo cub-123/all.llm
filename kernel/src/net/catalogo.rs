@@ -58,6 +58,15 @@ fn qwen4_table(quant: Option<&str>, parts: &[u64]) -> u64 {
 pub struct Compat {
     pub ok: bool,
     pub reason: String,
+    /// Lo stesso motivo in inglese (campo "motivo_en" per la pagina in inglese).
+    pub reason_en: String,
+}
+
+impl Compat {
+    fn set(&mut self, it: &str, en: &str) {
+        self.reason = String::from(it);
+        self.reason_en = String::from(en);
+    }
 }
 
 /// Il modello (file di `size` byte) può girare su questa macchina?
@@ -78,28 +87,36 @@ pub fn compat_parts(arch: Option<&str>, quant: Option<&str>, parts: &[u64]) -> C
     // In RAM: il file (senza la tabella che resta sull'SSD) + cache KV (contesto 8192) + margine;
     // lo stato di Qwen4 è piccolo.
     let need = if arch == Some("qwen4exp") { size - table.min(size) + (1u64 << 30) } else { size + size / 10 + (1u64 << 30) };
-    // GiB con la virgola decimale, come nella pagina.
-    let gib = |b: u64| format!("{:.1} GiB", b as f64 / (1u64 << 30) as f64).replace('.', ",");
+    // GiB con la virgola decimale in italiano, il punto in inglese.
+    let gib_en = |b: u64| format!("{:.1} GiB", b as f64 / (1u64 << 30) as f64);
+    let gib = |b: u64| gib_en(b).replace('.', ",");
     // Byte letti per token: tutto il file per i modelli densi; Qwen4-35B-A3B (a esperti, con la
     // tabella a n-grammi) ne legge circa l'8% (3,3 miliardi di parametri attivi su ~55).
     let per_token = if arch == Some("qwen4exp") { size as f64 * 0.08 } else { size as f64 };
     let tps = if size > 0 { info.mem_bw_gbs * 0.8 / (per_token / 1e9) } else { 0.0 };
-    let mut reasons: Vec<String> = Vec::new();
+    // (italiano, inglese)
+    let mut reasons: Vec<(String, String)> = Vec::new();
     match arch {
-        Some(a) if !arch_supported(a) => reasons.push(format!("architettura {} non ancora supportata", a)),
+        Some(a) if !arch_supported(a) => reasons.push((format!("architettura {} non ancora supportata", a), format!("architecture {} not supported yet", a))),
         _ => {}
     }
     match quant {
-        Some(q) if !quant_supported(q) => reasons.push(format!("formato {} non ancora supportato", q)),
-        None => reasons.push(String::from("formato non riconosciuto dal nome")),
+        Some(q) if !quant_supported(q) => reasons.push((format!("formato {} non ancora supportato", q), format!("format {} not supported yet", q))),
+        None => reasons.push((String::from("formato non riconosciuto dal nome"), String::from("format not recognized from the name"))),
         _ => {}
     }
     if need > largest {
-        reasons.push(format!("servono circa {} di RAM, disponibili {} in un blocco unico", gib(need), gib(largest)));
+        reasons.push((
+            format!("servono circa {} di RAM, disponibili {} in un blocco unico", gib(need), gib(largest)),
+            format!("needs about {} of RAM, {} available in one block", gib_en(need), gib_en(largest)),
+        ));
     }
     if let Some(free) = ssd_free {
         if size > free {
-            reasons.push(format!("spazio insufficiente sull'SSD: servono {}, liberi {}", gib(size), gib(free)));
+            reasons.push((
+                format!("spazio insufficiente sull'SSD: servono {}, liberi {}", gib(size), gib(free)),
+                format!("not enough space on the SSD: needs {}, {} free", gib_en(size), gib_en(free)),
+            ));
         }
     }
     let ok = reasons.is_empty();
@@ -142,29 +159,49 @@ pub fn compat_parts(arch: Option<&str>, quant: Option<&str>, parts: &[u64]) -> C
         Some(q) => k_ok(q) || q.starts_with("Q6_K") || q == "Q8_0" || q == "F16",
         None => false,
     };
-    let reason = if ok {
+    let (reason, reason_en) = if ok {
         if arch.is_none() {
-            String::from("probabilmente compatibile (architettura da verificare)")
+            (String::from("probabilmente compatibile (architettura da verificare)"), String::from("probably compatible (architecture to be checked)"))
         } else if let (Some(g), true) = (nv, nv_ok) {
-            format!(
-                "compatibile, circa {:.0} token/s sulla GPU NVIDIA ({:.0} su CPU){}",
-                g,
-                tps,
-                if table > 0 { format!("; la tabella a n-grammi ({}) resta sull'SSD", gib(table)) } else { String::new() }
+            (
+                format!(
+                    "compatibile, circa {:.0} token/s sulla GPU NVIDIA ({:.0} su CPU){}",
+                    g,
+                    tps,
+                    if table > 0 { format!("; la tabella a n-grammi ({}) resta sull'SSD", gib(table)) } else { String::new() }
+                ),
+                format!(
+                    "compatible, about {:.0} tokens/s on the NVIDIA GPU ({:.0} on the CPU){}",
+                    g,
+                    tps,
+                    if table > 0 { format!("; the n-gram table ({}) stays on the SSD", gib_en(table)) } else { String::new() }
+                ),
             )
         } else if let Some((true, g)) = gpu {
-            format!("compatibile, circa {:.0} token/s sulla GPU AMD ({:.0} su CPU)", g, tps)
+            (
+                format!("compatibile, circa {:.0} token/s sulla GPU AMD ({:.0} su CPU)", g, tps),
+                format!("compatible, about {:.0} tokens/s on the AMD GPU ({:.0} on the CPU)", g, tps),
+            )
         } else if let Some((false, g)) = gpu {
-            format!("compatibile, circa {:.0} token/s con GPU AMD e CPU insieme ({:.0} su sola CPU)", g, tps)
+            (
+                format!("compatibile, circa {:.0} token/s con GPU AMD e CPU insieme ({:.0} su sola CPU)", g, tps),
+                format!("compatible, about {:.0} tokens/s with the AMD GPU and the CPU together ({:.0} on the CPU alone)", g, tps),
+            )
         } else if table > 0 {
-            format!("compatibile, circa {:.0} token/s su CPU; la tabella a n-grammi ({}) resta sull'SSD", tps, gib(table))
+            (
+                format!("compatibile, circa {:.0} token/s su CPU; la tabella a n-grammi ({}) resta sull'SSD", tps, gib(table)),
+                format!("compatible, about {:.0} tokens/s on the CPU; the n-gram table ({}) stays on the SSD", tps, gib_en(table)),
+            )
         } else {
-            format!("compatibile, circa {:.0} token/s su CPU", tps)
+            (format!("compatibile, circa {:.0} token/s su CPU", tps), format!("compatible, about {:.0} tokens/s on the CPU", tps))
         }
     } else {
-        reasons.join("; ")
+        (
+            reasons.iter().map(|r| r.0.as_str()).collect::<Vec<_>>().join("; "),
+            reasons.iter().map(|r| r.1.as_str()).collect::<Vec<_>>().join("; "),
+        )
     };
-    Compat { ok, reason }
+    Compat { ok, reason, reason_en }
 }
 
 /// Ricerca su Hugging Face: elenco dei repository GGUF con architettura.
@@ -254,27 +291,30 @@ pub fn hf_files_json(body: &[u8], arch: &str) -> Result<String, String> {
         let ud_low = (lower.contains("ud-q") || lower.contains("ud-iq")) && q.is_some_and(|q| q.starts_with("Q2") || q.starts_with("Q3"));
         if missing {
             c.ok = false;
-            c.reason = String::from("modello diviso con pezzi mancanti nel repository");
+            c.set("modello diviso con pezzi mancanti nel repository", "split model with parts missing from the repository");
         } else if lower.contains("mmproj") {
             // Modulo visivo: con Muse-Glimmer e Qwen4 si carica da solo insieme al modello.
             c.ok = matches!(arch, Some("muse-glimmer" | "qwen4exp"));
-            c.reason = String::from(if c.ok {
-                "modulo visivo (immagini): scaricalo insieme al modello, si carica da solo con lui"
+            if c.ok {
+                c.set(
+                    "modulo visivo (immagini): scaricalo insieme al modello, si carica da solo con lui",
+                    "vision module (images): download it together with the model, it loads automatically with it",
+                );
             } else {
-                "modulo visivo per immagini: non ancora supportato per questa architettura"
-            });
+                c.set("modulo visivo per immagini: non ancora supportato per questa architettura", "vision module for images: not supported yet for this architecture");
+            }
         } else if lower.contains("imatrix") {
             c.ok = false;
-            c.reason = String::from("dati per la quantizzazione (imatrix), non un modello");
+            c.set("dati per la quantizzazione (imatrix), non un modello", "quantization data (imatrix), not a model");
         } else if lower.starts_with("mtp-") || path.to_ascii_lowercase().contains("mtp/") {
             c.ok = false;
-            c.reason = String::from("solo lo strato MTP (decodifica speculativa), non un modello completo");
+            c.set("solo lo strato MTP (decodifica speculativa), non un modello completo", "only the MTP layer (speculative decoding), not a complete model");
         } else if lower.starts_with("dflash") {
             c.ok = false;
-            c.reason = String::from("modello di bozza per la decodifica speculativa (DFlash), non da usare da solo");
+            c.set("modello di bozza per la decodifica speculativa (DFlash), non da usare da solo", "draft model for speculative decoding (DFlash), not meant to be used alone");
         } else if ud_low && c.ok {
             c.ok = false;
-            c.reason = String::from("build Unsloth Dynamic con alcuni tensori IQ2/IQ3, formati non ancora supportati");
+            c.set("build Unsloth Dynamic con alcuni tensori IQ2/IQ3, formati non ancora supportati", "Unsloth Dynamic build with some IQ2/IQ3 tensors, formats not supported yet");
         }
         let parti = if parts.len() > 1 {
             let list: Vec<String> = parts
@@ -289,13 +329,14 @@ pub fn hf_files_json(body: &[u8], arch: &str) -> Result<String, String> {
             c.ok,
             total,
             format!(
-                "{{\"file\":\"{}\",\"byte\":{},\"sha256\":\"{}\",\"quant\":\"{}\",\"compatibile\":{},\"motivo\":\"{}\"{}}}",
+                "{{\"file\":\"{}\",\"byte\":{},\"sha256\":\"{}\",\"quant\":\"{}\",\"compatibile\":{},\"motivo\":\"{}\",\"motivo_en\":\"{}\"{}}}",
                 json_escape(path),
                 total,
                 json_escape(sha),
                 q.unwrap_or("?"),
                 c.ok,
                 json_escape(&c.reason),
+                json_escape(&c.reason_en),
                 parti
             ),
         ));
@@ -334,14 +375,22 @@ pub fn ollama_list_json() -> String {
             let size = mb * 1_000_000;
             let c = compat(Some(arch), Some("Q4_K_M"), size);
             format!(
-                "{{\"modello\":\"{}\",\"tag\":\"{}\",\"architettura\":\"{}\",\"byte\":{},\"descrizione\":\"{}\",\"compatibile\":{},\"motivo\":\"{}\"}}",
+                "{{\"modello\":\"{}\",\"tag\":\"{}\",\"architettura\":\"{}\",\"byte\":{},\"descrizione\":\"{}\",\"descrizione_en\":\"{}\",\"compatibile\":{},\"motivo\":\"{}\",\"motivo_en\":\"{}\"}}",
                 name,
                 tag,
                 arch,
                 size,
                 desc,
+                // Le descrizioni sono nomi con poche parole: virgola decimale e tre aggiunte.
+                desc.replace("piccolissimo, per prove", "tiny, for tests")
+                    .replace("buon equilibrio", "good balance")
+                    .replace("per il codice", "for code")
+                    .replace(",5B", ".5B")
+                    .replace(",6B", ".6B")
+                    .replace(",7B", ".7B"),
                 c.ok,
-                json_escape(&c.reason)
+                json_escape(&c.reason),
+                json_escape(&c.reason_en)
             )
         })
         .collect();
@@ -487,18 +536,19 @@ pub fn ollama_search_json(name: &str, tag: &str, m: &OllamaManifest, config: Opt
             let q = quant_from_name(&t.replace("fp16", "F16")).map(String::from).or_else(|| quant.clone());
             let vc = compat(family.as_deref(), q.as_deref(), *size);
             format!(
-                "{{\"tag\":\"{}\",\"byte\":{},\"formato\":\"{}\",\"compatibile\":{},\"motivo\":\"{}\"}}",
+                "{{\"tag\":\"{}\",\"byte\":{},\"formato\":\"{}\",\"compatibile\":{},\"motivo\":\"{}\",\"motivo_en\":\"{}\"}}",
                 json_escape(t),
                 size,
                 json_escape(q.as_deref().unwrap_or("")),
                 vc.ok,
-                json_escape(&vc.reason)
+                json_escape(&vc.reason),
+                json_escape(&vc.reason_en)
             )
         })
         .collect();
     format!(
         "{{\"modello\":\"{}\",\"tag\":\"{}\",\"byte\":{},\"famiglia\":\"{}\",\"parametri\":\"{}\",\"formato\":\"{}\",\"multimodale\":{},\
-         \"compatibile\":{},\"motivo\":\"{}\",\"versioni\":[{}]}}",
+         \"compatibile\":{},\"motivo\":\"{}\",\"motivo_en\":\"{}\",\"versioni\":[{}]}}",
         json_escape(name),
         json_escape(tag),
         m.size,
@@ -508,6 +558,7 @@ pub fn ollama_search_json(name: &str, tag: &str, m: &OllamaManifest, config: Opt
         m.multimodal,
         c.ok,
         json_escape(&c.reason),
+        json_escape(&c.reason_en),
         versions.join(",")
     )
 }

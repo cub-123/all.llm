@@ -2812,6 +2812,8 @@ static COOLING: Mutex<[Cooling; MAX_CARDS]> = Mutex::new([COOLING_OFF; MAX_CARDS
 static CLOCKS: Mutex<[(u32, u32); MAX_CARDS]> = Mutex::new([(0, 0); MAX_CARDS]);
 /// Riassunto per la pagina web, per scheda (aggiornato dal ciclo principale).
 static SUMMARY: Mutex<[String; MAX_CARDS]> = Mutex::new([const { String::new() }; MAX_CARDS]);
+/// Lo stesso riassunto in inglese (pagina in inglese).
+static SUMMARY_EN: Mutex<[String; MAX_CARDS]> = Mutex::new([const { String::new() }; MAX_CARDS]);
 
 /// Ventola (%) per una temperatura: curva del produttore con un margine
 /// (+10 punti a metà, 100% al punto alto), mai sotto il minimo utile.
@@ -2980,6 +2982,7 @@ fn tick_card(card: usize) {
     }
     let (sclk, mclk) = CLOCKS.lock()[card];
     let clk = |v: u32| if v == 0 { String::from("avvio") } else { format!("{} MHz", v / 100) };
+    let clk_en = |v: u32| if v == 0 { String::from("boot") } else { format!("{} MHz", v / 100) };
     let throttled = COOLING.lock()[card].throttled;
     SUMMARY.lock()[card] = format!(
         "{} °C, ventola {}%{}, motore {}, memoria {}",
@@ -2988,6 +2991,14 @@ fn tick_card(card: usize) {
         if throttled { " (clock ridotto per la temperatura)" } else { "" },
         clk(sclk),
         clk(mclk)
+    );
+    SUMMARY_EN.lock()[card] = format!(
+        "{} °C, fan {}%{}, engine {}, memory {}",
+        temp,
+        duty,
+        if throttled { " (clock reduced because of the temperature)" } else { "" },
+        clk_en(sclk),
+        clk_en(mclk)
     );
 }
 
@@ -3069,6 +3080,14 @@ pub fn summary(pci: &str) -> Option<String> {
     let s = SUMMARY.lock();
     let s = s.get(i)?;
     if s.is_empty() { None } else { Some(format!("driver all.llm: {}", s)) }
+}
+
+/// Come `summary`, in inglese.
+pub fn summary_en(pci: &str) -> Option<String> {
+    let i = card_of_pci(pci)?;
+    let s = SUMMARY_EN.lock();
+    let s = s.get(i)?;
+    if s.is_empty() { None } else { Some(format!("all.llm driver: {}", s)) }
 }
 
 fn cooling_report() -> String {

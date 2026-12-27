@@ -200,9 +200,10 @@ pub struct Server {
 const PAGE: &str = include_str!("pagina.html");
 /// Manuale per configurare un altro PC (certificato, client ollama, OpenCode).
 const MANUAL: &str = include_str!("manuale.html");
+const MANUAL_EN: &str = include_str!("manuale.en.html");
 
 /// Manuale con l'impronta dell'autorità e i modelli scaricati (contesto di quello caricato).
-fn manual_page() -> Vec<u8> {
+fn manual_page(english: bool) -> Vec<u8> {
     let loaded = MODEL_FILE.try_lock().and_then(|f| f.clone());
     let ctx = MODEL_CTX.load(core::sync::atomic::Ordering::Relaxed);
     let models: Vec<String> = FILES
@@ -219,10 +220,10 @@ fn manual_page() -> Vec<u8> {
                 .collect()
         })
         .unwrap_or_default();
-    let fp = super::certificati::fingerprint().unwrap_or_else(|| String::from("non ancora pronta"));
+    let fp = super::certificati::fingerprint().unwrap_or_else(|| String::from(if english { "not ready yet" } else { "non ancora pronta" }));
     // Dentro uno <script>: anche "<" in forma \u003c (un nome non deve poter chiudere il tag).
     let list = format!("[{}]", models.join(",")).replace('<', "\\u003c");
-    let page = MANUAL.replace("__IMPRONTA__", &fp).replace("__MODELLI__", &list);
+    let page = if english { MANUAL_EN } else { MANUAL }.replace("__IMPRONTA__", &fp).replace("__MODELLI__", &list);
     response("200 OK", "text/html; charset=utf-8", page.as_bytes())
 }
 
@@ -433,6 +434,8 @@ struct Req {
     host: String,
     /// Intestazione Origin (la mandano i browser): vuota se assente.
     origin: String,
+    /// Intestazione Accept-Language (lingua del manuale se non scelta nella pagina).
+    accept_lang: String,
 }
 
 /// Intestazioni al massimo (oltre: 431) e corpo al massimo (oltre: 413; anche immagini in
@@ -466,7 +469,7 @@ fn parse(req: &[u8]) -> Parsed {
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     let (path, query) = (String::from(path), String::from(query));
     let mut len = 0usize;
-    let (mut auth, mut cookie, mut host, mut origin) = (String::new(), String::new(), String::new(), String::new());
+    let (mut auth, mut cookie, mut host, mut origin, mut accept_lang) = (String::new(), String::new(), String::new(), String::new(), String::new());
     for l in lines {
         if let Some((k, v)) = l.split_once(':') {
             let k = k.trim();
@@ -484,6 +487,8 @@ fn parse(req: &[u8]) -> Parsed {
                 host = String::from(v.trim());
             } else if k.eq_ignore_ascii_case("origin") {
                 origin = String::from(v.trim());
+            } else if k.eq_ignore_ascii_case("accept-language") {
+                accept_lang = String::from(v.trim());
             }
         }
     }
@@ -491,7 +496,7 @@ fn parse(req: &[u8]) -> Parsed {
     if req.len() < body_start + len {
         return Parsed::Incomplete; // corpo non ancora arrivato tutto
     }
-    Parsed::Done(Req { method, path, query, body: req[body_start..body_start + len].to_vec(), auth, cookie, host, origin })
+    Parsed::Done(Req { method, path, query, body: req[body_start..body_start + len].to_vec(), auth, cookie, host, origin, accept_lang })
 }
 
 /// Chi può fare una richiesta.
@@ -622,7 +627,7 @@ fn serve(r: &Req, path: &str, secure: bool, status: &str, conn: (usize, u64), ac
         }
         _ => {}
     }
-    handle(m, path, &r.query, &r.body, status, conn, actions, &Ctx { who, secure, cookie: &r.cookie })
+    handle(m, path, &r.query, &r.body, status, conn, actions, &Ctx { who, secure, cookie: &r.cookie, accept_lang: &r.accept_lang })
 }
 
 /// Contesto della richiesta per il gestore.
@@ -630,6 +635,19 @@ struct Ctx<'a> {
     who: Option<crate::accessi::Who>,
     secure: bool,
     cookie: &'a str,
+    accept_lang: &'a str,
+}
+
+/// Manuale in inglese? `?lang=en|it`, poi la scelta fatta nella pagina (cookie allm_lingua),
+/// poi la lingua del browser (inglese se non è l'italiano).
+fn manual_english(query: &str, cookie: &str, accept_lang: &str) -> bool {
+    if let Some(l) = query.split('&').find_map(|p| p.strip_prefix("lang=")) {
+        return l != "it";
+    }
+    if let Some(l) = cookie.split(';').map(str::trim).find_map(|c| c.strip_prefix("allm_lingua=")) {
+        return l != "it";
+    }
+    !accept_lang.trim_start().to_ascii_lowercase().starts_with("it")
 }
 
 fn out(o: crate::accessi::Out) -> Vec<u8> {
@@ -649,7 +667,11 @@ fn body_text_or_field(body: &[u8], field: &str) -> String {
 }
 
 pub fn json_response(code: &str, body: &str) -> Vec<u8> {
-    response(code, "application/json", body.as_bytes())
+    // Errori per la pagina: anche in inglese, se il messaggio è noto (lingua.rs).
+    match crate::lingua::add_error_en(body) {
+        Some(b) => response(code, "application/json", b.as_bytes()),
+        None => response(code, "application/json", body.as_bytes()),
+    }
 }
 
 /// Nome di modello per le API (nome del file senza `.gguf`).
@@ -703,7 +725,7 @@ fn handle(
             .into_bytes()
         }
         ("GET", "/") | ("GET", "/index.html") => response("200 OK", "text/html; charset=utf-8", PAGE.as_bytes()),
-        ("GET", "/manuale") => manual_page(),
+        ("GET", "/manuale") => manual_page(manual_english(query, ctx.cookie, ctx.accept_lang)),
         // Accesso e account.
         ("GET", "/api/accesso") => out(crate::accessi::status(ctx.who.as_ref(), ctx.secure)),
         ("POST", "/api/accesso") => out(crate::accessi::login(body)),

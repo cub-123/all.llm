@@ -107,15 +107,16 @@ pub(super) fn page_info() -> Option<PageInfo> {
     };
     let free = mem::VRAM.try_lock().and_then(|v| v.as_ref().map(|v| v.free_total()));
     let model = llm::MODEL_VRAM.load(core::sync::atomic::Ordering::Relaxed);
-    let state = if model > 0 {
-        "driver all.llm: modello sulla GPU"
+    let (state, state_en) = if model > 0 {
+        ("driver all.llm: modello sulla GPU", "all.llm driver: model on the GPU")
     } else if ready {
-        "driver all.llm: pronta per l'inferenza"
+        ("driver all.llm: pronta per l'inferenza", "all.llm driver: ready for inference")
     } else {
-        "driver all.llm: GSP-RM avviato"
+        ("driver all.llm: GSP-RM avviato", "all.llm driver: GSP-RM started")
     };
     Some(PageInfo {
         state: String::from(state),
+        state_en: String::from(state_en),
         vram_total: mem::VRAM_TOTAL.load(core::sync::atomic::Ordering::Relaxed),
         vram_free: free,
         vram_model: model,

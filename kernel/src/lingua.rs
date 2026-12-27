@@ -1,0 +1,157 @@
+//! Testi del kernel anche in inglese, per la pagina web in inglese.
+//!
+//! I campi JSON restano in italiano (i client che li leggono non cambiano); quando un
+//! messaggio è in questa tabella le risposte hanno anche lo stesso campo con il suffisso
+//! `_en` ("errore_en", "message_en"), che la pagina usa se è in inglese. Un messaggio nuovo
+//! che la pagina mostra va aggiunto qui (altrimenti resta in italiano anche nella pagina
+//! inglese).
+
+use alloc::{format, string::String};
+
+/// Il messaggio `it` in inglese, se noto.
+pub fn en(it: &str) -> Option<String> {
+    let s = match it {
+        // Accesso e account.
+        "occupato, riprova" => "busy, try again",
+        "troppi tentativi sbagliati: riprova fra qualche minuto" => "too many wrong attempts: try again in a few minutes",
+        "nome utente o password sbagliati" => "wrong username or password",
+        "l'accesso è già configurato" => "access is already configured",
+        "nessun codice attivo" => "no active code",
+        "codice sbagliato per 5 volte: sullo schermo del PC ce n'è uno nuovo" => "wrong code 5 times: there is a new one on the PC's screen",
+        "codice sbagliato: è quello sullo schermo del PC" => "wrong code: use the one on the PC's screen",
+        "accesso non ancora configurato: crea prima l'amministratore" => "access not configured yet: create the administrator first",
+        "password attuale sbagliata" => "wrong current password",
+        "account non trovato" => "account not found",
+        "dai un nome alla chiave (per esempio il PC su cui la usi)" => "give the key a name (for example the PC you use it on)",
+        "troppe chiavi: eliminane qualcuna" => "too many keys: delete some",
+        "chiave non trovata" => "key not found",
+        "chiave già registrata" => "key already registered",
+        "richiesta sconosciuta" => "unknown request",
+        "esiste già un account con questo nome utente" => "an account with this username already exists",
+        "deve restare almeno un amministratore attivo" => "at least one active administrator must remain",
+        "serve un nome per la chiave" => "the key needs a name",
+        "accesso non ancora configurato: non serve una chiave" => "access not configured yet: no key is needed",
+        "nessun amministratore" => "no administrator",
+        "serve il nome: lettere, spazi, apostrofi e trattini, al massimo 64" => "first name required: letters, spaces, apostrophes and hyphens, at most 64",
+        "serve il cognome: lettere, spazi, apostrofi e trattini, al massimo 64" => "last name required: letters, spaces, apostrophes and hyphens, at most 64",
+        "nome utente non valido: lettere senza accenti, cifre, punto, trattino e trattino basso, al massimo 32" => {
+            "invalid username: unaccented letters, digits, dot, hyphen and underscore, at most 32"
+        }
+        "chiave non valida: serve il contenuto di ~/.ollama/id_ed25519.pub" => "invalid key: paste the contents of ~/.ollama/id_ed25519.pub",
+        "chiave non valida: base64 sbagliato" => "invalid key: bad base64",
+        "serve una chiave ed25519 (il file ~/.ollama/id_ed25519.pub)" => "an ed25519 key is needed (the file ~/.ollama/id_ed25519.pub)",
+        "la password deve avere almeno 8 caratteri" => "the password must have at least 8 characters",
+        "password troppo lunga" => "password too long",
+        "accesso richiesto" => "sign-in required",
+        // App.
+        "descrivi l'app da creare (al massimo 4000 caratteri, nome al massimo 100)" => "describe the app to create (at most 4000 characters, name at most 100)",
+        "app non trovata" => "app not found",
+        "scrivi la modifica da fare (al massimo 4000 caratteri)" => "write the change to make (at most 4000 characters)",
+        "niente da annullare" => "nothing to undo",
+        "l'app la può eliminare chi l'ha creata o un amministratore" => "only the app's creator or an administrator can delete it",
+        "chiave vuota o troppo lunga (al massimo 200 caratteri)" => "empty or too long key (at most 200 characters)",
+        "dati dell'app oltre 1 MiB" => "app data over 1 MiB",
+        "richiesta delle app non riconosciuta" => "unrecognized app request",
+        "l'app la può cambiare chi l'ha creata o un amministratore" => "only the app's creator or an administrator can change it",
+        "il modello sta già scrivendo un'app: aspetta che finisca" => "the model is already writing an app: wait until it finishes",
+        "nessun modello caricato: caricane uno per creare o modificare le app" => "no model loaded: load one to create or change apps",
+        "codice HTML mancante o oltre 512 KiB" => "HTML code missing or over 512 KiB",
+        "nome (al massimo 100 caratteri) o descrizione (4000) troppo lunghi" => "name (at most 100 characters) or description (4000) too long",
+        "troppe app (al massimo 100): eliminane qualcuna" => "too many apps (at most 100): delete some",
+        "risposta troppo lunga, interrotta: chiedi un'app più semplice" => "response too long, cut off: ask for a simpler app",
+        "il modello non ha scritto una pagina HTML" => "the model did not write an HTML page",
+        "app oltre 512 KiB" => "app over 512 KiB",
+        "app eliminata nel frattempo" => "app deleted in the meantime",
+        // Modelli, scaricamenti e sistema.
+        "file non trovato: scaricalo prima" => "file not found: download it first",
+        "c'è già un download in corso" => "a download is already in progress",
+        "file non trovato" => "file not found",
+        "spegnimento ACPI non disponibile su questo PC" => "ACPI shutdown not available on this PC",
+        "nome del modello non valido" => "invalid model name",
+        "serve un indirizzo http:// o https://" => "an http:// or https:// address is needed",
+        "servono repo e file" => "repo and file are needed",
+        "pezzo del modello non valido" => "invalid model part",
+        "serve il nome del modello" => "the model name is needed",
+        "nome o tag del modello non validi" => "invalid model name or tag",
+        "nome di file non valido" => "invalid file name",
+        // Scaricamenti.
+        "nessuna risposta dal server per 30 secondi" => "no response from the server for 30 seconds",
+        "connessione chiusa prima della risposta" => "connection closed before the response",
+        "troppi redirect" => "too many redirects",
+        "risposta troppo grande" => "response too large",
+        "intestazione della risposta troppo grande" => "response header too large",
+        "memoria insufficiente per il buffer dell'SSD" => "not enough memory for the SSD buffer",
+        "l'indirizzo deve iniziare con http:// o https://" => "the address must start with http:// or https://",
+        "nome del server mancante" => "missing server name",
+        "codifica chunked non valida (riga troppo lunga)" => "invalid chunked encoding (line too long)",
+        // Chat.
+        "nessun modello caricato" => "no model loaded",
+        "nessun modello caricato: scaricalo e caricalo prima" => "no model loaded: download and load one first",
+        "nessun messaggio" => "no messages",
+        "immagine vuota" => "empty image",
+        "immagini solo incorporate nella richiesta (data URI in base64), non da un indirizzo" => {
+            "images only embedded in the request (base64 data URI), not from an address"
+        }
+        "immagini non ancora supportate con il modello sulla GPU AMD" => "images not supported yet with the model on the AMD GPU",
+        "modulo visivo con una larghezza diversa da quella del modello" => "vision module with a width different from the model's",
+        _ => return dynamic(it),
+    };
+    Some(String::from(s))
+}
+
+/// Messaggi con parti variabili.
+fn dynamic(it: &str) -> Option<String> {
+    if let Some(rest) = it.strip_prefix("conversazione troppo lunga: ") {
+        // "N token, contesto M"
+        return Some(format!("conversation too long: {}", rest.replace(" token, contesto ", " tokens, context ")));
+    }
+    let prefixes = [
+        ("risposta del server: ", "server response: "),
+        ("nome non trovato: ", "name not found: "),
+        ("DNS non disponibile: ", "DNS not available: "),
+        ("nessun indirizzo IPv4 per ", "no IPv4 address for "),
+        ("redirect non gestito: ", "unhandled redirect: "),
+        ("connessione non avviata: ", "connection not started: "),
+        ("SSD: ", "SSD: "),
+    ];
+    for (a, b) in prefixes {
+        if let Some(rest) = it.strip_prefix(a) {
+            return Some(format!("{}{}", b, rest));
+        }
+    }
+    if let Some(rest) = it.strip_prefix("connessione a ").and_then(|r| r.strip_suffix(" non riuscita")) {
+        return Some(format!("connection to {} failed", rest));
+    }
+    if let Some(rest) = it.strip_prefix("connessione chiusa dopo ") {
+        return Some(format!("connection closed after {}", rest.replace(" byte su ", " bytes of ")));
+    }
+    if let Some(rest) = it.strip_prefix("SHA-256 diverso da quello atteso (") {
+        return Some(format!("SHA-256 different from the expected one ({}", rest.replace(" invece di ", " instead of ")));
+    }
+    if let Some(rest) = it.strip_prefix("il modello non ha risposto: ") {
+        return Some(format!("the model did not answer: {}", rest));
+    }
+    if let Some(name) = it.strip_suffix(" è già stato scaricato: eliminalo prima di scaricarlo di nuovo") {
+        return Some(format!("{} has already been downloaded: delete it before downloading it again", name));
+    }
+    None
+}
+
+/// Corpo JSON di un errore per la pagina: `{"ok":false,"errore":"…"}` con "errore_en" se noto.
+pub fn error_json(msg: &str) -> String {
+    let esc = crate::net::http::json_escape;
+    match en(msg) {
+        Some(e) => format!("{{\"ok\":false,\"errore\":\"{}\",\"errore_en\":\"{}\"}}", esc(msg), esc(&e)),
+        None => format!("{{\"ok\":false,\"errore\":\"{}\"}}", esc(msg)),
+    }
+}
+
+/// Aggiunge "errore_en" a un corpo JSON con "errore" (le risposte già scritte a mano).
+pub fn add_error_en(body: &str) -> Option<String> {
+    if !body.contains("\"errore\":") || body.contains("\"errore_en\":") || !body.ends_with('}') {
+        return None;
+    }
+    let j = crate::json::parse(body).ok()?;
+    let e = en(j.get("errore")?.as_str()?)?;
+    Some(format!("{},\"errore_en\":\"{}\"}}", &body[..body.len() - 1], crate::net::http::json_escape(&e)))
+}

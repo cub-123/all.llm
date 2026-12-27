@@ -62,6 +62,7 @@ struct JobState {
     in_corso: bool,
     token: usize,
     esito: String,
+    esito_en: String,
     ok: bool,
 }
 
@@ -69,8 +70,9 @@ static JOB: Mutex<Option<JobState>> = Mutex::new(None);
 
 /// Istruzioni per il modello (messaggio di sistema).
 const PROMPT: &str = "Sei lo sviluppatore delle app di all.llm, un sistema di intelligenza artificiale. \
-Scrivi un'app web completa in UN SOLO file HTML, con CSS e JavaScript dentro il file, in italiano, \
-semplice da usare anche su un telefono, con un aspetto curato.
+Scrivi un'app web completa in UN SOLO file HTML, con CSS e JavaScript dentro il file, con i testi \
+nella stessa lingua della richiesta dell'utente (in inglese se la richiesta è in inglese), semplice da usare \
+anche su un telefono, con un aspetto curato.
 
 Regole:
 - Niente risorse esterne: niente CDN, librerie, font o immagini da internet (l'app non ha accesso alla rete). \
@@ -202,7 +204,7 @@ fn ok(body: String) -> Out {
 }
 
 fn err(code: &'static str, msg: &str) -> Out {
-    Out { code, body: format!("{{\"ok\":false,\"errore\":\"{}\"}}", json_escape(msg)), headers: String::new() }
+    Out { code, body: crate::lingua::error_json(msg), headers: String::new() }
 }
 
 fn busy() -> Out {
@@ -229,13 +231,14 @@ fn meta_json(a: &App) -> String {
 fn job_json() -> String {
     match JOB.try_lock().as_deref() {
         Some(Some(j)) => format!(
-            "{{\"id\":\"{}\",\"cosa\":\"{}\",\"in_corso\":{},\"token\":{},\"ok\":{},\"esito\":\"{}\"}}",
+            "{{\"id\":\"{}\",\"cosa\":\"{}\",\"in_corso\":{},\"token\":{},\"ok\":{},\"esito\":\"{}\",\"esito_en\":\"{}\"}}",
             json_escape(&j.id),
             j.cosa,
             j.in_corso,
             j.token,
             j.ok,
-            json_escape(&j.esito)
+            json_escape(&j.esito),
+            json_escape(&j.esito_en)
         ),
         _ => String::from("null"),
     }
@@ -458,7 +461,7 @@ fn can_start() -> Option<Out> {
 
 fn start(job: AppJob, id: &str, cosa: &'static str, actions: &mut Vec<http::Action>) -> Out {
     let Some(mut g) = JOB.try_lock() else { return busy() };
-    *g = Some(JobState { id: String::from(id), cosa, in_corso: true, token: 0, esito: String::new(), ok: false });
+    *g = Some(JobState { id: String::from(id), cosa, in_corso: true, token: 0, esito: String::new(), esito_en: String::new(), ok: false });
     actions.push(http::Action::App(job));
     Out { code: "202 Accepted", body: String::from("{\"ok\":true}"), headers: String::new() }
 }
@@ -520,6 +523,8 @@ fn finish(ok: bool, id: &str, esito: String) {
     if let Some(j) = g.as_mut() {
         j.in_corso = false;
         j.ok = ok;
+        // Gli esiti fissi sono nella tabella di lingua.rs; quello riuscito si compone qui.
+        j.esito_en = crate::lingua::en(&esito).unwrap_or_else(|| esito.clone());
         j.esito = esito;
         if !id.is_empty() {
             j.id = String::from(id);
@@ -610,5 +615,8 @@ pub fn run(job: AppJob) {
     DIRTY.store(true, Ordering::Release);
     crate::kprintln!("\n\x1b[90m[app «{}» {}: {} token in {} s]\x1b[0m", nome, cosa, tokens, secs);
     finish(true, &id, format!("app «{}» {} ({} token in {} s)", nome, cosa, tokens, secs));
+    if let Some(j) = JOB.lock().as_mut() {
+        j.esito_en = format!("app “{}” {} ({} tokens in {} s)", nome, if cosa == "creata" { "created" } else { "changed" }, tokens, secs);
+    }
 }
 

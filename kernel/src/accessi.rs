@@ -448,7 +448,7 @@ fn ok(body: String) -> Out {
 }
 
 fn err(code: &'static str, msg: &str) -> Out {
-    Out { code, body: format!("{{\"ok\":false,\"errore\":\"{}\"}}", json_escape(msg)), headers: String::new() }
+    Out { code, body: crate::lingua::error_json(msg), headers: String::new() }
 }
 
 fn busy() -> Out {

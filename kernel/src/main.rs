@@ -24,6 +24,7 @@ mod efi;
 mod gpu;
 mod iommu;
 mod json;
+mod lingua;
 mod mem;
 mod net;
 mod paging;

@@ -159,7 +159,7 @@ fn publish_info(e: &Engine4, tps: f64) {
     let c = &e.model.cfg;
     *http::MODEL_INFO.lock() = Some(format!(
         "{{\"nome\":\"{}\",\"file\":\"{}\",\"architettura\":\"qwen4exp\",\"strati\":{},\"dimensione\":{},\"vocabolario\":{},\
-         \"contesto\":{},\"pesi_byte\":{},\"cache_kv_byte\":{},\"token_al_secondo\":{:.1},\"dispositivo\":\"{}\"}}",
+         \"contesto\":{},\"pesi_byte\":{},\"cache_kv_byte\":{},\"token_al_secondo\":{:.1},\"dispositivo\":\"{}\",\"dispositivo_en\":\"{}\"}}",
         http::json_escape(&e.name),
         http::json_escape(&e.file),
         c.n_layer,
@@ -169,7 +169,8 @@ fn publish_info(e: &Engine4, tps: f64) {
         e.model.weight_bytes(),
         e.state.state_bytes(),
         tps,
-        device(e)
+        device(e),
+        super::device_en(&device(e))
     ));
     *http::MODEL_NAME.lock() = Some(e.name.clone());
     *http::MODEL_FILE.lock() = Some(e.file.clone());

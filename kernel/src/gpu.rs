@@ -23,6 +23,8 @@ pub struct GpuInfo {
     pub vram: u64,
     pub integrated: bool,
     pub note: &'static str,
+    /// La nota in inglese (campo "stato_en" della pagina).
+    pub note_en: &'static str,
     /// Valori grezzi letti (per la diagnosi e per i driver futuri).
     pub diag: String,
     /// Il firmware ha attivato la scheda (decodifica della memoria accesa).
@@ -169,14 +171,17 @@ pub fn probe(bus: &Pci, devices: &[PciDevice]) -> Vec<GpuInfo> {
         let name = known_name(d.vendor, d.device)
             .map(String::from)
             .unwrap_or_else(|| format!("{} {:04x}", pci::vendor_name(d.vendor), d.device));
-        let note = if integrated {
-            "usa la RAM di sistema"
+        let (note, note_en) = if integrated {
+            ("usa la RAM di sistema", "uses the system RAM")
         } else if d.vendor == 0x10de && !pci::nvidia_supported(d.device) {
-            "non supportata dal driver di all.llm (serve una RTX 20xx o più recente)"
+            (
+                "non supportata dal driver di all.llm (serve una RTX 20xx o più recente)",
+                "not supported by the all.llm driver (an RTX 20xx or newer is needed)",
+            )
         } else if d.vendor == 0x10de || d.vendor == 0x1002 {
-            "driver di all.llm non avviato: l'inferenza usa la CPU"
+            ("driver di all.llm non avviato: l'inferenza usa la CPU", "all.llm driver not started: inference runs on the CPU")
         } else {
-            "non supportata"
+            ("non supportata", "not supported")
         };
         out.push(GpuInfo {
             name,
@@ -187,6 +192,7 @@ pub fn probe(bus: &Pci, devices: &[PciDevice]) -> Vec<GpuInfo> {
             vram,
             integrated,
             note,
+            note_en,
             diag,
             active: mem_on,
         });
@@ -226,14 +232,20 @@ pub fn json(gpus: &[GpuInfo]) -> String {
                 (0x10de, Some(n)) => n.sensors.clone(),
                 _ => None,
             };
-            let state = match (g.vendor, &nv) {
-                (0x1002, _) if amd_driver => crate::amdgpu::summary(&g.pci),
-                (0x10de, Some(n)) => Some(n.state.clone()),
-                _ => None,
+            let (state, state_en) = match (g.vendor, &nv) {
+                (0x1002, _) if amd_driver => (crate::amdgpu::summary(&g.pci), crate::amdgpu::summary_en(&g.pci)),
+                (0x10de, Some(n)) => (Some(n.state.clone()), Some(n.state_en.clone())),
+                _ => (None, None),
+            };
+            // Nomi delle famiglie: sigle, tranne due.
+            let family_en = match g.family {
+                "Intel integrata" => "Intel integrated",
+                "famiglia non riconosciuta" => "unrecognized family",
+                f => f,
             };
             format!(
                 "{{\"nome\":\"{}\",\"famiglia\":\"{}\",\"pci\":\"{}\",\"id\":\"{:04x}:{:04x}\",\"vram_byte\":{},\"vram_usata_byte\":{},\"vram_modello_byte\":{},\
-                 \"integrata\":{},\"attiva\":{},\"stato\":\"{}\",\"sensori\":{}}}",
+                 \"integrata\":{},\"attiva\":{},\"stato\":\"{}\",\"stato_en\":\"{}\",\"famiglia_en\":\"{}\",\"sensori\":{}}}",
                 crate::net::http::json_escape(&g.name),
                 g.family,
                 g.pci,
@@ -245,6 +257,8 @@ pub fn json(gpus: &[GpuInfo]) -> String {
                 g.integrated,
                 active,
                 crate::net::http::json_escape(&state.unwrap_or_else(|| String::from(g.note))),
+                crate::net::http::json_escape(&state_en.unwrap_or_else(|| String::from(g.note_en))),
+                family_en,
                 sensors.unwrap_or_else(|| String::from("null"))
             )
         })

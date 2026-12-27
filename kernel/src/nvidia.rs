@@ -39,6 +39,8 @@ pub use gsp::llm::{conv_buf, conv_buf_free};
 pub struct PageInfo {
     /// Riassunto per l'utente.
     pub state: String,
+    /// Lo stato in inglese (pagina in inglese).
+    pub state_en: String,
     /// VRAM della scheda (0 = non nota).
     pub vram_total: u64,
     /// VRAM ancora libera per l'allocatore di all.llm.

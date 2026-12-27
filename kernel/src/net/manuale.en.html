@@ -1,0 +1,241 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>all.llm · manual for another PC</title>
+<style>
+  :root { color-scheme: light dark; --bg:#101216; --card:#181b21; --fg:#d7dbe0; --dim:#8a919b; --acc:#6ce4ec; --warn:#ffd86b; }
+  @media (prefers-color-scheme: light) { :root { --bg:#f4f5f7; --card:#fff; --fg:#1d2127; --dim:#5d646e; --acc:#0b7d86; --warn:#9a6a00; } }
+  * { box-sizing: border-box; }
+  body { margin:0; font: 15px/1.5 system-ui, sans-serif; background:var(--bg); color:var(--fg); }
+  header { padding:16px 24px; border-bottom:1px solid #8882; display:flex; align-items:baseline; gap:14px; flex-wrap:wrap; }
+  h1 { margin:0; font-size:22px; } h1 span { color:var(--acc); } header p { margin:0; color:var(--dim); }
+  main { max-width:980px; margin:0 auto; padding:20px 24px 60px; }
+  section { background:var(--card); border:1px solid #8882; border-radius:10px; padding:16px 20px; margin-bottom:16px; }
+  h2 { margin:0 0 10px; font-size:17px; }
+  a { color:var(--acc); }
+  code { font-size:13px; background:#8881; padding:1px 4px; border-radius:4px; overflow-wrap:anywhere; }
+  pre { white-space:pre-wrap; overflow-wrap:anywhere; font-size:13px; background:#8881; padding:10px; border-radius:6px; }
+  pre code { background:none; padding:0; }
+  table { width:100%; border-collapse:collapse; margin:8px 0; }
+  th, td { text-align:left; padding:6px 8px 6px 0; border-top:1px solid #8882; vertical-align:top; }
+  th { color:var(--dim); font-weight:600; }
+  ol li, ul li { margin:5px 0; }
+  .dim { color:var(--dim); } .warn { color:var(--warn); }
+  nav a { margin-right:12px; }
+</style>
+</head>
+<body>
+<header><h1>all<span>.llm</span></h1><p>Manual: using all.llm from another PC with OpenCode and Ollama (Windows, Linux, macOS)</p>
+  <p style="margin-left:auto"><a href="/">back to the all.llm page</a> · <a href="/manuale?lang=it">Italiano</a></p></header>
+<main>
+<section>
+  <nav><a href="#come">How it works</a><a href="#p1">1. Account and keys</a><a href="#p2">2. Certificate</a><a href="#p3">3. Ollama</a>
+    <a href="#p4">4. OpenCode</a><a href="#scrivere">Writing on the PC</a><a href="#problemi">Problems</a><a href="#rif">Reference</a></nav>
+</section>
+
+<section id="come">
+  <h2>How it works</h2>
+  <p>all.llm (address <code class="h">-</code>) holds the models and answers over the network; the programs on your PC send it requests over HTTPS with
+    your personal key. The models never touch your PC on their own: they propose an action, and it is the program on your PC that carries it out.</p>
+  <table>
+    <tr><th>Program on your PC</th><th>What it does</th><th>Can write on your PC</th></tr>
+    <tr><td>OpenCode</td><td>programming agent: reads and writes files, runs commands in the project folder</td><td>yes, with the permissions you give it</td></tr>
+    <tr><td><code>ollama</code> client</td><td>terminal chat (<code>ollama run</code>), list of models</td><td>no: it only shows the text</td></tr>
+    <tr><td>curl, OpenAI libraries</td><td>direct requests to the APIs</td><td>only what you write in your program</td></tr>
+  </table>
+  <p><b>LOCAL-NETWORK-IP</b>, in the commands and addresses of this manual, is the address of all.llm on your local network: you can find it
+    on the screen of the all.llm PC (bottom bar) or in the address bar of the browser you opened this page with.</p>
+  <p>You need four things, once per PC: an account on all.llm, the certificate of all.llm's certificate authority, the right key for each
+    program and the program's configuration.</p>
+</section>
+
+<section id="p1">
+  <h2>Step 1: account and keys</h2>
+  <p>Each person uses their own account: the administrator creates it from the all.llm page, <b>Account</b> panel, Users section
+    (first name, last name, username and password).</p>
+  <ol>
+    <li>Open <a class="hu" href="/">https://<span class="h">-</span>/</a> and sign in with your username and password (if the browser warns about the certificate, do step 2 first).</li>
+    <li><b>Account</b> panel → <b>API keys</b> → type a name (for example “OpenCode laptop”) → <b>Create a key</b>. The key
+      (<code>allm-</code> followed by 48 characters) is shown in full only once: copy it right away into a file on your PC that only you can read (step 4).</li>
+    <li>Only for the <code>ollama</code> client: <b>Account</b> panel → <b>Ollama keys</b> → paste the contents of your PC's Ollama public key (step 3) → <b>Add</b>.</li>
+  </ol>
+  <p>One key per PC and per program makes it easy to revoke just one: Account panel, <b>Revoke</b>.</p>
+</section>
+
+<section id="p2">
+  <h2>Step 2: all.llm's certificate authority</h2>
+  <p>all.llm signs its own HTTPS certificate: each PC must trust its authority once. The file can also be downloaded over plain HTTP from
+    <a href="/ca.crt">http://<span class="h">-</span>/ca.crt</a>; before installing it, check that the SHA-256 fingerprint is
+    <code id="fp">__IMPRONTA__</code> and compare it with the one in the all.llm log or on the screen of its PC (this page, if opened over
+    plain HTTP, could have been altered on the network).</p>
+  <table>
+    <tr><th>System</th><th>Download and check</th><th>Install</th></tr>
+    <tr><td>Windows (PowerShell)</td><td><code>curl.exe -o allm-ca.crt http://<span class="h">-</span>/ca.crt</code> then
+      <code>(New-Object Security.Cryptography.X509Certificates.X509Certificate2 "$PWD\allm-ca.crt").GetCertHashString([Security.Cryptography.HashAlgorithmName]::SHA256)</code>
+      (same fingerprint, without the colons)</td><td><code>certutil -user -addstore Root allm-ca.crt</code> (confirm the security dialog)</td></tr>
+    <tr><td>Ubuntu / Debian</td><td><code>curl -o allm-ca.crt http://<span class="h">-</span>/ca.crt</code> then <code>openssl x509 -in allm-ca.crt -noout -fingerprint -sha256</code></td>
+      <td><code>sudo cp allm-ca.crt /usr/local/share/ca-certificates/ &amp;&amp; sudo update-ca-certificates</code></td></tr>
+    <tr><td>Fedora</td><td>as for Ubuntu</td><td><code>sudo cp allm-ca.crt /etc/pki/ca-trust/source/anchors/ &amp;&amp; sudo update-ca-trust</code></td></tr>
+    <tr><td>macOS</td><td>as for Ubuntu</td><td><code>sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain allm-ca.crt</code></td></tr>
+  </table>
+  <p>Test: <code>curl https://<span class="h">-</span>/api/version</code> (Windows: <code>curl.exe</code>) must answer without certificate errors.
+    On Linux, Firefox and Chrome have their own store: import the same file among the authorities in the browser's certificate settings.</p>
+  <p>Also keep a copy of the file in a folder of yours (for example <code>~/.config/all.llm/allm-ca.pem</code>, on Windows
+    <code>%USERPROFILE%\.config\all.llm\allm-ca.pem</code>): OpenCode needs it in step 4.</p>
+</section>
+
+<section id="p3">
+  <h2>Step 3: Ollama command-line client</h2>
+  <p>The <code>ollama</code> client (tested with version 0.9.2) talks to all.llm as it would to a local Ollama: with <code>OLLAMA_AUTH=1</code>
+    it signs every request with your ed25519 key, and all.llm recognizes it if you have registered it in your account. Only the client is needed: the
+    local Ollama server that comes with the installation is not necessary.</p>
+  <ol>
+    <li>Install Ollama from <a href="https://ollama.com/download">ollama.com/download</a>: on Windows and macOS the installer, on Linux
+      <code>curl -fsSL https://ollama.com/install.sh | sh</code>.</li>
+    <li>Show your public key and register it in the <b>Account</b> panel → <b>Ollama keys</b>:
+      <ul>
+        <li>Linux and macOS: <code>cat ~/.ollama/id_ed25519.pub</code></li>
+        <li>Windows (PowerShell): <code>Get-Content $env:USERPROFILE\.ollama\id_ed25519.pub</code></li>
+        <li>if the file does not exist (on Linux the Ollama service keeps its key elsewhere), create it: <code>ssh-keygen -t ed25519 -f ~/.ollama/id_ed25519</code>
+          (Windows: <code>-f $env:USERPROFILE\.ollama\id_ed25519</code>) and press Enter twice, without a passphrase.</li>
+      </ul></li>
+    <li>Set two variables:
+      <ul>
+        <li>Linux and macOS, in <code>~/.bashrc</code> or <code>~/.zshrc</code>: <code>export OLLAMA_AUTH=1</code> and <code>export OLLAMA_HOST=https://<span class="h">-</span>:11434</code></li>
+        <li>Windows: <code>setx OLLAMA_AUTH 1</code> and <code>setx OLLAMA_HOST https://<span class="h">-</span>:11434</code>, then open a new terminal</li>
+      </ul></li>
+    <li>Test: <code>ollama list</code> (all.llm's models), <code>ollama run <span class="m0">model</span></code>, <code>ollama ps</code> (loaded model and context).</li>
+  </ol>
+  <p><b>Ubuntu with Ollama installed as a snap</b> (<code>/snap/bin/ollama</code>): the snap ignores the terminal's <code>OLLAMA_HOST</code>
+    (it replaces it with its own setting, that is the local Ollama server) and reads the key from <code>~/snap/ollama/current/.ollama/</code>.
+    Create the key there (<code>ssh-keygen -t ed25519 -f ~/snap/ollama/current/.ollama/id_ed25519</code>), register its <code>.pub</code> in your
+    account and run the snap's program directly, with an alias in <code>~/.bashrc</code>:
+    <code>alias ollama-allm='HOME=$HOME/snap/ollama/current OLLAMA_AUTH=1 OLLAMA_HOST=https://<span class="h">-</span>:11434 /snap/ollama/current/bin/ollama'</code>,
+    then <code>ollama-allm list</code> (tested with version 0.40.25). Alternatively, install from ollama.com instead of the snap.</p>
+  <p>If you also use a local Ollama on the same PC, do not set <code>OLLAMA_HOST</code> permanently (the local server uses it to choose where to
+    listen): set it only in the terminal where you need it, for example in PowerShell
+    <code>$env:OLLAMA_HOST="https://<span class="h">-</span>:11434"; $env:OLLAMA_AUTH="1"</code>.</p>
+</section>
+
+<section id="p4">
+  <h2>Step 4: OpenCode</h2>
+  <p>OpenCode 2 is made of two parts: the interface (terminal or app) and a background service that sends the requests to the models; the certificate
+    and the key must be given to the service. Tested with OpenCode 2.6.7 on Linux; on Windows and macOS the commands are those of the official documentation.</p>
+  <ol>
+    <li><b>Install</b> OpenCode from <a href="https://opencode.ai/docs/">opencode.ai</a>: Linux and macOS <code>curl -fsSL https://opencode.ai/v2/install | bash</code>
+      (or <code>npm install -g @opencode/cli</code>); Windows the <code>opencode-windows-x64.zip</code> archive from the same page. The desktop app
+      includes the command line (on Linux in <code>~/.local/share/rune-opencode.stable/cli/&lt;version&gt;/opencode-cli</code>).</li>
+    <li><b>Save the API key</b> in a file of yours, without a trailing newline:
+      <ul>
+        <li>Linux and macOS: <code>mkdir -p ~/.config/all.llm &amp;&amp; printf '%s' 'allm-…' &gt; ~/.config/all.llm/opencode-chiave &amp;&amp; chmod 600 ~/.config/all.llm/opencode-chiave</code></li>
+        <li>Windows (PowerShell): <code>New-Item -ItemType Directory -Force $env:USERPROFILE\.config\all.llm</code> and then
+          <code>Set-Content -NoNewline $env:USERPROFILE\.config\all.llm\opencode-chiave 'allm-…'</code></li>
+      </ul></li>
+    <li><b>Certificate for the OpenCode service</b> (the file from step 2), then restart it:
+      <ul>
+        <li><code>opencode service set env NODE_EXTRA_CA_CERTS /home/&lt;user&gt;/.config/all.llm/allm-ca.pem</code>
+          (Windows: <code>C:\Users\&lt;user&gt;\.config\all.llm\allm-ca.pem</code>)</li>
+        <li><code>opencode service restart</code></li>
+      </ul></li>
+    <li><b>Configuration</b>: <code>opencode debug paths</code> shows the <code>config</code> folder (on Linux and macOS <code>~/.config/opencode</code>);
+      create <code>opencode.json</code> there. This one is prepared by all.llm with the models downloaded right now:
+      <pre><code id="cfg"></code></pre></li>
+    <li><b>Test and use</b>: in a project folder, <code>opencode</code> opens the interface (or open the app); <code>/models</code> switches model;
+      <code>opencode run "What files are here?"</code> sends a single message; <code>opencode models</code> must list the <code>allm/…</code> models.</li>
+  </ol>
+  <p>The model names are the file names without <code>.gguf</code> (as in <code>ollama list</code>). <code>limit.context</code> must not exceed the
+    context with which all.llm loaded the model: <code>ollama ps</code> and the all.llm page show it. <span id="ctxnote"></span>
+    When you choose a model that is not loaded, all.llm loads it by itself in about 10 seconds.</p>
+</section>
+
+<section id="scrivere">
+  <h2>Letting the models write on the PC</h2>
+  <p>With OpenCode, yes: the model on all.llm decides the actions and OpenCode carries them out on your PC, in the folder where you opened it. Tested on
+    December 25, 2026 with Muse-Glimmer: asked to “create <code>saluto.py</code>, which prints a sentence, and run it”, the model used the
+    <code>write</code> tool (file actually created) and the <code>shell</code> tool (<code>python3 saluto.py</code>), then reported the output, in 33 seconds.
+    Other tools: <code>read</code> (reads a file) and <code>glob</code> (finds files by name).</p>
+  <ul>
+    <li><b>Permissions</b>: OpenCode asks for confirmation for the actions its configuration does not already allow; with <code>--auto</code>
+      (for example <code>opencode run --auto "…"</code>) it approves by itself everything that is not forbidden. Use <code>--auto</code> only in test folders.</li>
+    <li><b>Work in a git repository</b>: make a commit before asking for changes; with <code>git diff</code> you see what the model changed and with
+      <code>git checkout -- .</code> you undo it.</li>
+    <li><b>Timing</b>: OpenCode's instructions take about 10,000 tokens, so the first message of a session takes 25-30 seconds; the following steps
+      reuse the part already processed and are fast, even when OpenCode rewrites the previous answer differently or asks for the session title
+      in between.</li>
+    <li><b>Codex CLI</b> (tested with 0.180.0) uses the Responses API: in <code>~/.codex/config.toml</code> put
+      <code>model_provider = "allm"</code>, <code>model = "</code>model name<code>"</code> and a <code>[model_providers.allm]</code> section with
+      <code>base_url = "https://<span class="h">-</span>/v1"</code>, <code>env_key = "ALLM_API_KEY"</code>, <code>wire_api = "responses"</code>; then
+      start <code>codex</code> with the API key in the <code>ALLM_API_KEY</code> variable. The certificate from step 2 must be among the system certificates.</li>
+    <li><b>The <code>ollama</code> client does not write on the PC</b>: <code>ollama run</code> only shows the text; the APIs also return text, which you use yourself.</li>
+  </ul>
+</section>
+
+<section id="problemi">
+  <h2>Common problems</h2>
+  <table>
+    <tr><th>Message</th><th>Cause</th><th>Solution</th></tr>
+    <tr><td>OpenCode: <code>SELF_SIGNED_CERT_IN_CHAIN</code></td><td>the OpenCode service does not know all.llm's authority</td>
+      <td>step 4, item 3: <code>opencode service set env NODE_EXTRA_CA_CERTS …</code> and <code>opencode service restart</code></td></tr>
+    <tr><td>ollama: <code>x509: certificate signed by unknown authority</code></td><td>certificate not installed in the system</td>
+      <td>step 2; on Ubuntu the file must be PEM (the one from <code>/ca.crt</code> is) and <code>update-ca-certificates</code> is needed</td></tr>
+    <tr><td>ollama: <code>accesso richiesto: con il client ollama imposta OLLAMA_AUTH=1 …</code></td><td><code>OLLAMA_AUTH=1</code> is missing</td><td>step 3, item 3</td></tr>
+    <tr><td>ollama: <code>chiave Ollama non registrata</code></td><td>this PC's public key is not in your account</td><td>step 3, item 2</td></tr>
+    <tr><td>ollama: <code>firma Ollama scaduta</code></td><td>the PC's clock is off by more than 10 minutes</td><td>synchronize the PC's clock</td></tr>
+    <tr><td><code>chiave API sconosciuta o revocata</code></td><td>wrong or revoked key, or spaces or newlines in the file</td><td>create a new key and save it without a newline (step 4, item 2)</td></tr>
+    <tr><td><code>all.llm accetta solo connessioni HTTPS</code></td><td>address with <code>http://</code></td><td>use <code>https://</code> (except for <code>/ca.crt</code> and this page)</td></tr>
+    <tr><td><code>serve un account da amministratore</code></td><td>your account is a user account</td><td>downloading and deleting models is up to the administrator</td></tr>
+    <tr><td>the first answer arrives after 10-30 seconds</td><td>model to load or long instructions to process</td><td>normal; the following messages are faster</td></tr>
+  </table>
+  <p>If all.llm's IP address changes, all.llm issues itself a new certificate from the same authority: on the PCs you only need to replace the address
+    in the variables and in <code>opencode.json</code>.</p>
+</section>
+
+<section id="rif">
+  <h2>Quick reference</h2>
+  <table>
+    <tr><th>What</th><th>Value</th></tr>
+    <tr><td>all.llm page</td><td><code>https://<span class="h">-</span>/</code></td></tr>
+    <tr><td>OpenAI API (OpenCode, libraries)</td><td><code>https://<span class="h">-</span>/v1</code>, header <code>Authorization: Bearer allm-…</code></td></tr>
+    <tr><td>Ollama API (<code>ollama</code> client)</td><td><code>https://<span class="h">-</span>:11434</code></td></tr>
+    <tr><td>Certificate authority</td><td><code>http://<span class="h">-</span>/ca.crt</code>, SHA-256 fingerprint <code class="fp2"></code></td></tr>
+    <tr><td><code>ollama</code> client variables</td><td><code>OLLAMA_AUTH=1</code>, <code>OLLAMA_HOST=https://<span class="h">-</span>:11434</code></td></tr>
+    <tr><td>Ollama key to register</td><td><code>~/.ollama/id_ed25519.pub</code> (Windows <code>%USERPROFILE%\.ollama\id_ed25519.pub</code>)</td></tr>
+    <tr><td>API key for OpenCode</td><td><code>~/.config/all.llm/opencode-chiave</code></td></tr>
+    <tr><td>OpenCode configuration</td><td><code>opencode.json</code> in the <code>config</code> folder shown by <code>opencode debug paths</code></td></tr>
+    <tr><td>Certificate for OpenCode</td><td><code>opencode service set env NODE_EXTRA_CA_CERTS &lt;file&gt;</code> + <code>opencode service restart</code></td></tr>
+    <tr><td>Downloaded models</td><td id="mods">-</td></tr>
+  </table>
+</section>
+</main>
+<script>
+// In texts and commands the address stays generic (LOCAL-NETWORK-IP); clickable links point to the one the page
+// was opened with. all.llm inserts the models and the fingerprint.
+const H = 'LOCAL-NETWORK-IP', MODELLI = __MODELLI__;
+const esc = s => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+document.querySelectorAll('.h').forEach(e => e.textContent = H);
+document.querySelectorAll('.hu').forEach(e => e.href = 'https://' + location.hostname + '/');
+document.querySelectorAll('.fp2').forEach(e => e.textContent = document.getElementById('fp').textContent);
+const loaded = MODELLI.find(m => m.contesto > 0);
+const first = loaded || MODELLI[0];
+document.querySelectorAll('.m0').forEach(e => e.textContent = first ? first.id : 'model');
+// One model per line, the loaded one first.
+const ordine = MODELLI.slice().sort((a, b) => (b.contesto > 0) - (a.contesto > 0));
+const righe = ordine.map(m => '        ' + JSON.stringify(m.id) + ': { "name": ' + JSON.stringify(m.id) + ', "limit": { "context": ' +
+  (m.contesto > 0 ? m.contesto + ', "output": 16384' : '16384, "output": 4096') + ' } }');
+document.getElementById('cfg').textContent = [
+  '{', '  "$schema": "https://opencode.ai/config.json",', '  "providers": {', '    "allm": {', '      "name": "all.llm",',
+  '      "package": "@opencode/ai/providers/openai-compatible",', '      "settings": {',
+  '        "baseURL": ' + JSON.stringify('https://' + H + '/v1') + ',', '        "apiKey": "{file:~/.config/all.llm/opencode-chiave}"',
+  '      },', '      "models": {', righe.join(',\n'), '      }', '    }', '  }' + (first ? ',' : ''),
+  ...(first ? ['  "model": ' + JSON.stringify('allm/' + first.id)] : []), '}'].join('\n');
+document.getElementById('ctxnote').textContent = loaded
+  ? 'Right now ' + loaded.id + ' is loaded with ' + loaded.contesto.toLocaleString('en-US') + ' tokens of context (already in the file above); for the others the file sets 16,384, to be raised after loading them.'
+  : 'No model is loaded right now: the file sets 16,384 tokens, to be raised after loading the model.';
+document.getElementById('mods').innerHTML = MODELLI.length
+  ? MODELLI.map(m => '<code>' + esc(m.id) + '</code>' + (m.contesto > 0 ? ' (loaded, ' + m.contesto.toLocaleString('en-US') + ' tokens)' : '')).join(', ')
+  : 'none';
+</script>
+</body>
+</html>

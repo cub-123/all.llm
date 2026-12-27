@@ -639,13 +639,15 @@ impl Fetch {
         };
         let secs = self.body_at.map(|b| (end - b).total_millis() as f64 / 1000.0).unwrap_or(0.0);
         format!(
-            "{{\"url\":\"{}\",\"stato\":\"{}\",\"byte\":{},\"totale\":{},\"sha256\":\"{}\",\"errore\":\"{}\",             \"velocita_bps\":{:.0},\"media_bps\":{:.0},\"secondi\":{:.1}}}",
+            "{{\"url\":\"{}\",\"stato\":\"{}\",\"byte\":{},\"totale\":{},\"sha256\":\"{}\",\"errore\":\"{}\",\"errore_en\":\"{}\",\
+             \"velocita_bps\":{:.0},\"media_bps\":{:.0},\"secondi\":{:.1}}}",
             super::http::json_escape(&self.origin),
             stato,
             self.received,
             self.total.unwrap_or(0),
             self.sha_hex,
             super::http::json_escape(&self.error),
+            super::http::json_escape(&crate::lingua::en(&self.error).unwrap_or_else(|| self.error.clone())),
             if self.active() { self.rate } else { avg },
             avg,
             secs

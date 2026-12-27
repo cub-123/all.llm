@@ -543,7 +543,7 @@ fn publish_info(e: &Engine, tps: f64) {
     let c = &e.model.cfg;
     *http::MODEL_INFO.lock() = Some(format!(
         "{{\"nome\":\"{}\",\"file\":\"{}\",\"architettura\":\"{}\",\"strati\":{},\"dimensione\":{},\"vocabolario\":{},\
-         \"contesto\":{},\"pesi_byte\":{},\"cache_kv_byte\":{},\"token_al_secondo\":{:.1},\"dispositivo\":\"{}\"}}",
+         \"contesto\":{},\"pesi_byte\":{},\"cache_kv_byte\":{},\"token_al_secondo\":{:.1},\"dispositivo\":\"{}\",\"dispositivo_en\":\"{}\"}}",
         http::json_escape(&e.name),
         http::json_escape(&e.file),
         c.arch,
@@ -554,7 +554,8 @@ fn publish_info(e: &Engine, tps: f64) {
         e.model.weight_bytes(),
         e.state.kv_bytes(),
         tps,
-        device(e)
+        device(e),
+        device_en(&device(e))
     ));
     *http::MODEL_NAME.lock() = Some(e.name.clone());
     *http::MODEL_FILE.lock() = Some(e.file.clone());
@@ -714,6 +715,16 @@ fn gpu_forward<'g>(
             (Some(_), _) => Err(String::from("immagini non ancora supportate sulla GPU AMD")),
         }
     }
+}
+
+/// `device` in inglese (campo "dispositivo_en" per la pagina in inglese): poche parole fisse.
+pub(crate) fn device_en(it: &str) -> String {
+    it.replace(" schede)", " cards)")
+        .replace(" e NVIDIA", " and NVIDIA")
+        .replace(" strati su ", " layers of ")
+        .replace(" strato su ", " layer of ")
+        .replace(") e CPU", ") and CPU")
+        .replace("(embedding sulla CPU)", "(embedding on the CPU)")
 }
 
 /// Dove gira il modello, per la pagina e i messaggi.
@@ -2066,7 +2077,9 @@ pub fn show_json(name: &str) -> String {
 fn api_error(api: http::Api, code: &str, msg: &str) -> Vec<u8> {
     let m = http::json_escape(msg);
     let body = if matches!(api, http::Api::OpenAiChat | http::Api::OpenAiResponses) {
-        format!("{{\"error\":{{\"message\":\"{}\",\"type\":\"invalid_request_error\"}}}}", m)
+        // "message_en": per la pagina in inglese (i client OpenAI ignorano i campi in più).
+        let en = crate::lingua::en(msg).map(|e| format!(",\"message_en\":\"{}\"", http::json_escape(&e))).unwrap_or_default();
+        format!("{{\"error\":{{\"message\":\"{}\"{},\"type\":\"invalid_request_error\"}}}}", m, en)
     } else {
         format!("{{\"error\":\"{}\"}}", m)
     };
