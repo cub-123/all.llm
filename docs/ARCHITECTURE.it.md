@@ -1,0 +1,235 @@
+# Architettura e scelte tecniche
+
+[English](ARCHITECTURE.md) · **Italiano**
+
+## Linguaggio: Rust `no_std`
+
+Il sistema è scritto in Rust senza libreria standard: niente libc, niente sistema operativo
+sotto. Rispetto all'assembly lo sviluppo è molto più rapido e aggiungere
+driver per hardware diverso è più semplice. La sicurezza della memoria conta per un server
+esposto in rete che gira con il massimo dei privilegi. Le parti critiche per la velocità
+restano a basso livello: intrinseche SIMD sulla CPU, programmi per la GPU nell'insieme di
+istruzioni nativo di ogni GPU.
+
+Il target UEFI standard di Rust (`x86_64-unknown-uefi`) usa la virgola mobile emulata in
+software: niente SSE/AVX, prestazioni inaccettabili per l'inferenza. all.llm usa
+`kernel/x86_64-allm-uefi.json`, lo stesso target con SSE2 abilitato (garantito dalla
+specifica UEFI su x86-64) e senza il vincolo a un solo thread, compilato con `build-std` su
+una nightly fissata. Il codice di base resta x86-64 generico; le versioni AVX2 e AVX-512
+delle funzioni di calcolo si scelgono durante l'esecuzione (`#[target_feature]`) dopo aver
+abilitato l'AVX in CR4/XCR0 su ogni CPU.
+
+Il motore di inferenza (`llm/`) è un crate `no_std` separato che si compila anche su Linux
+con `--features std`: i modelli si provano e si confrontano con llama.cpp senza avviare
+nulla.
+
+## Avvio
+
+1. Il firmware UEFI carica `\EFI\BOOT\BOOTX64.EFI` dalla chiavetta o, su un PC installato, il
+   kernel di base dalla partizione EFI dell'SSD, che avvia a catena il posto del kernel
+   scelto nella partizione sistema (il definitivo A, oppure una volta il B di prova).
+2. Con i servizi del firmware ancora attivi: heap, framebuffer (GOP), CPU, ACPI, PCI, SMBIOS,
+   le ROM delle GPU e le dimensioni dei BAR, i firmware GSP di NVIDIA dal disco di avvio
+   (tenuti in pagine LoaderData), l'installazione sull'SSD se chiesta, il file del registro.
+3. `ExitBootServices`: interrupt mascherati, GDT/TSS/IDT proprie, controller NVMe fermati (le
+   loro code stanno nella memoria del firmware). Poi, in quest'ordine: tabelle delle pagine
+   proprie, avvio degli altri core, recupero della memoria dei servizi di avvio.
+4. Driver: rete (prima la console in UDP, poi il TCP/IP), NVMe, GPU (avvio automatico dei
+   driver NVIDIA e AMD se i loro firmware sono sull'SSD), archivio dei modelli, ricaricamento
+   dell'ultimo modello.
+5. Il ciclo principale interroga tutto: rete, ventola ed energia delle GPU, lavori in
+   sottofondo (download, scrittura delle app, salvataggio degli account). Non ci sono ancora
+   interrupt dei dispositivi; gli altri core dormono con MWAIT e si svegliano per il lavoro in
+   parallelo.
+
+Dopo `ExitBootServices` non si usano mai i servizi runtime di UEFI per riavviare (su alcuni
+firmware AMI vanno in errore perché usano memoria già recuperata): all.llm usa il registro di
+reset ACPI, la porta 0xCF9, il controller 8042 o un triple fault. Su un PC installato
+un'eccezione porta al riavvio automatico dopo 30 s, e il posto A ha un contatore dei
+tentativi di avvio.
+
+## Memoria e CPU
+
+- Tabelle delle pagine proprie: tutta la memoria mappata a identità con pagine da 1 GiB/2 MiB,
+  framebuffer write-combining, MMIO non in cache.
+- `phys.rs` assegna grandi blocchi contigui di memoria fisica (pesi dei modelli, cache KV,
+  buffer DMA); `mem.rs` è l'heap del kernel, con liste libere per classe di dimensione per le
+  allocazioni fino a 2 KiB (liberare centinaia di migliaia di oggetti piccoli in ordine
+  sparso richiedeva secondi con un semplice allocatore a lista).
+- `arch/smp.rs` avvia gli altri core con INIT-SIPI-SIPI (xAPIC o x2APIC) e dà a ognuno GDT,
+  TSS e pila; il lavoro in parallelo esegue la stessa funzione su ogni core, ognuno sulla sua
+  parte. `arch/perf.rs`
+  chiede a ogni core le prestazioni massime (HWP con EPP 0, il rapporto più alto, o P0 sulle
+  AMD), perché il firmware a volte lascia le CPU quasi al minimo.
+
+## Rete
+
+- Driver propri a interrogazione per Realtek RTL8125/8126/8127 e Intel e1000/e1000e. La
+  finestra di ricezione TCP non supera quello che l'anello di ricezione può tenere (i
+  pacchetti in eccesso si perderebbero e smoltcp, senza SACK, recupera male), ma è grande
+  abbastanza per la latenza di internet: con 4096 descrittori sulla RTL8125 si scarica a
+  102 MB/s da Hugging Face.
+- TCP/IP con smoltcp (`no_std`), DHCP, DNS, NTP (l'orologio del firmware può sbagliare di
+  anni e i certificati TLS vogliono l'ora giusta).
+- `net/http.rs` serve le porte 80, 443 e 11434; sulla 443 e sulla 11434 il TLS si riconosce
+  dal primo byte. Le risposte possono essere rimandate (aspettano il motore di inferenza) o a
+  flusso; ognuna arriva alla connessione giusta grazie a un'epoca della connessione. Il
+  gestore HTTP gira con il lock della rete preso: non stampa mai e usa solo `try_lock`, così
+  la pagina risponde anche mentre il motore lavora.
+- `net/tls.rs` usa l'API "unbuffered" di rustls, l'unica disponibile senza `std`: i byte
+  cifrati passano fra i socket di smoltcp e rustls senza thread né I/O bloccante. I numeri
+  casuali vengono da RDSEED/RDRAND. Lo stesso codice fa da client HTTPS (`net/fetch.rs`: una
+  macchina a stati DNS → TCP → TLS → intestazioni → corpo, con redirect e codifica chunked) e
+  da server HTTPS con l'autorità di certificazione di all.llm (`net/certificati.rs`).
+- `net/catalogo.rs` interroga Hugging Face e il registro Ollama e stima se un modello entra in
+  questa macchina (architettura, formato, blocco di memoria libera più grande, VRAM) e quanto
+  andrà veloce (dalla banda di memoria misurata all'avvio).
+
+## Dischi: installazione, aggiornamenti, archivio dei modelli
+
+`disco.rs` gestisce un disco interno dedicato ad all.llm: GPT con una partizione EFI (kernel
+di base), una partizione «all.llm sistema» (un'intestazione, due posti da 32 MiB per il
+kernel, i firmware delle GPU) e una partizione «all.llm dati» (l'archivio dei modelli). Il
+driver NVMe lavora a interrogazione con fino a 32 comandi in volo.
+
+- **Installazione** (prima di `ExitBootServices`, con il Block I/O del firmware): parte se
+  sulla chiavetta c'è `\allm\installa`; collega tutti i driver del firmware (con l'avvio
+  rapido l'NVMe può non essere collegato), elenca i dischi, chiede conferma da tastiera,
+  copia e verifica la partizione EFI, scrive la GPT e una voce `Boot####` in cima a
+  `BootOrder`.
+- **Aggiornamenti**: `POST /api/sistema/aggiorna` firmato con HMAC-SHA256 su posto, versione,
+  SHA-256 del kernel e un numero monouso. all.llm scarica il kernel, lo verifica, lo scrive,
+  lo rilegge e si riavvia. Un kernel di prova si avvia una volta sola: se si blocca, al
+  riavvio successivo parte quello definitivo.
+- **Archivio dei modelli**: due copie di una tabella da 64 KiB all'inizio della partizione dati
+  (vale quella integra con la sequenza più alta, ogni modifica scrive l'altra), file da 1 MiB
+  in poi, contigui e allineati a 1 MiB, registrati nella tabella solo quando completi e
+  verificati. I download dei file `.gguf` vanno direttamente sull'SSD attraverso buffer DMA
+  da 4 MiB. Il caricamento legge il file nella RAM a pezzi da 64 MiB mentre la rete continua
+  a funzionare. La tabella degli embedding a n-grammi di Qwen4 (13 GiB) resta sull'SSD: le 16
+  righe che servono a un token si leggono con un comando NVMe ciascuna, tutti in volo insieme.
+
+## Motore di inferenza
+
+- `llm/src/gguf.rs` legge i file GGUF (anche divisi in più file e con tensori lasciati sul
+  disco); `quant.rs` e `kquant.rs` implementano i formati con gli stessi conti interi di
+  llama.cpp (attivazioni quantizzate in Q8_K o Q8_0, prodotti AVX2); `model.rs` è il
+  transformer denso (Llama, Qwen2/2.5/3, Muse-Glimmer); `qwen4.rs` è Qwen4-35B-A3B;
+  `visione.rs` e `immagine.rs` sono i codificatori visivi e i decodificatori PNG/JPEG;
+  `strumenti.rs` scrive le chiamate agli strumenti e le rilegge dal testo del modello, per il
+  formato di conversazione di ogni modello; `tokenizer.rs` è un BPE a livello di byte identico
+  a quello di llama.cpp.
+- `kernel/src/ai.rs` collega il motore alle API: sceglie dove gira il modello (GPU NVIDIA, poi
+  GPU AMD, altrimenti CPU; strati divisi con la CPU o fra marche diverse quando il modello non
+  entra), sceglie il contesto in base alla VRAM libera e tiene la cache KV fra le richieste.
+  Ogni posizione elaborata si ricorda con il suo token (o con l'hash di un'immagine); una
+  richiesta nuova riparte dalla prima posizione diversa. Con gli strati a finestra gli anelli
+  si copiano nella RAM di sistema alla fine di ogni domanda, così una risposta precedente
+  riscritta non costringe a rifare tutto; le domande brevi di passaggio (titoli, messaggi di
+  commit) salvano e rimettono a posto le posizioni che sovrascrivono. Una conversazione
+  lasciata va nella RAM di sistema e torna quando il suo client riprende.
+
+## Driver NVIDIA
+
+all.llm non usa il driver del kernel di NVIDIA né CUDA, ma usa il firmware GSP-RM firmato da
+NVIDIA (quello distribuito in linux-firmware): "niente driver del produttore" vuol dire
+niente driver Linux o CUDA, non niente firmware.
+
+- **Avvio di GSP-RM** (`nvidia_gsp.rs`, `nvidia_fwsec.rs`). Sulle Blackwell (RTX 50) la GSP la
+  avvia l'FSP: all.llm prepara nella RAM di sistema il bootloader, l'immagine ELF di GSP-RM
+  (tabelle radix3), la sua firma, gli argomenti di LibOS e le code dei messaggi, poi manda
+  all'FSP un messaggio "COT" con l'immagine GSP-FMC firmata. Sulle Ada (RTX 40, e per la stessa
+  strada Turing e Ampere) all.llm esegue FWSEC-FRTS dal VBIOS sul falcon GSP, avvia la GSP in
+  modalità RISC-V e il booter sul falcon SEC2, calcola da sé la disposizione della VRAM e
+  risponde alle richieste del sequencer della GSP (reset dei falcon, avvio, attese
+  dell'arresto). In tutti e due i casi GSP-RM risponde con INIT_DONE. Sulle Ada GSP-RM si può
+  scaricare in modo ordinato (FWSEC-SB, booter_unload) e riavviare senza riavviare il PC.
+- **RPC**: dopo l'avvio all.llm fa la parte che su Linux fa il "Kernel RM": RPC sincroni nelle
+  stesse code (informazioni statiche, allocazione degli oggetti RM, controlli), con record di
+  continuazione per i messaggi più grandi di 64 KiB.
+- **Memoria** (`nvidia_mem.rs`): un allocatore della VRAM sulla regione utilizzabile indicata
+  da GSP-RM e indirizzi virtuali fissi (tutta la VRAM a `VA_VRAM` con pagine da 2 MiB, la RAM
+  di sistema a `VA_SYS` con pagine da 4 KiB mappate quando servono), tabelle delle pagine MMU
+  v2 sulle Ada e v3 sulle Blackwell. Quando una voce cambia dopo che la GPU ha lavorato, il TLB
+  si invalida prima del lavoro successivo.
+- **Canali** (`nvidia_canale.rs`): un canale GPFIFO con un anello di pushbuffer, la classe di
+  calcolo sul sottocanale 1 e un copy engine sul sottocanale 4 (45 GB/s dalla RAM alla VRAM);
+  i buffer di contesto chiesti da GSP-RM li alloca, mappa e promuove all.llm. I lavori finiscono
+  con un semaforo che porta il loro numero di sequenza.
+- **Energia e sensori** (`nvidia_potenza.rs`): sui portatili la GPU resta in P4 finché nessuno
+  alza il limite di potenza del Dynamic Boost (sotto Linux lo fa `nvidia-powerd`): all.llm
+  manda lo stesso controllo, 80 W a riposo e 150 W appena arriva un lavoro. I sensori
+  (consumo, temperatura, stato P, frequenze) arrivano da una pagina della RAM di sistema che
+  GSP-RM aggiorna ogni 500 ms.
+- **Più schede NVIDIA**: il driver lavora sulla prima scheda di una famiglia supportata (da
+  Turing in poi); le più vecchie sono solo elencate.
+
+## Inferenza sulle GPU NVIDIA
+
+- I programmi per la GPU sono scritti in GLSL (`kernel/src/gpu/nvidia/*.comp`) e compilati sul
+  PC di sviluppo in SASS con NAK, il compilatore libero di Mesa (`tools/nak-compila.sh`): ne
+  escono il codice (`.bin`) e un QMD di riferimento (`.qmd`) che all.llm completa con indirizzi
+  e griglia al lancio. I programmi per Ada sono in `gpu/nvidia/sm89/`, quelli per Blackwell in
+  `gpu/nvidia/`.
+- I pesi vanno nella VRAM con il copy engine, nella disposizione adatta a ogni programma (Q8_0
+  riordinata, blocchi Q6_K/Q2_K/Q3_K allungati a multipli di 16 byte, Q4_K e F16 come nel
+  file). La lista dei lanci di un token (ognuno con il suo QMD e il suo buffer delle costanti,
+  barriere fra lanci dipendenti) si prepara una volta al caricamento; per ogni token la CPU
+  scrive solo posizione e token. I prodotti nei formati K quantizzano le attivazioni in Q8_K e
+  usano gli stessi prodotti interi della CPU.
+- Le domande si elaborano a blocchi (32 token per i modelli densi) con una seconda lista di
+  lanci: prodotti con le unità tensoriali (matrici cooperative di Vulkan che NAK compila in
+  istruzioni MMA int8 e f16), attenzione in stile FlashAttention-2, colonne divise fra più
+  gruppi quando una matrice ha poche righe.
+- Contesti lunghi: cache KV a 8 bit (int8 con una scala f32 ogni 32 valori), anelli per gli
+  strati a finestra, risultati parziali dell'attenzione in un numero fisso di posti per testa,
+  così la loro dimensione non cresce con il contesto: Muse-Glimmer gira a 1 048 576 token in
+  24 GB.
+- Qwen4-35B-A3B (`nvidia_qwen4.rs`, `gpu/nvidia/qwen4.comp`): circa 750 lanci per token per
+  iper-connessioni, Gated DeltaNet, attenzione sparsa con l'indicizzatore e MoE. Le domande vanno
+  a blocchi di 128 token costruiti da prototipi di lancio (replicati per token o lanciati una
+  volta per tutto il blocco): gli esperti scelti dai token di un blocco si raggruppano, così i
+  pesi di ogni esperto si leggono una volta per blocco; la ricorrenza di DeltaNet usa quattro
+  gruppi per testa con lo stato nei registri.
+
+## Driver AMD (Polaris)
+
+`amdgpu.rs` segue passo per passo amdgpu di Linux (gli indirizzi dei registri vengono dai suoi
+file di intestazione con licenza MIT):
+
+1. prima di `ExitBootServices`: VBIOS e dimensioni dei BAR dai servizi PCI del firmware;
+2. `smc`: il firmware dello SMC si carica nella sua SRAM e si avvia (in modalità protetta lo
+   SMC verifica la firma del firmware);
+3. `carica`: i firmware di RLC, CP (CE/PFP/ME/MEC) e SDMA si copiano nella VRAM e li carica lo
+   SMC;
+4. `calcolo`: coda di calcolo programmata direttamente (registri CP_HQD_*), anello dei comandi
+   PM4 nella VRAM.
+
+`atom.rs` interpreta le tabelle di comando ATOM del VBIOS, come atom.c di Linux: legge la
+tabella PowerPlay, calcola le tensioni EVV ed esegue SetVoltage, SetEngineClock e
+SetMemoryClock per portare i clock al livello più alto; esegue anche ASIC_Init per avviare una
+seconda scheda lasciata non inizializzata dal firmware. Senza la gestione dell'energia dello SMC
+la ventola resterebbe al valore del VBIOS: il driver la governa ogni secondo con la curva del
+produttore e abbassa il clock del motore sopra 90 °C.
+
+I programmi per l'inferenza sono scritti in OpenCL C (`kernel/src/gpu/inferenza.cl`) e
+compilati con il backend AMDGPU di LLVM; gli indirizzi della GPU corrispondono alla RAM fisica
+attraverso l'apertura AGP del controller di memoria. La GPU non vede le cache della CPU,
+quindi la CPU le svuota prima che la GPU legga e invalida le righe prima di leggere ciò che la
+GPU ha scritto. Un modello si divide per strati fra le schede (e con una scheda NVIDIA o con la
+CPU quando non entra).
+
+## Sicurezza
+
+- Tutto gira in ring 0 e i driver usano il DMA; l'IOMMU non è ancora configurata. Il codice è
+  in Rust, con `unsafe` limitato ai driver e all'accesso all'hardware.
+- Finché non c'è un amministratore all.llm è aperto alla rete locale, come prima. Dopo, in HTTP
+  in chiaro si servono solo il certificato dell'autorità, il manuale e le richieste di
+  aggiornamento firmate; tutto il resto vuole l'HTTPS e una sessione o una chiave API. Il
+  primo amministratore richiede un codice mostrato solo sullo schermo locale. Le password usano
+  PBKDF2-HMAC-SHA256; le chiavi API si conservano come SHA-256; i client Ollama firmano le
+  richieste con ed25519.
+- Gli aggiornamenti del kernel e le richieste di chiave degli strumenti di sviluppo sono
+  firmati con una chiave creata sul PC di sviluppo e scritta sulla chiavetta di installazione.
+- Le app scritte dall'AI non girano mai come codice nativo: girano nel browser, in un iframe
+  isolato senza accesso alla rete, e raggiungono all.llm solo con `postMessage`.

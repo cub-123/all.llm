@@ -1,182 +1,110 @@
 # all.llm
 
-**Oltre Linux. Oltre CUDA. Oltre il sistema operativo.**
+**English** · [Italiano](README.it.md)
 
-all.llm è un sistema per l'inferenza AI che si avvia direttamente dal firmware
-UEFI della scheda madre: niente Linux, niente Windows, niente CUDA, niente
-driver del produttore, niente libc. Il PC si accende, carica all.llm da una
-chiavetta USB o dal proprio disco interno e da quel momento CPU, memoria, dischi,
-schede di rete e GPU sono gestiti solo da all.llm.
+**Beyond Linux. Beyond CUDA. Beyond the operating system.**
 
-all.llm esegue i modelli di linguaggio direttamente sull'hardware, senza
-sistema operativo. È un progetto
-indipendente, scritto da zero in Rust, con driver
-separati dal resto del sistema e codice portabile, così da supportare molto
-hardware diverso:
+all.llm is an AI inference system that boots straight from the motherboard's UEFI
+firmware: no Linux, no Windows, no CUDA, no vendor drivers, no libc. The PC powers on,
+loads all.llm from a USB stick or from its own internal SSD, and from then on the CPU,
+memory, disks, network cards and GPUs are driven only by all.llm. Other devices on the
+network talk to it through **OpenAI- and Ollama-compatible APIs** and a built-in web
+interface.
 
-- **molto hardware supportato**: qualsiasi PC x86-64 con UEFI, GPU NVIDIA *e* AMD;
-- **più GPU insieme** (anche di marche diverse) per i modelli più grandi;
-- **accesso dalla rete**: gli altri dispositivi usano un'API compatibile con
-  OpenAI e Ollama, quindi funzionano i client esistenti;
-- **modelli scaricati da più fonti** (Hugging Face, registro Ollama, ...);
-- **un'unica interfaccia web** sia per la chat sia per la configurazione;
-- **app create dall'AI** che girano dentro il sistema.
+all.llm is an independent project written from scratch in Rust (`no_std`): it runs
+language models directly on the hardware, without an operating system, with its own
+drivers kept separate from the rest of the system, so that it can support a wide range of
+hardware:
 
-> **Stato (dicembre 2026): i modelli girano senza sistema operativo, su CPU, su GPU AMD e su GPU NVIDIA.**
->
-> - **CPU**: sul portatile di prova (24 CPU) Qwen3-8B Q4_K_M a 13,5 token/s e
->   Qwen3-0.6B a 107 token/s, con risultati confrontati con llama.cpp.
-> - **GPU AMD senza driver AMD**: sulla Radeon RX 580 del PC di prova all.llm
->   avvia da solo il processore di gestione (SMC) e i motori di calcolo, porta i
->   clock al massimo con le tabelle del VBIOS (6,2 TFLOPS, 203 GB/s) e governa la
->   ventola. I programmi di calcolo sono scritti in OpenCL C e compilati con LLVM.
->   **Qwen3-8B Q4_K_M gira sulla GPU a 28,5 token/s** (5,6 sulla CPU dello stesso
->   PC), Qwen3-0.6B a 149 token/s; i modelli più grandi della VRAM si dividono fra
->   GPU e CPU (qwen3:14b a 6 token/s, 2,4 sulla sola CPU).
-> - **GPU NVIDIA senza driver NVIDIA**: sulla RTX 5080 Laptop (Blackwell) del
->   portatile di prova all.llm avvia il firmware GSP di NVIDIA (quello pubblico di
->   linux-firmware) e fa da solo il resto: memoria e tabelle delle pagine della
->   GPU, canale di calcolo, copy engine (45 GB/s dalla RAM alla VRAM). I programmi
->   sono scritti in GLSL e compilati in SASS con NAK, il compilatore libero di Mesa.
->   **Qwen3-8B Q4_K_M gira sulla GPU a 105 token/s** (11 sulla CPU dello stesso
->   portatile), Qwen3-0.6B a 325 token/s, qwen3:14b a 57,4; i modelli più grandi
->   della VRAM si dividono fra GPU e CPU (qwen3:32b a 6,8 token/s, 2,5 sulla sola
->   CPU). Stesse risposte della CPU, anche tramite le API. Come fa sotto Linux il
->   demone `nvidia-powerd`, all.llm alza il limite di potenza della GPU del
->   portatile solo mentre lavora (la memoria va alla frequenza massima) e lo
->   riabbassa a riposo; consumo, temperatura e frequenze si vedono nella pagina.
->   La domanda (e nella chat tutta la conversazione) si elabora a blocchi di 32
->   token con le unità tensoriali (prodotti int8 e f16, attenzione in f16): 993
->   token/s con Qwen3-8B sul portatile, 907 con Muse-Glimmer sulla RTX 4090 (746 su
->   una domanda di 122 000 token, 597 su una di 400 000). Qwen4-35B-A3B (MoE con
->   DeltaNet) elabora la domanda a blocchi di 128 token con i token raggruppati per
->   esperto (ogni esperto usato si legge una volta per blocco) e lettura HC, DeltaNet e
->   attenzione preparate per tutto il blocco: su un testo vario 1900 token/s sulla RTX 4090
->   con una domanda di 13 000 token, 1250 con una di 50 000.
->   Con i firmware GSP sul disco di avvio la GPU è pronta da sola all'accensione.
-> - **Modelli**: dalla pagina web si sceglie il modello da **Hugging Face** o dal
->   **registro Ollama** (HTTPS con verifica dei certificati), vedendo prima se è
->   compatibile con la macchina e quanto andrà veloce. Formati: Q2_K, Q3_K, Q4_K,
->   Q5_K, Q6_K, IQ4_XS, IQ4_NL, Q8_0, Q4_0/Q4_1/Q5_0/Q5_1, F16, BF16 sulla CPU; Q2_K,
->   Q3_K, Q4_K, Q5_K, Q6_K, IQ4_XS, Q8_0, F16 sulla GPU NVIDIA (tutti tranne F16 anche
->   con la domanda a blocchi sulle unità tensoriali).
->   Architetture: Llama, Qwen2/Qwen2.5, Qwen3.
-> - **App create dall'AI**: nella pagina si descrive un'app («una lista della spesa che
->   suggerisce ricette») e il modello caricato la scrive (una pagina HTML con CSS e
->   JavaScript); si modifica chiedendolo al modello, con l'annullamento dell'ultima
->   modifica. Le app girano nel browser in un riquadro isolato (niente internet, cookie o
->   sessione) e usano all.llm solo con l'oggetto `allm`: `allm.chat` (il modello) e
->   `allm.storage` (dati propri, salvati sull'SSD).
->
-> Prossime tappe (più conversazioni insieme, velocità sulla GPU NVIDIA, più GPU insieme,
-> nuove architetture): vedi [docs/ROADMAP.md](docs/ROADMAP.md).
+- any x86-64 PC with UEFI, NVIDIA **and** AMD GPUs, and the CPU as a fallback;
+- models too large for one GPU split across GPUs of different vendors and the CPU;
+- access from the network with the APIs that existing clients already speak;
+- models downloaded from Hugging Face, the Ollama registry or the local network;
+- one web interface for chat and configuration;
+- apps written by the AI that run inside the system.
 
-## Cosa fa oggi
+> **Status (December 2026).** Everything below runs on real hardware and is measured,
+> not estimated. The project is young and developed by one person with AI assistance;
+> expect rough edges (see [Limitations](#limitations)). The web interface and the boot
+> messages are currently in Italian.
 
-All'avvio all.llm:
+## What it does
 
-1. prende il framebuffer dal firmware e apre una console grafica (font Terminus,
-   colori, barra di stato) più una console seriale, se c'è;
-2. riconosce la CPU (AVX2, AVX-512, ...) e attiva le unità vettoriali;
-3. legge la mappa di memoria, le tabelle ACPI (CPU, controller degli interrupt,
-   PCI Express) ed elenca tutti i dispositivi PCI, indicando GPU NVIDIA/AMD,
-   schede di rete, NVMe e USB;
-4. misura la velocità di calcolo di un core (SSE2, AVX2, AVX-512) e ne verifica
-   i risultati;
-5. salva un registro completo su `\allm\boot-log.txt` nel disco di avvio
-   (chiavetta o partizione EFI dell'SSD; leggibile anche con `GET /api/registro`);
-6. chiude i servizi del firmware (`ExitBootServices`) e installa le proprie
-   tabelle GDT/IDT: da qui gira da solo sull'hardware;
-7. avvia tutti i core della CPU e misura calcolo in parallelo e banda di memoria;
-8. se è installato sul disco interno, lo legge con il proprio driver NVMe;
-9. prepara la GPU AMD (Polaris), se c'è e se i firmware sono stati salvati sul
-   disco: processore di gestione, motori di calcolo, ventola, clock;
-10. invia il proprio registro in rete (UDP) con i driver Realtek RTL8125 e Intel
-    e1000/e1000e: dal PC di sviluppo lo si legge con `tools/console-rete.py`;
-11. ottiene un indirizzo via DHCP e l'ora esatta via NTP, e pubblica su
-    `http://<indirizzo>/` la sua interfaccia web: **chat** con le risposte che
-    compaiono man mano, **catalogo dei modelli** (Hugging Face, Ollama o un
-    indirizzo qualsiasi) con la compatibilità calcolata sull'hardware (formato,
-    architettura, memoria libera, velocità stimata), download con velocità e
-    tempo mancante, modelli in memoria da caricare o eliminare, stato del sistema
-    con CPU, memoria, GPU (VRAM usata, temperatura, ventola) e rete, pulsante per
-    spegnere il PC;
-12. offre le API **compatibili OpenAI** (`http://<indirizzo>/v1`) e **Ollama**
-    (`http://<indirizzo>:11434`), con risposte anche a flusso: funzionano i
-    programmi che già parlano con questi servizi (Open WebUI, plugin per editor, ...).
-    I modelli girano sulla GPU AMD quando c'è, altrimenti sulla CPU;
-13. pubblica le stesse cose anche in **HTTPS** (porta 443, e 11434 per Ollama): all.llm
-    è l'autorità di certificazione di sé stesso (chiave ECDSA P-256 creata al primo
-    avvio e salvata sull'SSD) e a ogni avvio rilascia il certificato del server con il
-    suo indirizzo IP. Sui PC che lo usano si installa una volta il certificato
-    dell'autorità, da `http://<indirizzo>/ca.crt` (o `/ca.pem`); l'impronta SHA-256 da
-    confrontare è nel registro e in `/api/stato`;
-14. protegge l'accesso con **account** (amministratore e utenti), **chiavi API per
-    utente** e **chiavi Ollama** (vedi «Accesso sicuro» qui sotto).
-
-### Accesso sicuro (HTTPS, account e chiavi API)
-
-Finché non c'è un amministratore, all.llm resta aperto a tutta la rete (la pagina lo
-segnala). Per configurare l'accesso:
-
-1. si installa sul proprio PC il certificato dell'autorità di all.llm (vedi sotto);
-2. si apre `https://<indirizzo>/#configura` e si crea l'amministratore (nome, cognome,
-   nome utente e password) con il **codice
-   che compare sullo schermo del PC di all.llm** (e nella sua barra di stato: non passa
-   mai dalla rete, né dalla console di rete né dal registro; cambia dopo 5 tentativi
-   sbagliati).
-
-Da quel momento:
-
-- tutto passa in **HTTPS**: in chiaro la pagina rimanda all'HTTPS e le API rispondono
-  con un errore (restano in chiaro solo il certificato, `/ca.crt` e `/ca.pem`, e le
-  richieste firmate con la chiave degli aggiornamenti);
-- la pagina chiede nome utente e password (PBKDF2-HMAC-SHA256, sessione in un cookie
-  `Secure`/`HttpOnly`/`SameSite=Strict`, 7 giorni); l'amministratore crea gli utenti dal
-  pannello **Account** (nome, cognome, nome utente e password), e ogni utente crea lì le sue **chiavi API** (`allm-…`, mostrate
-  una volta sola, conservate solo come SHA-256) e registra le sue **chiavi Ollama**;
-- gli utenti usano chat e modelli; scaricamenti, eliminazioni, GPU, sistema e account
-  degli altri sono dell'amministratore.
-
-Il **manuale** per configurare un altro PC (certificato, client ollama, OpenCode, con i
-comandi per Windows, Linux e macOS) lo serve all.llm stesso: `http://<indirizzo>/manuale`
-(link anche nel pannello Account e nel modulo di accesso), con l'indirizzo, l'impronta del
-certificato e una configurazione di OpenCode pronta con i modelli scaricati.
-
-**Certificato dell'autorità** (`http://<indirizzo>/ca.crt`, una volta per PC; l'impronta
-SHA-256 deve coincidere con quella nel registro di all.llm):
-
-| Sistema | Comando |
+| Area | Details |
 |---|---|
-| Windows (PowerShell) | `Import-Certificate -FilePath .\allm-ca.crt -CertStoreLocation Cert:\CurrentUser\Root` (o doppio clic sul file → Installa certificato → Autorità di certificazione radice attendibili) |
-| Ubuntu/Debian | `sudo cp allm-ca.crt /usr/local/share/ca-certificates/ && sudo update-ca-certificates` (il file deve essere PEM: lo sono sia `/ca.crt` sia `/ca.pem`) |
-| Fedora | `sudo cp allm-ca.crt /etc/pki/ca-trust/source/anchors/ && sudo update-ca-trust` |
-| macOS | `sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain allm-ca.crt` |
+| **Boot** | UEFI application (`BOOTX64.EFI`) from a USB stick or installed on an internal NVMe SSD with two kernel slots (stable and test) and automatic fallback. After `ExitBootServices` it runs alone on all CPU cores with its own page tables, GDT/IDT and drivers. |
+| **NVIDIA GPUs** | Its own driver: it boots NVIDIA's signed GSP-RM firmware (the public one from linux-firmware, version 570.144) and does the rest itself: GPU memory and page tables, compute and copy channels, power limit and sensors. GPU programs are written in GLSL and compiled offline to SASS with NAK, Mesa's open-source compiler; tensor cores (int8 and f16) are used for prompt processing. |
+| **AMD GPUs** | Its own driver for Polaris (RX 470/480/570/580): it starts the SMC with AMD's firmware, loads the compute engines, raises the clocks with the VBIOS tables (it contains an ATOM interpreter) and drives the fan. Programs are written in OpenCL C and compiled offline with LLVM. Several AMD cards can be used together. |
+| **CPU** | Inference with AVX2 (and AVX-512 where available) on all cores; also used for the layers that do not fit in VRAM. |
+| **Models** | GGUF files. Architectures: Llama 3.x, Qwen2/Qwen2.5, Qwen3, Qwen4-35B-A3B (MoE with Gated DeltaNet and sparse attention), Muse-Glimmer 1.5. Images for Qwen4 and Muse-Glimmer through their vision modules (mmproj). Tool calling and reasoning in the native format of each model. |
+| **Formats** | CPU: Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_XS, IQ4_NL, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, F16, BF16, F32. NVIDIA GPU: Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_XS, Q8_0, F16. AMD GPU: Q4_K, Q6_K, Q8_0, F16. |
+| **Long context** | 8-bit KV cache and ring buffers for sliding-window layers: Muse-Glimmer runs with its full native context of 1 048 576 tokens on an RTX 4090. |
+| **Network** | Own drivers for Realtek RTL8125/8126/8127 (2.5/5 GbE) and Intel e1000/e1000e (82540/82545/82574); TCP/IP with [smoltcp](https://github.com/smoltcp-rs/smoltcp), DHCP, DNS, NTP; HTTP and HTTPS client (TLS 1.2/1.3 with [rustls](https://github.com/rustls/rustls)) for model downloads. |
+| **APIs** | OpenAI: `/v1/models`, `/v1/chat/completions`, `/v1/responses` (streaming, tools, images, reasoning, usage). Ollama on port 11434: `/api/chat`, `/api/generate`, `/api/tags`, `/api/show`, `/api/ps`, `/api/version`. |
+| **Web interface** | Chat with streamed answers and images, model catalog from Hugging Face and the Ollama registry with a compatibility and speed estimate for this machine, downloads to the SSD, model loading with a chosen context size, system status (CPU, RAM, GPUs with VRAM, temperature, power, clocks), user accounts and API keys, apps. |
+| **Model archive** | Downloaded models are stored on the internal SSD (verified with SHA-256) and the last loaded model reloads by itself at boot. Qwen4's 13 GiB n-gram table stays on the SSD and is read row by row with NVMe. |
+| **Conversations** | The KV cache is reused between requests, so only new tokens are processed, also when agents rewrite earlier turns or ask side questions (titles, commit messages). Several conversations can be active together: the idle ones move to system RAM and come back when their client resumes. |
+| **Security** | HTTPS with its own certificate authority, user accounts (PBKDF2 passwords, secure session cookies), per-user API keys, Ollama client keys (ed25519 signatures), signed kernel updates. |
+| **Apps** | Describe an app in the web interface ("a shopping list that suggests recipes") and the loaded model writes it as an HTML page. It runs sandboxed in the browser (no network, cookies or session) and talks to all.llm only through `allm.chat` and `allm.storage` (data saved on the SSD). |
 
-Il client ollama (Go), curl e i browser su Windows e macOS usano l'archivio del
-sistema. Python (`requests`, `httpx`, la libreria openai) e Node.js/Bun (Continue,
-OpenCode) hanno il proprio: `SSL_CERT_FILE=/percorso/allm-ca.pem` (Python; attenzione: per
-OpenSSL questa variabile *sostituisce* i certificati del sistema, quindi va impostata solo
-per il programma) e `NODE_EXTRA_CA_CERTS=/percorso/allm-ca.pem` (Node e Bun, si aggiunge ai
-loro). OpenCode 2 lo imposta per il suo servizio con
-`opencode service set env NODE_EXTRA_CA_CERTS /percorso/allm-ca.pem` e `opencode service restart`. Firefox e Chrome su Linux: importare il
-file tra le autorità nelle impostazioni dei certificati.
+## Measured performance
 
-**Chiavi API** (pannello Account → Chiavi API):
+| Hardware | Model | Generation | Prompt processing |
+|---|---|---|---|
+| RTX 4090 (Ada) | Qwen4-35B-A3B Q4_K_S | 110 tokens/s | 2315 tokens/s (556 tokens), 1899 (13 000), 1252 (50 000) |
+| RTX 4090 | Muse-Glimmer 1.5 30B INT4 | 50 tokens/s | 907 tokens/s (512 tokens) |
+| RTX 4090 | qwen3:32b Q4_K_M | 39.8 tokens/s | 531 tokens/s |
+| RTX 4090 | Qwen3-8B Q4_K_M | 145 tokens/s | |
+| RTX 5080 Laptop (Blackwell) | Qwen3-8B Q4_K_M | 105 tokens/s | 993 tokens/s |
+| RTX 5080 Laptop | qwen3:14b | 57.4 tokens/s | |
+| Radeon RX 580 (Polaris) | Qwen3-8B Q4_K_M | 28.5 tokens/s | |
+| Core Ultra 9 275HX, CPU only (24 threads) | Qwen3-8B Q4_K_M | 13.5 tokens/s | |
+
+Results are checked against the CPU engine (and the CPU engine against llama.cpp): same
+most likely tokens and the same greedy text. Prompt speeds for Qwen4 were measured on
+varied text (source code and documentation) through the API.
+
+## Supported hardware
+
+| Component | Supported | Tested on |
+|---|---|---|
+| PC | x86-64 with UEFI (Secure Boot off) | HP OMEN MAX 16 laptop; ASUS Maximus XI Hero (Z390, i9-9900K); MSI Z97 (i7-4790K); QEMU with OVMF |
+| NVIDIA GPU | Turing (RTX 20) to Blackwell (RTX 50), with the GSP firmware 570.144 | RTX 4090 (AD102), RTX 5080 Laptop (GB203). Turing and Ampere use the same boot path as Ada but have not been tested. Older GPUs (GTX 900/1000) are detected but not supported. |
+| AMD GPU | Polaris (RX 470/480/570/580) | Two RX 580 8 GB |
+| Network | Realtek RTL8125/8126/8127, Intel e1000 (82540/82545) and e1000e (82574) | RTL8125B (2.5 GbE), QEMU e1000/e1000e |
+| Storage | NVMe | Several NVMe SSDs (installation and model archive) |
+| Mixed setups | Layers split between AMD cards, an NVIDIA card and the CPU | qwen3:32b on RTX 4090 + RX 580 + CPU |
+
+## Using it from other computers
+
+The OpenAI API is at `http(s)://<address>/v1`, the Ollama API at
+`http(s)://<address>:11434`. Clients tested with tool calling:
+
+- **OpenCode 2** (2.6.7): `openai-compatible` provider with an all.llm API key;
+- **Codex CLI** (0.180.0): Responses API (`wire_api = "responses"`);
+- **Aider** (0.86.2): `whole` and `diff` edit formats;
+- **ollama** command-line client (0.9.2 and 0.40.25): `list`, `run`, `show`, `ps`, with
+  its ed25519 key registered in all.llm;
+- **curl**; `tools/verifica-api.py` checks both APIs, streamed and not, against each other.
 
 ```sh
-curl https://<indirizzo>/v1/chat/completions -H "Authorization: Bearer allm-…" \
-  -H "Content-Type: application/json" -d '{"messages":[{"role":"user","content":"Ciao!"}]}'
-# programmi compatibili OpenAI (Aider, OpenCode, Continue, librerie openai)
-export OPENAI_BASE_URL=https://<indirizzo>/v1 OPENAI_API_KEY=allm-…
+curl https://<address>/v1/chat/completions -H "Authorization: Bearer allm-…" \
+  -H "Content-Type: application/json" -d '{"messages":[{"role":"user","content":"Hello!"}]}'
+export OPENAI_BASE_URL=https://<address>/v1 OPENAI_API_KEY=allm-…   # OpenAI-compatible tools
 ```
 
-La stessa chiave vale sulla porta Ollama per i programmi che mandano l'intestazione
-`Authorization` (`https://<indirizzo>:11434`).
+all.llm serves a manual for setting up other computers (certificate, ollama, OpenCode, with
+commands for Windows, Linux and macOS) at `http://<address>/manuale`, filled in with its
+address, its certificate fingerprint and an OpenCode configuration for the downloaded
+models.
 
-**OpenCode 2** (provato con la 2.6.7, anche con le chiamate agli strumenti): la chiave in un
-file leggibile solo dall'utente (per esempio `~/.config/all.llm/opencode-chiave`), il
-certificato per il servizio di OpenCode come sopra, e in `~/.config/opencode/opencode.json`:
+<details>
+<summary>OpenCode, Codex CLI, Aider and ollama configuration</summary>
+
+**OpenCode 2**: put the API key in a file readable only by you (for example
+`~/.config/all.llm/opencode-key`), make the certificate available to OpenCode's service
+(`opencode service set env NODE_EXTRA_CA_CERTS /path/allm-ca.pem` and `opencode service
+restart`), then in `~/.config/opencode/opencode.json`:
 
 ```json
 {
@@ -185,7 +113,7 @@ certificato per il servizio di OpenCode come sopra, e in `~/.config/opencode/ope
     "allm": {
       "name": "all.llm",
       "package": "@opencode/ai/providers/openai-compatible",
-      "settings": { "baseURL": "https://<indirizzo>/v1", "apiKey": "{file:~/.config/all.llm/opencode-chiave}" },
+      "settings": { "baseURL": "https://<address>/v1", "apiKey": "{file:~/.config/all.llm/opencode-key}" },
       "models": {
         "Muse-Glimmer-1.5-30B-INT4-Q4_K": { "name": "Muse Glimmer 1.5 30B", "limit": { "context": 32768, "output": 8192 } }
       }
@@ -195,38 +123,10 @@ certificato per il servizio di OpenCode come sopra, e in `~/.config/opencode/ope
 }
 ```
 
-I nomi dei modelli sono quelli dei file senza `.gguf`; `limit.context` non deve superare il
-contesto con cui all.llm ha caricato il modello (`ollama ps` o la pagina): le istruzioni di
-OpenCode occupano già circa 10 000 token. all.llm manda i token usati alla fine delle
-risposte a flusso (anche con `stream_options.include_usage`), così OpenCode sa quando
-riassumere la conversazione. A ogni passo all.llm riusa la parte della conversazione già
-elaborata (`cached_tokens` nelle risposte), anche quando OpenCode riscrive in modo diverso la
-risposta precedente o chiede in mezzo il titolo della sessione: solo i token nuovi si
-elaborano. Più client possono lavorare insieme (per esempio due sessioni di OpenCode e la
-pagina): la conversazione che non serve in quel momento va nella RAM di sistema e torna
-nella cache quando il suo client riprende (con Muse circa 90 MB e 7 ms per 5600 token).
+Model names are the file names without `.gguf`; `limit.context` must not exceed the
+context all.llm loaded the model with (shown by `ollama ps` and the web page).
 
-**App create dall'AI dagli agenti**: oltre alla pagina, un programma può creare un'app con
-il codice già scritto (`POST /api/app` con `{"nome": "...", "descrizione": "...", "codice":
-"<!DOCTYPE html>..."}`), chiederla al modello (`{"descrizione": "..."}`), modificarla
-(`POST /api/app/<id>/modifica` con `{"richiesta": "..."}` o `/codice` con il codice nuovo),
-annullare l'ultima modifica (`/annulla`) ed eliminarla (`/elimina`); `GET /api/app` dà
-l'elenco e lo stato del lavoro del modello, `GET /api/app/<id>` il codice.
-
-**Aider** (provato con la 0.86.2, formati di modifica `whole` e `diff`, a flusso e no):
-
-```sh
-OPENAI_API_BASE=https://IP-RETE-LOCALE/v1 OPENAI_API_KEY=allm-... \
-  aider --model openai/Muse-Glimmer-1.5-30B-INT4-Q4_K --edit-format diff
-```
-
-Aider è in Python (httpx): se non usa i certificati del sistema, si aggiunge
-`SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt` (o il file dell'autorità di all.llm) al
-comando. Le richieste di Aider per i messaggi di commit non tolgono la conversazione dalla
-cache (domande di passaggio).
-
-**Codex CLI** (provato con la 0.180.0, API Responses `POST /v1/responses`, anche a flusso,
-con chiamate agli strumenti e ragionamento): in `~/.codex/config.toml`
+**Codex CLI**, in `~/.codex/config.toml`, then `ALLM_API_KEY=allm-… codex`:
 
 ```toml
 model = "Muse-Glimmer-1.5-30B-INT4-Q4_K"
@@ -235,159 +135,199 @@ model_context_window = 817408
 
 [model_providers.allm]
 name = "all.llm"
-base_url = "https://IP-RETE-LOCALE/v1"
+base_url = "https://<address>/v1"
 env_key = "ALLM_API_KEY"
 wire_api = "responses"
 ```
 
-poi `ALLM_API_KEY=allm-... codex` (o `codex exec "..." < /dev/null` senza interfaccia). Il
-certificato dell'autorità di all.llm deve essere fra quelli del sistema. `previous_response_id`
-non c'è: Codex manda sempre tutta la conversazione e all.llm riusa la parte già elaborata.
-
-**Client ollama da terminale**: si registra nel pannello Account (Chiavi Ollama) il
-contenuto di `~/.ollama/id_ed25519.pub` (Windows: `%USERPROFILE%\.ollama\id_ed25519.pub`;
-se manca: `ssh-keygen -t ed25519 -N "" -f ~/.ollama/id_ed25519`), poi:
+**Aider**:
 
 ```sh
-export OLLAMA_AUTH=1 OLLAMA_HOST=https://<indirizzo>:11434      # Windows: setx OLLAMA_AUTH 1 e setx OLLAMA_HOST ...
+OPENAI_API_BASE=https://<address>/v1 OPENAI_API_KEY=allm-… \
+  aider --model openai/Muse-Glimmer-1.5-30B-INT4-Q4_K --edit-format diff
+```
+
+Aider uses Python's httpx: if it does not use the system certificates, add
+`SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt` (or all.llm's CA file) to the command.
+
+**ollama client**: register the content of `~/.ollama/id_ed25519.pub` in the web interface
+(Account → Ollama keys; create it with `ssh-keygen -t ed25519 -N "" -f
+~/.ollama/id_ed25519` if missing), then:
+
+```sh
+export OLLAMA_AUTH=1 OLLAMA_HOST=https://<address>:11434
 ollama list
-ollama run <modello>
+ollama run <model>
 ```
 
-Con `OLLAMA_AUTH=1` il client firma ogni richiesta con la sua chiave ed25519; all.llm
-verifica la firma (valida 10 minuti) con la chiave registrata (provato con i client 0.9.2 e
-0.40.25). Con Ollama installato come snap (Ubuntu) lo snap sostituisce `OLLAMA_HOST` con la
-sua impostazione e tiene la chiave in `~/snap/ollama/current/.ollama/`: crearla lì con
-`ssh-keygen`, registrarla e usare il programma dello snap direttamente:
-`alias ollama-allm='HOME=$HOME/snap/ollama/current OLLAMA_AUTH=1 OLLAMA_HOST=https://<indirizzo>:11434 /snap/ollama/current/bin/ollama'`.
+</details>
 
-**Strumenti del PC di sviluppo**: `tools/accesso-strumenti.sh http://<indirizzo>` ottiene
-in HTTPS una chiave dell'amministratore con una richiesta firmata con la chiave degli
-aggiornamenti e la salva in `~/.config/all.llm/strumenti/<indirizzo>/` (mai su GitHub);
-da lì `gpu-nvidia.sh`, `gpu-amd.sh`, `modello-remoto.sh` e `acpi-tabelle.sh` la usano da
-soli. Serve anche se l'amministratore dimentica la password: con quella chiave si
-reimposta (`POST /api/utenti/modifica` con `{"utente":…,"password":…}`).
+## Secure access
 
-### Modelli e API, dal PC di sviluppo
+Until an administrator exists, all.llm is open to the whole local network (the web page
+says so). To secure it:
 
-Gli esempi sono per un all.llm senza accesso configurato; con l'accesso si usa
-`https://` e si aggiunge `-H "Authorization: Bearer allm-…"` (chiave di un amministratore
-per scaricare ed eliminare modelli).
+1. install all.llm's certificate authority on your computer, from
+   `http://<address>/ca.crt` (or `/ca.pem`); its SHA-256 fingerprint is shown in the boot
+   log and in `/api/stato`;
+2. open `https://<address>/#configura` and create the administrator with the **code shown
+   on the screen of the all.llm PC** (it never travels over the network and changes after
+   5 wrong attempts).
 
-```sh
-# da Hugging Face (con verifica SHA-256), dal registro Ollama o da un PC della rete locale
-curl -X POST -d '{"fonte":"hf","repo":"Qwen/Qwen3-0.6B-GGUF","file":"Qwen3-0.6B-Q8_0.gguf"}' http://<ip-allm>/api/scarica
-curl -X POST -d '{"fonte":"ollama","modello":"qwen3","tag":"0.6b"}' http://<ip-allm>/api/scarica
-tools/modello-remoto.sh http://<ip-allm> build/modelli/Qwen3-0.6B-Q8_0.gguf   # file locale, scaricato e caricato
-curl -X POST --data "Qwen3-0.6B-Q8_0.gguf" http://<ip-allm>/api/carica
-# contesto scelto (0 = il più grande che entra) e senza il modulo visivo: niente immagini,
-# ma la sua VRAM va al contesto (Muse-Glimmer sulla RTX 4090: 1 048 576 token, con il modulo visivo 817 408)
-curl -X POST -d '{"file":"Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf","contesto":0,"immagini":false}' http://<ip-allm>/api/carica
-curl http://<ip-allm>/v1/chat/completions -d '{"messages":[{"role":"user","content":"Ciao!"}]}'
-curl http://<ip-allm>:11434/api/chat -d '{"model":"Qwen3-0.6B-Q8_0","messages":[{"role":"user","content":"Ciao!"}]}'
-```
+From then on everything goes through HTTPS. Plain HTTP only serves the certificate, the
+manual and update requests signed with the update key. Users log in with a password;
+each user creates API keys (`allm-…`, shown once and stored only as SHA-256) and
+registers Ollama keys. Users can chat and load models; downloads, deletions, GPU and
+system settings and other users' accounts belong to the administrator.
 
-Prova della RAM (per esempio dopo aver attivato XMP nel BIOS): scrive e rilegge
-schemi su tutta la memoria libera con tutte le CPU, mentre la rete resta servita;
-con `"tutta":true` toglie prima il modello e alla fine lo ricarica. L'esito è
-anche nel registro, con la temperatura della CPU (Intel).
+The certificate authority is created by the PC itself on first boot and can only sign
+local names: private IPv4 addresses (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16), loopback,
+link-local, `allm`, `allm.local` and `localhost` (X.509 name constraints). Trusting it
+does not put Internet sites at risk, even if its private key, stored unencrypted on the
+SSD, were read by someone with access to the disk. A PC that receives a public IPv4
+address gets a certificate that clients will reject.
 
-```sh
-curl -X POST -d '{"secondi":900,"tutta":true}' http://<ip-allm>/api/prova/memoria
-curl http://<ip-allm>/api/prova/memoria     # in corso / finita: GiB, passaggi, errori, temperatura
-```
-
-I modelli scaricati restano nella RAM: dopo un riavvio vanno scaricati di nuovo
-(l'archivio su disco è una delle prossime tappe).
-
-### Installazione sull'SSD e aggiornamenti dalla rete
-
-Un PC dedicato può tenere all.llm sul disco interno, senza chiavetta:
-
-```sh
-make usb-installa DEV=/dev/sdX     # chiavetta di installazione (con la chiave degli aggiornamenti)
-# avvio del PC dalla chiavetta: all.llm elenca i dischi e chiede conferma (tasto S)
-make prova-ssd HOST=<ip>           # kernel nuovo, avviato una volta sola: se si blocca torna quello buono
-make aggiorna-ssd HOST=<ip>        # kernel nuovo come definitivo
-```
-
-Sul disco: partizione EFI (kernel di base), partizione «all.llm sistema» con due
-posti per il kernel (definitivo e prova) e i firmware della GPU, e partizione
-«all.llm dati» riservata all'archivio dei modelli (non ancora usata). Gli
-aggiornamenti sono firmati (HMAC-SHA256 con una chiave creata sul PC di
-sviluppo e scritta sulla chiavetta di installazione); all.llm li scrive sull'SSD
-con un proprio driver NVMe e li verifica prima di riavviarsi. Se il kernel di
-prova si blocca, al riavvio torna quello buono.
-
-La GPU AMD si prepara la prima volta dalla rete (`tools/gpu-amd.sh http://<ip>
-firmware`: i firmware AMD vengono dal pacchetto linux-firmware del PC di
-sviluppo); su un PC installato restano sul disco e la GPU si prepara da sola a
-ogni avvio.
-
-![Schermata in QEMU](docs/img/fase0-qemu.png)
-
-## Compilare e provare
-
-Servono Linux, `rustup`, `qemu-system-x86`, `ovmf`, `mtools`, `gdisk`, `socat` e
-`netpbm` (su Ubuntu: `sudo apt install qemu-system-x86 ovmf mtools gdisk socat netpbm`).
-La versione di Rust (nightly fissata) viene scaricata da sola grazie a
-`rust-toolchain.toml`.
-
-```sh
-make            # compila build/allm.efi
-make image      # crea l'immagine avviabile build/allm.img
-make run        # avvia in una macchina virtuale con finestra
-make test       # prova automatica in QEMU: avvio, rete, API, eccezioni, riavvio, spegnimento
-make test-llm   # prove del motore di inferenza su Linux
-make test-ssd   # QEMU: installazione sull'SSD e aggiornamenti firmati
-```
-
-I programmi per la GPU (`kernel/src/gpu/`) sono già compilati nel repository;
-per rigenerarli servono `llvm-mc` e `clang` (LLVM 20) per la GPU AMD
-(`tools/gpu-programmi.sh`) e una build di Mesa con NAK per la GPU NVIDIA
-(`tools/gpu-programmi-nvidia.sh`, vedi `tools/nak-compila.sh`).
-
-## Provarlo su un PC vero
-
-Vedi [docs/PROVA-SU-HARDWARE.md](docs/PROVA-SU-HARDWARE.md). In breve:
-
-```sh
-make usb DEV=/dev/sdX    # cancella la chiavetta e ci scrive all.llm
-```
-
-poi si avvia il PC dalla chiavetta, con il boot UEFI e Secure Boot disattivato.
-
-## Struttura
-
-| Percorso | Contenuto |
+| System | Install the certificate authority |
 |---|---|
-| `kernel/` | il sistema (Rust `no_std`, target UEFI personalizzato) |
-| `kernel/src/efi.rs` | interfacce UEFI usate solo durante l'avvio |
-| `kernel/src/arch/` | CPU, porte I/O, GDT/IDT ed eccezioni |
-| `kernel/src/acpi.rs`, `pci.rs`, `power.rs` | tabelle ACPI, enumerazione PCI Express, riavvio e spegnimento |
-| `kernel/src/drivers/` | seriale, framebuffer, font, rete (RTL8125, e1000/e1000e), NVMe |
-| `kernel/src/disco.rs` | installazione sull'SSD, posti del kernel, aggiornamenti firmati |
-| `kernel/src/simd.rs` | primitive di calcolo SSE2/AVX2/AVX-512 |
-| `kernel/src/net/` | TCP/IP, DHCP, DNS, NTP, server HTTP con la pagina web e le API, client HTTP/HTTPS, catalogo |
-| `kernel/src/ai.rs` | inferenza nel kernel (CPU o GPU) |
-| `kernel/src/amdgpu.rs`, `atom.rs` | driver GPU AMD Polaris, interprete delle tabelle ATOM del VBIOS |
-| `kernel/src/amdgpu_llm.rs`, `gpu/` | inferenza sulla GPU AMD, programmi OpenCL e GCN |
-| `kernel/src/nvidia*.rs`, `gpu/nvidia/` | driver GPU NVIDIA (GSP-RM, memoria, canali) e inferenza, programmi GLSL compilati con NAK |
-| `llm/` | motore di inferenza (GGUF, tokenizer, transformer), provabile su Linux |
-| `tools/` | immagine, QEMU, chiavetta, prove remote, aggiornamenti, GPU, modelli |
-| `docs/` | roadmap, architettura, guida alle prove |
+| Windows (PowerShell) | `Import-Certificate -FilePath .\allm-ca.crt -CertStoreLocation Cert:\CurrentUser\Root` |
+| Ubuntu/Debian | `sudo cp allm-ca.crt /usr/local/share/ca-certificates/ && sudo update-ca-certificates` |
+| Fedora | `sudo cp allm-ca.crt /etc/pki/ca-trust/source/anchors/ && sudo update-ca-trust` |
+| macOS | `sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain allm-ca.crt` |
 
-## Licenze
+Python and Node.js programs keep their own certificate lists: use
+`SSL_CERT_FILE=/path/allm-ca.pem` for one Python program (for OpenSSL it *replaces* the
+system certificates) and `NODE_EXTRA_CA_CERTS=/path/allm-ca.pem` for Node and Bun.
 
-Il font incorporato è *Terminus Font* (SIL Open Font License 1.1,
-`kernel/assets/fonts/LICENSE-Terminus-OFL.txt`). Per l'HTTPS all.llm usa
-[rustls](https://github.com/rustls/rustls) (Apache-2.0/MIT/ISC), la crittografia
-[RustCrypto](https://github.com/RustCrypto) tramite `rustls-rustcrypto`
-(Apache-2.0/MIT) e i certificati radice di Mozilla da `webpki-roots`
-(CDLA-Permissive-2.0). Gli indirizzi dei registri delle GPU AMD vengono dai
-file di intestazione del driver amdgpu di Linux (licenza MIT); i firmware AMD
-(pacchetto linux-firmware) non sono nel repository: si inviano dalla rete
-(`tools/gpu-amd.sh`) e restano sul disco del PC installato. I programmi per la
-GPU si compilano con LLVM (Apache-2.0 con eccezione LLVM), usato solo come
-strumento. La licenza di all.llm sarà scelta prima di rendere pubblico il
-repository.
+## Models and the API from a terminal
+
+Examples for an all.llm without accounts; with accounts use `https://` and add
+`-H "Authorization: Bearer allm-…"` (an administrator key to download and delete models).
+
+```sh
+# download from Hugging Face (SHA-256 verified), the Ollama registry, or send a local file
+curl -X POST -d '{"fonte":"hf","repo":"Qwen/Qwen3-0.6B-GGUF","file":"Qwen3-0.6B-Q8_0.gguf"}' http://<address>/api/scarica
+curl -X POST -d '{"fonte":"ollama","modello":"qwen3","tag":"0.6b"}' http://<address>/api/scarica
+tools/modello-remoto.sh http://<address> build/modelli/Qwen3-0.6B-Q8_0.gguf
+# load with the largest context that fits (0) and without the vision module
+curl -X POST -d '{"file":"Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf","contesto":0,"immagini":false}' http://<address>/api/carica
+curl http://<address>/v1/chat/completions -d '{"messages":[{"role":"user","content":"Hello!"}]}'
+curl http://<address>:11434/api/chat -d '{"model":"Qwen3-0.6B-Q8_0","messages":[{"role":"user","content":"Hello!"}]}'
+```
+
+A RAM test (for example after enabling XMP in the BIOS) writes and reads back patterns on
+all free memory with every CPU while the network keeps being served:
+
+```sh
+curl -X POST -d '{"secondi":900,"tutta":true}' http://<address>/api/prova/memoria
+curl http://<address>/api/prova/memoria
+```
+
+## Installing on the SSD and updating over the network
+
+A dedicated PC can keep all.llm on its internal disk:
+
+```sh
+make usb-installa DEV=/dev/sdX   # installation stick (creates the update key on first use)
+# boot the PC from the stick: all.llm lists the disks and asks for confirmation (key S)
+make prova-ssd HOST=<address>    # new kernel, booted once: if it hangs, the good one comes back
+make aggiorna-ssd HOST=<address> # new kernel as the stable one
+```
+
+The disk gets an EFI partition with the base kernel, an "all.llm system" partition with
+two kernel slots and the GPU firmware, and an "all.llm data" partition with the model
+archive. Updates are signed (HMAC-SHA256 with a key created on the development PC and
+written to the installation stick); all.llm writes them with its own NVMe driver and
+verifies them before rebooting. A test kernel that hangs is replaced by the stable one at
+the next reboot. The NVIDIA and AMD firmware is sent once over the network and kept on
+the SSD; then the GPU is ready by itself at every boot (about 1 second for an RTX 4090).
+
+## Building and testing
+
+You need Linux, `rustup`, `qemu-system-x86`, `ovmf`, `mtools`, `gdisk`, `socat` and
+`netpbm` (Ubuntu: `sudo apt install qemu-system-x86 ovmf mtools gdisk socat netpbm`). The
+pinned Rust nightly is installed automatically from `rust-toolchain.toml`.
+
+```sh
+make            # builds build/allm.efi
+make image      # bootable disk image build/allm.img
+make run        # runs it in QEMU with a window
+make test       # automatic QEMU test: boot, network, APIs, HTTPS, accounts, exceptions, reboot, power off
+make test-llm   # inference engine tests on Linux
+make test-ssd   # QEMU: SSD installation, signed updates, model archive
+```
+
+The GPU programs (`kernel/src/gpu/`) are committed already compiled. Regenerating them
+needs LLVM 20 (`llvm-mc`, `clang`) for AMD (`tools/gpu-programmi.sh`) and a Mesa build with
+NAK for NVIDIA (`tools/gpu-programmi-nvidia.sh`, see `tools/nak-compila.sh`).
+
+The CPU engine can be tried on Linux without booting anything:
+
+```sh
+cd llm && cargo run --release --features std --bin allm-cli -- model.gguf "Hello!"
+```
+
+## Trying it on a real PC
+
+```sh
+make usb DEV=/dev/sdX    # erases the USB stick and writes all.llm to it
+```
+
+Then boot the PC from the stick in UEFI mode with Secure Boot disabled. all.llm does not
+touch the internal disks unless you ask it to install itself. See
+[docs/HARDWARE-TESTING.md](docs/HARDWARE-TESTING.md) for the details, remote testing over
+SSH and GPU setup.
+
+![all.llm booting in QEMU](docs/img/fase0-qemu.png)
+
+## Limitations
+
+- all.llm is not signed: Secure Boot must be disabled.
+- Everything runs in ring 0 and the IOMMU is not configured: a driver bug can corrupt
+  memory. Expose it only on a network you trust.
+- Hardware support is limited to the devices listed above; other network cards (for
+  example Intel I225/I226) are detected but have no driver yet. There is no Wi-Fi.
+- Only the model architectures listed above, only GGUF files.
+- No keyboard input after boot: configuration goes through the web interface and the API.
+- The web interface, the manual and the boot messages are in Italian.
+
+## Project layout
+
+| Path | Contents |
+|---|---|
+| `kernel/` | the system (Rust `no_std`, custom UEFI target with hardware floating point) |
+| `kernel/src/efi.rs`, `arch/`, `acpi.rs`, `pci.rs`, `paging.rs`, `mem.rs` | boot, CPUs, interrupts, memory |
+| `kernel/src/drivers/` | serial, framebuffer, network (RTL8125, e1000/e1000e), NVMe |
+| `kernel/src/disco.rs` | SSD installation, kernel slots, signed updates, model archive |
+| `kernel/src/net/` | TCP/IP, DHCP, DNS, NTP, HTTP/HTTPS server and client, web page, catalog |
+| `kernel/src/accessi.rs` | accounts, sessions, API keys, signed requests |
+| `kernel/src/ai*.rs` | inference glue: APIs, chat, cache reuse, images, Qwen4 |
+| `kernel/src/nvidia*.rs`, `gpu/nvidia/` | NVIDIA driver and inference, GLSL programs |
+| `kernel/src/amdgpu*.rs`, `atom.rs`, `gpu/` | AMD driver, ATOM interpreter and inference, OpenCL programs |
+| `kernel/src/app.rs` | apps written by the AI |
+| `llm/` | inference engine (GGUF, tokenizer, quantizations, models, images), testable on Linux |
+| `tools/` | disk images, QEMU tests, USB sticks, remote tests, updates, GPU tools |
+| `docs/` | [architecture](docs/ARCHITECTURE.md), [hardware testing](docs/HARDWARE-TESTING.md), [roadmap](docs/ROADMAP.md) |
+
+Source code comments are in Italian.
+
+## License
+
+all.llm is dual-licensed under the [MIT license](LICENSE-MIT) or the
+[Apache License 2.0](LICENSE-APACHE), at your option.
+
+Third-party components:
+
+- [Terminus Font](https://terminus-font.sourceforge.net/), embedded for the console (SIL
+  Open Font License 1.1, `kernel/assets/fonts/LICENSE-Terminus-OFL.txt`);
+- Rust crates: rustls (Apache-2.0/MIT/ISC), RustCrypto through `rustls-rustcrypto`, `p256`
+  and `ed25519-dalek` (Apache-2.0/MIT and BSD-3-Clause), smoltcp (0BSD), spin (MIT),
+  linked_list_allocator (Apache-2.0/MIT), getrandom (Apache-2.0/MIT), webpki-roots with
+  Mozilla's root certificates (CDLA-Permissive-2.0);
+- register offsets and data layouts were taken from the open-source Linux drivers amdgpu and
+  nouveau and from NVIDIA's open GPU kernel modules (MIT);
+- GPU programs are compiled with LLVM (Apache-2.0 with LLVM exception) and Mesa's NAK (MIT),
+  used only as tools.
+
+NVIDIA and AMD firmware is **not** part of this repository: all.llm loads it at run time
+from the files of the linux-firmware package, sent over the network or copied to the boot
+drive.

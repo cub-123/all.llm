@@ -3,6 +3,7 @@ name = "allm"
 version = "0.1.0"
 edition = "2024"
 description = "all.llm: sistema operativo AI bare-metal (boot UEFI diretto, nessun OS)"
+license = "MIT OR Apache-2.0"
 publish = false
 
 [[bin]]

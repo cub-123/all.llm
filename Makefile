@@ -13,7 +13,7 @@
 #   make test-ssd   prova in QEMU di installazione e aggiornamenti
 #   make prova-remota HOST=utente@host [SECONDI=30] [HTTPS=1] [NVIDIA="passi"]
 #                   prova su un PC con Linux via SSH, senza chiavetta
-#                   (richiede allm-prova sul PC remoto, vedi docs/PROVA-SU-HARDWARE.md)
+#                   (richiede allm-prova sul PC remoto, vedi docs/HARDWARE-TESTING.it.md)
 #                   con MODELLO_REMOTO=build/modelli/x.gguf prova anche download e chat
 #   make sessione HOST=utente@host MODELLO_REMOTO=build/modelli/x.gguf [MINUTI=20]
 #                   come sopra, ma all.llm resta acceso MINUTI minuti per provare la chat dal browser

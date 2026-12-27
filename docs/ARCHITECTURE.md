@@ -1,0 +1,224 @@
+# Architecture and technical choices
+
+**English** · [Italiano](ARCHITECTURE.it.md)
+
+## Language: Rust `no_std`
+
+The system is written in Rust without the standard library: no libc, no operating system
+underneath. Compared with assembly, development is much faster and adding
+drivers for different hardware is simpler. Memory safety matters for a network server that
+runs with full privileges. Speed-critical parts stay low level: SIMD intrinsics on the CPU,
+GPU programs in each GPU's native instruction set.
+
+Rust's standard UEFI target (`x86_64-unknown-uefi`) uses software floating point: no
+SSE/AVX, unacceptable for inference. all.llm uses `kernel/x86_64-allm-uefi.json`, the same
+target with SSE2 enabled (guaranteed by the UEFI specification on x86-64) and without the
+single-thread constraint, built with `build-std` on a pinned nightly. The base code stays
+generic x86-64; AVX2 and AVX-512 versions of the compute functions are chosen at run time
+(`#[target_feature]`) after AVX is enabled in CR4/XCR0 on every CPU.
+
+The inference engine (`llm/`) is a separate `no_std` crate that also builds on Linux with
+`--features std`, so models can be tested and compared with llama.cpp without booting.
+
+## Boot
+
+1. The UEFI firmware loads `\EFI\BOOT\BOOTX64.EFI` from the USB stick or, on an installed
+   PC, the base kernel from the SSD's EFI partition, which chain-loads the kernel slot chosen
+   in the system partition (stable slot A, or test slot B once).
+2. While the firmware services are still available: heap, framebuffer (GOP), CPU, ACPI,
+   PCI, SMBIOS, the GPU ROMs and BAR sizes, the NVIDIA GSP firmware from the boot drive
+   (kept in LoaderData pages), the SSD installation if requested, the boot log file.
+3. `ExitBootServices`: interrupts masked, own GDT/TSS/IDT, NVMe controllers stopped (their
+   queues live in firmware memory). Then, in this order: own page tables, start of all the
+   other CPU cores, recovery of the boot-services memory.
+4. Drivers: network (console over UDP first, then TCP/IP), NVMe, GPUs (automatic start of the
+   NVIDIA and AMD drivers when their firmware is on the SSD), model archive, the last model
+   is reloaded.
+5. The main loop polls everything: network, GPU fan and power management, background jobs
+   (downloads, app writing, account saving). There are no device interrupts yet; the other
+   cores sleep with MWAIT and wake up for parallel work.
+
+After `ExitBootServices` the UEFI runtime services are never used to reboot (on some AMI
+firmware they fault because they use memory already reclaimed): all.llm uses the ACPI reset
+register, port 0xCF9, the 8042 controller or a triple fault. On an installed PC an exception
+leads to an automatic reboot after 30 s, and slot A has a boot-attempt counter.
+
+## Memory and CPUs
+
+- Own page tables: all memory identity-mapped with 1 GiB/2 MiB pages, the framebuffer
+  write-combining, MMIO uncached.
+- `phys.rs` hands out large contiguous blocks of physical memory (model weights, KV caches,
+  DMA buffers); `mem.rs` is the kernel heap, with size-class free lists for allocations up to
+  2 KiB (freeing hundreds of thousands of small objects in random order used to take
+  seconds with a plain linked-list allocator).
+- `arch/smp.rs` starts the other cores with INIT-SIPI-SIPI (xAPIC or x2APIC) and gives each
+  one its GDT, TSS and stack; parallel work runs the same function on every core, each on its
+  own share.
+  `arch/perf.rs` asks every core for maximum performance (HWP with EPP 0, the highest ratio,
+  or P0 on AMD), because firmware sometimes leaves CPUs almost idle.
+
+## Network
+
+- Own polling drivers for Realtek RTL8125/8126/8127 and Intel e1000/e1000e. The TCP receive
+  window is limited to what the receive ring can hold (packets beyond it would be lost and
+  smoltcp, without SACK, recovers poorly), but sized for the latency of the internet:
+  4096 descriptors on the RTL8125 give 102 MB/s from Hugging Face.
+- TCP/IP with smoltcp (`no_std`), DHCP, DNS, NTP (the firmware clock can be years off and
+  TLS certificates need the right time).
+- `net/http.rs` serves ports 80, 443 and 11434; on 443 and 11434 TLS is recognized from the
+  first byte. Responses can be deferred (they wait for the inference engine) or streamed;
+  each one is delivered to the right connection through a connection epoch. The HTTP handler
+  runs with the network lock held: it never prints and only uses `try_lock`, so the web page
+  keeps answering while the engine works.
+- `net/tls.rs` uses rustls' unbuffered API, the only one available without `std`: encrypted
+  bytes move between smoltcp's sockets and rustls without threads or blocking I/O. Randomness
+  comes from RDSEED/RDRAND. The same code is the HTTPS client (`net/fetch.rs`: a state
+  machine DNS → TCP → TLS → headers → body, with redirects and chunked encoding) and the
+  HTTPS server with all.llm's own certificate authority (`net/certificati.rs`).
+- `net/catalogo.rs` queries Hugging Face and the Ollama registry and estimates whether a
+  model fits this machine (architecture, format, largest free memory block, VRAM) and how
+  fast it will run (from the memory bandwidth measured at boot).
+
+## Storage: installation, updates, model archive
+
+`disco.rs` manages an internal disk dedicated to all.llm: GPT with an EFI partition (base
+kernel), an "all.llm system" partition (a header, two 32 MiB kernel slots, the GPU firmware)
+and an "all.llm data" partition (the model archive). The NVMe driver works by polling with
+up to 32 commands in flight.
+
+- **Installation** (before `ExitBootServices`, with the firmware's Block I/O): starts when
+  the stick contains `\allm\installa`; connects all firmware drivers (fast boot may leave the
+  NVMe disconnected), lists the disks, asks for confirmation on the keyboard, copies and
+  verifies the EFI partition, writes the GPT and a `Boot####` entry at the top of
+  `BootOrder`.
+- **Updates**: `POST /api/sistema/aggiorna` signed with HMAC-SHA256 over the slot, the
+  version, the SHA-256 of the kernel and a one-time nonce. all.llm downloads the kernel,
+  verifies it, writes it, reads it back and reboots. A test kernel boots once: if it hangs,
+  the next reboot starts the stable one.
+- **Model archive**: two copies of a 64 KiB table at the start of the data partition (the
+  intact one with the highest sequence number wins, every change writes the other), files
+  from 1 MiB on, contiguous and 1 MiB aligned, entered in the table only when complete and
+  verified. Downloads of `.gguf` files go straight to the SSD through 4 MiB DMA buffers.
+  Loading reads the file into RAM in 64 MiB pieces while the network keeps running. Qwen4's
+  n-gram embedding table (13 GiB) stays on the SSD: the 16 rows a token needs are read with
+  one NVMe command each, all in flight together.
+
+## Inference engine
+
+- `llm/src/gguf.rs` reads GGUF files (also split into several files, and with tensors left
+  on disk); `quant.rs` and `kquant.rs` implement the formats with the same integer math as
+  llama.cpp (activations quantized to Q8_K or Q8_0, AVX2 dot products); `model.rs` is the
+  dense transformer (Llama, Qwen2/2.5/3, Muse-Glimmer); `qwen4.rs` is Qwen4-35B-A3B;
+  `visione.rs` and `immagine.rs` are the vision encoders and the PNG/JPEG decoders;
+  `strumenti.rs` renders tool calls and parses them back from the model output, for each
+  model's chat format; `tokenizer.rs` is a byte-level BPE identical to llama.cpp's.
+- `kernel/src/ai.rs` connects the engine to the APIs: it chooses where the model runs
+  (NVIDIA GPU, then AMD GPU, otherwise CPU; layers split with the CPU or between vendors
+  when the model does not fit), plans the context size against the free VRAM, and keeps
+  the KV cache between requests. Every processed position is remembered by its token (or by
+  the hash of an image); a new request resumes from the first position that differs. With
+  sliding-window layers the rings are copied to system RAM at the end of every prompt, so
+  that a rewritten previous answer does not force a full recomputation; short side
+  questions (titles, commit messages) save and restore the positions they overwrite. A
+  conversation that is left moves to system RAM and comes back when its client resumes.
+
+## NVIDIA driver
+
+all.llm does not use NVIDIA's kernel driver or CUDA, but it does use NVIDIA's signed GSP-RM
+firmware (the one distributed in linux-firmware): "no vendor drivers" means no Linux or
+CUDA drivers, not no firmware.
+
+- **GSP-RM boot** (`nvidia_gsp.rs`, `nvidia_fwsec.rs`). On Blackwell (RTX 50) the FSP starts
+  the GSP: all.llm prepares the bootloader, the GSP-RM ELF image (radix3 tables), its
+  signature, the LibOS arguments and the message queues in system RAM, then sends the FSP a
+  "COT" message with the signed GSP-FMC image. On Ada (RTX 40, and Turing/Ampere by the same
+  path) all.llm runs FWSEC-FRTS from the VBIOS on the GSP falcon, starts the GSP in RISC-V
+  mode and the booter on the SEC2 falcon, computes the VRAM layout itself, and answers the
+  GSP's sequencer requests (falcon resets, start, halt waits). In both cases GSP-RM answers
+  with INIT_DONE. On Ada GSP-RM can be unloaded in order (FWSEC-SB, booter_unload) and started
+  again without rebooting the PC.
+- **RPC**: after the boot all.llm plays the part that Linux's "Kernel RM" plays: synchronous
+  RPCs in the same queues (static information, RM object allocation, controls), with
+  continuation records for messages larger than 64 KiB.
+- **Memory** (`nvidia_mem.rs`): a VRAM allocator over the usable region reported by GSP-RM,
+  and fixed virtual addresses (all VRAM at `VA_VRAM` with 2 MiB pages, system RAM at
+  `VA_SYS` with 4 KiB pages mapped on demand), MMU v2 page tables on Ada and v3 on Blackwell.
+  When an entry changes after the GPU has worked, the TLB is invalidated before the next
+  job.
+- **Channels** (`nvidia_canale.rs`): a GPFIFO channel with a pushbuffer ring, the compute
+  class on subchannel 1 and a copy engine on subchannel 4 (45 GB/s from RAM to VRAM); the
+  context buffers GSP-RM asks for are allocated, mapped and promoted by all.llm. Jobs end with
+  a semaphore carrying their sequence number.
+- **Power and sensors** (`nvidia_potenza.rs`): on laptops the GPU stays in P4 until someone
+  raises the Dynamic Boost power limit (Linux's `nvidia-powerd` does it): all.llm sends the
+  same control, 80 W at rest and 150 W as soon as a job arrives. Sensors (power, temperature,
+  P-state, clocks) come from a page of system RAM that GSP-RM refreshes every 500 ms.
+- **Several NVIDIA cards**: the driver works on the first card of a supported family
+  (Turing or newer); older cards are only listed.
+
+## Inference on NVIDIA GPUs
+
+- GPU programs are written in GLSL (`kernel/src/gpu/nvidia/*.comp`) and compiled on the
+  development PC to SASS with NAK, Mesa's open-source compiler (`tools/nak-compila.sh`):
+  the result is the code (`.bin`) and a reference QMD (`.qmd`) that all.llm completes with
+  addresses and grid at launch. Programs for Ada are in `gpu/nvidia/sm89/`, for Blackwell in
+  `gpu/nvidia/`.
+- Weights go into VRAM through the copy engine, in a layout suited to each program (Q8_0
+  reordered, Q6_K/Q2_K/Q3_K blocks padded to multiples of 16 bytes, Q4_K and F16 as in the
+  file). The launch list of one token (each launch with its QMD and its constant buffer,
+  barriers between dependent launches) is built once at load time; per token the CPU only
+  writes the position and the token. Products in the K formats quantize activations to
+  Q8_K and use the same integer dot products as the CPU.
+- Prompts are processed in blocks (32 tokens for dense models) with a second launch list:
+  products with tensor cores (Vulkan cooperative matrices compiled by NAK into int8 and f16
+  MMA instructions), attention in FlashAttention-2 style, columns split across workgroups
+  when a matrix has few rows.
+- Long contexts: 8-bit KV cache (int8 with one f32 scale every 32 values), ring buffers for
+  sliding-window layers, partial attention results in a fixed number of slots per head so
+  that their size does not grow with the context: Muse-Glimmer runs at 1 048 576 tokens on
+  24 GB.
+- Qwen4-35B-A3B (`nvidia_qwen4.rs`, `gpu/nvidia/qwen4.comp`): about 750 launches per token
+  for hyper-connections, Gated DeltaNet, sparse attention with the indexer and MoE. Prompts
+  go in 128-token blocks built from launch prototypes (replicated per token or launched once
+  for the whole block): the experts chosen by the tokens of a block are grouped so that
+  each expert's weights are read once per block; DeltaNet's recurrence runs four
+  workgroups per head with the state in registers.
+
+## AMD driver (Polaris)
+
+`amdgpu.rs` follows Linux's amdgpu step by step (register offsets come from its MIT-licensed
+headers):
+
+1. before `ExitBootServices`: VBIOS and BAR sizes from the firmware's PCI services;
+2. `smc`: the SMC firmware is loaded into its SRAM and started (in protected mode the SMC
+   verifies the firmware signature);
+3. `carica`: RLC, CP (CE/PFP/ME/MEC) and SDMA firmware copied to VRAM and loaded by the SMC;
+4. `calcolo`: compute queue programmed directly (CP_HQD_* registers), PM4 command ring in
+   VRAM.
+
+`atom.rs` interprets the VBIOS ATOM command tables, like Linux's atom.c: it reads the
+PowerPlay table, computes EVV voltages and runs SetVoltage, SetEngineClock and
+SetMemoryClock to bring the clocks to their highest level; it also runs ASIC_Init to start
+a second card that the firmware left uninitialized. Without the SMC's power management the
+fan would stay at the VBIOS value: the driver drives it every second with the manufacturer's
+curve and drops the engine clock above 90 °C.
+
+The inference programs are written in OpenCL C (`kernel/src/gpu/inferenza.cl`) and compiled
+with LLVM's AMDGPU backend; GPU addresses map to physical RAM through the memory
+controller's AGP aperture. The GPU does not snoop CPU caches, so the CPU writes back caches
+before the GPU reads and invalidates lines before reading what the GPU wrote. A model is
+split by layers across cards (and with an NVIDIA card or the CPU when it does not fit).
+
+## Security
+
+- Everything runs in ring 0 and the drivers use DMA; the IOMMU is not configured yet. The
+  code is Rust with `unsafe` confined to drivers and hardware access.
+- Until an administrator is configured all.llm is open to the local network, as before.
+  After that, plain HTTP serves only the CA certificate, the manual and signed update
+  requests; everything else needs HTTPS and a session or an API key. The first
+  administrator needs a code shown only on the local screen. Passwords use PBKDF2-HMAC-
+  SHA256; API keys are stored as SHA-256; Ollama clients sign requests with ed25519.
+- Kernel updates and the developer tools' key requests are signed with a key created on the
+  development PC and written to the installation stick.
+- Apps written by the AI never run as native code: they run in the browser, in a sandboxed
+  iframe without network access, and reach all.llm only through `postMessage`.
