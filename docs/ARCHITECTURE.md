@@ -225,3 +225,9 @@ split by layers across cards (and with an NVIDIA card or the CPU when it does no
   development PC and written to the installation stick.
 - Apps written by the AI never run as native code: they run in the browser, in a sandboxed
   iframe without network access, and reach all.llm only through `postMessage`.
+- Programs written by the AI never run as native code either: they are WebAssembly modules
+  run by the wasmi interpreter inside the kernel. They can import only the `allm` module
+  (`log`, `now`, `chat`, `get`, `set`, `result`); every run has a compute budget (fuel,
+  about 300 million instructions), 16 MiB of memory, at most 8 model questions and 1 MiB of
+  saved data. Memory accesses are checked by the interpreter, so a program cannot touch
+  anything outside its own linear memory.

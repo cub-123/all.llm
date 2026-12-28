@@ -148,8 +148,11 @@ Legenda: ✅ fatto · 🔨 in corso · ⏳ da fare
   CSP senza accesso alla rete; l'app parla con la pagina solo con `postMessage`
   (`allm.chat`, `allm.storage`, `allm.info`).
 - ✅ Le app si possono creare anche dagli agenti (`POST /api/app`).
-- ⏳ Programmi che girano nel sistema senza il browser (attività pianificate), per esempio con
-  un interprete WebAssembly.
+- ✅ Programmi che girano nel sistema senza il browser: il modello li scrive in WebAssembly in
+  formato testo da una descrizione (l'errore dell'assemblatore gli torna indietro, fino a tre
+  tentativi), all.llm li traduce (`llm/src/wat.rs`) e li esegue con wasmi, a richiesta, ogni
+  N minuti o ogni giorno a un'ora; vedono solo `allm.chat`, i propri dati, l'ora, un registro
+  e un risultato. Si possono caricare programmi scritti altrove (`POST /api/programmi/codice`).
 
 ## Trasversali
 

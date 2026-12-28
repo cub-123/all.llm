@@ -236,3 +236,9 @@ CPU quando non entra).
   firmati con una chiave creata sul PC di sviluppo e scritta sulla chiavetta di installazione.
 - Le app scritte dall'AI non girano mai come codice nativo: girano nel browser, in un iframe
   isolato senza accesso alla rete, e raggiungono all.llm solo con `postMessage`.
+- Nemmeno i programmi scritti dall'AI girano come codice nativo: sono moduli WebAssembly
+  eseguiti dall'interprete wasmi dentro il kernel. Possono importare solo il modulo `allm`
+  (`log`, `now`, `chat`, `get`, `set`, `result`); ogni esecuzione ha un limite di calcolo
+  (carburante, circa 300 milioni di istruzioni), 16 MiB di memoria, al massimo 8 domande al
+  modello e 1 MiB di dati salvati. Gli accessi alla memoria li controlla l'interprete: un
+  programma non può toccare niente fuori dalla propria memoria lineare.

@@ -20,7 +20,7 @@ dal resto del sistema, così da supportare molto hardware diverso:
 - accesso dalla rete con le API che i client esistenti già usano;
 - modelli scaricati da Hugging Face, dal registro Ollama o dalla rete locale;
 - un'unica interfaccia web per chat e configurazione;
-- app scritte dall'AI che girano dentro il sistema.
+- app e programmi scritti dall'AI che girano dentro il sistema.
 
 > **Stato (dicembre 2026).** Tutto quello che segue gira su hardware vero ed è misurato,
 > non stimato. Il progetto è giovane e lo sviluppa una persona con l'aiuto dell'AI: ci sono
@@ -45,6 +45,7 @@ dal resto del sistema, così da supportare molto hardware diverso:
 | **Conversazioni** | La cache KV si riusa fra le richieste, quindi si elaborano solo i token nuovi, anche quando gli agenti riscrivono i turni precedenti o fanno domande di passaggio (titoli, messaggi di commit). Più conversazioni possono essere attive insieme: quelle ferme vanno nella RAM di sistema e tornano quando il loro client riprende. |
 | **Sicurezza** | HTTPS con un'autorità di certificazione propria, account (password con PBKDF2, cookie di sessione sicuri), chiavi API per utente, chiavi dei client Ollama (firme ed25519), aggiornamenti del kernel firmati. |
 | **App** | Si descrive un'app nell'interfaccia web («una lista della spesa che suggerisce ricette») e il modello caricato la scrive come pagina HTML. Gira isolata nel browser (niente rete, cookie o sessione) e parla con all.llm solo con `allm.chat` e `allm.storage` (dati salvati sull'SSD). |
+| **Programmi** | Si descrive un'attività («ogni mattina chiedi al modello tre idee per la giornata», «conta le esecuzioni») e il modello caricato la scrive in WebAssembly in formato testo; all.llm la traduce con il proprio assemblatore WAT e la esegue con l'interprete [wasmi](https://github.com/wasmi-labs/wasmi), a richiesta, ogni N minuti o ogni giorno a un'ora, anche con la pagina chiusa. Un programma vede solo `allm.chat`, i propri dati (`get`/`set`), l'ora, un registro e un risultato; calcolo, memoria e domande al modello per esecuzione sono limitati. Se il codice non si traduce, l'errore torna al modello (fino a tre tentativi). API: `/api/programmi`. |
 
 ## Prestazioni misurate
 
@@ -316,6 +317,7 @@ distanza via SSH e preparazione delle GPU in
 | `kernel/src/nvidia*.rs`, `gpu/nvidia/` | driver NVIDIA e inferenza, programmi GLSL |
 | `kernel/src/amdgpu*.rs`, `atom.rs`, `gpu/` | driver AMD, interprete ATOM e inferenza, programmi OpenCL |
 | `kernel/src/app.rs` | app scritte dall'AI |
+| `kernel/src/programmi.rs`, `llm/src/wat.rs`, `llm/src/programma.rs` | programmi che girano nel sistema: archivio e pianificazione, assemblatore WAT, esecuzione WebAssembly |
 | `llm/` | motore di inferenza (GGUF, tokenizer, quantizzazioni, modelli, immagini), provabile su Linux |
 | `tools/` | immagini del disco, prove in QEMU, chiavette, prove a distanza, aggiornamenti, GPU |
 | `docs/` | [architettura](docs/ARCHITECTURE.it.md), [prove su hardware](docs/HARDWARE-TESTING.it.md), [roadmap](docs/ROADMAP.it.md) |
@@ -333,7 +335,7 @@ Componenti di terzi:
   Open Font License 1.1, `kernel/assets/fonts/LICENSE-Terminus-OFL.txt`);
 - crate Rust: rustls (Apache-2.0/MIT/ISC), RustCrypto tramite `rustls-rustcrypto`, `p256` ed
   `ed25519-dalek` (Apache-2.0/MIT e BSD-3-Clause), smoltcp (0BSD), spin (MIT),
-  linked_list_allocator (Apache-2.0/MIT), getrandom (Apache-2.0/MIT), webpki-roots con i
+  wasmi (Apache-2.0/MIT), linked_list_allocator (Apache-2.0/MIT), getrandom (Apache-2.0/MIT), webpki-roots con i
   certificati radice di Mozilla (CDLA-Permissive-2.0);
 - gli indirizzi dei registri e le strutture dei dati vengono dai driver liberi di Linux amdgpu
   e nouveau e dai moduli del kernel aperti di NVIDIA (MIT);

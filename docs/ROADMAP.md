@@ -143,8 +143,12 @@ Legend: ✅ done · 🔨 in progress · ⏳ to do
   network access; the app talks to the page only through `postMessage` (`allm.chat`,
   `allm.storage`, `allm.info`).
 - ✅ Apps can also be created by agents (`POST /api/app`).
-- ⏳ Programs that run inside the system without a browser (scheduled tasks), for example
-  with a WebAssembly interpreter.
+- ✅ Programs that run inside the system without a browser: the model writes them in
+  WebAssembly text format from a description (the assembler error goes back to it, up to
+  three attempts), all.llm assembles them (`llm/src/wat.rs`) and runs them with wasmi, on
+  request, every N minutes or every day at a set time; they see only `allm.chat`, their
+  own data, the time, a log and a result. Programs written elsewhere can be uploaded
+  (`POST /api/programmi/codice`).
 
 ## Cross-cutting
 

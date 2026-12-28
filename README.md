@@ -21,7 +21,7 @@ hardware:
 - access from the network with the APIs that existing clients already speak;
 - models downloaded from Hugging Face, the Ollama registry or the local network;
 - one web interface for chat and configuration;
-- apps written by the AI that run inside the system.
+- apps and programs written by the AI that run inside the system.
 
 > **Status (December 2026).** Everything below runs on real hardware and is measured,
 > not estimated. The project is young and developed by one person with AI assistance;
@@ -46,6 +46,7 @@ hardware:
 | **Conversations** | The KV cache is reused between requests, so only new tokens are processed, also when agents rewrite earlier turns or ask side questions (titles, commit messages). Several conversations can be active together: the idle ones move to system RAM and come back when their client resumes. |
 | **Security** | HTTPS with its own certificate authority, user accounts (PBKDF2 passwords, secure session cookies), per-user API keys, Ollama client keys (ed25519 signatures), signed kernel updates. |
 | **Apps** | Describe an app in the web interface ("a shopping list that suggests recipes") and the loaded model writes it as an HTML page. It runs sandboxed in the browser (no network, cookies or session) and talks to all.llm only through `allm.chat` and `allm.storage` (data saved on the SSD). |
+| **Programs** | Describe a task ("every morning ask the model for three ideas for the day", "count the runs") and the loaded model writes it in WebAssembly text format; all.llm assembles it with its own WAT assembler and runs it with the [wasmi](https://github.com/wasmi-labs/wasmi) interpreter, on request, every N minutes or every day at a set time, with or without the page open. A program only sees `allm.chat`, its own data (`get`/`set`), the time, a log and a result; compute, memory and model calls per run are limited. If the code does not assemble, the error goes back to the model (up to three attempts). API: `/api/programmi`. |
 
 ## Measured performance
 
@@ -313,6 +314,7 @@ SSH and GPU setup.
 | `kernel/src/nvidia*.rs`, `gpu/nvidia/` | NVIDIA driver and inference, GLSL programs |
 | `kernel/src/amdgpu*.rs`, `atom.rs`, `gpu/` | AMD driver, ATOM interpreter and inference, OpenCL programs |
 | `kernel/src/app.rs` | apps written by the AI |
+| `kernel/src/programmi.rs`, `llm/src/wat.rs`, `llm/src/programma.rs` | programs running in the system: storage and schedule, WAT assembler, WebAssembly runtime |
 | `llm/` | inference engine (GGUF, tokenizer, quantizations, models, images), testable on Linux |
 | `tools/` | disk images, QEMU tests, USB sticks, remote tests, updates, GPU tools |
 | `docs/` | [architecture](docs/ARCHITECTURE.md), [hardware testing](docs/HARDWARE-TESTING.md), [roadmap](docs/ROADMAP.md) |
@@ -330,7 +332,7 @@ Third-party components:
   Open Font License 1.1, `kernel/assets/fonts/LICENSE-Terminus-OFL.txt`);
 - Rust crates: rustls (Apache-2.0/MIT/ISC), RustCrypto through `rustls-rustcrypto`, `p256`
   and `ed25519-dalek` (Apache-2.0/MIT and BSD-3-Clause), smoltcp (0BSD), spin (MIT),
-  linked_list_allocator (Apache-2.0/MIT), getrandom (Apache-2.0/MIT), webpki-roots with
+  wasmi (Apache-2.0/MIT), linked_list_allocator (Apache-2.0/MIT), getrandom (Apache-2.0/MIT), webpki-roots with
   Mozilla's root certificates (CDLA-Permissive-2.0);
 - register offsets and data layouts were taken from the open-source Linux drivers amdgpu and
   nouveau and from NVIDIA's open GPU kernel modules (MIT);
