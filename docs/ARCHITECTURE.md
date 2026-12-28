@@ -59,7 +59,10 @@ leads to an automatic reboot after 30 s, and slot A has a boot-attempt counter.
 
 ## Network
 
-- Own polling drivers for Realtek RTL8125/8126/8127 and Intel e1000/e1000e. The TCP receive
+- Own polling drivers for Realtek RTL8125/8126/8127, Intel I225/I226 (advanced descriptors,
+  internal PHY reset and autonegotiation restart) and Intel e1000/e1000e. With several cards
+  the first one with a link within 6 s carries the traffic; the others stay on and can be
+  checked with `GET /api/rete` and `POST /api/rete/prova` (an ARP probe to the gateway). The TCP receive
   window is limited to what the receive ring can hold (packets beyond it would be lost and
   smoltcp, without SACK, recovers poorly), but sized for the latency of the internet:
   4096 descriptors on the RTL8125 give 102 MB/s from Hugging Face.

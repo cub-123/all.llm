@@ -77,7 +77,9 @@ Legenda: ✅ fatto · 🔨 in corso · ⏳ da fare
   o fanno domande di passaggio) e più conversazioni insieme, con quelle ferme nella RAM di
   sistema.
 - ⏳ Nome `allm.local` (mDNS).
-- ⏳ Altri driver di rete (Intel I225/I226, I210/I211, Realtek r8169, virtio-net).
+- ✅ Intel I225/I226 (2,5 GbE, alla velocità della linea nella rete locale); il traffico passa
+  dalla prima scheda collegata, le altre restano accese per le prove (`/api/rete`).
+- ⏳ Altri driver di rete (Intel I210/I211, Realtek r8169, virtio-net).
 - ✅ Interfaccia web e manuale in inglese e in italiano (scelta nella pagina o lingua del
   browser; i testi prodotti dal kernel hanno la variante inglese nei campi "_en").
 

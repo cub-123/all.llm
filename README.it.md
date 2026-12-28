@@ -38,7 +38,7 @@ dal resto del sistema, così da supportare molto hardware diverso:
 | **Modelli** | File GGUF. Architetture: Llama 3.x, Qwen2/Qwen2.5, Qwen3, Qwen4-35B-A3B (MoE con Gated DeltaNet e attenzione sparsa), Muse-Glimmer 1.5. Immagini per Qwen4 e Muse-Glimmer con i loro moduli visivi (mmproj). Chiamate agli strumenti e ragionamento nel formato proprio di ogni modello. |
 | **Formati** | CPU: Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_XS, IQ4_NL, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, F16, BF16, F32. GPU NVIDIA: Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_XS, Q8_0, F16. GPU AMD: Q4_K, Q6_K, Q8_0, F16. |
 | **Contesti lunghi** | Cache KV a 8 bit e anelli per gli strati a finestra: Muse-Glimmer gira con tutto il suo contesto nativo di 1 048 576 token su una RTX 4090. |
-| **Rete** | Driver propri per Realtek RTL8125/8126/8127 (2,5/5 GbE) e Intel e1000/e1000e (82540/82545/82574); TCP/IP con [smoltcp](https://github.com/smoltcp-rs/smoltcp), DHCP, DNS, NTP; client HTTP e HTTPS (TLS 1.2/1.3 con [rustls](https://github.com/rustls/rustls)) per scaricare i modelli. |
+| **Rete** | Driver propri per Realtek RTL8125/8126/8127 (2,5/5 GbE), Intel I225/I226 (2,5 GbE) e Intel e1000/e1000e (82540/82545/82574); con più schede il traffico passa dalla prima collegata; TCP/IP con [smoltcp](https://github.com/smoltcp-rs/smoltcp), DHCP, DNS, NTP; client HTTP e HTTPS (TLS 1.2/1.3 con [rustls](https://github.com/rustls/rustls)) per scaricare i modelli. |
 | **API** | OpenAI: `/v1/models`, `/v1/chat/completions`, `/v1/responses` (a flusso, strumenti, immagini, ragionamento, token usati). Ollama sulla porta 11434: `/api/chat`, `/api/generate`, `/api/tags`, `/api/show`, `/api/ps`, `/api/version`. |
 | **Interfaccia web** | In inglese o in italiano (scelta nella pagina, o la lingua del browser). Chat con le risposte che compaiono man mano e le immagini, catalogo dei modelli da Hugging Face e dal registro Ollama con la compatibilità e la velocità stimata per questa macchina, download sull'SSD, caricamento dei modelli con il contesto scelto, stato del sistema (CPU, RAM, GPU con VRAM, temperatura, consumo, frequenze), account e chiavi API, app. |
 | **Archivio dei modelli** | I modelli scaricati restano sull'SSD interno (verificati con SHA-256) e l'ultimo modello caricato si ricarica da solo all'avvio. La tabella a n-grammi di Qwen4 (13 GiB) resta sull'SSD e si legge riga per riga con l'NVMe. |
@@ -70,7 +70,7 @@ misurate tramite le API su un testo vario (codice sorgente e documentazione).
 | PC | x86-64 con UEFI (Secure Boot spento) | portatile HP OMEN MAX 16; ASUS Maximus XI Hero (Z390, i9-9900K); MSI Z97 (i7-4790K); QEMU con OVMF |
 | GPU NVIDIA | da Turing (RTX 20) a Blackwell (RTX 50), con il firmware GSP 570.144 | RTX 4090 (AD102), RTX 5080 Laptop (GB203). Turing e Ampere usano lo stesso percorso di avvio di Ada ma non sono state provate. Le GPU più vecchie (GTX 900/1000) sono riconosciute ma non supportate. |
 | GPU AMD | Polaris (RX 470/480/570/580) | due RX 580 da 8 GB |
-| Rete | Realtek RTL8125/8126/8127, Intel e1000 (82540/82545) ed e1000e (82574) | RTL8125B (2,5 GbE), e1000/e1000e di QEMU |
+| Rete | Realtek RTL8125/8126/8127, Intel I225/I226, Intel e1000 (82540/82545) ed e1000e (82574) | RTL8125B (2,5 GbE), I225-V (2,5 GbE, 297 MB/s nella rete locale), e1000/e1000e di QEMU |
 | Dischi | NVMe | diversi SSD NVMe (installazione e archivio dei modelli) |
 | Configurazioni miste | strati divisi fra schede AMD, una scheda NVIDIA e la CPU | qwen3:32b su RTX 4090 + RX 580 + CPU |
 
@@ -294,7 +294,8 @@ distanza via SSH e preparazione delle GPU in
 - Tutto gira in ring 0 e l'IOMMU non è configurata: un errore in un driver può corrompere la
   memoria. Va esposto solo su una rete di cui ci si fida.
 - L'hardware supportato è solo quello elencato sopra; le altre schede di rete (per esempio
-  Intel I225/I226) sono riconosciute ma non hanno ancora un driver. Niente Wi-Fi.
+  Intel I210/I211 o Realtek RTL8111) sono riconosciute ma non hanno ancora un driver. Niente
+  Wi-Fi.
 - Solo le architetture di modello elencate sopra, solo file GGUF.
 - Niente tastiera dopo l'avvio: la configurazione passa dall'interfaccia web e dalle API.
 - I messaggi e il registro dell'avvio sono in italiano, come alcuni rari messaggi del server
@@ -307,7 +308,7 @@ distanza via SSH e preparazione delle GPU in
 |---|---|
 | `kernel/` | il sistema (Rust `no_std`, target UEFI personalizzato con la virgola mobile hardware) |
 | `kernel/src/efi.rs`, `arch/`, `acpi.rs`, `pci.rs`, `paging.rs`, `mem.rs` | avvio, CPU, interrupt, memoria |
-| `kernel/src/drivers/` | seriale, framebuffer, rete (RTL8125, e1000/e1000e), NVMe |
+| `kernel/src/drivers/` | seriale, framebuffer, rete (RTL8125, I225/I226, e1000/e1000e), NVMe |
 | `kernel/src/disco.rs` | installazione sull'SSD, posti del kernel, aggiornamenti firmati, archivio dei modelli |
 | `kernel/src/net/` | TCP/IP, DHCP, DNS, NTP, server e client HTTP/HTTPS, pagina web, catalogo |
 | `kernel/src/accessi.rs` | account, sessioni, chiavi API, richieste firmate |

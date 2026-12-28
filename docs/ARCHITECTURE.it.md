@@ -64,7 +64,10 @@ tentativi di avvio.
 
 ## Rete
 
-- Driver propri a interrogazione per Realtek RTL8125/8126/8127 e Intel e1000/e1000e. La
+- Driver propri a interrogazione per Realtek RTL8125/8126/8127, Intel I225/I226 (descrittori
+  avanzati, reset del PHY interno e nuova negoziazione) e Intel e1000/e1000e. Con più schede
+  il traffico passa dalla prima collegata entro 6 s; le altre restano accese e si controllano
+  con `GET /api/rete` e `POST /api/rete/prova` (una sonda ARP verso il gateway). La
   finestra di ricezione TCP non supera quello che l'anello di ricezione può tenere (i
   pacchetti in eccesso si perderebbero e smoltcp, senza SACK, recupera male), ma è grande
   abbastanza per la latenza di internet: con 4096 descrittori sulla RTL8125 si scarica a

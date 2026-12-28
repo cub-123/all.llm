@@ -12,6 +12,7 @@ installation from an installation stick and confirm it on the keyboard.
 |---|---|---|---|---|
 | HP OMEN MAX 16 laptop | Intel Core Ultra 9 275HX (8P + 16E, AVX2, AVX-VNNI) | 64 GB | NVIDIA RTX 5080 Laptop 16 GB (Blackwell) + Intel Arc integrated | Realtek RTL8125 |
 | Desktop (ASUS Maximus XI Hero, Z390) | Intel Core i9-9900K | 48 GB | NVIDIA RTX 4090 24 GB (Ada) | Realtek RTL8125B |
+| Desktop (ASUS ROG Strix X670E-E, AM5) | AMD Ryzen 9 7950X3D (16 cores, AVX-512) | 128 GB DDR5 | NVIDIA RTX 4090 24 GB (Ada) + AMD integrated | Intel I225-V, Realtek RTL8125B |
 | Same desktop until December 2026 (MSI Z97) | Intel Core i7-4790K | 32 GB | two AMD Radeon RX 580 8 GB (Polaris) | Realtek RTL8125B |
 | QEMU with OVMF | | | | Intel e1000/e1000e |
 

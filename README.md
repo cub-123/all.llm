@@ -39,7 +39,7 @@ hardware:
 | **Models** | GGUF files. Architectures: Llama 3.x, Qwen2/Qwen2.5, Qwen3, Qwen4-35B-A3B (MoE with Gated DeltaNet and sparse attention), Muse-Glimmer 1.5. Images for Qwen4 and Muse-Glimmer through their vision modules (mmproj). Tool calling and reasoning in the native format of each model. |
 | **Formats** | CPU: Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_XS, IQ4_NL, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, F16, BF16, F32. NVIDIA GPU: Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_XS, Q8_0, F16. AMD GPU: Q4_K, Q6_K, Q8_0, F16. |
 | **Long context** | 8-bit KV cache and ring buffers for sliding-window layers: Muse-Glimmer runs with its full native context of 1 048 576 tokens on an RTX 4090. |
-| **Network** | Own drivers for Realtek RTL8125/8126/8127 (2.5/5 GbE) and Intel e1000/e1000e (82540/82545/82574); TCP/IP with [smoltcp](https://github.com/smoltcp-rs/smoltcp), DHCP, DNS, NTP; HTTP and HTTPS client (TLS 1.2/1.3 with [rustls](https://github.com/rustls/rustls)) for model downloads. |
+| **Network** | Own drivers for Realtek RTL8125/8126/8127 (2.5/5 GbE), Intel I225/I226 (2.5 GbE) and Intel e1000/e1000e (82540/82545/82574); with several cards the first one with a link carries the traffic; TCP/IP with [smoltcp](https://github.com/smoltcp-rs/smoltcp), DHCP, DNS, NTP; HTTP and HTTPS client (TLS 1.2/1.3 with [rustls](https://github.com/rustls/rustls)) for model downloads. |
 | **APIs** | OpenAI: `/v1/models`, `/v1/chat/completions`, `/v1/responses` (streaming, tools, images, reasoning, usage). Ollama on port 11434: `/api/chat`, `/api/generate`, `/api/tags`, `/api/show`, `/api/ps`, `/api/version`. |
 | **Web interface** | In English or Italian (language selector, or the browser's language). Chat with streamed answers and images, model catalog from Hugging Face and the Ollama registry with a compatibility and speed estimate for this machine, downloads to the SSD, model loading with a chosen context size, system status (CPU, RAM, GPUs with VRAM, temperature, power, clocks), user accounts and API keys, apps. |
 | **Model archive** | Downloaded models are stored on the internal SSD (verified with SHA-256) and the last loaded model reloads by itself at boot. Qwen4's 13 GiB n-gram table stays on the SSD and is read row by row with NVMe. |
@@ -71,7 +71,7 @@ varied text (source code and documentation) through the API.
 | PC | x86-64 with UEFI (Secure Boot off) | HP OMEN MAX 16 laptop; ASUS Maximus XI Hero (Z390, i9-9900K); MSI Z97 (i7-4790K); QEMU with OVMF |
 | NVIDIA GPU | Turing (RTX 20) to Blackwell (RTX 50), with the GSP firmware 570.144 | RTX 4090 (AD102), RTX 5080 Laptop (GB203). Turing and Ampere use the same boot path as Ada but have not been tested. Older GPUs (GTX 900/1000) are detected but not supported. |
 | AMD GPU | Polaris (RX 470/480/570/580) | Two RX 580 8 GB |
-| Network | Realtek RTL8125/8126/8127, Intel e1000 (82540/82545) and e1000e (82574) | RTL8125B (2.5 GbE), QEMU e1000/e1000e |
+| Network | Realtek RTL8125/8126/8127, Intel I225/I226, Intel e1000 (82540/82545) and e1000e (82574) | RTL8125B (2.5 GbE), I225-V (2.5 GbE, 297 MB/s on the LAN), QEMU e1000/e1000e |
 | Storage | NVMe | Several NVMe SSDs (installation and model archive) |
 | Mixed setups | Layers split between AMD cards, an NVIDIA card and the CPU | qwen3:32b on RTX 4090 + RX 580 + CPU |
 
@@ -291,7 +291,8 @@ SSH and GPU setup.
 - Everything runs in ring 0 and the IOMMU is not configured: a driver bug can corrupt
   memory. Expose it only on a network you trust.
 - Hardware support is limited to the devices listed above; other network cards (for
-  example Intel I225/I226) are detected but have no driver yet. There is no Wi-Fi.
+  example Intel I210/I211 or Realtek RTL8111) are detected but have no driver yet. There is
+  no Wi-Fi.
 - Only the model architectures listed above, only GGUF files.
 - No keyboard input after boot: configuration goes through the web interface and the API.
 - The boot messages and the boot log are in Italian, and so are a few rare server messages
@@ -304,7 +305,7 @@ SSH and GPU setup.
 |---|---|
 | `kernel/` | the system (Rust `no_std`, custom UEFI target with hardware floating point) |
 | `kernel/src/efi.rs`, `arch/`, `acpi.rs`, `pci.rs`, `paging.rs`, `mem.rs` | boot, CPUs, interrupts, memory |
-| `kernel/src/drivers/` | serial, framebuffer, network (RTL8125, e1000/e1000e), NVMe |
+| `kernel/src/drivers/` | serial, framebuffer, network (RTL8125, I225/I226, e1000/e1000e), NVMe |
 | `kernel/src/disco.rs` | SSD installation, kernel slots, signed updates, model archive |
 | `kernel/src/net/` | TCP/IP, DHCP, DNS, NTP, HTTP/HTTPS server and client, web page, catalog |
 | `kernel/src/accessi.rs` | accounts, sessions, API keys, signed requests |

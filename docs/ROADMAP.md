@@ -74,7 +74,9 @@ Legend: ✅ done · 🔨 in progress · ⏳ to do
 - ✅ KV cache reused between requests (also when agents rewrite earlier turns or ask side
   questions) and several conversations at once, with the idle ones in system RAM.
 - ⏳ `allm.local` name (mDNS).
-- ⏳ More network drivers (Intel I225/I226, I210/I211, Realtek r8169, virtio-net).
+- ✅ Intel I225/I226 (2.5 GbE, line rate on the LAN); the first card with a link carries the
+  traffic, the others stay on for tests (`/api/rete`).
+- ⏳ More network drivers (Intel I210/I211, Realtek r8169, virtio-net).
 - ✅ Web interface and manual in English and Italian (language selector or the browser's
   language; texts produced by the kernel carry an English variant in "_en" fields).
 

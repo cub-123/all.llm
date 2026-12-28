@@ -12,6 +12,7 @@ un'installazione da una chiavetta di installazione e la si conferma da tastiera.
 |---|---|---|---|---|
 | Portatile HP OMEN MAX 16 | Intel Core Ultra 9 275HX (8P + 16E, AVX2, AVX-VNNI) | 64 GB | NVIDIA RTX 5080 Laptop 16 GB (Blackwell) + Intel Arc integrata | Realtek RTL8125 |
 | PC fisso (ASUS Maximus XI Hero, Z390) | Intel Core i9-9900K | 48 GB | NVIDIA RTX 4090 24 GB (Ada) | Realtek RTL8125B |
+| PC fisso (ASUS ROG Strix X670E-E, AM5) | AMD Ryzen 9 7950X3D (16 core, AVX-512) | 128 GB DDR5 | NVIDIA RTX 4090 24 GB (Ada) + AMD integrata | Intel I225-V, Realtek RTL8125B |
 | Lo stesso PC fino a dicembre 2026 (MSI Z97) | Intel Core i7-4790K | 32 GB | due AMD Radeon RX 580 da 8 GB (Polaris) | Realtek RTL8125B |
 | QEMU con OVMF | | | | Intel e1000/e1000e |
 
