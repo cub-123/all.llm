@@ -609,3 +609,233 @@ fn bpe_uguale_a_prima() {
     }
     eprintln!("BPE confrontato con {} vocabolari", provati);
 }
+
+// --- Programmi WebAssembly: assemblatore WAT ed esecuzione ---
+
+#[test]
+fn wat_aritmetica_cicli_e_blocchi() {
+    use crate::{programma, wat};
+    // Somma 1..n con un ciclo (forma piatta), fattoriale ricorsivo (forma annidata), if/else,
+    // br_table, select, memoria con offset, i64 e f64.
+    let src = r#"
+    (module
+      ;; somma di 1..n
+      (func $somma (export "somma") (param $n i32) (result i32) (local $i i32) (local $s i32)
+        i32.const 1
+        local.set $i
+        block $fuori
+          loop $giro
+            local.get $i
+            local.get $n
+            i32.gt_s
+            br_if $fuori
+            local.get $s
+            local.get $i
+            i32.add
+            local.set $s
+            local.get $i
+            i32.const 1
+            i32.add
+            local.set $i
+            br $giro
+          end
+        end
+        local.get $s)
+      (func $fatt (param $n i64) (result i64)
+        (if (result i64) (i64.le_s (local.get $n) (i64.const 1))
+          (then (i64.const 1))
+          (else (i64.mul (local.get $n) (call $fatt (i64.sub (local.get $n) (i64.const 1)))))))
+      (func (export "fatt10") (result i32) (i32.wrap_i64 (call $fatt (i64.const 10))))
+      (func (export "scegli") (param i32) (result i32)
+        (block $c (block $b (block $a (br_table $a $b $c (local.get 0))) (return (i32.const 100)))
+          (return (i32.const 200)))
+        (i32.const 300))
+      (func (export "sel") (param i32) (result i32) (select (i32.const 7) (i32.const 9) (local.get 0)))
+      (memory 1)
+      (data (i32.const 16) "\01\00\00\00\2a\00\00\00")
+      (func (export "mem") (result i32)
+        (i32.store offset=8 (i32.const 16) (i32.add (i32.load (i32.const 16)) (i32.load offset=4 (i32.const 16))))
+        (i32.load offset=8 (i32.const 16)))
+      (func (export "radice") (result i32) (i32.trunc_f64_s (f64.sqrt (f64.const 1764))))
+      (global $g (mut i32) (i32.const 5))
+      (func (export "glob") (result i32) (global.set $g (i32.mul (global.get $g) (i32.const 3))) (global.get $g)))
+    "#;
+    let wasm = wat::assemble(src).unwrap();
+    assert_eq!(programma::call_i32(&wasm, "somma", &[100]).unwrap(), 5050);
+    assert_eq!(programma::call_i32(&wasm, "fatt10", &[]).unwrap(), 3628800);
+    assert_eq!(programma::call_i32(&wasm, "scegli", &[0]).unwrap(), 100);
+    assert_eq!(programma::call_i32(&wasm, "scegli", &[1]).unwrap(), 200);
+    assert_eq!(programma::call_i32(&wasm, "scegli", &[7]).unwrap(), 300);
+    assert_eq!(programma::call_i32(&wasm, "sel", &[1]).unwrap(), 7);
+    assert_eq!(programma::call_i32(&wasm, "sel", &[0]).unwrap(), 9);
+    assert_eq!(programma::call_i32(&wasm, "mem", &[]).unwrap(), 43);
+    assert_eq!(programma::call_i32(&wasm, "radice", &[]).unwrap(), 42);
+    assert_eq!(programma::call_i32(&wasm, "glob", &[]).unwrap(), 15);
+}
+
+#[test]
+fn wat_errori_con_riga() {
+    use crate::wat;
+    let e = wat::assemble("(module\n  (func (export \"run\")\n    i32.addd))").unwrap_err();
+    assert!(e.starts_with("riga 3,") && e.contains("i32.addd"), "{}", e);
+    let e = wat::assemble("(module (func (local.get $x)))").unwrap_err();
+    assert!(e.contains("$x non definita"), "{}", e);
+    let e = wat::assemble("(module (func (br $nessuno)))").unwrap_err();
+    assert!(e.contains("$nessuno"), "{}", e);
+    assert!(wat::assemble("(module (func)").unwrap_err().contains("non chiusa"));
+    assert!(wat::assemble("(module (data (i32.const 0) \"x))").unwrap_err().contains("stringa non chiusa"));
+}
+
+/// Servizi finti per le prove dei programmi.
+struct FakeHost {
+    data: std::collections::BTreeMap<String, Vec<u8>>,
+    prompts: Vec<String>,
+}
+
+impl crate::programma::Host for FakeHost {
+    fn as_any(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+    fn now(&mut self) -> i64 {
+        1_800_000_000
+    }
+    fn chat(&mut self, prompt: &str) -> Result<String, String> {
+        self.prompts.push(String::from(prompt));
+        Ok(format!("Risposta a: {}", prompt))
+    }
+    fn get(&mut self, key: &str) -> Option<Vec<u8>> {
+        self.data.get(key).cloned()
+    }
+    fn set(&mut self, key: &str, value: &[u8]) -> Result<(), String> {
+        self.data.insert(String::from(key), value.to_vec());
+        Ok(())
+    }
+}
+
+#[test]
+fn programma_con_le_funzioni_di_sistema() {
+    use crate::{programma, wat};
+    // Contatore delle esecuzioni salvato con set/get, una domanda al modello, registro e risultato.
+    let src = r#"
+    (module
+      (import "allm" "log" (func $log (param i32 i32)))
+      (import "allm" "chat" (func $chat (param i32 i32 i32 i32) (result i32)))
+      (import "allm" "get" (func $get (param i32 i32 i32 i32) (result i32)))
+      (import "allm" "set" (func $set (param i32 i32 i32 i32) (result i32)))
+      (import "allm" "result" (func $result (param i32 i32)))
+      (import "allm" "now" (func $now (result i64)))
+      (memory (export "memory") 1)
+      (data (i32.const 0) "conto")
+      (data (i32.const 16) "Ciao, come stai?")
+      (data (i32.const 48) "inizio")
+      (func (export "run") (local $n i32) (local $len i32)
+        (call $log (i32.const 48) (i32.const 6))
+        ;; contatore: 4 byte alla chiave "conto" (assente la prima volta)
+        (if (i32.lt_s (call $get (i32.const 0) (i32.const 5) (i32.const 64) (i32.const 4)) (i32.const 0))
+          (then (i32.store (i32.const 64) (i32.const 0))))
+        (i32.store (i32.const 64) (i32.add (i32.load (i32.const 64)) (i32.const 1)))
+        (drop (call $set (i32.const 0) (i32.const 5) (i32.const 64) (i32.const 4)))
+        ;; domanda al modello, risposta in 1024..
+        (local.set $len (call $chat (i32.const 16) (i32.const 16) (i32.const 1024) (i32.const 512)))
+        (if (i32.ge_s (local.get $len) (i32.const 0))
+          (then (call $result (i32.const 1024) (local.get $len))))
+        (if (i64.eqz (call $now)) (then unreachable))))
+    "#;
+    let wasm = wat::assemble(src).unwrap();
+    programma::check(&wasm).unwrap();
+    let mut host: Box<dyn programma::Host> = Box::new(FakeHost { data: Default::default(), prompts: Vec::new() });
+    for volta in 1..=3u32 {
+        let (out, h) = programma::run(&wasm, host, 10_000_000);
+        host = h;
+        assert!(out.error.is_none(), "{:?}", out.error);
+        assert_eq!(out.log, "inizio\n");
+        assert_eq!(out.result.as_deref(), Some("Risposta a: Ciao, come stai?"));
+        assert_eq!(out.chats, 1);
+        assert!(out.fuel_used > 0);
+        let _ = volta;
+    }
+    // Il contatore è a 3 dopo tre esecuzioni: lo si legge con un programma che lo restituisce.
+    let lettore = r#"(module
+      (import "allm" "get" (func $get (param i32 i32 i32 i32) (result i32)))
+      (import "allm" "result" (func $result (param i32 i32)))
+      (memory (export "memory") 1)
+      (data (i32.const 0) "conto")
+      (func (export "run")
+        (drop (call $get (i32.const 0) (i32.const 5) (i32.const 64) (i32.const 4)))
+        ;; una cifra ASCII: '0' + conto
+        (i32.store8 (i32.const 100) (i32.add (i32.const 48) (i32.load (i32.const 64))))
+        (call $result (i32.const 100) (i32.const 1))))"#;
+    let (out, _) = programma::run(&wat::assemble(lettore).unwrap(), host, 1_000_000);
+    assert_eq!(out.result.as_deref(), Some("3"));
+}
+
+#[test]
+fn programma_limiti() {
+    use crate::{programma, wat};
+    let host = || -> Box<dyn programma::Host> { Box::new(FakeHost { data: Default::default(), prompts: Vec::new() }) };
+    // Ciclo infinito: si ferma per il carburante.
+    let ciclo = wat::assemble("(module (memory (export \"memory\") 1) (func (export \"run\") (loop $l (br $l))))").unwrap();
+    let (out, _) = programma::run(&ciclo, host(), 1_000_000);
+    assert!(out.error.as_deref().unwrap_or("").contains("limite di calcolo"), "{:?}", out.error);
+    // Accesso fuori dalla memoria.
+    let fuori = wat::assemble("(module (memory (export \"memory\") 1) (func (export \"run\") (drop (i32.load (i32.const 70000)))))").unwrap();
+    let (out, _) = programma::run(&fuori, host(), 1_000_000);
+    assert!(out.error.is_some());
+    // Memoria oltre il limite: memory.grow restituisce -1.
+    let cresci = wat::assemble(
+        "(module (import \"allm\" \"result\" (func $r (param i32 i32))) (memory (export \"memory\") 1)
+          (func (export \"run\") (if (i32.lt_s (memory.grow (i32.const 1000)) (i32.const 0)) (then (call $r (i32.const 0) (i32.const 1))))))",
+    )
+    .unwrap();
+    let (out, _) = programma::run(&cresci, host(), 1_000_000);
+    assert!(out.error.is_none(), "{:?}", out.error);
+    assert!(out.result.is_some(), "memory.grow oltre 16 MiB doveva fallire");
+    // Import sconosciuti ed export mancanti.
+    let altro = wat::assemble("(module (import \"env\" \"x\" (func)) (memory (export \"memory\") 1) (func (export \"run\")))").unwrap();
+    assert!(programma::check(&altro).unwrap_err().contains("sconosciuto"));
+    let senza_run = wat::assemble("(module (memory (export \"memory\") 1))").unwrap();
+    assert!(programma::check(&senza_run).unwrap_err().contains("run"));
+}
+
+#[test]
+fn programma_esempi_delle_istruzioni() {
+    use crate::programma;
+    // Gli esempi dati al modello devono assemblarsi e girare.
+    let mut esempi = Vec::new();
+    let mut rest = programma::PROMPT;
+    while let Some(p) = rest.find("```wat\n") {
+        let after = &rest[p + 7..];
+        let e = after.find("```").unwrap();
+        esempi.push(after[..e].to_string());
+        rest = &after[e + 3..];
+    }
+    assert_eq!(esempi.len(), 2);
+    let mut host: Box<dyn programma::Host> = Box::new(FakeHost { data: Default::default(), prompts: Vec::new() });
+    let wasm = programma::build(&esempi[0]).unwrap();
+    let (out, h) = programma::run(&wasm, host, 10_000_000);
+    host = h;
+    assert!(out.error.is_none(), "{:?}", out.error);
+    assert_eq!(out.result.as_deref(), Some("Risposta a: Write a short motivational phrase."));
+    assert_eq!(programma::name_of(&esempi[0]).as_deref(), Some("Daily motto"));
+    let wasm = programma::build(&esempi[1]).unwrap();
+    for n in 1..=12 {
+        let (out, h) = programma::run(&wasm, host, 10_000_000);
+        host = h;
+        assert!(out.error.is_none(), "{:?}", out.error);
+        assert_eq!(out.result.unwrap(), format!("Runs so far: {}", n));
+    }
+    // $itoa con numeri negativi e grandi, nel preludio.
+    let body = r#"(func (export "run") (local $p i32)
+      (local.set $p (call $itoa (i64.const -9876543210) (i32.const 4096)))
+      (local.set $p (call $copy (local.get $p) (i32.const 1024) (call $strlen (i32.const 1024))))
+      (local.set $p (call $itoa (i64.const 0) (local.get $p)))
+      (call $result (i32.const 4096) (i32.sub (local.get $p) (i32.const 4096))))
+      (data (i32.const 1024) " e \00")"#;
+    let (out, _) = programma::run(&programma::build(body).unwrap(), host, 10_000_000);
+    assert_eq!(out.result.as_deref(), Some("-9876543210 e 0"));
+    // Estrazione dalla risposta del modello e righe degli errori riferite al corpo.
+    let reply = "Ecco il programma:\n```wat\n;; name: Prova\n(func (export \"run\"))\n```\nFatto.";
+    assert_eq!(programma::extract_code(reply).as_deref(), Some(";; name: Prova\n(func (export \"run\"))"));
+    let e = programma::build("(func (export \"run\")\n  i32.const 1\n  i32.ad)").unwrap_err();
+    assert!(e.starts_with("riga 3,"), "{}", e);
+}

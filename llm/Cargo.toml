@@ -11,6 +11,9 @@ publish = false
 std = []
 
 [dependencies]
+# Interprete WebAssembly per i programmi che girano nel sistema (MIT/Apache-2.0, senza
+# la libreria standard; aggiunto con il permesso dell'utente il 28/12/2026).
+wasmi = { version = "2.0.6", default-features = false, features = ["validate", "libm"] }
 
 [[bin]]
 name = "allm-cli"
