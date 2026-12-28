@@ -146,6 +146,8 @@ pub enum Action {
     MemTest { secs: u64, all: bool },
     /// App create dall'AI: il modello scrive o modifica un'app (`app::run`).
     App(crate::app::AppJob),
+    /// Prova delle schede di rete in più (`net::test_extra`).
+    NetTest,
 }
 
 struct Conn {
@@ -726,6 +728,12 @@ fn handle(
         }
         ("GET", "/") | ("GET", "/index.html") => response("200 OK", "text/html; charset=utf-8", PAGE.as_bytes()),
         ("GET", "/manuale") => manual_page(manual_english(query, ctx.cookie, ctx.accept_lang)),
+        // Schede di rete oltre alla principale e loro prova (amministratore: `need` di base).
+        ("GET", "/api/rete") => json_response("200 OK", &super::extra_json()),
+        ("POST", "/api/rete/prova") => {
+            actions.push(Action::NetTest);
+            json_response("202 Accepted", "{\"ok\":true}")
+        }
         // Accesso e account.
         ("GET", "/api/accesso") => out(crate::accessi::status(ctx.who.as_ref(), ctx.secure)),
         ("POST", "/api/accesso") => out(crate::accessi::login(body)),

@@ -10,7 +10,7 @@ pub mod fetch;
 pub mod stack;
 pub mod tls;
 
-use crate::drivers::{e1000, rtl8125};
+use crate::drivers::{e1000, igc, rtl8125};
 use crate::pci::{Pci, PciDevice};
 use alloc::boxed::Box;
 use alloc::format;
@@ -60,7 +60,7 @@ pub fn mac_str(m: &[u8; 6]) -> String {
 }
 
 pub fn supported(d: &PciDevice) -> bool {
-    rtl8125::supports(d) || e1000::supports(d)
+    rtl8125::supports(d) || e1000::supports(d) || igc::supports(d)
 }
 
 /// Esito dell'avvio di una scheda.
@@ -70,8 +70,9 @@ pub struct Probe {
     pub detached_from_firmware: bool,
 }
 
-/// Avvia le schede supportate, nell'ordine in cui compaiono sul bus.
-/// Va chiamata prima di ExitBootServices (serve la memoria DMA del firmware).
+/// Avvia le schede supportate, nell'ordine in cui compaiono sul bus (la principale la sceglie
+/// `main`: la prima con il collegamento). Va chiamata prima di ExitBootServices (serve la
+/// memoria DMA del firmware).
 pub fn probe_all(pci: &Pci, devices: &[PciDevice]) -> Vec<Probe> {
     let mut out = Vec::new();
     for d in devices.iter().filter(|d| supported(d)) {
@@ -79,6 +80,8 @@ pub fn probe_all(pci: &Pci, devices: &[PciDevice]) -> Vec<Probe> {
         let detached = crate::efi::disconnect_pci_device(d.segment, d.bus, d.dev, d.func);
         let result: Result<Box<dyn NetDevice>, String> = if rtl8125::supports(d) {
             rtl8125::Rtl8125::new(pci, d).map(|n| Box::new(n) as Box<dyn NetDevice>)
+        } else if igc::supports(d) {
+            igc::Igc::new(pci, d).map(|n| Box::new(n) as Box<dyn NetDevice>)
         } else {
             e1000::E1000::new(pci, d).map(|n| Box::new(n) as Box<dyn NetDevice>)
         };
@@ -102,6 +105,118 @@ pub static NET: Mutex<Option<Net>> = Mutex::new(None);
 
 /// Indirizzo IPv4 attuale (0 = nessuno), per la console di rete.
 pub static IPV4: AtomicU32 = AtomicU32::new(0);
+/// Gateway dato dal DHCP (0 = nessuno), per la prova delle schede in più.
+pub static GATEWAY: AtomicU32 = AtomicU32::new(0);
+
+/// Schede avviate oltre a quella usata dallo stack: restano accese per le prove (`/api/rete`).
+/// Il gestore HTTP le legge solo con `try_lock`.
+pub static EXTRA: Mutex<Vec<(PciDevice, Box<dyn NetDevice>)>> = Mutex::new(Vec::new());
+/// Esito dell'ultima prova delle schede in più.
+pub static EXTRA_TEST: Mutex<String> = Mutex::new(String::new());
+
+/// `GET /api/rete`: schede in più (nome, MAC, collegamento, registri) ed esito dell'ultima prova.
+pub fn extra_json() -> String {
+    let esc = http::json_escape;
+    let list = match EXTRA.try_lock() {
+        Some(mut g) => g
+            .iter_mut()
+            .map(|(d, dev)| {
+                let l = dev.link();
+                format!(
+                    "{{\"pci\":\"{:02x}:{:02x}.{}\",\"nome\":\"{}\",\"mac\":\"{}\",\"collegamento\":{},\"velocita\":\"{}\",\"diagnosi\":\"{}\"}}",
+                    d.bus,
+                    d.dev,
+                    d.func,
+                    esc(&dev.name()),
+                    mac_str(&dev.mac()),
+                    l.up,
+                    l.speed,
+                    esc(&dev.diagnostics())
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(","),
+        None => String::new(),
+    };
+    let test = EXTRA_TEST.try_lock().map(|t| t.clone()).unwrap_or_default();
+    format!("{{\"altre\":[{}],\"prova\":\"{}\"}}", list, esc(&test))
+}
+
+/// Prova delle schede in più (dal ciclo principale): ricezione accesa, una richiesta ARP del
+/// gateway con mittente 0.0.0.0 (una "sonda": non cambia la tabella ARP del gateway, che
+/// resta sulla scheda principale) e 2 s di ascolto: trame ricevute, broadcast, risposta ARP.
+pub fn test_extra() {
+    let gw = GATEWAY.load(Ordering::Relaxed).to_be_bytes();
+    let mut out = Vec::new();
+    for (d, dev) in EXTRA.lock().iter_mut() {
+        dev.enable_rx();
+        let mac = dev.mac();
+        // Il collegamento può richiedere qualche secondo (negoziazione appena ripartita).
+        let tl = crate::arch::cpu::rdtsc();
+        let mut link = dev.link();
+        while !link.up && crate::arch::cpu::elapsed_us(tl) < 8_000_000 {
+            crate::arch::cpu::delay_us(20_000);
+            link = dev.link();
+        }
+        let mut f = Vec::with_capacity(60);
+        f.extend_from_slice(&[0xff; 6]);
+        f.extend_from_slice(&mac);
+        f.extend_from_slice(&[0x08, 0x06, 0, 1, 0x08, 0, 6, 4, 0, 1]);
+        f.extend_from_slice(&mac);
+        f.extend_from_slice(&[0, 0, 0, 0]);
+        f.extend_from_slice(&[0; 6]);
+        f.extend_from_slice(&gw);
+        let t0 = crate::arch::cpu::rdtsc();
+        let sent = dev.send(&f);
+        let idle = dev.wait_tx_idle(100_000);
+        let (mut frames, mut bcast, mut mine) = (0u32, 0u32, 0u32);
+        let mut reply: Option<([u8; 6], u64)> = None;
+        while crate::arch::cpu::elapsed_us(t0) < 2_000_000 {
+            while dev.recv(&mut |p: &[u8]| {
+                frames += 1;
+                if p.len() >= 14 && p[0..6] == [0xff; 6] {
+                    bcast += 1;
+                }
+                if p.len() >= 14 && p[0..6] == mac {
+                    mine += 1;
+                }
+                // Risposta ARP (operazione 2) dal gateway.
+                if p.len() >= 42 && p[12..14] == [0x08, 0x06] && p[20..22] == [0, 2] && p[28..32] == gw && reply.is_none() {
+                    let mut m = [0u8; 6];
+                    m.copy_from_slice(&p[22..28]);
+                    reply = Some((m, crate::arch::cpu::elapsed_us(t0)));
+                }
+            }) {}
+            crate::arch::cpu::delay_us(500);
+        }
+        out.push(format!(
+            "{:02x}:{:02x}.{} {}: collegamento {} {}; ARP inviata {} (trasmissione finita {}); in 2 s ricevute {} trame ({} broadcast, {} per il suo MAC); risposta del gateway {}.{}.{}.{}: {}",
+            d.bus,
+            d.dev,
+            d.func,
+            dev.name(),
+            if link.up { "attivo" } else { "assente" },
+            link.speed,
+            if sent { "sì" } else { "no" },
+            if idle { "sì" } else { "no" },
+            frames,
+            bcast,
+            mine,
+            gw[0],
+            gw[1],
+            gw[2],
+            gw[3],
+            match reply {
+                Some((m, us)) => format!("da {} dopo {} µs", mac_str(&m), us),
+                None => String::from("nessuna"),
+            }
+        ));
+    }
+    if out.is_empty() {
+        out.push(String::from("nessuna scheda di rete oltre alla principale"));
+    }
+    *EXTRA_TEST.lock() = out.join("\n");
+}
 
 pub fn ipv4() -> Option<[u8; 4]> {
     let v = IPV4.load(Ordering::Relaxed);

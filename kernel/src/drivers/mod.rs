@@ -2,6 +2,7 @@
 
 pub mod e1000;
 pub mod font;
+pub mod igc;
 pub mod framebuffer;
 pub mod mmio;
 pub mod nvme;

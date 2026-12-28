@@ -228,6 +228,7 @@ impl Stack {
                     c.router.map(|r| format!("{}", r)).unwrap_or_else(|| String::from("nessuno")),
                     addr.address()
                 ));
+                super::GATEWAY.store(c.router.map(|r| u32::from_be_bytes(r.octets())).unwrap_or(0), Ordering::Relaxed);
                 self.config = Some(NetConfig { address: format!("{}", addr), gateway: c.router, dns });
             }
             Some(None) => {

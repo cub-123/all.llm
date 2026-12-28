@@ -351,14 +351,15 @@ pub extern "efiapi" fn efi_main(image: efi::Handle, st: *mut efi::SystemTable) -
     // --- Rete ---
     section!("Rete");
     let mut net_dev: Option<alloc::boxed::Box<dyn net::NetDevice>> = None;
+    let mut net_extra: Vec<(pci::PciDevice, alloc::boxed::Box<dyn net::NetDevice>)> = Vec::new();
     let probes = net::probe_all(&bus, &devices);
     if probes.is_empty() {
-        info!("Nessuna scheda di rete supportata (per ora: Realtek RTL8125/8126, Intel e1000/e1000e)");
+        info!("Nessuna scheda di rete supportata (per ora: Realtek RTL8125/8126, Intel e1000/e1000e, Intel I225/I226)");
     }
     for p in probes {
         let d = p.dev;
         match p.result {
-            Ok(mut dev) => {
+            Ok(dev) => {
                 ok!(
                     "{:02x}:{:02x}.{} {} - MAC {}{}",
                     d.bus,
@@ -369,24 +370,37 @@ pub extern "efiapi" fn efi_main(image: efi::Handle, st: *mut efi::SystemTable) -
                     if p.detached_from_firmware { " (staccata dal driver del firmware)" } else { "" }
                 );
                 info!("{}", dev.diagnostics());
-                if net_dev.is_none() {
-                    // Attende il collegamento (dopo un riavvio la negoziazione richiede qualche secondo).
-                    let t0 = cpu::rdtsc();
-                    let mut link = dev.link();
-                    while !link.up && cpu::elapsed_us(t0) < 6_000_000 {
-                        cpu::delay_us(10_000);
-                        link = dev.link();
-                    }
-                    if link.up {
-                        ok!("Collegamento attivo a {} (dopo {} ms)", link.speed, cpu::elapsed_us(t0) / 1000);
-                    } else {
-                        warn!("Nessun collegamento: cavo scollegato o negoziazione non riuscita");
-                    }
-                    net_dev = Some(dev);
-                }
+                net_extra.push((d, dev));
             }
             Err(e) => warn!("{:02x}:{:02x}.{} non avviata: {}", d.bus, d.dev, d.func, e),
         }
+    }
+    // Scheda principale: la prima nell'ordine di probe_all, se entro 6 s ha il collegamento
+    // (dopo un riavvio o un reset del PHY la negoziazione richiede qualche secondo); altrimenti
+    // la prima delle altre che lo ha, altrimenti la prima. Le altre restano accese per le
+    // prove (`/api/rete`).
+    if !net_extra.is_empty() {
+        let t0 = cpu::rdtsc();
+        while !net_extra[0].1.link().up && cpu::elapsed_us(t0) < 6_000_000 {
+            cpu::delay_us(10_000);
+        }
+        let found = net_extra.iter_mut().position(|(_, d)| d.link().up);
+        let (d, mut dev) = net_extra.remove(found.unwrap_or(0));
+        let link = dev.link();
+        if link.up {
+            ok!(
+                "Collegamento attivo a {} (dopo {} ms): rete su {:02x}:{:02x}.{} {}",
+                link.speed,
+                cpu::elapsed_us(t0) / 1000,
+                d.bus,
+                d.dev,
+                d.func,
+                dev.name()
+            );
+        } else {
+            warn!("Nessun collegamento: cavo scollegato o negoziazione non riuscita");
+        }
+        net_dev = Some(dev);
     }
     let dma_blocked = vtd_units.iter().any(|u| {
         let st = iommu::status(u);
@@ -402,6 +416,7 @@ pub extern "efiapi" fn efi_main(image: efi::Handle, st: *mut efi::SystemTable) -
             i.link = String::from(if link.up { link.speed } else { "nessun collegamento" });
         });
         net::install(dev);
+        net::EXTRA.lock().extend(net_extra.drain(..));
         if dma_blocked {
             info!("La console di rete partirà dopo l'uscita dal firmware: ora l'IOMMU del firmware blocca il DMA");
             netconsole_deferred = true;
@@ -615,6 +630,10 @@ extern "sysv64" fn after_exit_boot_services() -> ! {
             console::replay_history_to_net();
         }
         ok!("Rete dopo l'uscita dal firmware: {}", msg);
+    }
+    for (d, dev) in net::EXTRA.lock().iter_mut() {
+        let msg = dev.resume();
+        info!("{:02x}:{:02x}.{} {} dopo l'uscita dal firmware: {}", d.bus, d.dev, d.func, dev.name(), msg);
     }
 
     // Memoria: tabelle delle pagine proprie, poi i processori secondari (che le

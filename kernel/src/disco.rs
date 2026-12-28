@@ -1571,6 +1571,7 @@ pub fn run_job(job: crate::net::http::Action) {
         Action::NvidiaStep(passo) => {
             crate::nvidia::step(&passo);
         }
+        Action::NetTest => crate::net::test_extra(),
         Action::Shutdown => {
             crate::section!("Spegnimento");
             crate::ok!("Spegnimento richiesto dalla pagina web");
