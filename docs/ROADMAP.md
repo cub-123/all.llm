@@ -40,7 +40,9 @@ Legend: ✅ done · 🔨 in progress · ⏳ to do
   client keys (ed25519 signatures), user/administrator permissions.
 - ✅ RAM test on all free memory with every CPU, while the network keeps being served.
 - ⏳ Interrupt-driven I/O (today drivers poll), keyboard and a local shell.
-- ⏳ IOMMU protection for device DMA (today the DMAR table is only read).
+- ✅ IOMMU protection for device DMA on AMD (AMD-Vi): devices without a driver blocked, kernel
+  code read-only and page tables unreachable for the others, event log, self-test.
+- ⏳ The same for Intel VT-d (today it is only turned off).
 
 ## Phase 2 — Inference on the CPU ✅
 
@@ -152,6 +154,6 @@ Legend: ✅ done · 🔨 in progress · ⏳ to do
 
 ## Cross-cutting
 
-- ⏳ IOMMU, signed boot (Secure Boot), certificate renewal.
+- ✅ IOMMU on AMD (AMD-Vi); ⏳ Intel VT-d, signed boot (Secure Boot), certificate renewal.
 - ⏳ ARM64 port (UEFI aarch64).
 - ⏳ Tests on more hardware (Ryzen 9 5950X desktop, other GPUs and network cards).

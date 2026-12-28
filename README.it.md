@@ -43,7 +43,7 @@ dal resto del sistema, così da supportare molto hardware diverso:
 | **Interfaccia web** | In inglese o in italiano (scelta nella pagina, o la lingua del browser). Chat con le risposte che compaiono man mano e le immagini, catalogo dei modelli da Hugging Face e dal registro Ollama con la compatibilità e la velocità stimata per questa macchina, download sull'SSD, caricamento dei modelli con il contesto scelto, stato del sistema (CPU, RAM, GPU con VRAM, temperatura, consumo, frequenze), account e chiavi API, app. |
 | **Archivio dei modelli** | I modelli scaricati restano sull'SSD interno (verificati con SHA-256) e l'ultimo modello caricato si ricarica da solo all'avvio. La tabella a n-grammi di Qwen4 (13 GiB) resta sull'SSD e si legge riga per riga con l'NVMe. |
 | **Conversazioni** | La cache KV si riusa fra le richieste, quindi si elaborano solo i token nuovi, anche quando gli agenti riscrivono i turni precedenti o fanno domande di passaggio (titoli, messaggi di commit). Più conversazioni possono essere attive insieme: quelle ferme vanno nella RAM di sistema e tornano quando il loro client riprende. |
-| **Sicurezza** | HTTPS con un'autorità di certificazione propria, account (password con PBKDF2, cookie di sessione sicuri), chiavi API per utente, chiavi dei client Ollama (firme ed25519), aggiornamenti del kernel firmati. |
+| **Sicurezza** | HTTPS con un'autorità di certificazione propria, account (password con PBKDF2, cookie di sessione sicuri), chiavi API per utente, chiavi dei client Ollama (firme ed25519), aggiornamenti del kernel firmati. Sui sistemi AMD l'IOMMU (AMD-Vi) è attiva: i dispositivi senza driver non possono fare DMA e quelli che all.llm usa vedono la RAM attraverso tabelle delle pagine che lasciano il codice del kernel in sola lettura e le tabelle delle pagine fuori portata (`GET /api/iommu`, modo `protetto`/`passthrough`/`spento` con `POST /api/iommu`). |
 | **App** | Si descrive un'app nell'interfaccia web («una lista della spesa che suggerisce ricette») e il modello caricato la scrive come pagina HTML. Gira isolata nel browser (niente rete, cookie o sessione) e parla con all.llm solo con `allm.chat` e `allm.storage` (dati salvati sull'SSD). |
 | **Programmi** | Si descrive un'attività («ogni mattina chiedi al modello tre idee per la giornata», «conta le esecuzioni») e il modello caricato la scrive in WebAssembly in formato testo; all.llm la traduce con il proprio assemblatore WAT e la esegue con l'interprete [wasmi](https://github.com/wasmi-labs/wasmi), a richiesta, ogni N minuti o ogni giorno a un'ora, anche con la pagina chiusa. Un programma vede solo `allm.chat`, i propri dati (`get`/`set`), l'ora, un registro e un risultato; calcolo, memoria e domande al modello per esecuzione sono limitati. Se il codice non si traduce, l'errore torna al modello (fino a tre tentativi). API: `/api/programmi`. |
 
@@ -292,8 +292,9 @@ distanza via SSH e preparazione delle GPU in
 ## Limiti
 
 - all.llm non è firmato: Secure Boot va disattivato.
-- Tutto gira in ring 0 e l'IOMMU non è configurata: un errore in un driver può corrompere la
-  memoria. Va esposto solo su una rete di cui ci si fida.
+- Tutto gira in ring 0: un errore in un driver può corrompere la memoria. L'IOMMU protegge
+  codice del kernel e tabelle delle pagine dai dispositivi solo sui sistemi AMD (AMD-Vi);
+  Intel VT-d viene spenta. all.llm va esposto solo su una rete di cui ci si fida.
 - L'hardware supportato è solo quello elencato sopra; le altre schede di rete (per esempio
   Intel I210/I211 o Realtek RTL8111) sono riconosciute ma non hanno ancora un driver. Niente
   Wi-Fi.
@@ -317,6 +318,7 @@ distanza via SSH e preparazione delle GPU in
 | `kernel/src/nvidia*.rs`, `gpu/nvidia/` | driver NVIDIA e inferenza, programmi GLSL |
 | `kernel/src/amdgpu*.rs`, `atom.rs`, `gpu/` | driver AMD, interprete ATOM e inferenza, programmi OpenCL |
 | `kernel/src/app.rs` | app scritte dall'AI |
+| `kernel/src/amdvi.rs` | IOMMU AMD-Vi: IVRS, tabella dei dispositivi, tabelle delle pagine, registro degli eventi |
 | `kernel/src/programmi.rs`, `llm/src/wat.rs`, `llm/src/programma.rs` | programmi che girano nel sistema: archivio e pianificazione, assemblatore WAT, esecuzione WebAssembly |
 | `llm/` | motore di inferenza (GGUF, tokenizer, quantizzazioni, modelli, immagini), provabile su Linux |
 | `tools/` | immagini del disco, prove in QEMU, chiavette, prove a distanza, aggiornamenti, GPU |

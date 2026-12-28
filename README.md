@@ -44,7 +44,7 @@ hardware:
 | **Web interface** | In English or Italian (language selector, or the browser's language). Chat with streamed answers and images, model catalog from Hugging Face and the Ollama registry with a compatibility and speed estimate for this machine, downloads to the SSD, model loading with a chosen context size, system status (CPU, RAM, GPUs with VRAM, temperature, power, clocks), user accounts and API keys, apps. |
 | **Model archive** | Downloaded models are stored on the internal SSD (verified with SHA-256) and the last loaded model reloads by itself at boot. Qwen4's 13 GiB n-gram table stays on the SSD and is read row by row with NVMe. |
 | **Conversations** | The KV cache is reused between requests, so only new tokens are processed, also when agents rewrite earlier turns or ask side questions (titles, commit messages). Several conversations can be active together: the idle ones move to system RAM and come back when their client resumes. |
-| **Security** | HTTPS with its own certificate authority, user accounts (PBKDF2 passwords, secure session cookies), per-user API keys, Ollama client keys (ed25519 signatures), signed kernel updates. |
+| **Security** | HTTPS with its own certificate authority, user accounts (PBKDF2 passwords, secure session cookies), per-user API keys, Ollama client keys (ed25519 signatures), signed kernel updates. On AMD systems the IOMMU (AMD-Vi) is enabled: devices without a driver cannot do DMA, and the devices all.llm uses see RAM through page tables that keep kernel code read-only and the page tables out of reach (`GET /api/iommu`, mode `protetto`/`passthrough`/`spento` with `POST /api/iommu`). |
 | **Apps** | Describe an app in the web interface ("a shopping list that suggests recipes") and the loaded model writes it as an HTML page. It runs sandboxed in the browser (no network, cookies or session) and talks to all.llm only through `allm.chat` and `allm.storage` (data saved on the SSD). |
 | **Programs** | Describe a task ("every morning ask the model for three ideas for the day", "count the runs") and the loaded model writes it in WebAssembly text format; all.llm assembles it with its own WAT assembler and runs it with the [wasmi](https://github.com/wasmi-labs/wasmi) interpreter, on request, every N minutes or every day at a set time, with or without the page open. A program only sees `allm.chat`, its own data (`get`/`set`), the time, a log and a result; compute, memory and model calls per run are limited. If the code does not assemble, the error goes back to the model (up to three attempts). API: `/api/programmi`. |
 
@@ -289,8 +289,9 @@ SSH and GPU setup.
 ## Limitations
 
 - all.llm is not signed: Secure Boot must be disabled.
-- Everything runs in ring 0 and the IOMMU is not configured: a driver bug can corrupt
-  memory. Expose it only on a network you trust.
+- Everything runs in ring 0: a driver bug can corrupt memory. The IOMMU protects kernel code
+  and page tables from devices only on AMD systems (AMD-Vi); Intel VT-d is turned off. Expose
+  all.llm only on a network you trust.
 - Hardware support is limited to the devices listed above; other network cards (for
   example Intel I210/I211 or Realtek RTL8111) are detected but have no driver yet. There is
   no Wi-Fi.
@@ -314,6 +315,7 @@ SSH and GPU setup.
 | `kernel/src/nvidia*.rs`, `gpu/nvidia/` | NVIDIA driver and inference, GLSL programs |
 | `kernel/src/amdgpu*.rs`, `atom.rs`, `gpu/` | AMD driver, ATOM interpreter and inference, OpenCL programs |
 | `kernel/src/app.rs` | apps written by the AI |
+| `kernel/src/amdvi.rs` | IOMMU AMD-Vi: IVRS, device table, page tables, event log |
 | `kernel/src/programmi.rs`, `llm/src/wat.rs`, `llm/src/programma.rs` | programs running in the system: storage and schedule, WAT assembler, WebAssembly runtime |
 | `llm/` | inference engine (GGUF, tokenizer, quantizations, models, images), testable on Linux |
 | `tools/` | disk images, QEMU tests, USB sticks, remote tests, updates, GPU tools |

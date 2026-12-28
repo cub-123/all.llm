@@ -224,8 +224,21 @@ CPU quando non entra).
 
 ## Sicurezza
 
-- Tutto gira in ring 0 e i driver usano il DMA; l'IOMMU non è ancora configurata. Il codice è
-  in Rust, con `unsafe` limitato ai driver e all'accesso all'hardware.
+- Tutto gira in ring 0 e i driver usano il DMA. Il codice è in Rust, con `unsafe` limitato ai
+  driver e all'accesso all'hardware.
+- IOMMU AMD-Vi (`amdvi.rs`, dalla tabella IVRS): si attiva dopo i dischi, perché il modo è
+  un'impostazione nell'archivio dell'SSD. Nel modo predefinito `protetto` ogni identificativo
+  ha una voce bloccata (senza permessi e con una tabella delle pagine vuota: ogni accesso è
+  un errore di pagina registrato); GPU, schede di rete con driver, controller NVMe e sorgenti
+  degli interrupt della IVRS hanno tabelle delle pagine a 4 livelli che mappano tutta la RAM
+  (e il framebuffer) a identità, con pagine da 1 GiB e 2 MiB dove possibile. Eccezioni da
+  4 KiB: le sezioni di sola lettura dell'immagine del kernel (codice e costanti: le GPU
+  leggono i programmi incorporati) sono in sola lettura, le tabelle delle pagine della CPU
+  (trovate percorrendo CR3) e la memoria dell'IOMMU non sono mappate. Registro degli eventi
+  letto dal ciclo principale; `POST /api/iommu/prova` fa leggere a un SSD un blocco verso una
+  pagina di sola lettura e controlla che la scrittura sia stata scartata e registrata. Nelle
+  macchine virtuali solo pagine da 4 KiB: la QEMU 10.2 traduce le pagine grandi dell'IOMMU
+  con la maschera da 4 KiB. Intel VT-d per ora viene soltanto spenta.
 - Finché non c'è un amministratore all.llm è aperto alla rete locale, come prima. Dopo, in HTTP
   in chiaro si servono solo il certificato dell'autorità, il manuale e le richieste di
   aggiornamento firmate; tutto il resto vuole l'HTTPS e una sessione o una chiave API. Il
