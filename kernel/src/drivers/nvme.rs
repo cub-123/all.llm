@@ -107,8 +107,10 @@ impl Nvme {
         if cap == u64::MAX {
             return Err(String::from("il controller non risponde"));
         }
-        let mqes = (cap & 0xffff) as u16 + 1;
-        let qsize = QSIZE.min(mqes);
+        // MQES conta da zero: 0xffff vuol dire 65 536 posti (in 16 bit il +1 tornava a 0 e la
+        // coda risultava lunga zero: divisione per zero al primo comando). Almeno 2 posti.
+        let mqes = (cap & 0xffff) as u32 + 1;
+        let qsize = (QSIZE as u32).min(mqes).max(2) as u16;
         let dstrd = ((cap >> 32) & 0xf) as u32;
         let timeout_us = (((cap >> 24) & 0xff).max(1)) * 500_000;
         let stride = 4u32 << dstrd;
