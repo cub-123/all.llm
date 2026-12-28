@@ -237,19 +237,28 @@ CPU quando non entra).
 
 - Tutto gira in ring 0 e i driver usano il DMA. Il codice è in Rust, con `unsafe` limitato ai
   driver e all'accesso all'hardware.
-- IOMMU AMD-Vi (`amdvi.rs`, dalla tabella IVRS): si attiva dopo i dischi, perché il modo è
-  un'impostazione nell'archivio dell'SSD. Nel modo predefinito `protetto` ogni identificativo
-  ha una voce bloccata (senza permessi e con una tabella delle pagine vuota: ogni accesso è
-  un errore di pagina registrato); GPU, schede di rete con driver, controller NVMe e sorgenti
-  degli interrupt della IVRS hanno tabelle delle pagine a 4 livelli che mappano tutta la RAM
+- IOMMU (`iommu/`): AMD-Vi dalla tabella IVRS (`amd.rs`) o Intel VT-d dalla tabella DMAR
+  (`intel.rs`), attivata dopo i dischi, perché il modo è un'impostazione nell'archivio
+  dell'SSD. Nel modo predefinito `protetto` i dispositivi senza driver sono bloccati (AMD-Vi:
+  voce senza permessi e con una tabella delle pagine vuota; VT-d: nessuna voce nella context
+  table), quindi ogni accesso è un errore registrato; GPU, schede di rete con driver,
+  controller NVMe (e con AMD-Vi le sorgenti degli interrupt della IVRS) hanno tabelle delle
+  pagine che mappano tutta la RAM
   (e il framebuffer) a identità, con pagine da 1 GiB e 2 MiB dove possibile. Eccezioni da
   4 KiB: le sezioni di sola lettura dell'immagine del kernel (codice e costanti: le GPU
   leggono i programmi incorporati) sono in sola lettura, le tabelle delle pagine della CPU
   (trovate percorrendo CR3) e la memoria dell'IOMMU non sono mappate. Registro degli eventi
   letto dal ciclo principale; `POST /api/iommu/prova` fa leggere a un SSD un blocco verso una
-  pagina di sola lettura e controlla che la scrittura sia stata scartata e registrata. Nelle
-  macchine virtuali solo pagine da 4 KiB: la QEMU 10.2 traduce le pagine grandi dell'IOMMU
-  con la maschera da 4 KiB. Intel VT-d per ora viene soltanto spenta.
+  pagina di sola lettura e controlla che la scrittura sia stata scartata e registrata (solo
+  l'SSD di all.llm o uno vuoto, mai un disco con delle partizioni). Il costruttore delle tabelle
+  è comune: le voci AMD v1 e Intel second-level differiscono solo nei bit. La VT-d lavora nel
+  modo legacy con le invalidazioni fatte dai registri; le unità dedicate alla grafica integrata
+  restano spente (il framebuffer della console sta nella sua memoria rubata); le regioni RMRR
+  restano mappate; le tabelle si tolgono dalle cache della CPU quando l'unità non le legge
+  attraverso le cache. I firmware che tengono la VT-d attiva durante l'avvio (HP) sono gestiti:
+  dopo ExitBootServices la traduzione si spegne e si riaccende con le tabelle di all.llm. Nelle
+  macchine virtuali AMD-Vi usa solo pagine da 4 KiB: la QEMU 10.2 traduce le pagine grandi di
+  AMD-Vi con la maschera da 4 KiB.
 - Finché non c'è un amministratore all.llm è aperto alla rete locale, come prima. Dopo, in HTTP
   in chiaro si servono solo il certificato dell'autorità, il manuale e le richieste di
   aggiornamento firmate; tutto il resto vuole l'HTTPS e una sessione o una chiave API. Il

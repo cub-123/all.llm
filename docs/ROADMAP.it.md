@@ -40,10 +40,9 @@ Legenda: ✅ fatto · 🔨 in corso · ⏳ da fare
   dei client Ollama (firme ed25519), permessi utente/amministratore.
 - ✅ Prova della RAM su tutta la memoria libera con tutte le CPU, con la rete sempre servita.
 - ⏳ I/O con gli interrupt (oggi i driver interrogano), tastiera e shell locale.
-- ✅ Protezione del DMA dei dispositivi con l'IOMMU sui sistemi AMD (AMD-Vi): dispositivi senza
+- ✅ Protezione del DMA dei dispositivi con l'IOMMU, AMD-Vi e Intel VT-d: dispositivi senza
   driver bloccati, codice del kernel in sola lettura e tabelle delle pagine irraggiungibili per
   gli altri, registro degli eventi, prova automatica.
-- ⏳ Lo stesso per Intel VT-d (oggi viene soltanto spenta).
 
 ## Fase 2 — Inferenza sulla CPU ✅
 
@@ -162,6 +161,6 @@ Legenda: ✅ fatto · 🔨 in corso · ⏳ da fare
 
 ## Trasversali
 
-- ✅ IOMMU sui sistemi AMD (AMD-Vi); ⏳ Intel VT-d, avvio firmato (Secure Boot), rinnovo dei certificati.
+- ✅ IOMMU (AMD-Vi e Intel VT-d); ⏳ avvio firmato (Secure Boot), rinnovo dei certificati.
 - ⏳ Port su ARM64 (UEFI aarch64).
 - ⏳ Prove su altro hardware (PC fisso con Ryzen 9 5950X, altre GPU e schede di rete).

@@ -227,18 +227,25 @@ split by layers across cards (and with an NVIDIA card or the CPU when it does no
 
 - Everything runs in ring 0 and the drivers use DMA. The code is Rust with `unsafe` confined
   to drivers and hardware access.
-- IOMMU AMD-Vi (`amdvi.rs`, from the IVRS table): enabled after the disks, because the mode
-  is a setting in the SSD archive. In the default `protetto` mode every device ID gets a
-  blocked entry (no permissions and an empty page table, so every access is a logged page
-  fault); GPUs, network cards with a driver, NVMe controllers and the interrupt sources of
-  the IVRS get 4-level page tables that map all RAM (and the framebuffer) one to one, with
+- IOMMU (`iommu/`): AMD-Vi from the IVRS table (`amd.rs`) or Intel VT-d from the DMAR table
+  (`intel.rs`), enabled after the disks, because the mode is a setting in the SSD archive. In
+  the default `protetto` mode devices without a driver are blocked (AMD-Vi: an entry without
+  permissions and with an empty page table; VT-d: no context entry), so every access is a
+  logged fault; GPUs, network cards with a driver, NVMe controllers (and on AMD-Vi the
+  interrupt sources of the IVRS) get page tables that map all RAM (and the framebuffer) one to one, with
   1 GiB and 2 MiB pages where possible. Exceptions at 4 KiB: the read-only sections of the
   kernel image (code and constants: GPUs read the programs embedded in it) are read-only, the
   CPU page tables (found by walking CR3) and the IOMMU's own memory are not mapped. Event log
   read by the main loop; `POST /api/iommu/prova` has an SSD read a block into a read-only
-  page and checks that the write was dropped and logged. Inside virtual machines only 4 KiB
-  pages are used: QEMU 10.2 translates large IOMMU pages with a 4 KiB mask. Intel VT-d is
-  still only turned off.
+  page and checks that the write was dropped and logged (only the all.llm SSD or an empty one,
+  never a disk with partitions). The page-table builder is shared: AMD v1 and Intel
+  second-level entries differ only in their bits. VT-d runs in legacy mode with register-based
+  invalidation; units dedicated to the integrated graphics stay off (the console framebuffer
+  is in its stolen memory); RMRR regions stay mapped; tables are flushed from the CPU caches
+  when the unit does not snoop them. Firmware that keeps VT-d on during boot (HP) is handled:
+  translation is turned off after ExitBootServices and turned on again with all.llm's tables.
+  Inside virtual machines AMD-Vi uses only 4 KiB pages: QEMU 10.2 translates large AMD-Vi
+  pages with a 4 KiB mask.
 - Until an administrator is configured all.llm is open to the local network, as before.
   After that, plain HTTP serves only the CA certificate, the manual and signed update
   requests; everything else needs HTTPS and a session or an API key. The first

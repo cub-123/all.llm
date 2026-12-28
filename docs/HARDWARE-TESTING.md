@@ -109,6 +109,7 @@ reboot (with Secure Boot off they could do it anyway, knowing your sudo password
 ```sh
 make prova-remota HOST=user@address            # back to Linux after at most 30 s
 make prova-remota HOST=user@address HTTPS=1    # also downloads Qwen3-0.6B from Hugging Face
+make prova-remota HOST=user@address IOMMU=1    # IOMMU state and self-test (build/remoto/iommu.json)
 make prova-remota HOST=user@address NVIDIA="gsp info calcolo modello" \
      MODELLO_REMOTO=build/modelli/Qwen3-8B-Q4_K_M.gguf SECONDI=900
 ```

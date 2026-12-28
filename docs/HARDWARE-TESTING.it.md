@@ -110,6 +110,7 @@ Secure Boot spento lo potrebbe fare comunque, se conosce la tua password di sudo
 ```sh
 make prova-remota HOST=utente@indirizzo            # ritorno a Linux dopo al massimo 30 s
 make prova-remota HOST=utente@indirizzo HTTPS=1    # scarica anche Qwen3-0.6B da Hugging Face
+make prova-remota HOST=utente@indirizzo IOMMU=1    # stato e prova dell'IOMMU (build/remoto/iommu.json)
 make prova-remota HOST=utente@indirizzo NVIDIA="gsp info calcolo modello" \
      MODELLO_REMOTO=build/modelli/Qwen3-8B-Q4_K_M.gguf SECONDI=900
 ```
