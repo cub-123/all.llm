@@ -1513,6 +1513,7 @@ pub fn run_job(job: http::Action) {
         }
         http::Action::Chat { conn, epoch, body, api } => serve_chat(conn, epoch, &body, api),
         http::Action::App(job) => crate::app::run(job),
+        http::Action::Programma(job) => crate::programmi::run_job(job),
         http::Action::Delete(name) => {
             // Un file in uso (il modello, uno dei suoi pezzi, il modulo visivo) prima si toglie
             // dalla memoria: il motore ne legge ancora i pesi.

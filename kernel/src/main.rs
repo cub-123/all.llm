@@ -12,6 +12,7 @@ extern crate alloc;
 mod console;
 mod accessi;
 mod app;
+mod programmi;
 mod acpi;
 mod amdgpu;
 mod nvidia;
@@ -710,6 +711,8 @@ extern "sysv64" fn after_exit_boot_services() -> ! {
     accessi::init();
     // App create dall'AI (dall'SSD).
     app::init();
+    // Programmi che girano nel sistema (dall'SSD).
+    programmi::init();
     if nvidia::has_gpu() {
         section!("GPU NVIDIA");
         nvidia::explore(&pci::Pci::new(&boot.ecam));
@@ -789,6 +792,7 @@ extern "sysv64" fn after_exit_boot_services() -> ! {
             net::certificati::tick();
             accessi::tick();
             app::tick();
+            programmi::tick();
             accessi::show_pending_code();
             let mut right = format!("attivo da {:02}:{:02}:{:02}", s / 3600, (s / 60) % 60, s % 60);
             if let Some(at) = reboot_at {

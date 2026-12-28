@@ -103,6 +103,59 @@ except Exception as e:
 PY
 )
     [ "$appres" = "ok" ] || { net_result="API delle app: $appres"; return; }
+    # Programmi che girano nel sistema (senza modello: codice già scritto in WAT): errore
+    # dell'assemblatore con la riga, creazione, tre esecuzioni con i dati salvati, carburante
+    # esaurito, eliminazione.
+    local progres
+    progres=$(python3 -I - "$api" <<'PY'
+import json, sys, time, urllib.request, urllib.error
+api = sys.argv[1]
+def call(path, body=None):
+    req = urllib.request.Request(api + path, data=None if body is None else json.dumps(body).encode(), headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            return r.status, json.load(r)
+    except urllib.error.HTTPError as e:
+        return e.code, json.load(e)
+conta = """;; name: Contatore QEMU
+(data (i32.const 1024) "n\00")
+(data (i32.const 1040) "volte: \00")
+(func (export "run") (local $c i32) (local $p i32)
+  (if (i32.lt_s (call $get (i32.const 1024) (i32.const 1) (i32.const 2048) (i32.const 4)) (i32.const 0))
+    (then (i32.store (i32.const 2048) (i32.const 0))))
+  (local.set $c (i32.add (i32.load (i32.const 2048)) (i32.const 1)))
+  (i32.store (i32.const 2048) (local.get $c))
+  (drop (call $set (i32.const 1024) (i32.const 1) (i32.const 2048) (i32.const 4)))
+  (local.set $p (call $copy (i32.const 4096) (i32.const 1040) (call $strlen (i32.const 1040))))
+  (local.set $p (call $itoa (i64.extend_i32_u (local.get $c)) (local.get $p)))
+  (call $result (i32.const 4096) (i32.sub (local.get $p) (i32.const 4096))))"""
+try:
+    st, j = call("/api/programmi/codice", {"sorgente": "(func (export \"run\")\n  i32.addd)"})
+    assert st == 400 and j["errore"].startswith("riga 2,"), (st, j)
+    st, j = call("/api/programmi/codice", {"sorgente": conta, "piano": {"tipo": "ogni", "minuti": 30}})
+    assert st == 200 and j["id"] == "contatore-qemu", j
+    for _ in range(3):
+        assert call("/api/programmi/contatore-qemu/esegui", {})[0] == 202
+        time.sleep(1.2)
+    st, j = call("/api/programmi/contatore-qemu")
+    u = j["programma"]["ultimo"]
+    assert u and u["ok"] and u["risultato"] == "volte: 3", u
+    assert j["programma"]["prossimo"] > 0 and j["programma"]["piano"] == {"tipo": "ogni", "minuti": 30}, j["programma"]
+    st, j = call("/api/programmi/codice", {"sorgente": '(func (export "run") (loop $l (br $l)))'})
+    pid = j["id"]
+    call("/api/programmi/" + pid + "/esegui", {})
+    time.sleep(3)
+    u = call("/api/programmi/" + pid)[1]["programma"]["ultimo"]
+    assert u and not u["ok"] and "limite di calcolo" in u["errore"], u
+    for p in ("contatore-qemu", pid):
+        call("/api/programmi/" + p + "/elimina", {})
+    assert call("/api/programmi")[1]["programmi"] == []
+    print("ok")
+except Exception as e:
+    print("errore:", repr(e)[:300])
+PY
+)
+    [ "$progres" = "ok" ] || { net_result="API dei programmi: $progres"; return; }
     mkdir -p "$build/web"
     [ -f "$build/web/prova.bin" ] || head -c $((64 * 1024 * 1024)) /dev/urandom > "$build/web/prova.bin"
     local want; want=$(sha256sum "$build/web/prova.bin" | cut -d' ' -f1)
@@ -275,7 +328,7 @@ test)
     show_log "$build/serial.log"
     [ "$result" = ok ] || { echo "PROVA FALLITA (avvio): $result" >&2; exit 1; }
     [ "$net_result" = ok ] || { echo "PROVA FALLITA (rete): $net_result" >&2; exit 1; }
-    echo "OK rete: DHCP, pagina web, API (anche delle app) e download di 64 MiB con SHA-256 corretto${https_note:-}"
+    echo "OK rete: DHCP, pagina web, API (anche delle app e dei programmi WebAssembly) e download di 64 MiB con SHA-256 corretto${https_note:-}"
     echo "OK ${https_all:-}"
     echo "${access_note:-}"
     echo "OK prova della memoria con la rete attiva: ${memtest_note:-}"

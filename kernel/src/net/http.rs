@@ -148,6 +148,8 @@ pub enum Action {
     App(crate::app::AppJob),
     /// Prova delle schede di rete in più (`net::test_extra`).
     NetTest,
+    /// Programmi che girano nel sistema: scrittura dal modello o esecuzione (`programmi::run_job`).
+    Programma(crate::programmi::Job),
 }
 
 struct Conn {
@@ -544,6 +546,7 @@ fn need(method: &str, path: &str) -> Need {
         | ("POST", "/api/carica") => Need::User,
         (_, p) if p == "/api/utente" || p.starts_with("/api/utente/") => Need::User,
         (_, p) if p == "/api/app" || p.starts_with("/api/app/") => Need::User,
+        (_, p) if p == "/api/programmi" || p.starts_with("/api/programmi/") => Need::User,
         _ => Need::Admin,
     }
 }
@@ -754,6 +757,11 @@ fn handle(
             None => auth_error("401 Unauthorized", p, "accesso richiesto"),
         },
         (m, p) if p == "/api/utenti" || p.starts_with("/api/utenti/") => out(crate::accessi::admin(m, p, body)),
+        // Programmi che girano nel sistema (WebAssembly).
+        (m, p) if p == "/api/programmi" || p.starts_with("/api/programmi/") => match &ctx.who {
+            Some(w) => out(crate::programmi::api(w, m, p, body, actions)),
+            None => auth_error("401 Unauthorized", p, "accesso richiesto"),
+        },
         // App create dall'AI.
         (m, p) if p == "/api/app" || p.starts_with("/api/app/") => match &ctx.who {
             Some(w) => out(crate::app::api(w, m, p, query, body, actions)),

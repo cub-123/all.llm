@@ -62,6 +62,23 @@ pub fn en(it: &str) -> Option<String> {
         "il modello non ha scritto una pagina HTML" => "the model did not write an HTML page",
         "app oltre 512 KiB" => "app over 512 KiB",
         "app eliminata nel frattempo" => "app deleted in the meantime",
+        // Programmi.
+        "programma non trovato" => "program not found",
+        "programma eliminato nel frattempo" => "program deleted in the meantime",
+        "il programma lo può cambiare chi l'ha creato o un amministratore" => "only the program's creator or an administrator can change it",
+        "il modello sta già scrivendo un programma: aspetta che finisca" => "the model is already writing a program: wait until it finishes",
+        "nessun modello caricato: caricane uno per creare o modificare i programmi" => "no model loaded: load one to create or change programs",
+        "descrivi il programma da creare (al massimo 4000 caratteri, nome al massimo 100)" => "describe the program to create (at most 4000 characters, name at most 100)",
+        "troppi programmi (al massimo 100): eliminane qualcuno" => "too many programs (at most 100): delete some",
+        "pianificazione non valida" => "invalid schedule",
+        "sorgente mancante o oltre 128 KiB" => "source missing or over 128 KiB",
+        "programma oltre 128 KiB" => "program over 128 KiB",
+        "nome troppo lungo (al massimo 100 caratteri)" => "name too long (at most 100 characters)",
+        "il modello non ha scritto codice WAT" => "the model did not write WAT code",
+        "richiesta dei programmi non riconosciuta" => "unrecognized programs request",
+        "il programma ha superato il limite di calcolo per un'esecuzione (ciclo infinito?)" => "the program exceeded the compute limit for one run (infinite loop?)",
+        "il programma ha eseguito unreachable" => "the program executed unreachable",
+        "il programma deve esportare una funzione \"run\" senza parametri né risultati" => "the program must export a \"run\" function without parameters or results",
         // Modelli, scaricamenti e sistema.
         "file non trovato: scaricalo prima" => "file not found: download it first",
         "c'è già un download in corso" => "a download is already in progress",
@@ -127,6 +144,16 @@ fn dynamic(it: &str) -> Option<String> {
     }
     if let Some(rest) = it.strip_prefix("SHA-256 diverso da quello atteso (") {
         return Some(format!("SHA-256 different from the expected one ({}", rest.replace(" invece di ", " instead of ")));
+    }
+    if let Some(rest) = it.strip_prefix("il codice del modello non si assembla dopo ") {
+        // "N tentativi: errore"
+        return Some(format!("the model's code does not assemble after {}", rest.replacen(" tentativi: ", " attempts: ", 1)));
+    }
+    if let Some(rest) = it.strip_prefix("modulo non valido: ") {
+        return Some(format!("invalid module: {}", rest));
+    }
+    if let Some(rest) = it.strip_prefix("accesso fuori dalla memoria del programma (") {
+        return Some(format!("access outside the program's memory ({}", rest));
     }
     if let Some(rest) = it.strip_prefix("il modello non ha risposto: ") {
         return Some(format!("the model did not answer: {}", rest));

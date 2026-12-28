@@ -153,6 +153,22 @@
       <button id="appnew" data-en="Create the app">Crea l'app</button>
     </form>
   </section>
+  <section class="wide"><h2><span data-en="Programs running in the system">Programmi che girano nel sistema</span><span id="progstato" class="dim" style="text-transform:none;letter-spacing:0"></span></h2>
+    <div id="proglist" class="dim">-</div>
+    <form id="progform" style="margin-top:10px;flex-wrap:wrap">
+      <textarea id="progdesc" rows="2" style="min-width:300px" placeholder="Descrivi il programma: per esempio «chiedi al modello tre idee per la giornata» o «conta quante volte viene eseguito». Lo scrive il modello caricato (WebAssembly) e gira dentro all.llm, anche senza la pagina aperta." data-en-ph="Describe the program: for example “ask the model for three ideas for the day” or “count how many times it runs”. The loaded model writes it (WebAssembly) and it runs inside all.llm, even without the page open."></textarea>
+      <div style="display:flex;flex-direction:column;gap:6px">
+        <select id="progpiano">
+          <option value="manuale" data-en="on request">a richiesta</option>
+          <option value="15" data-en="every 15 minutes">ogni 15 minuti</option>
+          <option value="60" data-en="every hour">ogni ora</option>
+          <option value="giorno" data-en="every day at…">ogni giorno alle…</option>
+        </select>
+        <input type="time" id="progora" value="08:00" hidden>
+        <button id="prognew" data-en="Create the program">Crea il programma</button>
+      </div>
+    </form>
+  </section>
   <section class="wide"><h2><span data-en="Models">Modelli</span><span id="fit" class="dim" style="text-transform:none;letter-spacing:0"></span></h2>
     <div class="tabs admin-only"><button class="tab on" data-t="ol">Ollama</button><button class="tab" data-t="hf">Hugging Face</button><button class="tab" data-t="url" data-en="URL">Indirizzo</button></div>
     <div id="t-hf" class="admin-only" hidden>
@@ -819,10 +835,93 @@ window.addEventListener('message', async e => {
   } catch (err) { send({ok: false, error: String(err.message || err)}); }
 });
 
+// --- Programmi che girano nel sistema (WebAssembly) ---
+let progJob = null, progPoll = null, progOpen = '';
+// Orari giornalieri: il kernel conta in minuti UTC, la pagina mostra l'ora locale.
+const utcToLocal = m => new Date(Date.UTC(2026, 0, 1, Math.floor(m / 60), m % 60)).toLocaleTimeString(T('it-IT', 'en-GB'), {hour: '2-digit', minute: '2-digit'});
+const localToUtc = hhmm => { const [h, m] = hhmm.split(':').map(Number); const d = new Date(); d.setHours(h, m, 0, 0); return d.getUTCHours() * 60 + d.getUTCMinutes(); };
+function pianoTesto(pi) {
+  if (pi.tipo === 'ogni') return pi.minuti % 60 === 0 && pi.minuti >= 60 ? T('ogni ' + (pi.minuti / 60 === 1 ? 'ora' : pi.minuti / 60 + ' ore'), 'every ' + (pi.minuti / 60 === 1 ? 'hour' : pi.minuti / 60 + ' hours')) : T('ogni ' + pi.minuti + ' min', 'every ' + pi.minuti + ' min');
+  if (pi.tipo === 'giorno') return T('ogni giorno alle ', 'every day at ') + utcToLocal(pi.minuti);
+  return T('a richiesta', 'on request');
+}
+$('progpiano').onchange = () => $('progora').hidden = $('progpiano').value !== 'giorno';
+function pianoScelto() {
+  const v = $('progpiano').value;
+  if (v === 'manuale') return {tipo: 'manuale'};
+  if (v === 'giorno') return {tipo: 'giorno', minuti: localToUtc($('progora').value || '08:00')};
+  return {tipo: 'ogni', minuti: +v};
+}
+async function programmi() {
+  let j; try { const r = await fetch('/api/programmi'); if (!r.ok) return; j = await r.json(); } catch (e) { return; }
+  const L = j.lavoro;
+  progJob = L && L.in_corso ? L : null;
+  $('progstato').innerHTML = L ? (L.in_corso ? T('il modello sta scrivendo il programma (', 'the model is writing the program (') + L.token + ' token' + (L.tentativo > 1 ? T(', tentativo ', ', attempt ') + L.tentativo : '') + ')…'
+    : '<span class="' + (L.ok ? 'ok' : 'warn') + '">' + esc(K(L, 'esito')) + '</span>') : (j.ssd ? '' : T('senza SSD i programmi restano fino al riavvio', 'without an SSD, programs last until the next reboot'));
+  $('prognew').disabled = !!progJob || !j.modello;
+  $('prognew').title = j.modello ? '' : T('carica prima un modello', 'load a model first');
+  $('proglist').innerHTML = j.programmi.length ? '<table class="list">' + j.programmi.map(p => {
+    const u = p.ultimo, id = esc(p.id);
+    const stato = u ? quando(u.quando) + ' · ' + (u.ok ? '<span class="ok">' + T('ok', 'ok') + '</span>' : '<span class="warn">' + esc(K(u, 'errore')) + '</span>') +
+      (u.domande ? ' · ' + u.domande + (u.domande === 1 ? T(' domanda al modello', ' model question') : T(' domande al modello', ' model questions')) : '') : T('mai eseguito', 'never run');
+    const prossimo = p.attivo && p.prossimo ? ' · ' + T('prossima: ', 'next: ') + quando(p.prossimo) : (p.attivo ? '' : ' · <span class="warn">' + T('disattivato', 'disabled') + '</span>');
+    return '<tr><td><b>' + esc(p.nome) + '</b> <span class="tag">' + esc(pianoTesto(p.piano)) + '</span><br><small>' + esc(p.descrizione) + '</small><br><small class="dim">' + stato + prossimo + '</small>' +
+      (u && u.risultato ? '<pre>' + esc(u.risultato) + '</pre>' : '') + '</td><td class="r">' +
+      '<button class="sec" onclick="progEsegui(\'' + id + '\')">' + T('Esegui ora', 'Run now') + '</button> ' +
+      '<button class="sec" onclick="progCodice(\'' + id + '\')">' + T('Codice e registro', 'Code and log') + '</button> ' +
+      '<button class="sec" onclick="progAttiva(\'' + id + '\',' + !p.attivo + ')">' + (p.attivo ? T('Disattiva', 'Disable') : T('Attiva', 'Enable')) + '</button> ' +
+      '<button class="sec" onclick="progElimina(\'' + id + '\')">' + T('Elimina', 'Delete') + '</button></td></tr>' +
+      '<tr class="sub"><td colspan="2" id="progdet-' + id + '"></td></tr>';
+  }).join('') + '</table>' : '<span class="dim">' + T('Nessun programma: descrivine uno qui sotto e lo scrive il modello caricato.', 'No programs yet: describe one below and the loaded model writes it.') + '</span>';
+  if (progOpen) progCodice(progOpen, true);
+  clearTimeout(progPoll);
+  progPoll = setTimeout(programmi, progJob ? 1500 : 8000);
+}
+async function progEsegui(id) {
+  const r = await post('/api/programmi/' + encodeURIComponent(id) + '/esegui', {}); const j = await r.json().catch(() => ({}));
+  if (!r.ok) { alert(errOf(j, r)); return; }
+  setTimeout(programmi, 1200);
+}
+async function progCodice(id, refresh) {
+  const cell = $('progdet-' + id); if (!cell) return;
+  if (!refresh && progOpen === id) { progOpen = ''; cell.innerHTML = ''; return; }
+  const r = await fetch('/api/programmi/' + encodeURIComponent(id)); const j = await r.json().catch(() => ({}));
+  if (!r.ok) { cell.innerHTML = '<span class="warn">' + esc(errOf(j, r)) + '</span>'; return; }
+  progOpen = id;
+  cell.innerHTML = '<small class="dim">' + T('Registro dell\'ultima esecuzione', 'Log of the last run') + '</small><pre>' + esc(j.registro || T('(vuoto)', '(empty)')) + '</pre>' +
+    '<small class="dim">' + T('Codice (WebAssembly in formato testo, versione ', 'Code (WebAssembly text format, version ') + j.programma.versione + ')</small><pre>' + esc(j.sorgente) + '</pre>' +
+    '<form onsubmit="progModifica(event, \'' + esc(id) + '\')" style="flex-wrap:wrap"><input id="progchg" placeholder="' + T('Cosa cambiare? Il modello riscrive il programma', 'What should change? The model rewrites the program') + '"><button>' + T('Modifica', 'Change') + '</button></form>';
+}
+async function progModifica(e, id) {
+  e.preventDefault(); const q = $('progchg').value.trim(); if (!q) return;
+  const r = await post('/api/programmi/' + encodeURIComponent(id) + '/modifica', {richiesta: q}); const j = await r.json().catch(() => ({}));
+  if (!r.ok) { alert(errOf(j, r)); return; }
+  programmi();
+}
+async function progAttiva(id, on) {
+  const r = await post('/api/programmi/' + encodeURIComponent(id) + '/impostazioni', {attivo: on}); const j = await r.json().catch(() => ({}));
+  if (!r.ok) alert(errOf(j, r));
+  programmi();
+}
+async function progElimina(id) {
+  if (!confirm(T('Eliminare il programma e i suoi dati?', 'Delete the program and its data?'))) return;
+  const r = await post('/api/programmi/' + encodeURIComponent(id) + '/elimina', {}); const j = await r.json().catch(() => ({}));
+  if (!r.ok) alert(errOf(j, r));
+  if (progOpen === id) progOpen = '';
+  programmi();
+}
+$('progform').onsubmit = async e => {
+  e.preventDefault(); const d = $('progdesc').value.trim(); if (!d) return;
+  const r = await post('/api/programmi', {descrizione: d, piano: pianoScelto()}); const j = await r.json().catch(() => ({}));
+  if (!r.ok) { alert(errOf(j, r)); return; }
+  $('progdesc').value = ''; programmi();
+};
+
 const timer = setInterval(aggiorna, 1500);
 accesso().then(() => {
   aggiorna(); if (isAdmin()) ollama();
   apps();
+  programmi();
   // #app=id: apre subito l'app.
   if (location.hash.startsWith('#app=')) apriApp(decodeURIComponent(location.hash.slice(5)));
   // Collegamenti diretti: #configura (procedura dell'accesso), #account (chiavi e password).
