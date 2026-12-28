@@ -278,6 +278,7 @@ grep -q "Kernel avviato dal posto A (definitivo)" "$log" || fail "dopo il nuovo 
 if [ -n "$sb" ]; then
     st=$(curl -sf --max-time 5 "$api/api/sistema") || fail "API /api/sistema"
     grep -q '"pronti":true' <<<"$st" || fail "firme dei kernel installati non coerenti: $st"
+    grep -q '"nella_db":true' <<<"$st" || fail "certificato del kernel di base non trovato nella db del firmware: $st"
 fi
 echo "quit" | socat - "UNIX-CONNECT:$mon" >/dev/null 2>&1 || true
 wait "$qpid" 2>/dev/null || true

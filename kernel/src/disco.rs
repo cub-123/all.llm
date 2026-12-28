@@ -926,12 +926,16 @@ fn update_signatures() {
     let sc = [cert(&slots[0]), cert(&slots[1])];
     let name = |c: &Option<Vec<u8>>| c.as_ref().map_or(String::from("null"), |c| format!("\"{}\"", crate::net::http::json_escape(&crate::secureboot::cert_name(c))));
     let ready = bc.is_some() && (slots[0].is_none() || sc[0] == bc);
+    // Il certificato del kernel di base è nella lista db del firmware: Secure Boot si può
+    // accendere (con Secure Boot attivo è vero per forza).
+    let in_db = bc.as_ref().is_some_and(|c| crate::secureboot::in_db(c));
     *SIGNATURES.lock() = format!(
-        "{{\"base\":{},\"a\":{},\"b\":{},\"pronti\":{}}}",
+        "{{\"base\":{},\"a\":{},\"b\":{},\"pronti\":{},\"nella_db\":{}}}",
         if base.is_some() { name(&bc) } else { String::from("null") },
         if slots[0].is_some() { name(&sc[0]) } else { String::from("null") },
         if slots[1].is_some() { name(&sc[1]) } else { String::from("null") },
-        ready
+        ready,
+        in_db
     );
 }
 

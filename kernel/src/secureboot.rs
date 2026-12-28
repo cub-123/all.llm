@@ -8,14 +8,63 @@
 //! (`disco::check_signature`).
 
 use alloc::string::String;
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU8, Ordering};
+use spin::Mutex;
 
 /// 0 sconosciuto (nessun firmware UEFI letto), 1 spento, 2 attivo, 3 modo di configurazione
 /// (nessuna chiave: il firmware non verifica niente).
 static STATE: AtomicU8 = AtomicU8::new(0);
 
-/// Legge le variabili `SecureBoot` e `SetupMode`. Prima di ExitBootServices.
+/// Certificati X.509 della lista `db` del firmware (DER), letti all'avvio.
+static DB: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+
+/// Variabili `db` e `dbx` (EFI_IMAGE_SECURITY_DATABASE_GUID).
+const IMAGE_SECURITY_DB: crate::efi::Guid = crate::efi::Guid::new(0xd719b2cb, 0x3d3a, 0x4596, [0xa3, 0xbc, 0xda, 0xd0, 0x0e, 0x67, 0x65, 0x6f]);
+/// Tipo EFI_CERT_X509_GUID (a5c059a1-94e4-4aa7-87b5-ab155c2bf072) come byte.
+const CERT_X509: [u8; 16] = [0xa1, 0x59, 0xc0, 0xa5, 0xe4, 0x94, 0xa7, 0x4a, 0x87, 0xb5, 0xab, 0x15, 0x5c, 0x2b, 0xf0, 0x72];
+
+/// Voci di una variabile di firme (EFI_SIGNATURE_LIST una dopo l'altra): certificati X.509
+/// (DER) e numero delle altre voci (impronte).
+fn signature_lists(v: &[u8]) -> (Vec<Vec<u8>>, usize) {
+    let (mut certs, mut other) = (Vec::new(), 0);
+    let mut p = 0;
+    while p + 28 <= v.len() {
+        let u32_at = |o: usize| u32::from_le_bytes([v[o], v[o + 1], v[o + 2], v[o + 3]]) as usize;
+        let (list, hdr, size) = (u32_at(p + 16), u32_at(p + 20), u32_at(p + 24));
+        if list < 28 + hdr || p + list > v.len() || size <= 16 {
+            break;
+        }
+        let x509 = v[p..p + 16] == CERT_X509;
+        let mut q = p + 28 + hdr;
+        while q + size <= p + list {
+            if x509 {
+                certs.push(v[q + 16..q + size].to_vec());
+            } else {
+                other += 1;
+            }
+            q += size;
+        }
+        p += list;
+    }
+    (certs, other)
+}
+
+/// Il certificato `cert` è nella lista `db` del firmware (letta all'avvio).
+pub fn in_db(cert: &[u8]) -> bool {
+    DB.lock().iter().any(|c| c.as_slice() == cert)
+}
+
+/// Legge le variabili `SecureBoot` e `SetupMode` e la lista `db`, che scrive nel registro.
+/// Prima di ExitBootServices.
 pub fn read_state() {
+    let db = crate::efi::get_variable("db", &IMAGE_SECURITY_DB).unwrap_or_default();
+    let (certs, hashes) = signature_lists(&db);
+    let names: Vec<String> = certs.iter().map(|c| cert_name(c)).collect();
+    if !db.is_empty() {
+        crate::info!("Firme autorizzate dal firmware (db): {} certificati ({}), {} impronte", certs.len(), names.join("; "), hashes);
+    }
+    *DB.lock() = certs;
     let var = |n: &str| crate::efi::get_variable(n, &crate::efi::GLOBAL_VARIABLE_GUID).and_then(|v| v.first().copied());
     let st = match (var("SecureBoot"), var("SetupMode")) {
         (_, Some(1)) => 3,
