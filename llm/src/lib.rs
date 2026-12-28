@@ -38,6 +38,8 @@ mod tests;
 pub enum Simd {
     Scalar,
     Avx2,
+    /// AVX-512 F, BW, VL e VNNI (Zen 4, Ice Lake e successivi): comprende AVX2.
+    Avx512,
 }
 
 /// Esecuzione in parallelo fornita dal chiamante: `run(f)` deve chiamare

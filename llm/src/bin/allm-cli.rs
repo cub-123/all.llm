@@ -133,6 +133,47 @@ fn main() {
     } else {
         Simd::Scalar
     };
+    // "--blocchi testo.txt [token] [thread]": domanda a blocchi (`forward_batch`) contro un
+    // token alla volta: logit identici al bit, e i tempi delle due strade.
+    if args[2] == "--blocchi" {
+        use allm_llm::model::{Input, Model, State, CPU_BATCH};
+        let text = std::fs::read_to_string(&args[3]).expect("lettura del testo");
+        let n: usize = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(100);
+        let th: usize = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(8);
+        let mut ids = tk.encode(&text, tk.add_bos);
+        ids.truncate(n);
+        let m = Model::load(&g).expect("modello non supportato");
+        let par = allm_llm::StdThreads(th);
+        let mut a = State::new(&m.cfg, ids.len() + 8, th);
+        let t0 = std::time::Instant::now();
+        for &t in &ids {
+            m.forward(&mut a, t, &par, simd).expect("passo");
+        }
+        let ta = t0.elapsed().as_secs_f64();
+        let mut b = State::new(&m.cfg, ids.len() + 8, th);
+        let t0 = std::time::Instant::now();
+        for chunk in ids.chunks(CPU_BATCH) {
+            let inputs: Vec<Input> = chunk.iter().map(|&t| Input::Token(t)).collect();
+            m.forward_batch(&mut b, &inputs, m.cfg.n_layer, true, &par, simd).expect("blocco");
+        }
+        let tb = t0.elapsed().as_secs_f64();
+        let diff = a.logits.iter().zip(&b.logits).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+        println!(
+            "{} token, {} thread: un token alla volta {:.2} s ({:.1} token/s), a blocchi da {} {:.2} s ({:.1} token/s); logit {}",
+            ids.len(),
+            th,
+            ta,
+            ids.len() as f64 / ta,
+            CPU_BATCH,
+            tb,
+            ids.len() as f64 / tb,
+            if a.logits == b.logits { String::from("identici") } else { format!("DIVERSI (differenza massima {})", diff) }
+        );
+        if a.logits != b.logits {
+            std::process::exit(1);
+        }
+        return;
+    }
     if g.get_str("general.architecture") == Some("qwen4exp") {
         if std::env::var("ALLM_TABELLA_DISCO").is_ok_and(|v| v == "1") {
             // Stesso file, ma senza la tabella fra le parti in memoria.

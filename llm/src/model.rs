@@ -7,7 +7,7 @@
 //! src/models/muse-glimmer.cpp di llama.cpp).
 
 use crate::gguf::Gguf;
-use crate::quant::{self, Scratch, Tensor};
+use crate::quant::{self, BatchScratch, Scratch, Tensor};
 use crate::{Parallel, Simd, SyncPtr};
 use alloc::format;
 use alloc::string::String;
@@ -293,6 +293,28 @@ pub struct State {
     hb2: Vec<f32>,
     pub logits: Vec<f32>,
     scratch: Scratch,
+    threads: usize,
+    /// Buffer della domanda a blocchi (`Model::forward_batch`), allocati al primo blocco.
+    batch: Option<alloc::boxed::Box<BatchBufs>>,
+}
+
+/// Token per blocco della domanda sulla CPU: ogni riga di pesi letta dalla memoria si usa per
+/// tutti i token del blocco.
+pub const CPU_BATCH: usize = 32;
+
+/// Buffer di un blocco di `CPU_BATCH` token (un vettore dopo l'altro).
+struct BatchBufs {
+    x: Vec<f32>,
+    xb: Vec<f32>,
+    q: Vec<f32>,
+    k: Vec<f32>,
+    v: Vec<f32>,
+    att_out: Vec<f32>,
+    hb: Vec<f32>,
+    hb2: Vec<f32>,
+    /// Punteggi dell'attenzione: una riga da (teste per testa KV) × `ctx` per thread.
+    att: Vec<f32>,
+    scratch: BatchScratch,
 }
 
 impl State {
@@ -331,7 +353,41 @@ impl State {
             hb2: vec![0.0; cfg.n_ff],
             logits: vec![0.0; cfg.n_vocab],
             scratch: Scratch::new(max_cols, threads.max(1)),
+            threads: threads.max(1),
+            batch: None,
         }
+    }
+
+    fn batch_bufs(&mut self, cfg: &Config) -> &mut BatchBufs {
+        let nb = CPU_BATCH;
+        let qd = cfg.n_head * cfg.head_dim;
+        let kv = cfg.n_head_kv * cfg.head_dim;
+        let (ctx, threads) = (self.ctx, self.threads);
+        self.batch.get_or_insert_with(|| {
+            alloc::boxed::Box::new(BatchBufs {
+                x: vec![0.0; nb * cfg.n_embd],
+                xb: vec![0.0; nb * cfg.n_embd.max(qd)],
+                q: vec![0.0; nb * qd],
+                k: vec![0.0; nb * kv],
+                v: vec![0.0; nb * kv],
+                att_out: vec![0.0; nb * qd],
+                hb: vec![0.0; nb * cfg.n_ff],
+                hb2: vec![0.0; nb * cfg.n_ff],
+                att: vec![0.0; threads * (cfg.n_head / cfg.n_head_kv) * ctx],
+                scratch: BatchScratch::new(cfg.n_embd.max(cfg.n_ff).max(qd), nb, threads),
+            })
+        })
+    }
+
+    /// Stati residui dei token `a..b` dell'ultimo blocco, uno dopo l'altro.
+    pub fn batch_hidden_all(&self, a: usize, b: usize, n_embd: usize) -> &[f32] {
+        self.batch.as_ref().map_or(&[][..], |bb| &bb.x[a * n_embd..b * n_embd])
+    }
+
+    /// Stato residuo del token `t` dell'ultimo blocco (`Model::forward_batch`), per i motori
+    /// misti che continuano sulla GPU.
+    pub fn batch_hidden(&self, t: usize, n_embd: usize) -> &[f32] {
+        self.batch.as_ref().map_or(&[][..], |b| &b.x[t * n_embd..(t + 1) * n_embd])
     }
 
     /// Stato residuo dopo `Model::forward_head` (ingresso degli strati successivi).
@@ -526,6 +582,112 @@ pub enum Input<'a> {
     Embd(&'a [f32]),
 }
 
+/// Attenzione di un token per `g` teste di Q che condividono la stessa testa KV: punteggi
+/// sulle posizioni `p0..=pos` (chiave della posizione `ti` in `kc[off + ti·kv_dim..]`, f16),
+/// softmax e somma pesata dei V. `q` e `out` sono g × hd, `att` una riga di lavoro (g × posizioni).
+/// Ogni testa fa la stessa sequenza di operazioni qualunque sia `g`: raggruppare le teste
+/// (la riga di K e V si converte una volta per il gruppo) non cambia i risultati.
+#[allow(clippy::too_many_arguments)]
+fn attend(simd: Simd, q: &[f32], g: usize, hd: usize, kc: &[u16], vc: &[u16], off: usize, kv_dim: usize, p0: usize, pos: usize, scale: f32, att: &mut [f32], out: &mut [f32]) {
+    let n = pos + 1 - p0;
+    #[cfg(target_arch = "x86_64")]
+    if simd != Simd::Scalar && hd % 8 == 0 {
+        unsafe { attend_avx2(q, g, hd, kc, vc, off, kv_dim, p0, n, scale, att, out) };
+        return;
+    }
+    for h in 0..g {
+        let qh = &q[h * hd..(h + 1) * hd];
+        let a = &mut att[h * n..(h + 1) * n];
+        let mut max = f32::NEG_INFINITY;
+        for (i, at) in a.iter_mut().enumerate() {
+            let ko = off + (p0 + i) * kv_dim;
+            let mut s = 0.0;
+            for d in 0..hd {
+                s += qh[d] * quant::f16_fast(kc[ko + d]);
+            }
+            *at = s * scale;
+            max = max.max(*at);
+        }
+        let mut sum = 0.0;
+        for at in a.iter_mut() {
+            *at = exp(*at - max);
+            sum += *at;
+        }
+        let o = &mut out[h * hd..(h + 1) * hd];
+        o.fill(0.0);
+        for (i, at) in a.iter().enumerate() {
+            let w = at / sum;
+            let vo = off + (p0 + i) * kv_dim;
+            for d in 0..hd {
+                o[d] += w * quant::f16_fast(vc[vo + d]);
+            }
+        }
+    }
+}
+
+/// `attend` con F16C e FMA: righe di K e V convertite 8 valori alla volta, una volta per gruppo
+/// di al massimo 4 teste.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn attend_avx2(q: &[f32], g: usize, hd: usize, kc: &[u16], vc: &[u16], off: usize, kv_dim: usize, p0: usize, n: usize, scale: f32, att: &mut [f32], out: &mut [f32]) {
+    use core::arch::x86_64::*;
+    unsafe {
+        assert!(q.len() >= g * hd && out.len() >= g * hd && att.len() >= g * n && kc.len() >= off + (p0 + n - 1) * kv_dim + hd && vc.len() >= off + (p0 + n - 1) * kv_dim + hd);
+        let hsum = |v: __m256| {
+            let s = _mm_add_ps(_mm256_extractf128_ps(v, 1), _mm256_castps256_ps128(v));
+            let s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+            _mm_cvtss_f32(_mm_add_ss(s, _mm_shuffle_ps(s, s, 1)))
+        };
+        let (qp, kp, vp, ap, op) = (q.as_ptr(), kc.as_ptr(), vc.as_ptr(), att.as_mut_ptr(), out.as_mut_ptr());
+        let mut h0 = 0;
+        while h0 < g {
+            let gh = (g - h0).min(4);
+            // Punteggi.
+            for i in 0..n {
+                let kr = kp.add(off + (p0 + i) * kv_dim);
+                let mut acc = [_mm256_setzero_ps(); 4];
+                for c in (0..hd).step_by(8) {
+                    let kf = _mm256_cvtph_ps(_mm_loadu_si128(kr.add(c) as *const __m128i));
+                    for j in 0..gh {
+                        acc[j] = _mm256_fmadd_ps(_mm256_loadu_ps(qp.add((h0 + j) * hd + c)), kf, acc[j]);
+                    }
+                }
+                for j in 0..gh {
+                    *ap.add((h0 + j) * n + i) = hsum(acc[j]) * scale;
+                }
+            }
+            // Softmax, come nel codice scalare.
+            for j in 0..gh {
+                let a = core::slice::from_raw_parts_mut(ap.add((h0 + j) * n), n);
+                let max = a.iter().fold(f32::NEG_INFINITY, |m, v| m.max(*v));
+                let mut sum = 0.0;
+                for at in a.iter_mut() {
+                    *at = exp(*at - max);
+                    sum += *at;
+                }
+                for at in a.iter_mut() {
+                    *at /= sum;
+                }
+            }
+            // Somma pesata dei V, 8 valori alla volta.
+            for c in (0..hd).step_by(8) {
+                let mut acc = [_mm256_setzero_ps(); 4];
+                for i in 0..n {
+                    let vf = _mm256_cvtph_ps(_mm_loadu_si128(vp.add(off + (p0 + i) * kv_dim + c) as *const __m128i));
+                    for j in 0..gh {
+                        acc[j] = _mm256_fmadd_ps(_mm256_set1_ps(*ap.add((h0 + j) * n + i)), vf, acc[j]);
+                    }
+                }
+                for j in 0..gh {
+                    _mm256_storeu_ps(op.add((h0 + j) * hd + c), acc[j]);
+                }
+            }
+            h0 += gh;
+        }
+    }
+}
+
 impl Model<'_> {
     /// Elabora un token alla posizione `st.pos` e lascia i logit in `st.logits`.
     pub fn forward(&self, st: &mut State, token: u32, par: &dyn Parallel, simd: Simd) -> Result<(), String> {
@@ -630,36 +792,10 @@ impl Model<'_> {
             par.run(&|t| {
                 let (att, out) = (att, out);
                 for h in t * per..((t + 1) * per).min(c.n_head) {
-                    let qh = &q[h * c.head_dim..(h + 1) * c.head_dim];
-                    let kvh = h / group;
+                    let hd = c.head_dim;
                     let a = unsafe { core::slice::from_raw_parts_mut(att.0.add(h * ctx), pos + 1 - p0) };
-                    let mut max = f32::NEG_INFINITY;
-                    for (ti, at) in a.iter_mut().enumerate() {
-                        let ti = ti + p0;
-                        let ko = base + ti * kv_dim + kvh * c.head_dim;
-                        let kh = &kc[ko..ko + c.head_dim];
-                        let mut s = 0.0;
-                        for d in 0..c.head_dim {
-                            s += qh[d] * quant::f16_fast(kh[d]);
-                        }
-                        *at = s * scale;
-                        max = max.max(*at);
-                    }
-                    let mut sum = 0.0;
-                    for at in a.iter_mut() {
-                        *at = exp(*at - max);
-                        sum += *at;
-                    }
-                    let o = unsafe { core::slice::from_raw_parts_mut(out.0.add(h * c.head_dim), c.head_dim) };
-                    o.fill(0.0);
-                    for (ti, at) in a.iter().enumerate() {
-                        let ti = ti + p0;
-                        let w = at / sum;
-                        let vo = base + ti * kv_dim + kvh * c.head_dim;
-                        for d in 0..c.head_dim {
-                            o[d] += w * quant::f16_fast(vc[vo + d]);
-                        }
-                    }
+                    let o = unsafe { core::slice::from_raw_parts_mut(out.0.add(h * hd), hd) };
+                    attend(simd, &q[h * hd..(h + 1) * hd], 1, hd, kc, vc, base + (h / group) * hd, kv_dim, p0, pos, scale, a, o);
                 }
             });
             // Gate sigmoide dall'ingresso normalizzato dell'attenzione (ancora in xb).
@@ -694,6 +830,181 @@ impl Model<'_> {
             }
         }
         st.pos += 1;
+        Ok(())
+    }
+}
+
+impl Model<'_> {
+    /// Domanda a blocchi sulla CPU: embedding e primi `n` strati per i token `inputs` (al
+    /// massimo `CPU_BATCH`) dalla posizione `st.pos`, che avanza. Ogni prodotto legge i pesi una
+    /// volta per tutto il blocco (`quant::matmul_tokens`); stessi conti di `forward_head_in`
+    /// token per token, quindi stessi risultati. Lo stato residuo dell'ultimo token resta in
+    /// `st.x` (quelli di tutti in `State::batch_hidden`); con `logits` (e tutti gli strati)
+    /// anche i logit dell'ultimo token, gli unici che servono alla fine della domanda.
+    pub fn forward_batch(&self, st: &mut State, inputs: &[Input], n: usize, logits: bool, par: &dyn Parallel, simd: Simd) -> Result<(), String> {
+        let c = &self.cfg;
+        let nb = inputs.len();
+        if nb == 0 {
+            return Ok(());
+        }
+        if nb > CPU_BATCH {
+            return Err(format!("blocco di {} token (al massimo {})", nb, CPU_BATCH));
+        }
+        if st.pos + nb > st.ctx {
+            return Err(String::from("contesto pieno"));
+        }
+        if n > st.kv_layers {
+            return Err(format!("cache KV della CPU solo per {} strati su {}", st.kv_layers, n));
+        }
+        let (e, pos0) = (c.n_embd, st.pos);
+        let kv_dim = c.n_head_kv * c.head_dim;
+        let q_dim = c.n_head * c.head_dim;
+        let ctx = st.ctx;
+        let threads = par.threads().max(1);
+        if threads > st.threads {
+            return Err(format!("{} thread, lo stato ne prevede {}", threads, st.threads));
+        }
+        // I buffer del blocco escono da `st` per poter usare insieme la cache KV.
+        st.batch_bufs(c);
+        let mut b = st.batch.take().expect("buffer del blocco");
+        let res = (|| -> Result<(), String> {
+            for (t, input) in inputs.iter().enumerate() {
+                let x = &mut b.x[t * e..(t + 1) * e];
+                match *input {
+                    Input::Token(token) => {
+                        if token as usize >= c.n_vocab {
+                            return Err(String::from("token fuori dal vocabolario"));
+                        }
+                        self.tok_embd.dequant_row(token as usize, x);
+                    }
+                    Input::Embd(v) => {
+                        if v.len() != e {
+                            return Err(format!("vettore d'ingresso di {} valori invece di {}", v.len(), e));
+                        }
+                        x.copy_from_slice(v);
+                    }
+                }
+                if c.embd_norm {
+                    let ss = x.iter().map(|v| v * v).sum::<f32>() / e as f32;
+                    let s = 1.0 / libm_sqrt(ss + c.rms_eps);
+                    for v in x.iter_mut() {
+                        *v *= s;
+                    }
+                }
+            }
+            let mm = |w: &Tensor, x: &[f32], y: &mut [f32], s: &mut BatchScratch| quant::matmul_tokens(par, simd, w, x, nb, y, s);
+            for (l, layer) in self.layers.iter().enumerate().take(n) {
+                for t in 0..nb {
+                    rmsnorm(&mut b.xb[t * e..(t + 1) * e], &b.x[t * e..(t + 1) * e], &layer.attn_norm, c.rms_eps);
+                }
+                mm(&layer.wq, &b.xb[..nb * e], &mut b.q[..nb * q_dim], &mut b.scratch);
+                mm(&layer.wk, &b.xb[..nb * e], &mut b.k[..nb * kv_dim], &mut b.scratch);
+                mm(&layer.wv, &b.xb[..nb * e], &mut b.v[..nb * kv_dim], &mut b.scratch);
+                for t in 0..nb {
+                    let pos = pos0 + t;
+                    let (q, k, v) = (&mut b.q[t * q_dim..(t + 1) * q_dim], &mut b.k[t * kv_dim..(t + 1) * kv_dim], &mut b.v[t * kv_dim..(t + 1) * kv_dim]);
+                    for (out, bias) in [(&mut *q, &layer.q_bias), (&mut *k, &layer.k_bias), (&mut *v, &layer.v_bias)] {
+                        if let Some(bv) = bias {
+                            for (o, bv) in out.iter_mut().zip(bv) {
+                                *o += bv;
+                            }
+                        }
+                    }
+                    if let Some(qn) = &layer.q_norm {
+                        for h in q.chunks_mut(c.head_dim) {
+                            rmsnorm_inplace(h, qn, c.rms_eps);
+                        }
+                    }
+                    if let Some(kn) = &layer.k_norm {
+                        for h in k.chunks_mut(c.head_dim) {
+                            rmsnorm_inplace(h, kn, c.rms_eps);
+                        }
+                    }
+                    if c.has_rope(l) {
+                        rope(q, c.n_head, c.head_dim, pos, c.rope_theta, c.rope, &c.rope_factors);
+                        rope(k, c.n_head_kv, c.head_dim, pos, c.rope_theta, c.rope, &c.rope_factors);
+                    }
+                    let base = l * ctx * kv_dim + pos * kv_dim;
+                    for i in 0..kv_dim {
+                        st.k_cache[base + i] = quant::f32_to_f16(k[i]);
+                        st.v_cache[base + i] = quant::f32_to_f16(v[i]);
+                    }
+                }
+
+                // Attenzione: coppie (token, testa KV) divise fra i thread, ognuno con la sua riga
+                // di punteggi; le teste di Q del gruppo insieme. Ogni token guarda la cache fino
+                // alla sua posizione.
+                let group = c.n_head / c.n_head_kv;
+                let scale = 1.0 / libm_sqrt(c.head_dim as f32);
+                let pairs = nb * c.n_head_kv;
+                let per = pairs.div_ceil(threads);
+                let base = l * ctx * kv_dim;
+                let (q, kc, vc) = (&b.q, &st.k_cache, &st.v_cache);
+                let att = SyncPtr(b.att.as_mut_ptr());
+                let att_row = group * ctx;
+                let out = SyncPtr(b.att_out.as_mut_ptr());
+                par.run(&|th| {
+                    let (att, out) = (att, out);
+                    for pi in th * per..((th + 1) * per).min(pairs) {
+                        let (t, kvh) = (pi / c.n_head_kv, pi % c.n_head_kv);
+                        let pos = pos0 + t;
+                        let p0 = c.first_pos(l, pos);
+                        let hd = c.head_dim;
+                        let h0 = kvh * group;
+                        let a = unsafe { core::slice::from_raw_parts_mut(att.0.add(th * att_row), group * (pos + 1 - p0)) };
+                        let o = unsafe { core::slice::from_raw_parts_mut(out.0.add(t * q_dim + h0 * hd), group * hd) };
+                        attend(simd, &q[t * q_dim + h0 * hd..t * q_dim + (h0 + group) * hd], group, hd, kc, vc, base + kvh * hd, kv_dim, p0, pos, scale, a, o);
+                    }
+                });
+                if let Some(gw) = &layer.attn_gate {
+                    mm(gw, &b.xb[..nb * e], &mut b.q[..nb * q_dim], &mut b.scratch);
+                    for i in 0..nb * q_dim {
+                        b.att_out[i] *= 1.0 / (1.0 + exp(-b.q[i]));
+                    }
+                }
+                mm(&layer.wo, &b.att_out[..nb * q_dim], &mut b.xb[..nb * e], &mut b.scratch);
+                for t in 0..nb {
+                    if let Some(pn) = &layer.attn_post_norm {
+                        rmsnorm_inplace(&mut b.xb[t * e..(t + 1) * e], pn, c.post_norm_eps);
+                    }
+                }
+                for i in 0..nb * e {
+                    b.x[i] += b.xb[i];
+                }
+
+                // MLP SwiGLU
+                for t in 0..nb {
+                    rmsnorm(&mut b.xb[t * e..(t + 1) * e], &b.x[t * e..(t + 1) * e], &layer.ffn_norm, c.rms_eps);
+                }
+                mm(&layer.w_gate, &b.xb[..nb * e], &mut b.hb[..nb * c.n_ff], &mut b.scratch);
+                mm(&layer.w_up, &b.xb[..nb * e], &mut b.hb2[..nb * c.n_ff], &mut b.scratch);
+                for i in 0..nb * c.n_ff {
+                    let g = b.hb[i];
+                    b.hb[i] = g / (1.0 + exp(-g)) * b.hb2[i];
+                }
+                mm(&layer.w_down, &b.hb[..nb * c.n_ff], &mut b.xb[..nb * e], &mut b.scratch);
+                for t in 0..nb {
+                    if let Some(pn) = &layer.ffn_post_norm {
+                        rmsnorm_inplace(&mut b.xb[t * e..(t + 1) * e], pn, c.post_norm_eps);
+                    }
+                }
+                for i in 0..nb * e {
+                    b.x[i] += b.xb[i];
+                }
+            }
+            Ok(())
+        })();
+        if res.is_ok() {
+            st.x.copy_from_slice(&b.x[(nb - 1) * e..nb * e]);
+            st.pos += nb;
+        }
+        st.batch = Some(b);
+        res?;
+        if logits && n == self.layers.len() {
+            rmsnorm_inplace(&mut st.x, &self.out_norm, c.rms_eps);
+            quant::matvec(par, simd, &self.output, &st.x, &mut st.logits, &mut st.scratch);
+            finish_logits(c, &mut st.logits);
+        }
         Ok(())
     }
 }

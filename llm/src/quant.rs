@@ -231,14 +231,19 @@ impl Q8Vec {
     }
 
     pub fn quantize(&mut self, x: &[f32]) {
-        for (b, blk) in x.chunks(32).enumerate() {
-            let amax = blk.iter().fold(0.0f32, |m, v| m.max(v.abs()));
-            let d = amax / 127.0;
-            let id = if d != 0.0 { 1.0 / d } else { 0.0 };
-            self.d[b] = f16_to_f32(f32_to_f16(d));
-            for (j, v) in blk.iter().enumerate() {
-                self.q[b * 32 + j] = round_half_away(v * id) as i8;
-            }
+        quantize_q8_0(x, &mut self.d, &mut self.q);
+    }
+}
+
+/// Quantizza `x` in Q8_0 (scale in `d`, una ogni 32 valori; valori in `q`).
+pub fn quantize_q8_0(x: &[f32], d: &mut [f32], q: &mut [i8]) {
+    for (b, blk) in x.chunks(32).enumerate() {
+        let amax = blk.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        let s = amax / 127.0;
+        let id = if s != 0.0 { 1.0 / s } else { 0.0 };
+        d[b] = f16_to_f32(f32_to_f16(s));
+        for (j, v) in blk.iter().enumerate() {
+            q[b * 32 + j] = round_half_away(v * id) as i8;
         }
     }
 }
@@ -270,45 +275,122 @@ fn dot_q8_0_scalar(w: &[u8], xd: &[f32], xq: &[i8]) -> f32 {
     sum
 }
 
+/// Una riga Q8_0 per T vettori Q8_0 (scale, valori): valore assoluto dei pesi calcolato una
+/// volta per blocco. Con AVX-512 VNNI `vpdpbusd` fa in un'istruzione le due di AVX2, con le
+/// stesse somme intere: risultati identici.
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma,f16c")]
-unsafe fn dot_q8_0_avx2(w: &[u8], xd: &[f32], xq: &[i8]) -> f32 {
-    use core::arch::x86_64::*;
-    unsafe {
-        let ones = _mm256_set1_epi16(1);
-        let mut acc = _mm256_setzero_ps();
-        let wp = w.as_ptr();
-        let xp = xq.as_ptr();
-        for b in 0..xd.len() {
+macro_rules! dot_q8_0_body {
+    ($w:expr, $xs:expr, $T:expr, $aw:ident, $sx:ident, $dot:expr) => {{
+        use core::arch::x86_64::*;
+        let mut acc = [_mm256_setzero_ps(); $T];
+        let wp = $w.as_ptr();
+        let nb = $xs[0].0.len();
+        for b in 0..nb {
             let blk = wp.add(b * 34);
             let h = core::ptr::read_unaligned(blk as *const u16);
             let dw = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(h as i32)));
-            let d = _mm256_set1_ps(dw * *xd.get_unchecked(b));
             let wq = _mm256_loadu_si256(blk.add(2) as *const __m256i);
-            let xv = _mm256_loadu_si256(xp.add(b * 32) as *const __m256i);
             // Prodotto di interi con segno: |w| (senza segno) per x con il segno di w.
-            let aw = _mm256_sign_epi8(wq, wq);
-            let sx = _mm256_sign_epi8(xv, wq);
-            let p16 = _mm256_maddubs_epi16(aw, sx);
-            let p32 = _mm256_madd_epi16(p16, ones);
-            acc = _mm256_fmadd_ps(d, _mm256_cvtepi32_ps(p32), acc);
+            let $aw = _mm256_sign_epi8(wq, wq);
+            for t in 0..$T {
+                let (xd, xq) = $xs[t];
+                let xv = _mm256_loadu_si256(xq.as_ptr().add(b * 32) as *const __m256i);
+                let $sx = _mm256_sign_epi8(xv, wq);
+                let p32 = $dot;
+                acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(dw * *xd.get_unchecked(b)), _mm256_cvtepi32_ps(p32), acc[t]);
+            }
         }
-        let hi = _mm256_extractf128_ps(acc, 1);
-        let lo = _mm256_castps256_ps128(acc);
-        let s = _mm_add_ps(hi, lo);
-        let s = _mm_add_ps(s, _mm_movehl_ps(s, s));
-        let s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
-        _mm_cvtss_f32(s)
+        core::array::from_fn(|t| {
+            let a = acc[t];
+            let s = _mm_add_ps(_mm256_extractf128_ps(a, 1), _mm256_castps256_ps128(a));
+            let s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+            let s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
+            _mm_cvtss_f32(s)
+        })
+    }};
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn dot_q8_0_avx2<const T: usize>(w: &[u8], xs: &[(&[f32], &[i8]); T]) -> [f32; T] {
+    unsafe {
+        use core::arch::x86_64::*;
+        let ones = _mm256_set1_epi16(1);
+        dot_q8_0_body!(w, xs, T, aw, sx, _mm256_madd_epi16(_mm256_maddubs_epi16(aw, sx), ones))
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,avx2,fma,f16c")]
+unsafe fn dot_q8_0_avx512<const T: usize>(w: &[u8], xs: &[(&[f32], &[i8]); T]) -> [f32; T] {
+    unsafe { dot_q8_0_body!(w, xs, T, aw, sx, _mm256_dpbusd_epi32(_mm256_setzero_si256(), aw, sx)) }
+}
+
+fn dot_q8_0_n<const T: usize>(simd: Simd, w: &[u8], xs: &[(&[f32], &[i8]); T]) -> [f32; T] {
+    match simd {
+        #[cfg(target_arch = "x86_64")]
+        Simd::Avx2 => unsafe { dot_q8_0_avx2(w, xs) },
+        #[cfg(target_arch = "x86_64")]
+        Simd::Avx512 => unsafe { dot_q8_0_avx512(w, xs) },
+        _ => core::array::from_fn(|t| dot_q8_0_scalar(w, xs[t].0, xs[t].1)),
     }
 }
 
 /// Prodotto di una riga Q8_0 per un vettore Q8_0 (`xd` scale, `xq` valori).
 pub fn dot_q8_0(simd: Simd, w: &[u8], xd: &[f32], xq: &[i8]) -> f32 {
-    match simd {
-        #[cfg(target_arch = "x86_64")]
-        Simd::Avx2 => unsafe { dot_q8_0_avx2(w, xd, xq) },
-        _ => dot_q8_0_scalar(w, xd, xq),
+    dot_q8_0_n::<1>(simd, w, &[(xd, xq)])[0]
+}
+
+/// Una riga Q8_0 per più vettori (a gruppi di 4), stessi conti di `dot_q8_0`.
+fn dot_q8_0_tokens(simd: Simd, w: &[u8], xs: &[(&[f32], &[i8])], out: &mut [f32]) {
+    let mut t = 0;
+    while t + 4 <= xs.len() {
+        out[t..t + 4].copy_from_slice(&dot_q8_0_n::<4>(simd, w, &[xs[t], xs[t + 1], xs[t + 2], xs[t + 3]]));
+        t += 4;
     }
+    while t < xs.len() {
+        out[t] = dot_q8_0(simd, w, xs[t].0, xs[t].1);
+        t += 1;
+    }
+}
+
+/// Autoverifica dei prodotti con le istruzioni `simd`: formati K (`kquant::self_test`) e Q8_0,
+/// contro i prodotti scalari e fra un token e più token.
+pub fn self_test(simd: Simd) -> Result<(), alloc::string::String> {
+    kquant::self_test(simd)?;
+    let (nb, n) = (16usize, 512usize);
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut rnd = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let mut w = vec![0u8; nb * 34];
+    for b in 0..nb {
+        w[b * 34..b * 34 + 2].copy_from_slice(&f32_to_f16(0.001 + (rnd() % 1000) as f32 / 20000.0).to_le_bytes());
+        for j in 0..32 {
+            w[b * 34 + 2 + j] = rnd() as u8;
+        }
+    }
+    let x: Vec<f32> = (0..5 * n).map(|_| (rnd() % 20001) as f32 / 10000.0 - 1.0).collect();
+    let mut q = Q8Vec::new(5 * n);
+    q.quantize(&x);
+    let xs: Vec<(&[f32], &[i8])> = (0..5).map(|t| (&q.d[t * nb..(t + 1) * nb], &q.q[t * n..(t + 1) * n])).collect();
+    let mut multi = [0.0f32; 5];
+    dot_q8_0_tokens(simd, &w, &xs, &mut multi);
+    for t in 0..5 {
+        let r = dot_q8_0_scalar(&w, xs[t].0, xs[t].1);
+        let one = dot_q8_0(simd, &w, xs[t].0, xs[t].1);
+        let mag: f32 = (0..n).map(|i| (f16_to_f32(u16::from_le_bytes([w[i / 32 * 34], w[i / 32 * 34 + 1]])) * w[i / 32 * 34 + 2 + i % 32] as i8 as f32 * xs[t].0[i / 32] * xs[t].1[i] as f32).abs()).sum();
+        if (one - r).abs() > 1e-5 * mag + 1e-6 {
+            return Err(alloc::format!("Q8_0, token {}: {} invece di {} (scala {})", t, one, r, mag));
+        }
+        if multi[t].to_bits() != one.to_bits() {
+            return Err(alloc::format!("Q8_0, token {}: a gruppi {} invece di {}", t, multi[t], one));
+        }
+    }
+    Ok(())
 }
 
 fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
@@ -405,6 +487,123 @@ pub fn matvec(par: &dyn Parallel, simd: Simd, w: &Tensor, x: &[f32], y: &mut [f3
     }
 }
 
+/// Spazio di lavoro dei prodotti a blocchi di token (`matmul_tokens`).
+pub struct BatchScratch {
+    q8: Q8Vec,
+    q8k: Q8K,
+    rows: Vec<Vec<f32>>,
+}
+
+impl BatchScratch {
+    pub fn new(max_cols: usize, tokens: usize, threads: usize) -> Self {
+        BatchScratch {
+            q8: Q8Vec::new(max_cols.div_ceil(32) * 32 * tokens),
+            q8k: Q8K::new(max_cols.div_ceil(QK_K) * QK_K * tokens),
+            rows: (0..threads).map(|_| vec![0.0; max_cols]).collect(),
+        }
+    }
+}
+
+/// Righe di W per gruppo nei prodotti a blocchi (i thread prendono un gruppo alla volta).
+const MT_ROWS: usize = 16;
+
+/// Y = X Wᵀ per `n` token (`x` n × cols, `y` n × rows), per la domanda sulla CPU: ogni riga
+/// di W si legge dalla memoria una volta e si moltiplica per tutti i token (con un token
+/// alla volta la si rileggerebbe n volte). Attivazioni quantizzate e prodotti come in
+/// `matvec`: i risultati sono identici a n chiamate di `matvec`.
+pub fn matmul_tokens(par: &dyn Parallel, simd: Simd, w: &Tensor, x: &[f32], n: usize, y: &mut [f32], s: &mut BatchScratch) {
+    let (rows, cols) = (w.rows, w.cols);
+    let nt = par.threads().max(1);
+    assert!(x.len() >= n * cols && y.len() >= n * rows && s.rows.len() >= nt, "matmul_tokens: dimensioni non valide");
+    let yp = SyncPtr(y.as_mut_ptr());
+    let next = core::sync::atomic::AtomicUsize::new(0);
+    let chunks = rows.div_ceil(MT_ROWS);
+    let claim = || {
+        let c = next.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        (c < chunks).then(|| (c * MT_ROWS, ((c + 1) * MT_ROWS).min(rows)))
+    };
+    if w.ty == GgmlType::Q8_0 || w.ty == GgmlType::IQ4NL {
+        let nb = cols / 32;
+        assert!(s.q8.d.len() >= n * nb, "matmul_tokens: blocco troppo grande");
+        let (dp, qp) = (SyncPtr(s.q8.d.as_mut_ptr()), SyncPtr(s.q8.q.as_mut_ptr()));
+        par.run(&|t| {
+            let (dp, qp) = (dp, qp);
+            for k in (t..n).step_by(nt) {
+                let (d, q) = unsafe { (core::slice::from_raw_parts_mut(dp.0.add(k * nb), nb), core::slice::from_raw_parts_mut(qp.0.add(k * cols), cols)) };
+                quantize_q8_0(&x[k * cols..(k + 1) * cols], d, q);
+            }
+        });
+        let (xd, xq) = (&s.q8.d, &s.q8.q);
+        let iq = w.ty == GgmlType::IQ4NL;
+        par.run(&|_| {
+            let yp = yp;
+            let xs: Vec<(&[f32], &[i8])> = (0..n).map(|k| (&xd[k * nb..(k + 1) * nb], &xq[k * cols..(k + 1) * cols])).collect();
+            let mut out = vec![0.0f32; n];
+            while let Some((a, b)) = claim() {
+                for r in a..b {
+                    let row = w.row(r);
+                    if iq {
+                        for (k, (d, q)) in xs.iter().enumerate() {
+                            out[k] = kquant::dot_iq4nl(row, d, q);
+                        }
+                    } else {
+                        dot_q8_0_tokens(simd, row, &xs, &mut out);
+                    }
+                    for (k, v) in out.iter().enumerate() {
+                        unsafe { *yp.0.add(k * rows + r) = *v };
+                    }
+                }
+            }
+        });
+    } else if is_kquant(w.ty) && cols % QK_K == 0 {
+        let nb = cols / QK_K;
+        assert!(s.q8k.d.len() >= n * nb, "matmul_tokens: blocco troppo grande");
+        let (dp, qp, bp) = (SyncPtr(s.q8k.d.as_mut_ptr()), SyncPtr(s.q8k.q.as_mut_ptr()), SyncPtr(s.q8k.bsums.as_mut_ptr()));
+        par.run(&|t| {
+            let (dp, qp, bp) = (dp, qp, bp);
+            for k in (t..n).step_by(nt) {
+                let (d, q, bs) = unsafe {
+                    (
+                        core::slice::from_raw_parts_mut(dp.0.add(k * nb), nb),
+                        core::slice::from_raw_parts_mut(qp.0.add(k * cols), cols),
+                        core::slice::from_raw_parts_mut(bp.0.add(k * nb * 16), nb * 16),
+                    )
+                };
+                kquant::quantize_q8k(&x[k * cols..(k + 1) * cols], d, q, bs);
+            }
+        });
+        let y8 = &s.q8k;
+        let ty = w.ty;
+        par.run(&|_| {
+            let yp = yp;
+            let ys: Vec<kquant::Q8KRef> = (0..n).map(|k| y8.view(k, nb)).collect();
+            let mut out = vec![0.0f32; n];
+            while let Some((a, b)) = claim() {
+                for r in a..b {
+                    kquant::dot_tokens(simd, ty, w.row(r), &ys, nb, &mut out);
+                    for (k, v) in out.iter().enumerate() {
+                        unsafe { *yp.0.add(k * rows + r) = *v };
+                    }
+                }
+            }
+        });
+    } else {
+        let bufs = SyncPtr(s.rows.as_mut_ptr());
+        par.run(&|t| {
+            let (yp, bufs) = (yp, bufs);
+            let buf = unsafe { &mut *bufs.0.add(t) };
+            while let Some((a, b)) = claim() {
+                for r in a..b {
+                    w.dequant_row(r, &mut buf[..cols]);
+                    for k in 0..n {
+                        unsafe { *yp.0.add(k * rows + r) = dot_f32(&buf[..cols], &x[k * cols..(k + 1) * cols]) };
+                    }
+                }
+            }
+        });
+    }
+}
+
 /// Y = X Wᵀ per `n` vettori: `x` è n × cols (un vettore dopo l'altro), `y` n × rows. Per
 /// i moduli visivi (migliaia di patch per immagine): ogni thread decodifica in f32 un
 /// gruppo di righe di W (al massimo `MM_ROWS`) e lo moltiplica per tutti i vettori a
@@ -441,7 +640,7 @@ pub fn matmul(par: &dyn Parallel, simd: Simd, w: &Tensor, x: &[f32], n: usize, y
                         let mut acc = [[0.0f32; 4]; 4];
                         let wr = |i: usize| &wf[(r - r0 + i) * cols..(r - r0 + i + 1) * cols];
                         let xr = |j: usize| &x[(t + j) * cols..(t + j + 1) * cols];
-                        if rb == 4 && tb == 4 && cols % 8 == 0 && simd == Simd::Avx2 {
+                        if rb == 4 && tb == 4 && cols % 8 == 0 && simd != Simd::Scalar {
                             #[cfg(target_arch = "x86_64")]
                             unsafe {
                                 mm_4x4_avx2([wr(0), wr(1), wr(2), wr(3)], [xr(0), xr(1), xr(2), xr(3)], &mut acc)

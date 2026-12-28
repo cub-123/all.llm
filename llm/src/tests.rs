@@ -839,3 +839,53 @@ fn programma_esempi_delle_istruzioni() {
     let e = programma::build("(func (export \"run\")\n  i32.const 1\n  i32.ad)").unwrap_err();
     assert!(e.starts_with("riga 3,"), "{}", e);
 }
+
+#[test]
+fn domanda_a_blocchi_uguale_a_un_token_alla_volta() {
+    use crate::model::Input;
+    let file = tiny_model();
+    let g = Gguf::parse(&file).unwrap();
+    let m = Model::load(&g).unwrap();
+    let tokens: Vec<u32> = (0..45u32).map(|i| (i * 7 + 3) % 50).collect();
+    for par in [&Serial as &dyn crate::Parallel, &StdThreads(4)] {
+        let n = par.threads();
+        let mut a = State::new(&m.cfg, 64, n);
+        for &t in &tokens {
+            m.forward(&mut a, t, par, simd()).unwrap();
+        }
+        // Blocchi di lunghezze diverse (uno, pieno, resto): stessi conti, stessi logit al bit.
+        let mut b = State::new(&m.cfg, 64, n);
+        for chunk in [&tokens[..1], &tokens[1..33], &tokens[33..]] {
+            let inputs: Vec<Input> = chunk.iter().map(|&t| Input::Token(t)).collect();
+            m.forward_batch(&mut b, &inputs, m.cfg.n_layer, true, par, simd()).unwrap();
+        }
+        assert_eq!(a.pos, b.pos);
+        assert!(a.logits == b.logits, "{} thread: logit diversi", n);
+        // Solo il primo strato (motori misti): stato residuo di ogni token uguale.
+        let mut c = State::new(&m.cfg, 64, n);
+        let mut d = State::new(&m.cfg, 64, n);
+        let inputs: Vec<Input> = tokens[..20].iter().map(|&t| Input::Token(t)).collect();
+        m.forward_batch(&mut d, &inputs, 1, false, par, simd()).unwrap();
+        for (i, &t) in tokens[..20].iter().enumerate() {
+            m.forward_head(&mut c, t, 1, par, simd()).unwrap();
+            assert!(c.hidden() == d.batch_hidden(i, m.cfg.n_embd), "{} thread: stato residuo del token {} diverso", n, i);
+        }
+        // Blocco troppo lungo: errore, nessun panico.
+        let long: Vec<Input> = (0..40).map(|i| Input::Token(i % 50)).collect();
+        assert!(m.forward_batch(&mut State::new(&m.cfg, 64, n), &long, m.cfg.n_layer, true, par, simd()).is_err());
+    }
+}
+
+#[test]
+fn autoverifica_dei_prodotti_simd() {
+    // Sul PC delle prove c'è almeno AVX2; AVX-512 solo se la CPU lo ha.
+    assert_eq!(quant::self_test(Simd::Scalar), Ok(()));
+    assert_eq!(quant::self_test(simd()), Ok(()));
+    if std::is_x86_feature_detected!("avx512f")
+        && std::is_x86_feature_detected!("avx512bw")
+        && std::is_x86_feature_detected!("avx512vl")
+        && std::is_x86_feature_detected!("avx512vnni")
+    {
+        assert_eq!(quant::self_test(Simd::Avx512), Ok(()));
+    }
+}
