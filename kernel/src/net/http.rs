@@ -815,6 +815,8 @@ fn handle(
             if let Some(v) = j.as_ref().and_then(|j| j.get("immagini")).and_then(|v| v.as_bool()) {
                 crate::ai::set_vision(v);
             }
+            // "gpu": false = solo sulla CPU (per le misure e i confronti), solo questo caricamento.
+            crate::ai::set_cpu_only(j.as_ref().and_then(|j| j.get("gpu")).and_then(|v| v.as_bool()) == Some(false));
             if FILES.lock().iter().any(|f| f.name == name) {
                 actions.push(Action::Load(name, ctx));
                 json_response("202 Accepted", "{\"ok\":true}")

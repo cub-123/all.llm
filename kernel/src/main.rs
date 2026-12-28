@@ -802,7 +802,9 @@ extern "sysv64" fn after_exit_boot_services() -> ! {
         warn!("Motore di inferenza: prova delle funzioni matematiche fallita");
     }
     let lvl = simd::best_level(&boot.cpu);
-    ai::set_simd(lvl != simd::Level::Sse2 && boot.cpu.features.f16c);
+    let f = &boot.cpu.features;
+    let avx2 = lvl != simd::Level::Sse2 && f.f16c;
+    ai::set_simd(avx2, avx2 && boot.cpu.avx512_enabled && f.avx512f && f.avx512bw && f.avx512vl && f.avx512vnni);
     if net::start_stack() {
         ok!("Ricezione attiva, stack TCP/IP avviato: richiesta DHCP in corso, server web sulla porta 80");
         // Ultimo modello usato (archivio dell'SSD): si ricarica nel ciclo principale.

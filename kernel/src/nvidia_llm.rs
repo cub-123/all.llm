@@ -1539,6 +1539,8 @@ struct LayerG {
 /// pieno stanno negli ultimi posti, così l'ultimo token è sempre nel posto NB - 1.
 struct Batch {
     cmds: Vec<Launch>,
+    /// Il primo lancio è l'embedding (no nei modelli divisi: solo `forward_batch_x`).
+    embed: bool,
     /// Contatori dei prodotti con le colonne divise (indirizzo virtuale, byte): da azzerare
     /// una volta dopo la costruzione (poi li rimette a zero l'ultimo gruppo di ogni lancio).
     zero: Vec<(u64, u64)>,
@@ -2062,7 +2064,10 @@ fn build_inner(
     let _ = special;
     let (batch, batch_note) = match (cpu_embed, tok) {
         _ if single => (None, String::from("non ancora per i formati Q2_K, Q3_K, Q5_K e IQ4_XS")),
-        (false, Some(tok)) => {
+        // Modello diviso: il blocco parte dagli stati residui calcolati dalla CPU (embedding e
+        // la sua norma compresi), senza il lancio dell'embedding.
+        (true, _) | (false, Some(_)) => {
+            let (tok, ones) = if cpu_embed { (None, None) } else { (tok, ones) };
             let ctx_b = BatchCtx { m, ctx, codes, layers: &layers_g, tok, output, out_norm, rope, logits_vram, ones, kv8 };
             match build_batch(&ctx_b, gpu) {
                 Ok(b) => {
@@ -2074,7 +2079,7 @@ fn build_inner(
                 Err(e) => (None, e),
             }
         }
-        _ => (None, String::from("modello diviso fra GPU e CPU")),
+        _ => (None, String::from("embedding non sulla GPU")),
     };
     Ok(Built {
         cmds,
@@ -2100,7 +2105,8 @@ struct BatchCtx<'a> {
     ctx: usize,
     codes: &'a [Code],
     layers: &'a [LayerG],
-    tok: Mat,
+    /// Embedding sulla GPU (None nei modelli divisi: il blocco parte dai vettori).
+    tok: Option<Mat>,
     output: Mat,
     out_norm: u64,
     rope: u64,
@@ -2265,15 +2271,16 @@ fn build_batch_inner(b: &BatchCtx, gpu: &mut Gpu, vram: &mut VramSet, sysl: &mut
     };
     // x in Q8_K per i formati K e, con le unità tensoriali, anche per Q8_0.
     let kq = |ws: &[&Mat]| ws.iter().any(|w| w.kind.kq() || (tc_mm && w.kind == Kind::Q8));
-    let tok = b.tok;
-    let embd = match tok.kind {
-        Kind::Q8 => ("embed_q8_b", Args::new().ptr(a(tok.qs)).ptr(a(tok.sc)).ptr(a(x)).ptr(ctl_va).u(c.n_embd as u32)),
-        Kind::Q4K => ("embed_q4k_b", Args::new().ptr(a(tok.qs)).ptr(a(x)).ptr(ctl_va).u(c.n_embd as u32)),
-        Kind::Q6K => ("embed_q6k_b", Args::new().ptr(a(tok.qs)).ptr(a(x)).ptr(ctl_va).u(c.n_embd as u32)),
-        Kind::F16 => return Err(String::from("embedding F16 non supportato")),
-        _ => unreachable!("formato senza programmi a blocchi"),
-    };
-    call(&mut cmds, &mut arena, embd.0, embd.1, [g256(c.n_embd), nbu, 1], true)?;
+    if let Some(tok) = b.tok {
+        let embd = match tok.kind {
+            Kind::Q8 => ("embed_q8_b", Args::new().ptr(a(tok.qs)).ptr(a(tok.sc)).ptr(a(x)).ptr(ctl_va).u(c.n_embd as u32)),
+            Kind::Q4K => ("embed_q4k_b", Args::new().ptr(a(tok.qs)).ptr(a(x)).ptr(ctl_va).u(c.n_embd as u32)),
+            Kind::Q6K => ("embed_q6k_b", Args::new().ptr(a(tok.qs)).ptr(a(x)).ptr(ctl_va).u(c.n_embd as u32)),
+            Kind::F16 => return Err(String::from("embedding F16 non supportato")),
+            _ => unreachable!("formato senza programmi a blocchi"),
+        };
+        call(&mut cmds, &mut arena, embd.0, embd.1, [g256(c.n_embd), nbu, 1], true)?;
+    }
     // Norma dell'embedding senza pesi (Muse-Glimmer).
     if let Some(o) = b.ones {
         call(&mut cmds, &mut arena, "rms_scale_b", Args::new().ptr(a(x)).ptr(a(o)).u(c.n_embd as u32).f(c.rms_eps).ptr(ctl_va), [1, nbu, 1], true)?;
@@ -2524,6 +2531,7 @@ fn build_batch_inner(b: &BatchCtx, gpu: &mut Gpu, vram: &mut VramSet, sysl: &mut
         call(&mut cmds, &mut arena, "logit_cap", args, [g256(m.output.rows), 1, 1], true)?;
     }
     Ok(Batch {
+        embed: b.tok.is_some(),
         zero,
         xin: bxin,
         alt,
@@ -3103,6 +3111,9 @@ impl NvModel {
     /// dell'ultimo token (gli altri blocchi della domanda non ne hanno bisogno).
     pub fn forward_batch(&self, tokens: &[u32], pos0: usize, logits: bool) -> Result<Option<&[f32]>, String> {
         let b = self.batch.as_ref().ok_or("domanda a blocchi non disponibile")?;
+        if !b.embed {
+            return Err(String::from("modello diviso: servono gli stati residui della CPU (forward_batch_x)"));
+        }
         self.set_batch(b, tokens, pos0)?;
         self.run_batch(b, logits, None)
     }
@@ -3169,7 +3180,7 @@ impl NvModel {
             }
             let bw = barrier_words(BARRIER.load(core::sync::atomic::Ordering::Relaxed));
             let end = if logits { b.cmds.len() } else { b.logits_from };
-            let skip = if x_off.is_some() { 1 } else { 0 };
+            let skip = if x_off.is_some() && b.embed { 1 } else { 0 };
             let mut cmds: Vec<u32> = Vec::with_capacity(end * 8);
             let list = b.launches();
             for (l, wait, _, _) in &list[skip..end] {

@@ -8,7 +8,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use allm_llm::gguf::Gguf;
-use allm_llm::model::{Model, State};
+use allm_llm::model::{Model, State, CPU_BATCH};
 use allm_llm::sampler::Sampler;
 use allm_llm::strumenti::{self, Effort, Msg, OutParser, ToolCall};
 use allm_llm::tokenizer::{self, Tokenizer};
@@ -27,6 +27,13 @@ pub use vision::{enabled as vision_enabled, gpu_test as vision_gpu_test, loaded_
 /// Scelta del modulo visivo per i prossimi caricamenti (dal gestore HTTP: solo un atomico).
 pub fn set_vision(on: bool) {
     vision::ENABLED.store(on, Ordering::Relaxed);
+}
+
+/// Il prossimo caricamento resta sulla CPU anche se c'è una GPU (`"gpu": false`).
+static CPU_ONLY: AtomicBool = AtomicBool::new(false);
+
+pub fn set_cpu_only(on: bool) {
+    CPU_ONLY.store(on, Ordering::Relaxed);
 }
 pub use file::progress_json as load_progress_json;
 
@@ -453,6 +460,7 @@ fn cpu_ctx(cfg: &allm_llm::model::Config, want: usize, layers: usize) -> usize {
 
 static ENGINE: Mutex<Option<Engine>> = Mutex::new(None);
 static AVX2: AtomicBool = AtomicBool::new(false);
+static AVX512: AtomicBool = AtomicBool::new(false);
 static REQUESTS: AtomicU64 = AtomicU64::new(0);
 
 /// Blocco di RAM contiguo più grande dopo aver tolto il modello letto dall'SSD (che si toglie
@@ -531,12 +539,37 @@ pub fn loaded_file() -> Option<String> {
     ENGINE.lock().as_ref().map(|e| e.file.clone()).or_else(|| qwen4::ENGINE4.lock().as_ref().map(|e| e.file.clone()))
 }
 
-pub fn set_simd(avx2: bool) {
-    AVX2.store(avx2, Ordering::Relaxed);
+/// Istruzioni del motore sulla CPU: le più veloci che la CPU ha e che superano l'autoverifica
+/// dei prodotti (contro quelli scalari).
+pub fn set_simd(avx2: bool, avx512: bool) {
+    let check = |s: Simd| allm_llm::quant::self_test(s);
+    if avx512 {
+        match check(Simd::Avx512) {
+            Ok(()) => {
+                AVX512.store(true, Ordering::Relaxed);
+                AVX2.store(true, Ordering::Relaxed);
+                crate::ok!("Motore sulla CPU: prodotti AVX-512 VNNI (autoverifica superata)");
+                return;
+            }
+            Err(e) => crate::warn!("Motore sulla CPU: autoverifica AVX-512 fallita ({}): uso AVX2", e),
+        }
+    }
+    if avx2 {
+        match check(Simd::Avx2) {
+            Ok(()) => AVX2.store(true, Ordering::Relaxed),
+            Err(e) => crate::warn!("Motore sulla CPU: autoverifica AVX2 fallita ({}): uso il codice scalare", e),
+        }
+    }
 }
 
 fn simd() -> Simd {
-    if AVX2.load(Ordering::Relaxed) { Simd::Avx2 } else { Simd::Scalar }
+    if AVX512.load(Ordering::Relaxed) {
+        Simd::Avx512
+    } else if AVX2.load(Ordering::Relaxed) {
+        Simd::Avx2
+    } else {
+        Simd::Scalar
+    }
 }
 
 fn publish_info(e: &Engine, tps: f64) {
@@ -582,6 +615,8 @@ pub fn load(file_name: &str, ctx_req: usize) -> Result<String, String> {
 }
 
 fn load_inner(file_name: &str, ctx_req: usize) -> Result<String, String> {
+    // (Qwen4 ha un motore suo e la scelta non lo riguarda: vale solo per questo caricamento.)
+    let cpu_only = CPU_ONLY.swap(false, Ordering::Relaxed);
     // Modello diviso in più file: si parte dal primo pezzo e servono tutti.
     let files: Vec<http::MemFile> = {
         let fl = http::FILES.lock();
@@ -622,7 +657,7 @@ fn load_inner(file_name: &str, ctx_req: usize) -> Result<String, String> {
     // Prima la GPU (decide contesto e strati), poi la cache KV della CPU solo per gli strati
     // che restano alla CPU.
     crate::nvidia::set_vram_reserve(vision::reserve_for(&model.cfg.arch));
-    let gpu_res = load_gpu(&model, want, ctx_req > 0);
+    let gpu_res = if cpu_only { None } else { load_gpu(&model, want, ctx_req > 0) };
     crate::nvidia::set_vram_reserve(0);
     let (gpu, gpu_note) = match gpu_res {
         Some(Ok(g)) => (Some(g), String::new()),
@@ -972,7 +1007,7 @@ fn gpu_test_inner(e: &mut Engine) -> Result<String, String> {
     // Domanda a blocchi: stessi logit dell'ultimo token dei token uno alla volta (riscrive
     // K e V della domanda nella cache: la generazione che segue parte da lì).
     fase("domanda a blocchi");
-    if g.batch() > 0 {
+    if g.batch() > 0 && !g.cpu_embed() {
         let mut lb = alloc::vec![0f32; e.state.logits.len()];
         let t0 = cpu::rdtsc();
         gpu_prompt(g, &ids, 0, &mut lb)?;
@@ -981,6 +1016,41 @@ fn gpu_test_inner(e: &mut Engine) -> Result<String, String> {
         notes.push(format!(
             "domanda a blocchi di {} ({} token per blocco): {:.1} ms (uno alla volta {:.1} ms); differenza massima dei logit dell'ultimo token rispetto ai token uno alla volta {:.4}, rispetto alla CPU {:.4} (uno alla volta {:.4}); stesso token più probabile: {}",
             ids.len(),
+            g.batch(),
+            us as f64 / 1e3,
+            gpu_us as f64 / 1e3,
+            diff(&lb, &gpu_last),
+            diff(&lb, &cs.logits),
+            diff(&gpu_last, &cs.logits),
+            if argmax(&lb) == argmax(&gpu_last) { "sì" } else { "no" }
+        ));
+    } else if g.batch() > 0 {
+        // Modello diviso: primi strati sulla CPU a blocchi, poi gli strati della GPU a blocchi
+        // dagli stati residui (come nella chat).
+        let mut lb = alloc::vec![0f32; e.state.logits.len()];
+        let n_embd = e.model.cfg.n_embd;
+        let t0 = cpu::rdtsc();
+        e.state.pos = 0;
+        let mut i = 0;
+        while i < ids.len() {
+            let j = (i + CPU_BATCH).min(ids.len());
+            let inputs: Vec<allm_llm::model::Input> = ids[i..j].iter().map(|&t| allm_llm::model::Input::Token(t)).collect();
+            e.model.forward_batch(&mut e.state, &inputs, g.first_layer(), false, &par, simd)?;
+            let mut k = i;
+            while k < j {
+                let kend = (k + g.batch()).min(j);
+                if let Some(lg) = g.forward_batch_x(e.state.batch_hidden_all(k - i, kend - i, n_embd), k, kend == ids.len())? {
+                    lb.copy_from_slice(lg);
+                }
+                k = kend;
+            }
+            i = j;
+        }
+        let us = cpu::elapsed_us(t0);
+        let diff = |x: &[f32], y: &[f32]| x.iter().zip(y).map(|(a, b)| (a - b).abs()).fold(0f32, |m, d| if d.is_nan() { f32::INFINITY } else { m.max(d) });
+        notes.push(format!(
+            "domanda a blocchi del modello diviso ({} strati sulla CPU, {} token per blocco): {:.1} ms (uno alla volta {:.1} ms); differenza massima dei logit dell'ultimo token rispetto ai token uno alla volta {:.4}, rispetto alla CPU {:.4} (uno alla volta {:.4}); stesso token più probabile: {}",
+            g.first_layer(),
             g.batch(),
             us as f64 / 1e3,
             gpu_us as f64 / 1e3,
@@ -1361,7 +1431,7 @@ pub fn chat(
     match &e.gpu {
         // Sulla GPU NVIDIA la domanda va a blocchi di token (pesi letti una volta per blocco),
         // anche con le immagini (vettori al posto dell'embedding).
-        Some(g) if g.batch() > 0 => {
+        Some(g) if g.batch() > 0 && !g.cpu_embed() => {
             e.state.pos = ids.len();
             let r = if img_vec.is_empty() {
                 gpu_prompt(g, &ids[start..], start, &mut e.state.logits)
@@ -1370,6 +1440,54 @@ pub fn chat(
             };
             if let Err(err) = r {
                 return Err(gpu_fail(e, err));
+            }
+        }
+        // Sulla CPU (modello tutto sulla CPU, o i suoi primi strati se il resto sta sulla GPU) a
+        // blocchi di `CPU_BATCH` token: pesi letti una volta per blocco, logit solo alla fine.
+        // Gli strati sulla GPU continuano un token alla volta dallo stato residuo di ognuno.
+        None | Some(_) if e.gpu.as_ref().is_none_or(|g| g.cpu_embed()) => {
+            let n_layers = e.gpu.as_ref().map_or(e.model.layers.len(), |g| g.first_layer());
+            let n_embd = e.model.cfg.n_embd;
+            let mut i = start;
+            while i < ids.len() {
+                let j = (i + CPU_BATCH).min(ids.len());
+                let inputs: Vec<allm_llm::model::Input> =
+                    (i..j).map(|k| img_of(k).map_or(allm_llm::model::Input::Token(ids[k]), allm_llm::model::Input::Embd)).collect();
+                e.state.pos = i;
+                e.model.forward_batch(&mut e.state, &inputs, n_layers, j == ids.len(), &par, simd)?;
+                if let Some(g) = e.gpu.as_ref().filter(|g| g.batch() > 0) {
+                    // Gli strati della GPU a blocchi, dagli stati residui di tutti i token.
+                    let mut k = i;
+                    while k < j {
+                        let kend = (k + g.batch()).min(j);
+                        let vecs = e.state.batch_hidden_all(k - i, kend - i, n_embd);
+                        match g.forward_batch_x(vecs, k, kend == ids.len()) {
+                            Ok(Some(lg)) => e.state.logits.copy_from_slice(lg),
+                            Ok(None) => {}
+                            Err(x) => return Err(gpu_fail(e, x)),
+                        }
+                        k = kend;
+                    }
+                    e.state.pos = j;
+                } else if let Some(g) = &e.gpu {
+                    let mut err = None;
+                    for k in i..j {
+                        match g.forward_x(e.state.batch_hidden(k - i, n_embd), k) {
+                            Ok(lg) if k + 1 == ids.len() => e.state.logits.copy_from_slice(lg),
+                            Ok(_) => {}
+                            Err(x) => {
+                                err = Some(x);
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(x) = err {
+                        return Err(gpu_fail(e, x));
+                    }
+                    e.state.pos = j;
+                }
+                net::poll();
+                i = j;
             }
         }
         _ => {
