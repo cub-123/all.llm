@@ -42,7 +42,8 @@ boot() { # boot NOME [chiavetta]
         -device usb-storage,bus=xhci.0,drive=usbstick,bootindex=0)
     log="$build/ssd-$1.log"
     rm -f "$log" "$mon"
-    qemu-system-x86_64 -machine q35 -m "${ALLM_SSD_MEM:-4G}" -smp "${ALLM_SSD_CPUS:-4}" "${accel[@]}" \
+    # IOMMU Intel VT-d emulata (make test prova AMD-Vi): all.llm la attiva dopo i dischi.
+    qemu-system-x86_64 -machine q35 -device intel-iommu,intremap=off -m "${ALLM_SSD_MEM:-4G}" -smp "${ALLM_SSD_CPUS:-4}" "${accel[@]}" \
         -drive if=pflash,format=raw,readonly=on,file="$ovmf_code" \
         -drive if=pflash,format=raw,file="$build/ssd-vars.fd" \
         -device qemu-xhci,id=xhci "${stick[@]}" \
@@ -134,6 +135,34 @@ s=$(curl -sf --max-time 5 "$api/api/sistema") || fail "API /api/sistema"
 grep -q '"avviato_da":"A"' <<<"$s" || fail "stato del sistema inatteso: $s"
 wait_log "contatore dei tentativi del posto A azzerato" 90
 echo "OK kernel definitivo avviato dal posto A, avvio confermato"
+
+# 5a) IOMMU Intel VT-d: attiva con le tabelle delle pagine, USB bloccato, e la prova della
+# protezione (l'SSD legge un blocco verso una pagina di costanti del kernel: scrittura rifiutata).
+curl -sf --max-time 5 -X POST "$api/api/iommu/prova" >/dev/null || fail "POST /api/iommu/prova rifiutata"
+iomres=""
+for _ in $(seq 1 20); do
+    sleep 0.5
+    iom=$(curl -sf --max-time 5 "$api/api/iommu") || continue
+    iomres=$(python3 -I -c '
+import json, sys
+j = json.load(sys.stdin)
+if not j["prova"]:
+    sys.exit(0)
+try:
+    assert j["tipo"] == "Intel VT-d" and j["modo"] == "protetto" and j["tabelle"], j
+    assert any(u["attiva"] for u in j["unita"]), j["unita"]
+    blocked = {d["classe_id"][:4] for d in j["dispositivi"] if not d["dma"]}
+    free = {d["classe_id"][:4] for d in j["dispositivi"] if d["dma"]}
+    assert {"0200", "0108"} <= free and "0c03" in blocked, (free, blocked)
+    assert j["prova"].startswith("ok:"), j["prova"]
+    print("ok")
+except Exception as e:
+    print("errore:", repr(e)[:300])
+' <<<"$iom")
+    [ -n "$iomres" ] && break
+done
+[ "$iomres" = "ok" ] || fail "IOMMU Intel VT-d: ${iomres:-nessun esito della prova}"
+echo "OK IOMMU Intel VT-d attiva, scrittura dell'SSD nel codice del kernel rifiutata"
 
 # 5b) Archivio dei modelli: i file .gguf scaricati vanno sull'SSD.
 arc="$build/ssd-archivio"

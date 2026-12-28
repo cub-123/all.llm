@@ -810,8 +810,9 @@ struct SysDisk {
 }
 
 static SYSTEM: Mutex<Option<SysDisk>> = Mutex::new(None);
-/// Primo SSD senza all.llm, tenuto solo se non c'è il disco di sistema: per la prova
-/// dell'IOMMU nelle macchine virtuali (si legge soltanto il blocco 0).
+/// Primo SSD vuoto (senza tabella delle partizioni), tenuto solo se non c'è il disco di
+/// sistema: per la prova dell'IOMMU nelle macchine virtuali (si legge soltanto il blocco 0).
+/// I dischi con delle partizioni (Windows, dati dell'utente) non si usano mai.
 static SPARE: Mutex<Option<Nvme>> = Mutex::new(None);
 static KEY: Mutex<Option<Vec<u8>>> = Mutex::new(None);
 static NONCE: Mutex<String> = Mutex::new(String::new());
@@ -878,7 +879,7 @@ pub fn init_disks(pci: &crate::pci::Pci, devs: &[crate::pci::PciDevice]) {
         let Some(sys) = parts.as_ref().and_then(|p| p.iter().find(|p| p.type_guid == SYS_TYPE)).cloned() else {
             crate::info!("Nessuna partizione sistema di all.llm su questo disco");
             let mut spare = SPARE.lock();
-            if spare.is_none() {
+            if spare.is_none() && parts.as_ref().is_none_or(|p| p.is_empty()) {
                 *spare = Some(n);
             }
             continue;
@@ -925,7 +926,7 @@ pub fn init_disks(pci: &crate::pci::Pci, devs: &[crate::pci::PciDevice]) {
 }
 
 /// Prova dell'IOMMU: legge il blocco 0 di un SSD direttamente all'indirizzo fisico `phys`
-/// (il disco di sistema, altrimenti il primo SSD trovato). Restituisce il controller usato.
+/// (il disco di sistema, altrimenti un SSD vuoto). Restituisce il controller usato.
 pub fn probe_read(phys: u64) -> Result<String, String> {
     let read = |n: &mut Nvme| {
         let bytes = n.lba_size as usize;
@@ -936,7 +937,7 @@ pub fn probe_read(phys: u64) -> Result<String, String> {
     }
     match SPARE.lock().as_mut() {
         Some(n) => read(n),
-        None => Err(String::from("nessun SSD NVMe")),
+        None => Err(String::from("nessun SSD di all.llm o vuoto (i dischi con dati non si usano)")),
     }
 }
 
@@ -1596,7 +1597,7 @@ pub fn run_job(job: crate::net::http::Action) {
             crate::nvidia::step(&passo);
         }
         Action::NetTest => crate::net::test_extra(),
-        Action::IommuTest => crate::amdvi::self_test(),
+        Action::IommuTest => crate::iommu::self_test(),
         Action::Shutdown => {
             crate::section!("Spegnimento");
             crate::ok!("Spegnimento richiesto dalla pagina web");

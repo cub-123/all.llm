@@ -13,7 +13,6 @@ mod console;
 mod accessi;
 mod app;
 mod programmi;
-mod amdvi;
 mod acpi;
 mod amdgpu;
 mod nvidia;
@@ -65,10 +64,11 @@ struct BootState {
     test_exception: bool,
     /// Modalità prova: secondi dopo i quali riavviare (file `\allm\riavvio-automatico`).
     auto_reboot_s: Option<u64>,
-    /// Unità IOMMU Intel VT-d, da disattivare dopo ExitBootServices se attive.
-    vtd_units: Vec<iommu::VtdUnit>,
+    /// Tabella DMAR (IOMMU Intel VT-d): unità da spegnere dopo ExitBootServices se il firmware
+    /// le lascia attive, poi da attivare con le tabelle di all.llm.
+    dmar: Option<iommu::intel::Dmar>,
     /// Tabella IVRS (IOMMU AMD-Vi), da attivare dopo ExitBootServices.
-    ivrs: Option<amdvi::Ivrs>,
+    ivrs: Option<iommu::amd::Ivrs>,
     /// Tutti i dispositivi PCI (per l'IOMMU: chi può fare DMA).
     pci_devices: Vec<pci::PciDevice>,
     /// Immagine di all.llm in memoria (inizio, byte): codice e costanti in sola lettura per i dispositivi.
@@ -340,35 +340,35 @@ pub extern "efiapi" fn efi_main(image: efi::Handle, st: *mut efi::SystemTable) -
     let xhci = count(&|d| d.class == 0x0c && d.subclass == 0x03 && d.prog_if == 0x30);
 
     // --- IOMMU ---
-    let vtd_units = acpi_info.as_ref().and_then(|a| a.dmar).map(iommu::parse_dmar).unwrap_or_default();
-    if !vtd_units.is_empty() || acpi_info.as_ref().is_some_and(|a| a.ivrs.is_some()) {
+    let dmar = acpi_info.as_ref().and_then(|a| a.dmar).map(iommu::intel::parse_dmar);
+    if dmar.is_some() || acpi_info.as_ref().is_some_and(|a| a.ivrs.is_some()) {
         section!("IOMMU");
-        for u in &vtd_units {
-            let st = iommu::status(u);
-            info!(
-                "Intel VT-d a {:#x} (segmento {}): traslazione {}, regioni protette {}",
-                u.base,
-                u.segment,
-                if st.translation { "ATTIVA" } else { "spenta" },
-                if st.protected_memory { "ATTIVE" } else { "spente" }
-            );
+    }
+    if let Some(d) = &dmar {
+        for u in &d.drhd {
+            info!("{}", iommu::intel::describe(u));
+        }
+        info!(
+            "DMAR: indirizzi dell'host a {} bit, {} unità, {} regioni riservate (RMRR){}{}",
+            d.haw,
+            d.drhd.len(),
+            d.rmrr.len(),
+            if d.flags & 1 != 0 { ", rimappatura degli interrupt" } else { "" },
+            if d.flags & 4 != 0 { ", il firmware chiede la protezione DMA" } else { "" }
+        );
+        for r in &d.rmrr {
+            info!("  RMRR {:#x}-{:#x} per {} dispositivi", r.base, r.limit, r.scope.len());
         }
     }
-    if !vtd_units.is_empty() {
-        amdvi::set_summary(
-            String::from("Intel VT-d spenta da all.llm (supporto previsto)"),
-            String::from("Intel VT-d turned off by all.llm (support planned)"),
-        );
-    }
-    let ivrs = acpi_info.as_ref().and_then(|a| a.ivrs).map(amdvi::parse_ivrs);
+    let ivrs = acpi_info.as_ref().and_then(|a| a.ivrs).map(iommu::amd::parse_ivrs);
     if let Some(i) = &ivrs {
         for u in &i.units {
-            info!("{}", amdvi::describe(u));
+            info!("{}", iommu::amd::describe(u));
         }
         let aliases: Vec<String> = i
             .aliases
             .iter()
-            .map(|(a, b, s)| if a == b { format!("{} → {}", amdvi::bdf(*a), amdvi::bdf(*s)) } else { format!("{}-{} → {}", amdvi::bdf(*a), amdvi::bdf(*b), amdvi::bdf(*s)) })
+            .map(|(a, b, s)| if a == b { format!("{} → {}", iommu::bdf(*a), iommu::bdf(*s)) } else { format!("{}-{} → {}", iommu::bdf(*a), iommu::bdf(*b), iommu::bdf(*s)) })
             .collect();
         info!(
             "IVRS (IVinfo {:#x}{}): {} intervalli di dispositivi, alias {}, {} IOAPIC/HPET, {} regioni di memoria riservate (IVMD)",
@@ -385,8 +385,8 @@ pub extern "efiapi" fn efi_main(image: efi::Handle, st: *mut efi::SystemTable) -
                 m.ty,
                 m.start,
                 m.start + m.len,
-                amdvi::bdf(m.first),
-                amdvi::bdf(m.last),
+                iommu::bdf(m.first),
+                iommu::bdf(m.last),
                 m.flags
             );
         }
@@ -446,9 +446,11 @@ pub extern "efiapi" fn efi_main(image: efi::Handle, st: *mut efi::SystemTable) -
         }
         net_dev = Some(dev);
     }
-    let dma_blocked = vtd_units.iter().any(|u| {
-        let st = iommu::status(u);
-        st.translation || st.protected_memory
+    let dma_blocked = dmar.as_ref().is_some_and(|d| {
+        d.drhd.iter().any(|u| {
+            let st = iommu::intel::status(u.base);
+            st.translation || st.protected_memory
+        })
     });
     let mut netconsole_deferred = false;
     if let Some(mut dev) = net_dev {
@@ -616,7 +618,7 @@ pub extern "efiapi" fn efi_main(image: efi::Handle, st: *mut efi::SystemTable) -
         exit_map,
         test_exception,
         auto_reboot_s,
-        vtd_units,
+        dmar,
         ivrs,
         pci_devices: devices.clone(),
         image,
@@ -652,10 +654,10 @@ extern "sysv64" fn after_exit_boot_services() -> ! {
     unsafe { arch::idt::init() };
     let boot = BOOT.get().expect("stato di avvio mancante");
     ok!("Servizi di boot chiusi - GDT, TSS e IDT di all.llm installate");
-    for u in &boot.vtd_units {
-        let st = iommu::status(u);
+    for u in boot.dmar.iter().flat_map(|d| d.drhd.iter()) {
+        let st = iommu::intel::status(u.base);
         if st.translation || st.protected_memory {
-            let done = iommu::disable(u);
+            let done = iommu::intel::disable(u.base);
             if done {
                 ok!("IOMMU VT-d a {:#x} lasciata attiva dal firmware: disattivata", u.base);
             } else {
@@ -753,8 +755,8 @@ extern "sysv64" fn after_exit_boot_services() -> ! {
         section!("Dischi");
         disco::init_disks(&pci::Pci::new(&boot.ecam), &boot.nvme_devs);
     }
-    // IOMMU AMD-Vi: dopo i dischi, perché il modo scelto sta nell'archivio dell'SSD.
-    if let Some(i) = &boot.ivrs {
+    // IOMMU: dopo i dischi, perché il modo scelto sta nell'archivio dell'SSD.
+    if boot.ivrs.is_some() || boot.dmar.is_some() {
         section!("IOMMU");
         // RAM di all.llm: quella libera, l'immagine e i dati del caricatore, la memoria del
         // firmware recuperata.
@@ -768,7 +770,11 @@ extern "sysv64" fn after_exit_boot_services() -> ! {
             })
             .map(|d| (d.phys_start, d.phys_start + d.num_pages * 4096))
             .collect();
-        amdvi::enable(i, &boot.pci_devices, &ram, boot.image, boot.fb_range, boot.cpu.features.hypervisor);
+        if let Some(i) = &boot.ivrs {
+            iommu::amd::enable(i, &boot.pci_devices, &ram, boot.image, boot.fb_range, boot.cpu.features.hypervisor);
+        } else if let Some(d) = &boot.dmar {
+            iommu::intel::enable(d, &boot.pci_devices, &ram, boot.image, boot.fb_range, &pci::Pci::new(&boot.ecam));
+        }
     }
     // Account e chiavi (dall'SSD); senza amministratore, codice di configurazione sullo schermo.
     accessi::init();
@@ -858,8 +864,8 @@ extern "sysv64" fn after_exit_boot_services() -> ! {
             accessi::tick();
             app::tick();
             programmi::tick();
-            amdvi::tick();
-            amdvi::save();
+            iommu::tick();
+            iommu::save();
             accessi::show_pending_code();
             let mut right = format!("attivo da {:02}:{:02}:{:02}", s / 3600, (s / 60) % 60, s % 60);
             if let Some(at) = reboot_at {

@@ -395,7 +395,7 @@ impl Stack {
             crate::ai::vision_file().map_or(String::from("null"), |f| format!("\"{}\"", http::json_escape(&f))),
             crate::ai::vision_enabled(),
             crate::gpu::json(&info.gpu_list),
-            crate::amdvi::summary_json()
+            crate::iommu::summary_json()
         )
     }
 }

@@ -16,6 +16,9 @@
 #
 # Con ALLM_NVIDIA="passo1 passo2" gli manda i firmware GSP della GPU NVIDIA e
 # fa eseguire quei passi del driver (tools/gpu-nvidia.sh).
+#
+# Con ALLM_IOMMU=1 salva lo stato dell'IOMMU (build/remoto/iommu.json) e ne prova la
+# protezione: un SSD legge un blocco verso una pagina di sola lettura del kernel.
 set -euo pipefail
 
 host="${1:?uso: prova-remota.sh utente@host [secondi]}"
@@ -136,6 +139,20 @@ if wait_ip; then
     extra_test
     if [ -n "${ALLM_ACPI:-}" ]; then
         "$(dirname "$0")/acpi-tabelle.sh" "http://$aip" || echo "tabelle ACPI non scaricate"
+    fi
+    # IOMMU: stato e prova della protezione (un SSD scrive in una pagina di sola lettura).
+    if [ -n "${ALLM_IOMMU:-}" ]; then
+        curl -sf --max-time 5 -X POST "http://$aip/api/iommu/prova" >/dev/null || true
+        sleep 2
+        curl -sf --max-time 10 "http://$aip/api/iommu" -o "$out/iommu.json" || true
+        python3 -c '
+import json, sys
+j = json.load(open(sys.argv[1]))
+print("IOMMU:", j.get("tipo"), j.get("modo"), "- tabelle:", j.get("tabelle"))
+print("  prova:", j.get("prova"))
+for u in j.get("unita", []):
+    print("  unità", u["dispositivo"], u["descrizione"], "attiva" if u["attiva"] else "spenta", "-", u["eventi"], "eventi", u["ultimi"][-3:])
+' "$out/iommu.json" 2>/dev/null || echo "IOMMU: stato non letto"
     fi
     if [ -n "${ALLM_NVIDIA:-}" ]; then
         "$(dirname "$0")/gpu-nvidia.sh" "http://$aip" firmware || true
