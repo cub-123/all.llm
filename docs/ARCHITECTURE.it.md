@@ -116,12 +116,23 @@ driver NVMe lavora a interrogazione con fino a 32 comandi in volo.
 
 - `llm/src/gguf.rs` legge i file GGUF (anche divisi in più file e con tensori lasciati sul
   disco); `quant.rs` e `kquant.rs` implementano i formati con gli stessi conti interi di
-  llama.cpp (attivazioni quantizzate in Q8_K o Q8_0, prodotti AVX2); `model.rs` è il
-  transformer denso (Llama, Qwen2/2.5/3, Muse-Glimmer); `qwen4.rs` è Qwen4-35B-A3B;
+  llama.cpp (attivazioni quantizzate in Q8_K o Q8_0); `model.rs` è il transformer denso
+  (Llama, Qwen2/2.5/3, Muse-Glimmer); `qwen4.rs` è Qwen4-35B-A3B;
   `visione.rs` e `immagine.rs` sono i codificatori visivi e i decodificatori PNG/JPEG;
   `strumenti.rs` scrive le chiamate agli strumenti e le rilegge dal testo del modello, per il
   formato di conversazione di ogni modello; `tokenizer.rs` è un BPE a livello di byte identico
   a quello di llama.cpp.
+- Sulla CPU la domanda si elabora a blocchi di 32 token (`Model::forward_batch`): ogni riga di
+  pesi si legge dalla memoria una volta per blocco e si moltiplica per tutti i token
+  (`quant::matmul_tokens`), e i logit si calcolano solo per l'ultimo token. I prodotti
+  decodificano un blocco di pesi una volta per 4 token (AVX2, oppure AVX-512 con VNNI:
+  `vpdpwssd` applica le scale dei sotto-blocchi e somma in un'istruzione, `vpdpbusd` per
+  Q8_0); l'attenzione converte K e V da f16 con F16C, una volta per tutte le teste di Q che
+  condividono una testa KV. Ogni token fa gli stessi conti in qualunque blocco: a blocchi e un
+  token alla volta i logit sono identici al bit (lo controllano le prove e `allm-cli
+  --blocchi`). All'avvio i prodotti AVX-512 si confrontano con quelli scalari; se non
+  coincidono si usa AVX2. Nei modelli divisi con la GPU NVIDIA gli strati della CPU vanno a
+  blocchi e quelli della GPU continuano a blocchi dagli stati residui (`forward_batch_x`).
 - `kernel/src/ai.rs` collega il motore alle API: sceglie dove gira il modello (GPU NVIDIA, poi
   GPU AMD, altrimenti CPU; strati divisi con la CPU o fra marche diverse quando il modello non
   entra), sceglie il contesto in base alla VRAM libera e tiene la cache KV fra le richieste.

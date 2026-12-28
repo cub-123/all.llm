@@ -60,6 +60,8 @@ hardware:
 | RTX 5080 Laptop | qwen3:14b | 57.4 tokens/s | |
 | Radeon RX 580 (Polaris) | Qwen3-8B Q4_K_M | 28.5 tokens/s | |
 | Core Ultra 9 275HX, CPU only (24 threads) | Qwen3-8B Q4_K_M | 13.5 tokens/s | |
+| Ryzen 9 7950X3D, CPU only (AVX-512, DDR5 at 3600) | Qwen3-8B Q4_K_M | 8.8 tokens/s | 100 tokens/s (117 tokens), 97 (632), 92 (1293) |
+| RTX 4090 + Ryzen 9 7950X3D | qwen3:32b Q4_K_M, 40 of 64 layers on the GPU | 5.2 tokens/s | 57 tokens/s (632 tokens) |
 
 Results are checked against the CPU engine (and the CPU engine against llama.cpp): same
 most likely tokens and the same greedy text. Prompt speeds for Qwen4 were measured on
@@ -217,6 +219,8 @@ curl -X POST -d '{"fonte":"ollama","modello":"qwen3","tag":"0.6b"}' http://<addr
 tools/modello-remoto.sh http://<address> build/modelli/Qwen3-0.6B-Q8_0.gguf
 # load with the largest context that fits (0) and without the vision module
 curl -X POST -d '{"file":"Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf","contesto":0,"immagini":false}' http://<address>/api/carica
+# on the CPU only, even with a GPU (for comparisons)
+curl -X POST -d '{"file":"Qwen3-8B-Q4_K_M.gguf","gpu":false}' http://<address>/api/carica
 curl http://<address>/v1/chat/completions -d '{"messages":[{"role":"user","content":"Hello!"}]}'
 curl http://<address>:11434/api/chat -d '{"model":"Qwen3-0.6B-Q8_0","messages":[{"role":"user","content":"Hello!"}]}'
 ```

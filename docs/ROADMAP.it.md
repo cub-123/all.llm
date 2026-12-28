@@ -62,7 +62,10 @@ Legenda: ✅ fatto · 🔨 in corso · ⏳ da fare
   (Hermes, XML di Qwen4, destinatari di Muse-Glimmer, Llama 3.1).
 - ✅ Correttezza confrontata con llama.cpp (stessi token, stesso testo greedy, perplessità
   entro lo 0,5 %).
-- ⏳ Elaborazione della domanda a blocchi sulla CPU, prodotti AVX-512 e AVX-VNNI.
+- ✅ Domanda a blocchi sulla CPU con prodotti AVX-512 VNNI (Ryzen 9 7950X3D, Qwen3-8B: da 8,6
+  a 97 token/s su 632 token), anche per gli strati della CPU dei modelli divisi con la GPU
+  (qwen3:32b con 24 strati sulla CPU: da 5,1 a 57 token/s).
+- ⏳ AVX-VNNI (Intel senza AVX-512), domanda a blocchi di Qwen4 sulla CPU.
 - ⏳ Altre architetture (Gemma, Mistral, Phi) e tokenizer SentencePiece.
 
 ## Fase 3 — Rete e interfaccia web ✅

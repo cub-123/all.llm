@@ -60,7 +60,10 @@ Legend: ✅ done · 🔨 in progress · ⏳ to do
   Muse-Glimmer recipients, Llama 3.1).
 - ✅ Correctness checked against llama.cpp (same tokens, same greedy text, perplexity within
   0.5 %).
-- ⏳ Prompt processing in blocks on the CPU, AVX-512 and AVX-VNNI kernels.
+- ✅ Prompt processing in blocks on the CPU with AVX-512 VNNI kernels (Ryzen 9 7950X3D,
+  Qwen3-8B: from 8.6 to 97 tokens/s on 632 tokens), also for the CPU layers of models split
+  with the GPU (qwen3:32b with 24 layers on the CPU: from 5.1 to 57 tokens/s).
+- ⏳ AVX-VNNI (Intel without AVX-512), prompt processing in blocks for Qwen4 on the CPU.
 - ⏳ More architectures (Gemma, Mistral, Phi) and SentencePiece tokenizers.
 
 ## Phase 3 — Network and web interface ✅

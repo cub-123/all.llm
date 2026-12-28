@@ -110,11 +110,22 @@ up to 32 commands in flight.
 
 - `llm/src/gguf.rs` reads GGUF files (also split into several files, and with tensors left
   on disk); `quant.rs` and `kquant.rs` implement the formats with the same integer math as
-  llama.cpp (activations quantized to Q8_K or Q8_0, AVX2 dot products); `model.rs` is the
-  dense transformer (Llama, Qwen2/2.5/3, Muse-Glimmer); `qwen4.rs` is Qwen4-35B-A3B;
+  llama.cpp (activations quantized to Q8_K or Q8_0); `model.rs` is the dense transformer
+  (Llama, Qwen2/2.5/3, Muse-Glimmer); `qwen4.rs` is Qwen4-35B-A3B;
   `visione.rs` and `immagine.rs` are the vision encoders and the PNG/JPEG decoders;
   `strumenti.rs` renders tool calls and parses them back from the model output, for each
   model's chat format; `tokenizer.rs` is a byte-level BPE identical to llama.cpp's.
+- On the CPU the prompt is processed in blocks of 32 tokens (`Model::forward_batch`): every
+  weight row is read from memory once per block and multiplied by all the tokens
+  (`quant::matmul_tokens`), and only the last token gets logits. The dot products decode a
+  weight block once for 4 tokens (AVX2, or AVX-512 with VNNI: `vpdpwssd` applies the
+  sub-block scales and sums in one instruction, `vpdpbusd` for Q8_0); attention converts K
+  and V from f16 with F16C, once for all the query heads that share a KV head. Each token
+  follows the same arithmetic whatever the block, so blocks and one token at a time give
+  bit-identical logits (checked by the tests and by `allm-cli --blocchi`). At boot the
+  AVX-512 products are checked against the scalar ones; if they differ, AVX2 is used. In
+  models split with the NVIDIA GPU the CPU layers run in blocks and the GPU layers continue
+  in blocks from the residual states (`forward_batch_x`).
 - `kernel/src/ai.rs` connects the engine to the APIs: it chooses where the model runs
   (NVIDIA GPU, then AMD GPU, otherwise CPU; layers split with the CPU or between vendors
   when the model does not fit), plans the context size against the free VRAM, and keeps

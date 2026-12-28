@@ -59,6 +59,8 @@ dal resto del sistema, così da supportare molto hardware diverso:
 | RTX 5080 Laptop | qwen3:14b | 57,4 token/s | |
 | Radeon RX 580 (Polaris) | Qwen3-8B Q4_K_M | 28,5 token/s | |
 | Core Ultra 9 275HX, solo CPU (24 thread) | Qwen3-8B Q4_K_M | 13,5 token/s | |
+| Ryzen 9 7950X3D, solo CPU (AVX-512, DDR5 a 3600) | Qwen3-8B Q4_K_M | 8,8 token/s | 100 token/s (117 token), 97 (632), 92 (1293) |
+| RTX 4090 + Ryzen 9 7950X3D | qwen3:32b Q4_K_M, 40 strati su 64 sulla GPU | 5,2 token/s | 57 token/s (632 token) |
 
 I risultati si confrontano con il motore della CPU (e il motore della CPU con llama.cpp):
 stessi token più probabili e stesso testo greedy. Le velocità della domanda di Qwen4 sono
@@ -219,6 +221,8 @@ curl -X POST -d '{"fonte":"ollama","modello":"qwen3","tag":"0.6b"}' http://<indi
 tools/modello-remoto.sh http://<indirizzo> build/modelli/Qwen3-0.6B-Q8_0.gguf
 # caricamento con il contesto più grande che entra (0) e senza il modulo visivo
 curl -X POST -d '{"file":"Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf","contesto":0,"immagini":false}' http://<indirizzo>/api/carica
+# solo sulla CPU, anche se c'è una GPU (per i confronti)
+curl -X POST -d '{"file":"Qwen3-8B-Q4_K_M.gguf","gpu":false}' http://<indirizzo>/api/carica
 curl http://<indirizzo>/v1/chat/completions -d '{"messages":[{"role":"user","content":"Ciao!"}]}'
 curl http://<indirizzo>:11434/api/chat -d '{"model":"Qwen3-0.6B-Q8_0","messages":[{"role":"user","content":"Ciao!"}]}'
 ```
