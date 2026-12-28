@@ -4,6 +4,9 @@
 # Uso: tools/aggiorna-ssd.sh http://IP prova [SECONDI]   kernel di prova: avviato una
 #                                                        volta sola, poi riavvio automatico
 #      tools/aggiorna-ssd.sh http://IP definitivo        kernel definitivo (posto A)
+#      tools/aggiorna-ssd.sh http://IP base              kernel di base (partizione EFI, quello
+#                                                        che avvia il firmware): solo un kernel
+#                                                        già provato come definitivo
 #      tools/aggiorna-ssd.sh http://IP riavvia
 #      tools/aggiorna-ssd.sh http://IP stato
 #
@@ -14,7 +17,7 @@
 set -euo pipefail
 
 api="${1:?uso: aggiorna-ssd.sh http://IP prova|definitivo|riavvia|stato [secondi]}"
-mode="${2:?indica prova, definitivo, riavvia o stato}"
+mode="${2:?indica prova, definitivo, base, riavvia o stato}"
 secs="${3:-150}"
 key_file="${ALLM_CHIAVE:-$HOME/.config/all.llm/chiave-aggiornamenti}"
 efi="${ALLM_EFI:-build/allm.efi}"
@@ -45,7 +48,7 @@ if [ "$mode" = riavvia ]; then
 fi
 case "$mode" in
     prova) ;;
-    definitivo) secs=0 ;;
+    definitivo | base) secs=0 ;;
     *) echo "modalità sconosciuta: $mode" >&2; exit 2 ;;
 esac
 [ -f "$efi" ] || { echo "Manca $efi: esegui prima 'make'" >&2; exit 1; }

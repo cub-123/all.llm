@@ -62,6 +62,13 @@ pub fn en(it: &str) -> Option<String> {
         "il modello non ha scritto una pagina HTML" => "the model did not write an HTML page",
         "app oltre 512 KiB" => "app over 512 KiB",
         "app eliminata nel frattempo" => "app deleted in the meantime",
+        // Secure Boot e aggiornamenti.
+        "posto: prova, definitivo o base" => "slot: prova (test), definitivo (permanent) or base",
+        "kernel senza firma Secure Boot: con Secure Boot attivo il firmware non lo avvierebbe" => "kernel without a Secure Boot signature: with Secure Boot on the firmware would not start it",
+        "il kernel di base non ha una firma Secure Boot da confrontare" => "the base kernel has no Secure Boot signature to compare with",
+        "partizione EFI non trovata sull'SSD" => "EFI partition not found on the SSD",
+        "la partizione EFI non è un FAT32 valido" => "the EFI partition is not a valid FAT32",
+        "la rilettura del kernel di base non corrisponde" => "reading the base kernel back does not match",
         // IOMMU.
         "modo dell'IOMMU non valido (spento, passthrough, protetto)" => "invalid IOMMU mode (spento = off, passthrough, protetto = protected)",
         // Programmi.

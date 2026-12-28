@@ -489,7 +489,7 @@ pub fn chain_boot() -> BootInfo {
         Some(t) => format!("allm-catena posto={} prova={}", name, t),
         None => format!("allm-catena posto={}", name),
     };
-    let st = efi::start_image_from_memory(&buf[..len], &opts, boot.handle);
+    let st = efi::start_image_from_memory(&buf[..len], &opts, boot.handle, &format!("\\allm\\posto-{}.efi", name));
     crate::warn!("Posto {}: avvio non riuscito (errore UEFI {:#x}), avvio il kernel di base", name, st);
     free_buffer(buf);
     info.slot = None;
@@ -807,9 +807,159 @@ struct SysDisk {
     header: SysHeader,
     /// Partizione dati con l'archivio dei modelli.
     data: Option<DataPart>,
+    /// Partizione EFI (primo e ultimo blocco), con il kernel di base.
+    esp: Option<(u64, u64)>,
 }
 
 static SYSTEM: Mutex<Option<SysDisk>> = Mutex::new(None);
+/// Firme Secure Boot dei kernel installati (JSON per /api/sistema), calcolato all'avvio e
+/// dopo ogni aggiornamento.
+static SIGNATURES: Mutex<String> = Mutex::new(String::new());
+
+/// La partizione EFI vista a byte (per `fat32`): letture e scritture allineate ai blocchi
+/// dell'SSD (quelle parziali rileggono e riscrivono il blocco).
+struct EspIo<'a> {
+    n: &'a mut Nvme,
+    first: u64,
+    blocks: u64,
+}
+
+impl crate::fat32::Disk for EspIo<'_> {
+    fn read(&mut self, off: u64, buf: &mut [u8]) -> Result<(), String> {
+        let bs = self.n.lba_size;
+        let (a, b) = (off / bs, (off + buf.len() as u64).div_ceil(bs));
+        if b > self.blocks {
+            return Err(String::from("lettura oltre la partizione EFI"));
+        }
+        if off % bs == 0 && buf.len() as u64 % bs == 0 {
+            return self.n.read(self.first + a, buf);
+        }
+        let mut tmp = vec![0u8; ((b - a) * bs) as usize];
+        self.n.read(self.first + a, &mut tmp)?;
+        let o = (off - a * bs) as usize;
+        buf.copy_from_slice(&tmp[o..o + buf.len()]);
+        Ok(())
+    }
+    fn write(&mut self, off: u64, data: &[u8]) -> Result<(), String> {
+        let bs = self.n.lba_size;
+        let (a, b) = (off / bs, (off + data.len() as u64).div_ceil(bs));
+        if b > self.blocks {
+            return Err(String::from("scrittura oltre la partizione EFI"));
+        }
+        if off % bs == 0 && data.len() as u64 % bs == 0 {
+            return self.n.write(self.first + a, data);
+        }
+        let mut tmp = vec![0u8; ((b - a) * bs) as usize];
+        self.n.read(self.first + a, &mut tmp)?;
+        let o = (off - a * bs) as usize;
+        tmp[o..o + data.len()].copy_from_slice(data);
+        self.n.write(self.first + a, &tmp)
+    }
+    fn flush(&mut self) -> Result<(), String> {
+        self.n.flush()
+    }
+}
+
+const BASE_PATH: [&str; 3] = ["EFI", "BOOT", "BOOTX64.EFI"];
+
+fn esp_io(sd: &mut SysDisk) -> Result<EspIo<'_>, String> {
+    let (first, last) = sd.esp.ok_or("partizione EFI non trovata sull'SSD")?;
+    Ok(EspIo { n: &mut sd.nvme, first, blocks: last - first + 1 })
+}
+
+/// Il kernel di base (`\EFI\BOOT\BOOTX64.EFI` della partizione EFI dell'SSD).
+pub fn base_read() -> Result<Vec<u8>, String> {
+    with_system(|sd| {
+        let mut io = esp_io(sd)?;
+        let fs = crate::fat32::Fat32::open(&mut io)?;
+        let e = fs.find(&mut io, &BASE_PATH)?;
+        fs.read_file(&mut io, &e)
+    })
+}
+
+/// Kernel di un posto (0 = A, 1 = B), se c'è.
+fn slot_read(slot: usize) -> Option<Vec<u8>> {
+    with_system(|sd| {
+        let s = &sd.header.slots[slot];
+        if s.len == 0 {
+            return Ok(None);
+        }
+        let bs = sd.nvme.lba_size;
+        let mut buf = vec![0u8; s.len.div_ceil(bs) as usize * bs as usize];
+        sd.nvme.read(sd.first + SLOT_OFFSET[slot] / bs, &mut buf)?;
+        buf.truncate(s.len as usize);
+        Ok(Some(buf))
+    })
+    .ok()
+    .flatten()
+}
+
+/// Con Secure Boot attivo un kernel nuovo deve essere firmato con lo stesso certificato del
+/// kernel di base, che il firmware ha accettato: altrimenti non partirebbe.
+fn check_signature(new: &[u8]) -> Result<(), String> {
+    if !crate::secureboot::active() {
+        return Ok(());
+    }
+    let base = base_read()?;
+    let Some(have) = crate::secureboot::signer_cert(&base) else {
+        return Err(String::from("il kernel di base non ha una firma Secure Boot da confrontare"));
+    };
+    match crate::secureboot::signer_cert(new) {
+        None => Err(String::from("kernel senza firma Secure Boot: con Secure Boot attivo il firmware non lo avvierebbe")),
+        Some(c) if c != have => Err(format!(
+            "kernel firmato da «{}», il kernel di base da «{}»: con Secure Boot attivo il firmware potrebbe rifiutarlo",
+            crate::secureboot::cert_name(c),
+            crate::secureboot::cert_name(have)
+        )),
+        Some(_) => Ok(()),
+    }
+}
+
+/// Firme dei kernel installati: certificato del kernel di base e dei posti A e B, e se il
+/// kernel di base e il posto A (se c'è) hanno lo stesso: pronti per Secure Boot. Il posto B
+/// conta solo per una prova, e con Secure Boot attivo una prova non firmata non si scrive.
+fn update_signatures() {
+    let base = base_read().ok();
+    let slots = [slot_read(0), slot_read(1)];
+    let cert = |k: &Option<Vec<u8>>| k.as_ref().and_then(|d| crate::secureboot::signer_cert(d).map(<[u8]>::to_vec));
+    let bc = cert(&base);
+    let sc = [cert(&slots[0]), cert(&slots[1])];
+    let name = |c: &Option<Vec<u8>>| c.as_ref().map_or(String::from("null"), |c| format!("\"{}\"", crate::net::http::json_escape(&crate::secureboot::cert_name(c))));
+    let ready = bc.is_some() && (slots[0].is_none() || sc[0] == bc);
+    *SIGNATURES.lock() = format!(
+        "{{\"base\":{},\"a\":{},\"b\":{},\"pronti\":{}}}",
+        if base.is_some() { name(&bc) } else { String::from("null") },
+        if slots[0].is_some() { name(&sc[0]) } else { String::from("null") },
+        if slots[1].is_some() { name(&sc[1]) } else { String::from("null") },
+        ready
+    );
+}
+
+/// Scrive un kernel nuovo come kernel di base nella partizione EFI (sostituzione sicura del
+/// file), poi lo rilegge e ne verifica lo SHA-256.
+pub fn write_base(data: &[u8]) -> Result<(), String> {
+    if data.len() as u64 > SLOT_MAX || data.len() < 4096 || &data[0..2] != b"MZ" {
+        return Err(String::from("non sembra un kernel UEFI valido"));
+    }
+    check_signature(data)?;
+    with_system(|sd| {
+        let mut io = esp_io(sd)?;
+        let fs = crate::fat32::Fat32::open(&mut io)?;
+        let e = fs.find(&mut io, &BASE_PATH)?;
+        fs.replace(&mut io, &e, data)?;
+        let e = fs.find(&mut io, &BASE_PATH)?;
+        let back = fs.read_file(&mut io, &e)?;
+        let (mut a, mut b) = (Sha256::new(), Sha256::new());
+        a.update(&back);
+        b.update(data);
+        if back.len() != data.len() || a.finish() != b.finish() {
+            return Err(String::from("la rilettura del kernel di base non corrisponde"));
+        }
+        Ok(())
+    })?;
+    update_signatures();
+    Ok(())
+}
 /// Primo SSD vuoto (senza tabella delle partizioni), tenuto solo se non c'è il disco di
 /// sistema: per la prova dell'IOMMU nelle macchine virtuali (si legge soltanto il blocco 0).
 /// I dischi con delle partizioni (Windows, dati dell'utente) non si usano mai.
@@ -911,7 +1061,12 @@ pub fn init_disks(pci: &crate::pci::Pci, devs: &[crate::pci::PciDevice]) {
             Some(dp)
         });
         *SPARE.lock() = None;
-        *SYSTEM.lock() = Some(SysDisk { nvme: n, first: sys.first, blocks: sys.last - sys.first + 1, header, data });
+        let esp = parts.as_ref().and_then(|p| p.iter().find(|p| p.type_guid == ESP_TYPE)).map(|p| (p.first, p.last));
+        *SYSTEM.lock() = Some(SysDisk { nvme: n, first: sys.first, blocks: sys.last - sys.first + 1, header, data, esp });
+        update_signatures();
+        if crate::secureboot::active() {
+            crate::ok!("Secure Boot attivo: gli aggiornamenti si accettano solo firmati con il certificato del kernel di base");
+        }
         match load_firmware() {
             Ok(f) if !f.is_empty() => crate::ok!(
                 "Firmware salvati sull'SSD: {} ({} KiB, SHA-256 verificati)",
@@ -947,6 +1102,7 @@ pub fn write_slot(slot: usize, data: &[u8], version: &str, prova: Option<u32>) -
     if data.len() as u64 > SLOT_MAX || data.len() < 4096 || &data[0..2] != b"MZ" {
         return Err(String::from("non sembra un kernel UEFI valido"));
     }
+    check_signature(data)?;
     with_system(|sd| {
         let bs = sd.nvme.lba_size;
         if (SLOT_OFFSET[1] + SLOT_MAX) / bs > sd.blocks {
@@ -1555,7 +1711,7 @@ pub fn status_json() -> String {
         None => String::from("[]"),
     };
     format!(
-        "{{\"installato\":{},\"disco\":\"{}\",\"avviato_da\":\"{}\",\"posti\":{},\"aggiornamenti\":{},\"nonce\":\"{}\",\"stato\":\"{}\"}}",
+        "{{\"installato\":{},\"disco\":\"{}\",\"avviato_da\":\"{}\",\"posti\":{},\"aggiornamenti\":{},\"nonce\":\"{}\",\"stato\":\"{}\",\"secure_boot\":\"{}\",\"firme\":{}}}",
         g.is_some(),
         g.as_ref().map(|sd| crate::net::http::json_escape(&sd.nvme.model)).unwrap_or_default(),
         match bi.slot {
@@ -1567,7 +1723,9 @@ pub fn status_json() -> String {
         slots,
         KEY.lock().is_some(),
         NONCE.lock(),
-        crate::net::http::json_escape(&UPDATE.lock())
+        crate::net::http::json_escape(&UPDATE.lock()),
+        crate::secureboot::state().0,
+        Some(SIGNATURES.lock().clone()).filter(|s| !s.is_empty()).unwrap_or_else(|| String::from("null"))
     )
 }
 
@@ -1575,11 +1733,26 @@ pub fn status_json() -> String {
 pub fn run_job(job: crate::net::http::Action) {
     use crate::net::http::Action;
     match job {
+        Action::WriteSlot { data, slot: 2, version, .. } => {
+            set_update_status("scrittura del kernel di base nella partizione EFI");
+            match write_base(&data) {
+                Ok(()) => {
+                    crate::ok!("Aggiornamento: kernel {} scritto e verificato come kernel di base: riavvio", version);
+                    set_update_status("scritto nel kernel di base: riavvio");
+                    reboot_soon();
+                }
+                Err(e) => {
+                    crate::warn!("Aggiornamento del kernel di base non riuscito: {}", e);
+                    set_update_status(&format!("errore: {}", e));
+                }
+            }
+        }
         Action::WriteSlot { data, slot, prova, version } => {
             let name = ["A (definitivo)", "B (prova)"][slot];
             set_update_status(&format!("scrittura nel posto {}", name));
             match write_slot(slot, &data, &version, prova) {
                 Ok(()) => {
+                    update_signatures();
                     crate::ok!("Aggiornamento: kernel {} scritto e verificato nel posto {}: riavvio", version, name);
                     set_update_status(&format!("scritto nel posto {}: riavvio", name));
                     reboot_soon();

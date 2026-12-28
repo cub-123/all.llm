@@ -359,7 +359,7 @@ impl Stack {
             "{{\"versione\":\"{}\",\"cpu\":\"{}\",\"cpu_logiche\":{},\"core_p\":{},\"core_e\":{},\"simd\":\"{}\",\
              \"ram_byte\":{},\"memoria_libera_byte\":{},\"memoria_blocco_max_byte\":{},\"gflops\":{:.0},\"banda_memoria_gbs\":{:.1},\
              \"rete\":\"{}\",\"collegamento\":\"{}\",\"ip\":\"{}\",\"gpu\":\"{}\",\"firmware\":\"{}\",\
-             \"attivo_da_s\":{},\"ora\":\"{}\",\"ora_da_rete\":{},\"https\":{},\"download\":{},\"file\":{},\"archivio\":{},\"caricamento\":{},\"modello\":{},\"visione\":{},\"immagini\":{},\"gpu_elenco\":{},\"iommu\":{}}}",
+             \"attivo_da_s\":{},\"ora\":\"{}\",\"ora_da_rete\":{},\"https\":{},\"download\":{},\"file\":{},\"archivio\":{},\"caricamento\":{},\"modello\":{},\"visione\":{},\"immagini\":{},\"gpu_elenco\":{},\"iommu\":{},\"secure_boot\":{{\"stato\":\"{}\",\"testo\":\"{}\",\"testo_en\":\"{}\"}}}}",
             crate::VERSION,
             http::json_escape(&info.cpu),
             info.cpus,
@@ -395,7 +395,10 @@ impl Stack {
             crate::ai::vision_file().map_or(String::from("null"), |f| format!("\"{}\"", http::json_escape(&f))),
             crate::ai::vision_enabled(),
             crate::gpu::json(&info.gpu_list),
-            crate::iommu::summary_json()
+            crate::iommu::summary_json(),
+            crate::secureboot::state().0,
+            crate::secureboot::state().1,
+            crate::secureboot::state().2
         )
     }
 }

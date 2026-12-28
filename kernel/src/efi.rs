@@ -978,10 +978,22 @@ pub fn set_variable(name: &str, guid: &Guid, attrs: u32, data: &[u8]) -> Result<
 
 /// Carica un'immagine UEFI dalla memoria e la avvia, passandole le opzioni
 /// e il dispositivo di avvio. Ritorna solo se l'avvio non riesce.
-pub fn start_image_from_memory(image: &[u8], options: &str, device: Handle) -> Status {
+///
+/// Il percorso dato a LoadImage (dispositivo di avvio + `name`) serve solo a dire da dove
+/// viene l'immagine: i dati sono quelli in memoria. Con Secure Boot il firmware (EDK2: verifica
+/// e misura dell'immagine) rifiuta un percorso assente con EFI_INVALID_PARAMETER.
+pub fn start_image_from_memory(image: &[u8], options: &str, device: Handle, name: &str) -> Status {
     unsafe {
+        let mut path = device_path(device).unwrap_or_default();
+        let file: Vec<u16> = name.encode_utf16().chain(core::iter::once(0)).collect();
+        path.extend_from_slice(&[4, 4]);
+        path.extend_from_slice(&((4 + file.len() * 2) as u16).to_le_bytes());
+        for c in &file {
+            path.extend_from_slice(&c.to_le_bytes());
+        }
+        path.extend_from_slice(&[0x7f, 0xff, 4, 0]);
         let mut child: Handle = null_mut();
-        let st = (bs().load_image)(0, image_handle(), null_mut(), image.as_ptr() as *mut c_void, image.len(), &mut child);
+        let st = (bs().load_image)(0, image_handle(), path.as_ptr() as *mut c_void, image.as_ptr() as *mut c_void, image.len(), &mut child);
         if is_error(st) {
             return st;
         }

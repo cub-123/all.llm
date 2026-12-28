@@ -16,7 +16,9 @@ jobs:
       - name: System packages
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf mtools gdisk socat netpbm
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf mtools gdisk socat netpbm sbsigntool dosfstools python3-pip
+          # Variabili del firmware OVMF con il certificato di prova (Secure Boot in make test-ssd).
+          python3 -m pip install --quiet --target build/strumenti/python virt-firmware
 
       - name: Enable KVM
         run: |
@@ -44,7 +46,7 @@ jobs:
       - name: Build and test (make test)
         run: make test
 
-      - name: SSD installation and network updates (make test-ssd)
+      - name: SSD installation, network updates and Secure Boot (make test-ssd)
         run: make test-ssd
 
       - name: Upload image and results

@@ -31,6 +31,7 @@ kernel:
 	cd kernel && cargo build --release
 	@mkdir -p $(BUILD)
 	cp $(EFI_OUT) $(BUILD)/allm.efi
+	@tools/firma-avvio.sh firma $(BUILD)/allm.efi
 	@echo "Kernel: $(BUILD)/allm.efi ($$(stat -c %s $(BUILD)/allm.efi) byte)"
 
 image: kernel
@@ -61,6 +62,8 @@ usb: image
 CHIAVE := $(HOME)/.config/all.llm/chiave-aggiornamenti
 usb-installa: kernel
 	@test -f $(CHIAVE) || { mkdir -p $(dir $(CHIAVE)) && umask 077 && head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > $(CHIAVE) && echo "Chiave per gli aggiornamenti creata: $(CHIAVE)"; }
+	@tools/firma-avvio.sh crea
+	@tools/firma-avvio.sh firma $(BUILD)/allm.efi
 	ALLM_INSTALLA=1 ALLM_CHIAVE=$(CHIAVE) tools/mkimage.sh $(BUILD)/allm.efi $(BUILD)/allm-installa.img
 	tools/scrivi-usb.sh $(BUILD)/allm-installa.img $(DEV)
 
@@ -71,6 +74,11 @@ prova-ssd: kernel
 aggiorna-ssd: kernel
 	@test -n "$(HOST)" || { echo "Uso: make aggiorna-ssd HOST=indirizzo"; exit 1; }
 	tools/aggiorna-ssd.sh http://$(HOST) definitivo
+# Kernel di base nella partizione EFI (per esempio firmato per Secure Boot): solo dopo
+# averlo provato come definitivo.
+aggiorna-base: kernel
+	@test -n "$(HOST)" || { echo "Uso: make aggiorna-base HOST=indirizzo"; exit 1; }
+	tools/aggiorna-ssd.sh http://$(HOST) base
 
 SECONDI ?= 30
 prova-remota: kernel

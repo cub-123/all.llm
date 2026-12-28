@@ -40,6 +40,12 @@ if [ -n "${ALLM_INSTALLA:-}" ]; then
     mcopy -i "$out@@1M" "$out.installa.tmp" ::/allm/installa
     rm -f "$out.installa.tmp"
 fi
+# Certificato della chiave di avvio (Secure Boot), se c'è: da aggiungere alla lista "db" del
+# BIOS prendendolo dalla chiavetta.
+cer=$("$(dirname "$0")/firma-avvio.sh" certificato)
+if [ -f "$cer" ]; then
+    mcopy -i "$out@@1M" "$cer" ::/allm/allm-avvio.cer
+fi
 # Chiave per gli aggiornamenti dalla rete (resta sul disco installato).
 if [ -n "${ALLM_CHIAVE:-}" ]; then
     # L'immagine contiene la chiave: leggibile solo dal proprietario.

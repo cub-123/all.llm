@@ -410,7 +410,8 @@ fn gpu_firmware(body: &[u8]) -> Result<Action, String> {
     Ok(Action::GpuFirmware { url, files: names.into_iter().zip(shas).collect() })
 }
 
-/// POST /api/sistema/aggiorna: {"url","sha256","posto":"prova"|"definitivo","secondi","versione","firma"}.
+/// POST /api/sistema/aggiorna: {"url","sha256","posto":"prova"|"definitivo"|"base","secondi","versione","firma"}
+/// ("base": kernel di base nella partizione EFI).
 /// Firma: HMAC-SHA256(chiave, "aggiorna|posto|secondi|versione|sha256|nonce").
 fn system_update(body: &[u8]) -> Result<Action, String> {
     let j = crate::json::parse(core::str::from_utf8(body).map_err(|_| "corpo non UTF-8")?)?;
@@ -423,7 +424,8 @@ fn system_update(body: &[u8]) -> Result<Action, String> {
     let (slot, prova) = match posto.as_str() {
         "prova" => (1, Some(secs.clamp(30, 3600))),
         "definitivo" => (0, None),
-        _ => return Err(String::from("posto: prova o definitivo")),
+        "base" => (2, None),
+        _ => return Err(String::from("posto: prova, definitivo o base")),
     };
     crate::disco::verify(&format!("aggiorna|{}|{}|{}|{}", posto, secs, version, sha), &firma)?;
     Ok(Action::SystemUpdate { url, sha256: sha, slot, prova, version })

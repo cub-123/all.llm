@@ -13,6 +13,8 @@ mod console;
 mod accessi;
 mod app;
 mod programmi;
+mod secureboot;
+mod fat32;
 mod acpi;
 mod amdgpu;
 mod nvidia;
@@ -110,6 +112,8 @@ pub extern "efiapi" fn efi_main(image: efi::Handle, st: *mut efi::SystemTable) -
     section!("Firmware");
     let (umaj, umin) = efi::uefi_revision();
     ok!("UEFI {}.{} - {} (rev. {:#x})", umaj, umin / 10, efi::firmware_vendor(), efi::firmware_revision());
+    secureboot::read_state();
+    info!("{}", secureboot::state().1);
     // Scheda madre, BIOS e moduli di memoria dalle tabelle SMBIOS.
     let smb = smbios::read();
     match &smb {
