@@ -38,7 +38,8 @@ come `EFI/BOOT/BOOTX64.EFI` e creare una cartella `allm` vuota.
 ## 2. Impostazioni del firmware (BIOS/UEFI)
 
 - Avvio in modalità **UEFI** (CSM/Legacy disattivato o almeno "UEFI first").
-- **Secure Boot disattivato**: all.llm non è firmato.
+- **Secure Boot disattivato**, a meno di aver aggiunto al firmware il proprio certificato di
+  all.llm (README, «Secure Boot»).
 - La chiavetta si sceglie dal menu di avvio. Il tasto dipende dalla scheda madre: di solito
   F11 (MSI, ASRock), F8 (ASUS), F12 (Gigabyte, Dell, Lenovo) oppure Esc. Scegli la voce che
   inizia con "UEFI:".

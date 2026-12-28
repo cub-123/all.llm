@@ -103,7 +103,11 @@ driver NVMe lavora a interrogazione con fino a 32 comandi in volo.
 - **Aggiornamenti**: `POST /api/sistema/aggiorna` firmato con HMAC-SHA256 su posto, versione,
   SHA-256 del kernel e un numero monouso. all.llm scarica il kernel, lo verifica, lo scrive,
   lo rilegge e si riavvia. Un kernel di prova si avvia una volta sola: se si blocca, al
-  riavvio successivo parte quello definitivo.
+  riavvio successivo parte quello definitivo. Con `"posto":"base"` il kernel sostituisce il
+  kernel di base nella partizione EFI (`fat32.rs`: dati nei cluster liberi, poi la catena
+  nella FAT, poi la voce della cartella con una sola scrittura, infine i cluster vecchi
+  liberati); `make test-ssd` rilegge il risultato con mtools e controlla la partizione con
+  `fsck.fat`.
 - **Archivio dei modelli**: due copie di una tabella da 64 KiB all'inizio della partizione dati
   (vale quella integra con la sequenza più alta, ogni modifica scrive l'altra), file da 1 MiB
   in poi, contigui e allineati a 1 MiB, registrati nella tabella solo quando completi e
@@ -234,6 +238,17 @@ GPU ha scritto. Un modello si divide per strati fra le schede (e con una scheda 
 CPU quando non entra).
 
 ## Sicurezza
+
+- Secure Boot (`secureboot.rs`): ogni utente firma `allm.efi` (Authenticode, con `sbsign`) con
+  una chiave propria e ne aggiunge il certificato alla `db` del firmware; non c'è una chiave
+  comune. Il kernel di base avvia i kernel dei posti con `LoadImage`, che il firmware
+  verifica a sua volta: la chiamata riceve un percorso del dispositivo (con Secure Boot
+  attivo EDK2 rifiuta un percorso assente). Con Secure Boot attivo un aggiornamento si accetta
+  solo se il certificato del firmatario (letto dal PKCS#7 nella tabella dei certificati del
+  PE) è quello del kernel di base, così non si scrive mai un kernel che il firmware
+  rifiuterebbe. `make test-ssd` gira con Secure Boot e una chiave usa e getta: OVMF con le
+  chiavi di Microsoft più il certificato della prova (virt-firmware); una chiavetta non
+  firmata non parte e un aggiornamento non firmato viene rifiutato.
 
 - Tutto gira in ring 0 e i driver usano il DMA. Il codice è in Rust, con `unsafe` limitato ai
   driver e all'accesso all'hardware.

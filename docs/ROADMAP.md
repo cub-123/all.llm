@@ -156,6 +156,7 @@ Legend: ✅ done · 🔨 in progress · ⏳ to do
 
 ## Cross-cutting
 
-- ✅ IOMMU (AMD-Vi and Intel VT-d); ⏳ signed boot (Secure Boot), certificate renewal.
+- ✅ IOMMU (AMD-Vi and Intel VT-d), signed boot (Secure Boot with a key of your own); ⏳ certificate
+  renewal.
 - ⏳ ARM64 port (UEFI aarch64).
 - ⏳ Tests on more hardware (Ryzen 9 5950X desktop, other GPUs and network cards).

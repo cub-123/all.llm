@@ -38,7 +38,8 @@ to it as `EFI/BOOT/BOOTX64.EFI` and create an empty `allm` folder.
 ## 2. Firmware (BIOS/UEFI) settings
 
 - Boot in **UEFI** mode (CSM/Legacy disabled, or at least "UEFI first").
-- **Secure Boot disabled**: all.llm is not signed.
+- **Secure Boot disabled**, unless you added your own all.llm certificate to the firmware
+  (README, "Secure Boot").
 - Choose the stick from the boot menu. The key depends on the motherboard: usually F11
   (MSI, ASRock), F8 (ASUS), F12 (Gigabyte, Dell, Lenovo) or Esc. Pick the entry that starts
   with "UEFI:".

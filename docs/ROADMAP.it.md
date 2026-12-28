@@ -161,6 +161,7 @@ Legenda: ✅ fatto · 🔨 in corso · ⏳ da fare
 
 ## Trasversali
 
-- ✅ IOMMU (AMD-Vi e Intel VT-d); ⏳ avvio firmato (Secure Boot), rinnovo dei certificati.
+- ✅ IOMMU (AMD-Vi e Intel VT-d), avvio firmato (Secure Boot con una chiave propria); ⏳ rinnovo
+  dei certificati.
 - ⏳ Port su ARM64 (UEFI aarch64).
 - ⏳ Prove su altro hardware (PC fisso con Ryzen 9 5950X, altre GPU e schede di rete).

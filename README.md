@@ -71,7 +71,7 @@ varied text (source code and documentation) through the API.
 
 | Component | Supported | Tested on |
 |---|---|---|
-| PC | x86-64 with UEFI (Secure Boot off) | HP OMEN MAX 16 laptop; ASUS Maximus XI Hero (Z390, i9-9900K); MSI Z97 (i7-4790K); QEMU with OVMF |
+| PC | x86-64 with UEFI (Secure Boot off, or on with your own key added to the firmware) | HP OMEN MAX 16 laptop; ASUS Maximus XI Hero (Z390, i9-9900K); MSI Z97 (i7-4790K); QEMU with OVMF |
 | NVIDIA GPU | Turing (RTX 20) to Blackwell (RTX 50), with the GSP firmware 570.144 | RTX 4090 (AD102), RTX 5080 Laptop (GB203). Turing and Ampere use the same boot path as Ada but have not been tested. Older GPUs (GTX 900/1000) are detected but not supported. |
 | AMD GPU | Polaris (RX 470/480/570/580) | Two RX 580 8 GB |
 | Network | Realtek RTL8125/8126/8127, Intel I225/I226, Intel e1000 (82540/82545) and e1000e (82574) | RTL8125B (2.5 GbE), I225-V (2.5 GbE, 297 MB/s on the LAN), QEMU e1000/e1000e |
@@ -242,6 +242,7 @@ make usb-installa DEV=/dev/sdX   # installation stick (creates the update key on
 # boot the PC from the stick: all.llm lists the disks and asks for confirmation (key S)
 make prova-ssd HOST=<address>    # new kernel, booted once: if it hangs, the good one comes back
 make aggiorna-ssd HOST=<address> # new kernel as the stable one
+make aggiorna-base HOST=<address> # the same kernel also as the base kernel in the EFI partition
 ```
 
 The disk gets an EFI partition with the base kernel, an "all.llm system" partition with
@@ -249,14 +250,40 @@ two kernel slots and the GPU firmware, and an "all.llm data" partition with the 
 archive. Updates are signed (HMAC-SHA256 with a key created on the development PC and
 written to the installation stick); all.llm writes them with its own NVMe driver and
 verifies them before rebooting. A test kernel that hangs is replaced by the stable one at
-the next reboot. The NVIDIA and AMD firmware is sent once over the network and kept on
+the next reboot. The base kernel (`\EFI\BOOT\BOOTX64.EFI`, the one the firmware starts) can
+also be replaced over the network: the new file is written to free clusters first and
+switched with a single directory-entry write, so a power cut leaves either the old or the
+new one. The NVIDIA and AMD firmware is sent once over the network and kept on
 the SSD; then the GPU is ready by itself at every boot (about 1 second for an RTX 4090).
+
+### Secure Boot
+
+all.llm can boot with Secure Boot on, signed with a key of your own (no Microsoft signature
+involved): `make usb-installa` creates it in `~/.config/all.llm/avvio/` (never commit it) and
+from then on `make` signs `build/allm.efi` with `sbsign` (`sudo apt install sbsigntool`).
+The stick carries the certificate as `allm/allm-avvio.cer`.
+
+1. Install or update with signed kernels: `make aggiorna-ssd HOST=<address>` and then
+   `make aggiorna-base HOST=<address>`; `GET /api/sistema` must report `"pronti":true`
+   under `firme`.
+2. In the firmware, add `allm-avvio.cer` to the authorized signatures (`db`), keeping the
+   Microsoft keys (on ASUS boards: Boot → Secure Boot → Key Management → Authorized
+   Signatures → Append, from a FAT32 USB stick). Windows keeps booting as before. With
+   BitLocker on, Windows will ask for the recovery key once, because the Secure Boot
+   measurements change.
+3. Enable Secure Boot. The boot log and the web page then show "Secure Boot on".
+
+With Secure Boot on, all.llm accepts updates only if they are signed with the same
+certificate as the running base kernel, so it never writes a kernel the firmware would
+refuse.
 
 ## Building and testing
 
 You need Linux, `rustup`, `qemu-system-x86`, `ovmf`, `mtools`, `gdisk`, `socat` and
 `netpbm` (Ubuntu: `sudo apt install qemu-system-x86 ovmf mtools gdisk socat netpbm`). The
-pinned Rust nightly is installed automatically from `rust-toolchain.toml`.
+pinned Rust nightly is installed automatically from `rust-toolchain.toml`. `make test-ssd`
+also tests Secure Boot when `sbsigntool` is installed and `virt-firmware` is available
+(`python3 -m pip install --target build/strumenti/python virt-firmware`).
 
 ```sh
 make            # builds build/allm.efi
@@ -264,7 +291,7 @@ make image      # bootable disk image build/allm.img
 make run        # runs it in QEMU with a window
 make test       # automatic QEMU test: boot, network, APIs, HTTPS, accounts, exceptions, reboot, power off
 make test-llm   # inference engine tests on Linux
-make test-ssd   # QEMU: SSD installation, signed updates, model archive
+make test-ssd   # QEMU: SSD installation, signed updates, model archive, Secure Boot, VT-d
 ```
 
 The GPU programs (`kernel/src/gpu/`) are committed already compiled. Regenerating them
@@ -283,7 +310,8 @@ cd llm && cargo run --release --features std --bin allm-cli -- model.gguf "Hello
 make usb DEV=/dev/sdX    # erases the USB stick and writes all.llm to it
 ```
 
-Then boot the PC from the stick in UEFI mode with Secure Boot disabled. all.llm does not
+Then boot the PC from the stick in UEFI mode with Secure Boot disabled (or enabled with your
+own certificate, see below). all.llm does not
 touch the internal disks unless you ask it to install itself. See
 [docs/HARDWARE-TESTING.md](docs/HARDWARE-TESTING.md) for the details, remote testing over
 SSH and GPU setup.
@@ -292,7 +320,8 @@ SSH and GPU setup.
 
 ## Limitations
 
-- all.llm is not signed: Secure Boot must be disabled.
+- Secure Boot works only with your own key added to the firmware's `db` list (see "Secure
+  Boot" below); otherwise it must be disabled.
 - Everything runs in ring 0: a driver bug can corrupt memory. The IOMMU keeps kernel code and
   page tables out of reach of the devices, not the rest of the memory. Expose all.llm only on
   a network you trust.
@@ -343,7 +372,8 @@ Third-party components:
 - register offsets and data layouts were taken from the open-source Linux drivers amdgpu and
   nouveau and from NVIDIA's open GPU kernel modules (MIT);
 - GPU programs are compiled with LLVM (Apache-2.0 with LLVM exception) and Mesa's NAK (MIT),
-  used only as tools.
+  used only as tools; Secure Boot signing uses sbsigntool (GPL-3.0) and the tests use
+  virt-firmware (GPL-2.0), also only as tools.
 
 NVIDIA and AMD firmware is **not** part of this repository: all.llm loads it at run time
 from the files of the linux-firmware package, sent over the network or copied to the boot

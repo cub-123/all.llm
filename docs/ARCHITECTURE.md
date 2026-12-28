@@ -97,7 +97,10 @@ up to 32 commands in flight.
 - **Updates**: `POST /api/sistema/aggiorna` signed with HMAC-SHA256 over the slot, the
   version, the SHA-256 of the kernel and a one-time nonce. all.llm downloads the kernel,
   verifies it, writes it, reads it back and reboots. A test kernel boots once: if it hangs,
-  the next reboot starts the stable one.
+  the next reboot starts the stable one. With `"posto":"base"` the kernel replaces the base
+  kernel in the EFI partition (`fat32.rs`: data in free clusters, then the FAT chain, then
+  the directory entry in a single write, then the old clusters freed); `make test-ssd`
+  reads the result back with mtools and checks the partition with `fsck.fat`.
 - **Model archive**: two copies of a 64 KiB table at the start of the data partition (the
   intact one with the highest sequence number wins, every change writes the other), files
   from 1 MiB on, contiguous and 1 MiB aligned, entered in the table only when complete and
@@ -224,6 +227,16 @@ before the GPU reads and invalidates lines before reading what the GPU wrote. A 
 split by layers across cards (and with an NVIDIA card or the CPU when it does not fit).
 
 ## Security
+
+- Secure Boot (`secureboot.rs`): each user signs `allm.efi` (Authenticode, with `sbsign`) with
+  a key of their own and adds its certificate to the firmware's `db`; there is no shared
+  key. The base kernel starts the slot kernels with `LoadImage`, which the firmware verifies
+  too: the call gets a device path (EDK2 refuses a missing one with Secure Boot on). With
+  Secure Boot on, updates are accepted only if their signing certificate (read from the
+  PKCS#7 in the PE certificate table) equals the one of the base kernel, so a kernel the
+  firmware would refuse is never written. `make test-ssd` runs under Secure Boot with a
+  throwaway key: OVMF with the Microsoft keys plus the test certificate (virt-firmware); an
+  unsigned stick does not boot and an unsigned update is refused.
 
 - Everything runs in ring 0 and the drivers use DMA. The code is Rust with `unsafe` confined
   to drivers and hardware access.

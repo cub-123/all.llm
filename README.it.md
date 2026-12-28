@@ -70,7 +70,7 @@ misurate tramite le API su un testo vario (codice sorgente e documentazione).
 
 | Componente | Supportato | Provato su |
 |---|---|---|
-| PC | x86-64 con UEFI (Secure Boot spento) | portatile HP OMEN MAX 16; ASUS Maximus XI Hero (Z390, i9-9900K); MSI Z97 (i7-4790K); QEMU con OVMF |
+| PC | x86-64 con UEFI (Secure Boot spento, o acceso con una chiave propria aggiunta al firmware) | portatile HP OMEN MAX 16; ASUS Maximus XI Hero (Z390, i9-9900K); MSI Z97 (i7-4790K); QEMU con OVMF |
 | GPU NVIDIA | da Turing (RTX 20) a Blackwell (RTX 50), con il firmware GSP 570.144 | RTX 4090 (AD102), RTX 5080 Laptop (GB203). Turing e Ampere usano lo stesso percorso di avvio di Ada ma non sono state provate. Le GPU più vecchie (GTX 900/1000) sono riconosciute ma non supportate. |
 | GPU AMD | Polaris (RX 470/480/570/580) | due RX 580 da 8 GB |
 | Rete | Realtek RTL8125/8126/8127, Intel I225/I226, Intel e1000 (82540/82545) ed e1000e (82574) | RTL8125B (2,5 GbE), I225-V (2,5 GbE, 297 MB/s nella rete locale), e1000/e1000e di QEMU |
@@ -244,6 +244,7 @@ make usb-installa DEV=/dev/sdX     # chiavetta di installazione (la prima volta 
 # avvio del PC dalla chiavetta: all.llm elenca i dischi e chiede conferma (tasto S)
 make prova-ssd HOST=<indirizzo>    # kernel nuovo, avviato una volta: se si blocca torna quello buono
 make aggiorna-ssd HOST=<indirizzo> # kernel nuovo come definitivo
+make aggiorna-base HOST=<indirizzo> # lo stesso kernel anche come kernel di base nella partizione EFI
 ```
 
 Sul disco: una partizione EFI con il kernel di base, una partizione «all.llm sistema» con due
@@ -251,8 +252,32 @@ posti per il kernel e i firmware delle GPU, una partizione «all.llm dati» con 
 modelli. Gli aggiornamenti sono firmati (HMAC-SHA256 con una chiave creata sul PC di sviluppo
 e scritta sulla chiavetta di installazione); all.llm li scrive con il proprio driver NVMe e li
 verifica prima di riavviarsi. Un kernel di prova che si blocca viene sostituito da quello
-definitivo al riavvio successivo. I firmware NVIDIA e AMD si inviano una volta dalla rete e
+definitivo al riavvio successivo. Anche il kernel di base (`\EFI\BOOT\BOOTX64.EFI`, quello
+che avvia il firmware) si sostituisce dalla rete: il file nuovo si scrive prima in cluster
+liberi e si scambia con una sola scrittura della voce della cartella, così se la corrente manca
+resta quello vecchio o quello nuovo. I firmware NVIDIA e AMD si inviano una volta dalla rete e
 restano sull'SSD: poi la GPU è pronta da sola a ogni avvio (circa 1 secondo per una RTX 4090).
+
+### Secure Boot
+
+all.llm può partire con Secure Boot acceso, firmato con una chiave propria (senza firme di
+Microsoft): `make usb-installa` la crea in `~/.config/all.llm/avvio/` (mai su GitHub) e da lì
+in poi `make` firma `build/allm.efi` con `sbsign` (`sudo apt install sbsigntool`). La
+chiavetta contiene il certificato come `allm/allm-avvio.cer`.
+
+1. Installare o aggiornare con kernel firmati: `make aggiorna-ssd HOST=<indirizzo>` e poi
+   `make aggiorna-base HOST=<indirizzo>`; `GET /api/sistema` deve dire `"pronti":true` sotto
+   `firme`.
+2. Nel firmware, aggiungere `allm-avvio.cer` alle firme autorizzate (`db`) tenendo le chiavi
+   di Microsoft (sulle schede ASUS: Boot → Secure Boot → Key Management → Authorized
+   Signatures → Append, da una chiavetta FAT32). Windows continua ad avviarsi come prima.
+   Con BitLocker attivo, Windows chiede una volta la chiave di ripristino, perché cambiano le
+   misure di Secure Boot.
+3. Accendere Secure Boot. Il registro di avvio e la pagina web mostrano «Secure Boot attivo».
+
+Con Secure Boot attivo all.llm accetta gli aggiornamenti solo se firmati con lo stesso
+certificato del kernel di base in uso, così non scrive mai un kernel che il firmware
+rifiuterebbe.
 
 ## Compilare e provare
 
@@ -266,7 +291,7 @@ make image      # immagine del disco avviabile build/allm.img
 make run        # avvia in QEMU con una finestra
 make test       # prova automatica in QEMU: avvio, rete, API, HTTPS, account, eccezioni, riavvio, spegnimento
 make test-llm   # prove del motore di inferenza su Linux
-make test-ssd   # QEMU: installazione sull'SSD, aggiornamenti firmati, archivio dei modelli
+make test-ssd   # QEMU: installazione sull'SSD, aggiornamenti firmati, archivio dei modelli, Secure Boot, VT-d
 ```
 
 I programmi per la GPU (`kernel/src/gpu/`) sono già compilati nel repository. Per
@@ -286,7 +311,8 @@ cd llm && cargo run --release --features std --bin allm-cli -- modello.gguf "Cia
 make usb DEV=/dev/sdX    # cancella la chiavetta e ci scrive all.llm
 ```
 
-Poi si avvia il PC dalla chiavetta in modalità UEFI con Secure Boot disattivato. all.llm non
+Poi si avvia il PC dalla chiavetta in modalità UEFI con Secure Boot disattivato (o attivo con
+il proprio certificato, vedi sotto). all.llm non
 tocca i dischi interni a meno che non gli si chieda di installarsi. Dettagli, prove a
 distanza via SSH e preparazione delle GPU in
 [docs/HARDWARE-TESTING.it.md](docs/HARDWARE-TESTING.it.md).
@@ -295,7 +321,8 @@ distanza via SSH e preparazione delle GPU in
 
 ## Limiti
 
-- all.llm non è firmato: Secure Boot va disattivato.
+- Secure Boot funziona solo con una chiave propria aggiunta alla lista `db` del firmware (vedi
+  «Secure Boot» qui sotto); altrimenti va disattivato.
 - Tutto gira in ring 0: un errore in un driver può corrompere la memoria. L'IOMMU tiene codice
   del kernel e tabelle delle pagine fuori dalla portata dei dispositivi, non il resto della
   memoria. all.llm va esposto solo su una rete di cui ci si fida.
@@ -346,7 +373,8 @@ Componenti di terzi:
 - gli indirizzi dei registri e le strutture dei dati vengono dai driver liberi di Linux amdgpu
   e nouveau e dai moduli del kernel aperti di NVIDIA (MIT);
 - i programmi per la GPU si compilano con LLVM (Apache-2.0 con eccezione LLVM) e NAK di Mesa
-  (MIT), usati solo come strumenti.
+  (MIT), usati solo come strumenti; la firma per Secure Boot usa sbsigntool (GPL-3.0) e le
+  prove virt-firmware (GPL-2.0), anch'essi solo come strumenti.
 
 I firmware NVIDIA e AMD **non** fanno parte del repository: all.llm li carica durante
 l'esecuzione dai file del pacchetto linux-firmware, inviati dalla rete o copiati sul disco di
