@@ -36,7 +36,13 @@ else
 fi
 
 # Disco NVMe vuoto, solo per verificare che venga rilevato. Code dichiarate da 65 536 posti
-# (MQES = 0xffff, come alcuni SSD veri): il driver non deve fare il conto in 16 bit.
+# (MQES = 0xffff, come alcuni SSD veri): il driver non deve fare il conto in 16 bit. La
+# proprietà mqes c'è solo nelle QEMU recenti (non in quella di Ubuntu 24.04 della CI).
+nvme_opts=""
+nvme_help=$(qemu-system-x86_64 -device nvme,help 2>/dev/null || true)
+if [[ "$nvme_help" == *mqes* ]]; then
+    nvme_opts=",mqes=65535"
+fi
 [ -f "$build/nvme.img" ] || truncate -s 64M "$build/nvme.img"
 
 args=(
@@ -47,7 +53,7 @@ args=(
     -drive if=none,id=usbstick,format=raw,file="$img"
     -device usb-storage,bus=xhci.0,drive=usbstick,bootindex=0
     -drive if=none,id=nvme0,format=raw,file="$build/nvme.img"
-    -device nvme,serial=allm-test,drive=nvme0,mqes=65535
+    -device "nvme,serial=allm-test,drive=nvme0$nvme_opts"
     -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${ALLM_HTTP_PORT:-18080}-:80,hostfwd=tcp:127.0.0.1:${ALLM_OLLAMA_PORT:-18434}-:11434,hostfwd=tcp:127.0.0.1:${ALLM_HTTPS_PORT:-18443}-:443" -device e1000e,netdev=net0
     -netdev user,id=net1 -device virtio-net-pci,netdev=net1
     -device isa-debug-exit,iobase=0xf4,iosize=0x04
