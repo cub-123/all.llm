@@ -810,6 +810,9 @@ struct SysDisk {
 }
 
 static SYSTEM: Mutex<Option<SysDisk>> = Mutex::new(None);
+/// Primo SSD senza all.llm, tenuto solo se non c'è il disco di sistema: per la prova
+/// dell'IOMMU nelle macchine virtuali (si legge soltanto il blocco 0).
+static SPARE: Mutex<Option<Nvme>> = Mutex::new(None);
 static KEY: Mutex<Option<Vec<u8>>> = Mutex::new(None);
 static NONCE: Mutex<String> = Mutex::new(String::new());
 static UPDATE: Mutex<String> = Mutex::new(String::new());
@@ -874,6 +877,10 @@ pub fn init_disks(pci: &crate::pci::Pci, devs: &[crate::pci::PciDevice]) {
         let parts = parse_gpt(bs as usize, |lba, buf| n.read(lba, buf).is_ok());
         let Some(sys) = parts.as_ref().and_then(|p| p.iter().find(|p| p.type_guid == SYS_TYPE)).cloned() else {
             crate::info!("Nessuna partizione sistema di all.llm su questo disco");
+            let mut spare = SPARE.lock();
+            if spare.is_none() {
+                *spare = Some(n);
+            }
             continue;
         };
         let mut hb = vec![0u8; HEADER_SIZE.max(bs as usize)];
@@ -902,6 +909,7 @@ pub fn init_disks(pci: &crate::pci::Pci, devs: &[crate::pci::PciDevice]) {
             dp.publish();
             Some(dp)
         });
+        *SPARE.lock() = None;
         *SYSTEM.lock() = Some(SysDisk { nvme: n, first: sys.first, blocks: sys.last - sys.first + 1, header, data });
         match load_firmware() {
             Ok(f) if !f.is_empty() => crate::ok!(
@@ -913,6 +921,22 @@ pub fn init_disks(pci: &crate::pci::Pci, devs: &[crate::pci::PciDevice]) {
             Err(e) => crate::warn!("Firmware sull'SSD: {}", e),
         }
         return;
+    }
+}
+
+/// Prova dell'IOMMU: legge il blocco 0 di un SSD direttamente all'indirizzo fisico `phys`
+/// (il disco di sistema, altrimenti il primo SSD trovato). Restituisce il controller usato.
+pub fn probe_read(phys: u64) -> Result<String, String> {
+    let read = |n: &mut Nvme| {
+        let bytes = n.lba_size as usize;
+        n.read_phys(&[crate::drivers::nvme::Io { lba: 0, phys, bytes }]).map(|_| n.pci.clone())
+    };
+    if let Some(sd) = SYSTEM.lock().as_mut() {
+        return read(&mut sd.nvme);
+    }
+    match SPARE.lock().as_mut() {
+        Some(n) => read(n),
+        None => Err(String::from("nessun SSD NVMe")),
     }
 }
 
@@ -1572,6 +1596,7 @@ pub fn run_job(job: crate::net::http::Action) {
             crate::nvidia::step(&passo);
         }
         Action::NetTest => crate::net::test_extra(),
+        Action::IommuTest => crate::amdvi::self_test(),
         Action::Shutdown => {
             crate::section!("Spegnimento");
             crate::ok!("Spegnimento richiesto dalla pagina web");

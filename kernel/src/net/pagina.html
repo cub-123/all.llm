@@ -219,6 +219,7 @@
     <dt data-en="Link">Collegamento</dt><dd id="link">-</dd>
     <dt data-en="IP address">Indirizzo IP</dt><dd id="ip">-</dd>
     <dt>Firmware</dt><dd id="fw">-</dd>
+    <dt>IOMMU</dt><dd id="iommu">-</dd>
     <dt data-en="Time (UTC)">Ora (UTC)</dt><dd id="ora">-</dd>
   </dl></section>
 </main>
@@ -267,6 +268,7 @@ async function aggiorna() {
     $('core').textContent = s.cpu_logiche + T(' logiche', ' logical') + (s.core_p + s.core_e ? ' (' + s.core_p + ' P + ' + s.core_e + ' E)' : '') + ', ' + s.simd;
     $('gf').textContent = s.gflops + ' GFLOPS'; $('bw').textContent = s.banda_memoria_gbs + ' GB/s';
     $('ram').textContent = gib(s.ram_byte); $('free').textContent = gib(s.memoria_libera_byte);
+    $('iommu').textContent = s.iommu ? K(s.iommu, 'testo') : T('nessuna', 'none');
     $('nic').textContent = s.rete; $('link').textContent = EN ? NUM(s.collegamento).replace('nessun collegamento', 'no link') : s.collegamento; $('ip').textContent = s.ip || T('in attesa del DHCP', 'waiting for DHCP');
     $('fw').textContent = s.firmware;
     $('ora').innerHTML = esc(s.ora.replace('T', ' ').replace('Z', '')) + ' <small>' + (s.ora_da_rete ? T('dalla rete (NTP)', 'from the network (NTP)') : '<span class="warn">' + T('dal firmware', 'from the firmware') + '</span>') + '</small>';

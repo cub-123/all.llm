@@ -13,6 +13,7 @@ mod console;
 mod accessi;
 mod app;
 mod programmi;
+mod amdvi;
 mod acpi;
 mod amdgpu;
 mod nvidia;
@@ -66,6 +67,12 @@ struct BootState {
     auto_reboot_s: Option<u64>,
     /// Unità IOMMU Intel VT-d, da disattivare dopo ExitBootServices se attive.
     vtd_units: Vec<iommu::VtdUnit>,
+    /// Tabella IVRS (IOMMU AMD-Vi), da attivare dopo ExitBootServices.
+    ivrs: Option<amdvi::Ivrs>,
+    /// Tutti i dispositivi PCI (per l'IOMMU: chi può fare DMA).
+    pci_devices: Vec<pci::PciDevice>,
+    /// Immagine di all.llm in memoria (inizio, byte): codice e costanti in sola lettura per i dispositivi.
+    image: Option<(u64, u64)>,
     /// ID APIC delle CPU (dalla MADT), per avviare i processori secondari.
     apic_ids: Vec<u32>,
     /// Buffer per misurare la banda di memoria (indirizzo, byte).
@@ -182,9 +189,11 @@ pub extern "efiapi" fn efi_main(image: efi::Handle, st: *mut efi::SystemTable) -
     if let Some(d) = sha256::self_test() {
         warn!("SHA-256: autoverifica fallita già prima dell'uscita dal firmware ({})", d);
     }
+    let mut image = None;
     if let Some(li) = efi::handle_protocol::<efi::LoadedImage>(efi::image_handle(), &efi::LOADED_IMAGE_GUID) {
         let (base, size) = unsafe { ((*li).image_base as u64, (*li).image_size) };
         info!("Immagine di all.llm in memoria: {:#x}-{:#x} ({} KiB)", base, base + size, size / 1024);
+        image = Some((base, size));
     }
 
     // --- Memoria ---
@@ -344,8 +353,42 @@ pub extern "efiapi" fn efi_main(image: efi::Handle, st: *mut efi::SystemTable) -
                 if st.protected_memory { "ATTIVE" } else { "spente" }
             );
         }
-        if acpi_info.as_ref().is_some_and(|a| a.ivrs.is_some()) {
-            info!("AMD-Vi presente (tabella IVRS): stato non ancora letto");
+    }
+    if !vtd_units.is_empty() {
+        amdvi::set_summary(
+            String::from("Intel VT-d spenta da all.llm (supporto previsto)"),
+            String::from("Intel VT-d turned off by all.llm (support planned)"),
+        );
+    }
+    let ivrs = acpi_info.as_ref().and_then(|a| a.ivrs).map(amdvi::parse_ivrs);
+    if let Some(i) = &ivrs {
+        for u in &i.units {
+            info!("{}", amdvi::describe(u));
+        }
+        let aliases: Vec<String> = i
+            .aliases
+            .iter()
+            .map(|(a, b, s)| if a == b { format!("{} → {}", amdvi::bdf(*a), amdvi::bdf(*s)) } else { format!("{}-{} → {}", amdvi::bdf(*a), amdvi::bdf(*b), amdvi::bdf(*s)) })
+            .collect();
+        info!(
+            "IVRS (IVinfo {:#x}{}): {} intervalli di dispositivi, alias {}, {} IOAPIC/HPET, {} regioni di memoria riservate (IVMD)",
+            i.ivinfo,
+            if i.ivinfo & 2 != 0 { ", il firmware chiede la protezione DMA" } else { "" },
+            i.ranges.len(),
+            if aliases.is_empty() { String::from("nessuno") } else { aliases.join(", ") },
+            i.special.len(),
+            i.ivmd.len()
+        );
+        for m in &i.ivmd {
+            info!(
+                "  IVMD {:#x}: {:#x}-{:#x} per {}-{} (flag {:#x})",
+                m.ty,
+                m.start,
+                m.start + m.len,
+                amdvi::bdf(m.first),
+                amdvi::bdf(m.last),
+                m.flags
+            );
         }
     }
 
@@ -574,6 +617,9 @@ pub extern "efiapi" fn efi_main(image: efi::Handle, st: *mut efi::SystemTable) -
         test_exception,
         auto_reboot_s,
         vtd_units,
+        ivrs,
+        pci_devices: devices.clone(),
+        image,
         apic_ids,
         bw_buf,
         fb_range,
@@ -707,6 +753,23 @@ extern "sysv64" fn after_exit_boot_services() -> ! {
         section!("Dischi");
         disco::init_disks(&pci::Pci::new(&boot.ecam), &boot.nvme_devs);
     }
+    // IOMMU AMD-Vi: dopo i dischi, perché il modo scelto sta nell'archivio dell'SSD.
+    if let Some(i) = &boot.ivrs {
+        section!("IOMMU");
+        // RAM di all.llm: quella libera, l'immagine e i dati del caricatore, la memoria del
+        // firmware recuperata.
+        let ram: Vec<(u64, u64)> = descs
+            .iter()
+            .filter(|d| {
+                matches!(
+                    d.ty,
+                    efi::CONVENTIONAL_MEMORY | efi::LOADER_CODE | efi::LOADER_DATA | efi::BOOT_SERVICES_CODE | efi::BOOT_SERVICES_DATA
+                )
+            })
+            .map(|d| (d.phys_start, d.phys_start + d.num_pages * 4096))
+            .collect();
+        amdvi::enable(i, &boot.pci_devices, &ram, boot.image, boot.fb_range, boot.cpu.features.hypervisor);
+    }
     // Account e chiavi (dall'SSD); senza amministratore, codice di configurazione sullo schermo.
     accessi::init();
     // App create dall'AI (dall'SSD).
@@ -793,6 +856,8 @@ extern "sysv64" fn after_exit_boot_services() -> ! {
             accessi::tick();
             app::tick();
             programmi::tick();
+            amdvi::tick();
+            amdvi::save();
             accessi::show_pending_code();
             let mut right = format!("attivo da {:02}:{:02}:{:02}", s / 3600, (s / 60) % 60, s % 60);
             if let Some(at) = reboot_at {

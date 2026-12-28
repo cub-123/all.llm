@@ -62,6 +62,8 @@ pub fn en(it: &str) -> Option<String> {
         "il modello non ha scritto una pagina HTML" => "the model did not write an HTML page",
         "app oltre 512 KiB" => "app over 512 KiB",
         "app eliminata nel frattempo" => "app deleted in the meantime",
+        // IOMMU.
+        "modo dell'IOMMU non valido (spento, passthrough, protetto)" => "invalid IOMMU mode (spento = off, passthrough, protetto = protected)",
         // Programmi.
         "programma non trovato" => "program not found",
         "programma eliminato nel frattempo" => "program deleted in the meantime",

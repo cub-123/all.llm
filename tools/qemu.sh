@@ -44,9 +44,19 @@ if [[ "$nvme_help" == *mqes* ]]; then
     nvme_opts=",mqes=65535"
 fi
 [ -f "$build/nvme.img" ] || truncate -s 64M "$build/nvme.img"
+# IOMMU AMD-Vi emulata: all.llm la attiva (DMA libero per rete, NVMe e video, bloccato per
+# gli altri) e tutto il DMA delle prove passa di lì. Le QEMU recenti traducono il DMA dei
+# dispositivi emulati solo con dma-remap=on; quella della CI non ha la proprietà.
+iommu_help=$(qemu-system-x86_64 -device amd-iommu,help 2>/dev/null || true)
+iommu=()
+if [[ "$iommu_help" == *dma-remap* ]]; then
+    iommu=(-device amd-iommu,dma-remap=on)
+elif [[ "$iommu_help" == *amd-iommu* ]]; then
+    iommu=(-device amd-iommu)
+fi
 
 args=(
-    -machine q35 -m "${ALLM_QEMU_MEM:-4G}" -smp "${ALLM_QEMU_CPUS:-4}" "${accel[@]}"
+    -machine q35 "${iommu[@]}" -m "${ALLM_QEMU_MEM:-4G}" -smp "${ALLM_QEMU_CPUS:-4}" "${accel[@]}"
     -drive if=pflash,format=raw,readonly=on,file="$ovmf_code"
     -drive if=pflash,format=raw,file="$build/ovmf_vars.fd"
     -device qemu-xhci,id=xhci
@@ -156,6 +166,39 @@ except Exception as e:
 PY
 )
     [ "$progres" = "ok" ] || { net_result="API dei programmi: $progres"; return; }
+    # IOMMU AMD-Vi: attiva, DMA libero per rete, NVMe e video, bloccato per l'USB, nessun
+    # accesso rifiutato (la rete ha già funzionato attraverso l'IOMMU).
+    if [ ${#iommu[@]} -gt 0 ]; then
+        local iom iomres
+        iom=$(curl -sf --max-time 5 "$api/api/iommu") || { net_result="GET /api/iommu non raggiungibile"; return; }
+        iomres=$(python3 -I -c '
+import json, sys
+j = json.load(sys.stdin)
+try:
+    assert j["modo"] == "protetto" and j["unita"] and all(u["attiva"] for u in j["unita"]), j
+    free = {d["classe_id"][:4] for d in j["dispositivi"] if d["dma"]}
+    blocked = {d["classe_id"][:4] for d in j["dispositivi"] if not d["dma"]}
+    assert {"0200", "0108", "0300"} <= free and "0c03" in blocked, (free, blocked)
+    assert all(u["eventi"] == 0 for u in j["unita"]), j["unita"]
+    print("ok")
+except Exception as e:
+    print("errore:", repr(e)[:300])
+' <<<"$iom")
+        [ "$iomres" = "ok" ] || { net_result="IOMMU AMD-Vi: $iomres"; return; }
+        # Protezione (solo dove la QEMU traduce davvero il DMA dei dispositivi emulati): l'SSD
+        # legge un blocco scrivendolo in una pagina di costanti del kernel, l'IOMMU lo rifiuta.
+        if [[ "${iommu[*]}" == *dma-remap=on* ]]; then
+            curl -sf --max-time 5 -X POST "$api/api/iommu/prova" >/dev/null || { net_result="POST /api/iommu/prova rifiutata"; return; }
+            local prova=""
+            for _ in $(seq 1 20); do
+                sleep 0.5
+                iom=$(curl -sf --max-time 5 "$api/api/iommu") || continue
+                prova=$(python3 -I -c 'import json, sys; print(json.load(sys.stdin)["prova"])' <<<"$iom")
+                [ -n "$prova" ] && break
+            done
+            [[ "$prova" == ok:* ]] || { net_result="prova della protezione dell'IOMMU: ${prova:-nessun esito}"; return; }
+        fi
+    fi
     mkdir -p "$build/web"
     [ -f "$build/web/prova.bin" ] || head -c $((64 * 1024 * 1024)) /dev/urandom > "$build/web/prova.bin"
     local want; want=$(sha256sum "$build/web/prova.bin" | cut -d' ' -f1)

@@ -148,6 +148,8 @@ pub enum Action {
     App(crate::app::AppJob),
     /// Prova delle schede di rete in più (`net::test_extra`).
     NetTest,
+    /// Prova della protezione dell'IOMMU (`amdvi::self_test`).
+    IommuTest,
     /// Programmi che girano nel sistema: scrittura dal modello o esecuzione (`programmi::run_job`).
     Programma(crate::programmi::Job),
 }
@@ -757,6 +759,19 @@ fn handle(
             None => auth_error("401 Unauthorized", p, "accesso richiesto"),
         },
         (m, p) if p == "/api/utenti" || p.starts_with("/api/utenti/") => out(crate::accessi::admin(m, p, body)),
+        // IOMMU: stato, eventi e modo per il prossimo avvio.
+        ("GET", "/api/iommu") => json_response("200 OK", &crate::amdvi::json()),
+        ("POST", "/api/iommu/prova") => {
+            actions.push(Action::IommuTest);
+            json_response("202 Accepted", "{\"ok\":true}")
+        }
+        ("POST", "/api/iommu") => {
+            let j = crate::json::parse(core::str::from_utf8(body).unwrap_or("")).ok();
+            match crate::amdvi::set_next(j.as_ref().and_then(|j| j.get("modo")).and_then(crate::json::Json::as_str).unwrap_or("")) {
+                Ok(()) => json_response("200 OK", "{\"ok\":true,\"nota\":\"vale dal prossimo riavvio\",\"nota_en\":\"applies from the next reboot\"}"),
+                Err(e) => json_response("400 Bad Request", &crate::lingua::error_json(&e)),
+            }
+        }
         // Programmi che girano nel sistema (WebAssembly).
         (m, p) if p == "/api/programmi" || p.starts_with("/api/programmi/") => match &ctx.who {
             Some(w) => out(crate::programmi::api(w, m, p, body, actions)),
