@@ -268,10 +268,13 @@ The stick carries the certificate as `allm/allm-avvio.cer`.
    under `firme`.
 2. In the firmware, add `allm-avvio.cer` to the authorized signatures (`db`), keeping the
    Microsoft keys (on ASUS boards: Boot → Secure Boot → Key Management → Authorized
-   Signatures → Append, from a FAT32 USB stick). Windows keeps booting as before. With
-   BitLocker on, Windows will ask for the recovery key once, because the Secure Boot
-   measurements change.
-3. Enable Secure Boot. The boot log and the web page then show "Secure Boot on".
+   Signatures → Append, from a FAT32 USB stick, and leave "Secure Boot Mode" on Custom:
+   Standard puts the factory keys back and drops the certificate). Windows keeps booting as
+   before. With BitLocker on, Windows will ask for the recovery key once, because the
+   Secure Boot measurements change.
+3. Boot all.llm once more with Secure Boot still off: `GET /api/sistema` must now report
+   `"nella_db":true` (the boot log lists the certificates in `db`).
+4. Enable Secure Boot. The boot log and the web page then show "Secure Boot on".
 
 With Secure Boot on, all.llm accepts updates only if they are signed with the same
 certificate as the running base kernel, so it never writes a kernel the firmware would

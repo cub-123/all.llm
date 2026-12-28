@@ -270,10 +270,13 @@ chiavetta contiene il certificato come `allm/allm-avvio.cer`.
    `firme`.
 2. Nel firmware, aggiungere `allm-avvio.cer` alle firme autorizzate (`db`) tenendo le chiavi
    di Microsoft (sulle schede ASUS: Boot → Secure Boot → Key Management → Authorized
-   Signatures → Append, da una chiavetta FAT32). Windows continua ad avviarsi come prima.
-   Con BitLocker attivo, Windows chiede una volta la chiave di ripristino, perché cambiano le
-   misure di Secure Boot.
-3. Accendere Secure Boot. Il registro di avvio e la pagina web mostrano «Secure Boot attivo».
+   Signatures → Append, da una chiavetta FAT32, lasciando «Secure Boot Mode» su Custom:
+   Standard rimette le chiavi di fabbrica e toglie il certificato). Windows continua ad
+   avviarsi come prima. Con BitLocker attivo, Windows chiede una volta la chiave di
+   ripristino, perché cambiano le misure di Secure Boot.
+3. Avviare ancora all.llm con Secure Boot spento: `GET /api/sistema` deve dire
+   `"nella_db":true` (il registro di avvio elenca i certificati della `db`).
+4. Accendere Secure Boot. Il registro di avvio e la pagina web mostrano «Secure Boot attivo».
 
 Con Secure Boot attivo all.llm accetta gli aggiornamenti solo se firmati con lo stesso
 certificato del kernel di base in uso, così non scrive mai un kernel che il firmware
