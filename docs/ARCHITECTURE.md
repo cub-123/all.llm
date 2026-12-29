@@ -56,6 +56,17 @@ leads to an automatic reboot after 30 s, and slot A has a boot-attempt counter.
   own share.
   `arch/perf.rs` asks every core for maximum performance (HWP with EPP 0, the highest ratio,
   or P0 on AMD), because firmware sometimes leaves CPUs almost idle.
+- System watchdog (`sorveglianza.rs`): with at least 4 CPUs the last one leaves the parallel
+  pool and watches the main loop, which beats at every network poll. After 120 s without a
+  beat (longer while a model loads or a GPU test step runs) it sends an NMI to the main CPU,
+  which records RIP and the candidate return addresses on its stack and halts; the watchdog
+  CPU writes the report on the screen and, if the stopped CPU holds neither the heap nor the
+  disk, to the SSD archive, then reboots after 30 s. The next boot shows the report in the
+  log and in `GET /api/sistema` (`ultimo_blocco`); `tools/simboli.py rapporto` turns it into
+  functions and source lines (every `make` keeps the kernel and its PDB, with line tables, in
+  `build/simboli/<GUID>/`). Between checks the core sleeps with MWAITX (AMD) or TPAUSE
+  (Intel). Pauses over 20 s are logged; `POST /api/prova/blocco` stops the main loop on
+  purpose.
 
 ## Network
 
@@ -66,6 +77,11 @@ leads to an automatic reboot after 30 s, and slot A has a boot-attempt counter.
   window is limited to what the receive ring can hold (packets beyond it would be lost and
   smoltcp, without SACK, recovers poorly), but sized for the latency of the internet:
   4096 descriptors on the RTL8125 give 102 MB/s from Hugging Face.
+- Network watchdog: when the primary card has received nothing for 15 s, all.llm asks the
+  gateway for its MAC address (ARP); if nothing arrives within 3 s, or if the card refuses 20
+  frames in a row, the card is reinitialized and its registers go to the log and to
+  `GET /api/rete` (`principale`); if a reset does not help, the next one waits twice as long
+  (up to 15 minutes). `POST /api/rete/prova-sorda` turns reception off on purpose.
 - TCP/IP with smoltcp (`no_std`), DHCP, DNS, NTP (the firmware clock can be years off and
   TLS certificates need the right time).
 - `net/http.rs` serves ports 80, 443 and 11434; on 443 and 11434 TLS is recognized from the

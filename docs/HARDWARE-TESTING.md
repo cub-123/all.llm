@@ -179,7 +179,14 @@ tools/aggiorna-ssd.sh http://<address> stato  # slots, versions, kernel in use
 tools/aggiorna-ssd.sh http://<address> riavvia
 ```
 
-If a test kernel hangs, press reset: the stable one comes back at the next boot. Holding Esc
+If a test kernel hangs, press reset: the stable one comes back at the next boot.
+
+If all.llm stops answering (not even ping), the system watchdog reboots the PC by itself within
+about two and a half minutes. The next boot log then shows `Blocco precedente del sistema` with
+the report, also in `curl http://<address>/api/sistema` (`ultimo_blocco`); on the development
+PC that built the kernel, `tools/simboli.py rapporto FILE` turns it into functions and source
+lines. To see the screen, the monitor must be connected before the PC is switched on: all.llm
+draws on the screen the firmware set up at boot. Holding Esc
 during boot starts the base kernel of the EFI partition.
 
 When accounts are configured, the developer tools need an administrator key:

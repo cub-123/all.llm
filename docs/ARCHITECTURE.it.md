@@ -61,6 +61,17 @@ tentativi di avvio.
   parte. `arch/perf.rs`
   chiede a ogni core le prestazioni massime (HWP con EPP 0, il rapporto più alto, o P0 sulle
   AMD), perché il firmware a volte lascia le CPU quasi al minimo.
+- Sorveglianza del sistema (`sorveglianza.rs`): con almeno 4 CPU l'ultima esce dal lavoro in
+  parallelo e controlla il ciclo principale, che batte a ogni giro della rete. Dopo 120 s
+  senza battiti (di più mentre si carica un modello o gira un passo di prova delle GPU) manda
+  un NMI alla CPU principale, che annota il RIP e i possibili indirizzi di ritorno della sua
+  pila e si ferma; la CPU di sorveglianza scrive il rapporto sullo schermo e, se la CPU ferma
+  non tiene né l'heap né il disco, nell'archivio dell'SSD, poi riavvia dopo 30 s. All'avvio
+  successivo il rapporto compare nel registro e in `GET /api/sistema` (`ultimo_blocco`);
+  `tools/simboli.py rapporto` lo traduce in funzioni e righe del sorgente (ogni `make` conserva
+  il kernel e il suo PDB, con le righe, in `build/simboli/<GUID>/`). Fra un controllo e l'altro
+  il core dorme con MWAITX (AMD) o TPAUSE (Intel). Le pause oltre 20 s finiscono nel registro;
+  `POST /api/prova/blocco` ferma il ciclo principale di proposito.
 
 ## Rete
 
@@ -72,6 +83,11 @@ tentativi di avvio.
   pacchetti in eccesso si perderebbero e smoltcp, senza SACK, recupera male), ma è grande
   abbastanza per la latenza di internet: con 4096 descrittori sulla RTL8125 si scarica a
   102 MB/s da Hugging Face.
+- Sorveglianza della rete: se la scheda principale non riceve nulla per 15 s, all.llm chiede al
+  gateway il suo indirizzo MAC (ARP); se entro 3 s non arriva niente, o se la scheda rifiuta 20
+  trame di fila, la scheda si reinizializza e i suoi registri finiscono nel registro e in
+  `GET /api/rete` (`principale`); se un riavvio non basta, il successivo aspetta il doppio
+  (fino a 15 minuti). `POST /api/rete/prova-sorda` spegne la ricezione di proposito.
 - TCP/IP con smoltcp (`no_std`), DHCP, DNS, NTP (l'orologio del firmware può sbagliare di
   anni e i certificati TLS vogliono l'ora giusta).
 - `net/http.rs` serve le porte 80, 443 e 11434; sulla 443 e sulla 11434 il TLS si riconosce

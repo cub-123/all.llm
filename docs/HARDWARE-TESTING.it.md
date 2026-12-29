@@ -182,6 +182,14 @@ tools/aggiorna-ssd.sh http://<indirizzo> riavvia
 ```
 
 Se un kernel di prova si blocca basta premere reset: al riavvio torna quello definitivo.
+
+Se all.llm smette di rispondere (nemmeno al ping), la sorveglianza del sistema riavvia il PC da
+sola entro circa due minuti e mezzo. Il registro dell'avvio successivo mostra allora `Blocco
+precedente del sistema` con il rapporto, anche in `curl http://<indirizzo>/api/sistema`
+(`ultimo_blocco`); sul PC di sviluppo che ha compilato il kernel, `tools/simboli.py rapporto
+FILE` lo traduce in funzioni e righe del sorgente. Per vedere lo schermo il monitor deve essere
+collegato prima di accendere il PC: all.llm disegna sullo schermo preparato dal firmware
+all'avvio.
 Tenendo premuto Esc durante l'avvio parte il kernel di base della partizione EFI.
 
 Con gli account configurati, gli strumenti di sviluppo hanno bisogno di una chiave
