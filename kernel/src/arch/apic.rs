@@ -48,6 +48,12 @@ fn send_ipi(m: Mode, dest: u32, low: u32) -> bool {
     }
 }
 
+/// NMI a un'altra CPU (sorveglianza: la CPU ferma annota dove si trova).
+pub fn send_nmi(apic_id: u32) -> bool {
+    // Modalità di consegna NMI (100), livello asserito.
+    send_ipi(mode(), apic_id, 0x0000_4400)
+}
+
 /// Sequenza INIT-SIPI-SIPI (manuale Intel, vol. 3, cap. 9). `vector` è il
 /// numero di pagina (indirizzo / 4096) del codice di avvio, sotto 1 MiB.
 pub fn start_cpu(m: Mode, apic_id: u32, vector: u8, started: impl Fn() -> bool) -> bool {

@@ -291,6 +291,29 @@ impl NetDevice for E1000 {
         true
     }
 
+    fn stop_rx(&mut self) {
+        let r = self.regs;
+        r.w32(RCTL, r.r32(RCTL) & !RCTL_EN);
+    }
+
+    fn restart(&mut self) -> String {
+        let r = self.regs;
+        let before = format!(
+            "STATUS {:#010x}, RCTL {:#010x}, RDH {} RDT {} (prossimo {}), TDH {} TDT {}",
+            r.r32(STATUS),
+            r.r32(RCTL),
+            r.r32(RDH),
+            r.r32(RDT),
+            self.rx_cur,
+            r.r32(TDH),
+            r.r32(TDT)
+        );
+        match self.init() {
+            Ok(()) => format!("prima: {}; scheda reinizializzata", before),
+            Err(e) => format!("prima: {}; reinizializzazione fallita: {}", before, e),
+        }
+    }
+
     fn resume(&mut self) -> String {
         let cmd = self.pci.enable_dma(&self.dev);
         let idle = self.regs.r32(TDH) == self.tail as u32;

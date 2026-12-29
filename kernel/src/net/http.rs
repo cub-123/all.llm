@@ -150,6 +150,10 @@ pub enum Action {
     NetTest,
     /// Prova della protezione dell'IOMMU (`iommu::self_test`).
     IommuTest,
+    /// Prova della sorveglianza: il ciclo principale si ferma di proposito (`sorveglianza::test_hang`).
+    HangTest,
+    /// Prova della sorveglianza della rete: la scheda principale smette di ricevere (`net::make_deaf`).
+    DeafTest,
     /// Programmi che girano nel sistema: scrittura dal modello o esecuzione (`programmi::run_job`).
     Programma(crate::programmi::Job),
 }
@@ -739,6 +743,17 @@ fn handle(
         ("GET", "/api/rete") => json_response("200 OK", &super::extra_json()),
         ("POST", "/api/rete/prova") => {
             actions.push(Action::NetTest);
+            json_response("202 Accepted", "{\"ok\":true}")
+        }
+        // Prove della sorveglianza (amministratore): scheda principale sorda, che la
+        // sorveglianza della rete deve riavviare in ~20 s; ciclo principale fermo per sempre,
+        // che la sorveglianza del sistema deve annotare prima di riavviare il PC.
+        ("POST", "/api/rete/prova-sorda") => {
+            actions.push(Action::DeafTest);
+            json_response("202 Accepted", "{\"ok\":true}")
+        }
+        ("POST", "/api/prova/blocco") => {
+            actions.push(Action::HangTest);
             json_response("202 Accepted", "{\"ok\":true}")
         }
         // Accesso e account.

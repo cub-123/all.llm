@@ -38,7 +38,11 @@ impl phy::TxToken for TxTok<'_> {
     fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
         let mut buf = vec![0u8; len];
         let r = f(&mut buf);
-        self.dev.send(&buf);
+        if self.dev.send(&buf) {
+            super::TX_FAILS.store(0, Ordering::Relaxed);
+        } else {
+            super::TX_FAILS.fetch_add(1, Ordering::Relaxed);
+        }
         r
     }
 }
@@ -57,6 +61,9 @@ impl Device for SmolDev<'_> {
         let mut pkt = None;
         // Le trame con errori vengono scartate dal driver: si passa alla successiva.
         while pkt.is_none() && self.dev.recv(&mut |d| pkt = Some(d.to_vec())) {}
+        if pkt.is_some() {
+            super::RX_FRAMES.fetch_add(1, Ordering::Relaxed);
+        }
         pkt.map(|p| (RxTok(p), TxTok { dev: &mut *self.dev }))
     }
 
@@ -117,7 +124,26 @@ pub struct Stack {
     pub config: Option<NetConfig>,
     /// Lavori pesanti per il ciclo principale (caricamento modelli, chat).
     pub jobs: Vec<Action>,
+    /// Sorveglianza della scheda: trame viste, ultima ricezione, sonda ARP in corso, ultimo
+    /// riavvio della scheda e attesa minima prima del prossimo (raddoppia se non serve).
+    nic: NicWatch,
 }
+
+struct NicWatch {
+    rx_seen: u64,
+    last_rx: Instant,
+    probe_at: Option<Instant>,
+    restart_at: Option<Instant>,
+    rx_after_restart: bool,
+    gap_s: i64,
+}
+
+/// Senza trame ricevute per questo tempo si chiede il MAC del gateway (ARP); se non arriva
+/// nulla entro `PROBE_MS` la scheda si considera sorda e si riavvia.
+const NIC_QUIET_MS: i64 = 15_000;
+const NIC_PROBE_MS: i64 = 3_000;
+/// Trame rifiutate di fila (anello di trasmissione bloccato) prima del riavvio.
+const NIC_TX_FAILS: u32 = 20;
 
 fn now(start_tsc: u64) -> Instant {
     Instant::from_micros(crate::arch::cpu::elapsed_us(start_tsc) as i64)
@@ -169,7 +195,81 @@ impl Stack {
             next_port: 49152 + (seed % 8192) as u16,
             config: None,
             jobs: Vec::new(),
+            nic: NicWatch {
+                rx_seen: 0,
+                last_rx: Instant::from_millis(0),
+                probe_at: None,
+                restart_at: None,
+                rx_after_restart: false,
+                gap_s: 60,
+            },
         }
+    }
+
+    /// Sorveglianza della scheda principale: se non riceve più nulla (nemmeno la risposta
+    /// ARP del gateway) o rifiuta le trasmissioni, la si reinizializza. Con il cavo staccato
+    /// o senza indirizzo non si giudica.
+    fn watch_nic(&mut self, t: Instant, dev: &mut dyn NetDevice, events: &mut Vec<String>) {
+        let w = &mut self.nic;
+        let rx = super::RX_FRAMES.load(Ordering::Relaxed);
+        if rx != w.rx_seen {
+            w.rx_after_restart = true;
+            w.rx_seen = rx;
+            w.last_rx = t;
+            w.probe_at = None;
+        }
+        let ip = super::IPV4.load(Ordering::Relaxed);
+        let gw = super::GATEWAY.load(Ordering::Relaxed);
+        if !self.link.0 || ip == 0 || gw == 0 {
+            w.last_rx = t;
+            w.probe_at = None;
+            return;
+        }
+        let tx_stuck = super::TX_FAILS.load(Ordering::Relaxed) >= NIC_TX_FAILS;
+        let quiet = (t - w.last_rx).total_millis() as i64;
+        let deaf = match w.probe_at {
+            None => {
+                if quiet > NIC_QUIET_MS {
+                    let mac = dev.mac();
+                    let mut f = Vec::with_capacity(60);
+                    f.extend_from_slice(&[0xff; 6]);
+                    f.extend_from_slice(&mac);
+                    f.extend_from_slice(&[0x08, 0x06, 0, 1, 0x08, 0, 6, 4, 0, 1]);
+                    f.extend_from_slice(&mac);
+                    f.extend_from_slice(&ip.to_be_bytes());
+                    f.extend_from_slice(&[0; 6]);
+                    f.extend_from_slice(&gw.to_be_bytes());
+                    dev.send(&f);
+                    w.probe_at = Some(t);
+                }
+                false
+            }
+            Some(p) => (t - p).total_millis() as i64 > NIC_PROBE_MS,
+        };
+        if !deaf && !tx_stuck {
+            return;
+        }
+        if w.restart_at.is_some_and(|r| ((t - r).total_millis() as i64) < w.gap_s * 1000) {
+            return;
+        }
+        let why = if tx_stuck {
+            format!("la scheda rifiuta le trasmissioni ({} trame di fila)", NIC_TX_FAILS)
+        } else {
+            format!("nessuna trama ricevuta da {} s, nemmeno la risposta ARP del gateway", quiet / 1000)
+        };
+        let what = dev.restart();
+        super::TX_FAILS.store(0, Ordering::Relaxed);
+        // Se dal riavvio precedente la scheda non ha ricevuto nulla, riavviarla subito di nuovo
+        // non serve: il prossimo tentativo aspetta il doppio (fino a 15 minuti).
+        w.gap_s = if w.restart_at.is_some() && !w.rx_after_restart { (w.gap_s * 2).min(900) } else { 60 };
+        w.rx_after_restart = false;
+        w.restart_at = Some(t);
+        w.last_rx = t;
+        w.probe_at = None;
+        let n = super::NIC_RESTARTS.fetch_add(1, Ordering::Relaxed) + 1;
+        let text = format!("{}: {} ({})", crate::sysinfo::rfc3339(crate::sysinfo::unix_now()), why, what);
+        *super::NIC_LAST.lock() = text;
+        events.push(format!("  \x1b[93m[ !! ]\x1b[0m Sorveglianza della rete ({}° riavvio della scheda): {}: {}", n, why, what));
     }
 
     pub fn poll(&mut self, dev: &mut dyn NetDevice, events: &mut Vec<String>) {
@@ -188,6 +288,7 @@ impl Stack {
             }
         }
         self.iface.poll(t, &mut SmolDev { dev }, &mut self.sockets);
+        self.watch_nic(t, dev, events);
 
         // DHCP
         // Si copiano i dati dell'evento: l'evento tiene in prestito il socket DHCP.
@@ -357,7 +458,7 @@ impl Stack {
         let (free, largest) = crate::phys::stats();
         format!(
             "{{\"versione\":\"{}\",\"cpu\":\"{}\",\"cpu_logiche\":{},\"core_p\":{},\"core_e\":{},\"simd\":\"{}\",\
-             \"ram_byte\":{},\"memoria_libera_byte\":{},\"memoria_blocco_max_byte\":{},\"gflops\":{:.0},\"banda_memoria_gbs\":{:.1},\
+             \"ram_byte\":{},\"memoria_libera_byte\":{},\"memoria_blocco_max_byte\":{},\"heap_usato_byte\":{},\"heap_byte\":{},\"gflops\":{:.0},\"banda_memoria_gbs\":{:.1},\
              \"rete\":\"{}\",\"collegamento\":\"{}\",\"ip\":\"{}\",\"gpu\":\"{}\",\"firmware\":\"{}\",\
              \"attivo_da_s\":{},\"ora\":\"{}\",\"ora_da_rete\":{},\"https\":{},\"download\":{},\"file\":{},\"archivio\":{},\"caricamento\":{},\"modello\":{},\"visione\":{},\"immagini\":{},\"gpu_elenco\":{},\"iommu\":{},\"secure_boot\":{{\"stato\":\"{}\",\"testo\":\"{}\",\"testo_en\":\"{}\"}}}}",
             crate::VERSION,
@@ -369,6 +470,8 @@ impl Stack {
             info.ram_bytes,
             free,
             largest,
+            crate::mem::heap_used(),
+            crate::mem::HEAP_SIZE,
             info.gflops,
             info.mem_bw_gbs,
             http::json_escape(&info.nic),

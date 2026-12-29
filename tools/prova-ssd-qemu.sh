@@ -345,4 +345,35 @@ fi
 echo "quit" | socat - "UNIX-CONNECT:$mon" >/dev/null 2>&1 || true
 wait "$qpid" 2>/dev/null || true
 echo "OK archivio dopo i riavvii: file ritrovati, eliminazione salvata"
+
+# 10) Sorveglianza del sistema: il ciclo principale si ferma di proposito; la CPU di
+# sorveglianza se ne accorge (5 s), annota con un NMI dove si trova la CPU principale, salva il
+# rapporto sull'SSD e riavvia il PC; all'avvio dopo il rapporto è nel registro e in /api/sistema.
+boot blocco
+wait_log "Rete configurata via DHCP" 60
+grep -q "Sorveglianza del sistema: CPU" "$log" || fail "sorveglianza del sistema non avviata"
+curl -sf --max-time 5 -X POST "$api/api/prova/blocco" >/dev/null || fail "prova del blocco rifiutata"
+wait_log "BLOCCO DEL SISTEMA" 30
+for _ in $(seq 1 30); do
+    grep -q "Riavvio automatico tra" "$log" && break
+    sleep 0.5
+done
+grep -q "CPU principale: RIP" "$log" || fail "la CPU principale non ha risposto all'NMI"
+grep -q "Rapporto salvato sull'SSD" "$log" || fail "rapporto del blocco non salvato sull'SSD"
+wait_exit 60
+boot dopo-blocco
+wait_log "Rete configurata via DHCP" 60
+grep -q "Blocco precedente del sistema" "$log" || fail "rapporto del blocco non ritrovato all'avvio"
+st=$(curl -sf --max-time 5 "$api/api/sistema") || fail "API /api/sistema"
+rapporto=$(python3 -c 'import json, sys; print(json.load(sys.stdin)["ultimo_blocco"])' <<<"$st")
+grep -q "prova della sorveglianza" <<<"$rapporto" || fail "ultimo_blocco in /api/sistema: $rapporto"
+# Con llvm-symbolizer il punto del blocco si traduce nel sorgente: deve essere la prova.
+if command -v llvm-symbolizer-20 >/dev/null || command -v llvm-symbolizer >/dev/null; then
+    dove=$("$here/simboli.py" rapporto - <<<"$rapporto" 2>&1 | head -12)
+    grep -q "test_hang" <<<"$dove" || fail "punto del blocco tradotto male: $dove"
+    echo "   punto del blocco: $(grep -m1 "test_hang" <<<"$dove" | sed 's/^ *//')"
+fi
+echo "quit" | socat - "UNIX-CONNECT:$mon" >/dev/null 2>&1 || true
+wait "$qpid" 2>/dev/null || true
+echo "OK sorveglianza del sistema: blocco annotato con l'NMI, rapporto sull'SSD, riavvio, rapporto all'avvio dopo"
 echo "PROVA SSD SUPERATA"

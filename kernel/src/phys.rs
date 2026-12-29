@@ -99,6 +99,11 @@ pub fn free(addr: u64, bytes: u64) {
 
 /// Blocco contiguo più grande se si liberassero anche `blocks` (indirizzo, byte): per sapere
 /// quanta memoria avrà un modello nuovo dopo aver tolto quello caricato.
+/// Allocatore delle pagine preso da qualcuno (vedi `mem::busy`).
+pub fn busy() -> bool {
+    FREE.is_locked()
+}
+
 pub fn largest_if_freed(blocks: &[(u64, u64)]) -> u64 {
     let mut list: Vec<Range> = FREE.lock().iter().map(|r| Range { start: r.start, end: r.end }).collect();
     for &(a, l) in blocks {

@@ -42,6 +42,11 @@ pub trait NetDevice: Send {
     fn recv(&mut self, f: &mut dyn FnMut(&[u8])) -> bool;
     /// Numero di descrittori dell'anello di ricezione.
     fn rx_ring(&self) -> usize;
+    /// Scheda che non riceve o non trasmette più (sorveglianza della rete): stato dei
+    /// registri, poi reinizializzazione completa (gli anelli ripartono da capo).
+    fn restart(&mut self) -> String;
+    /// Solo per la prova della sorveglianza: la ricezione si spegne (la trasmissione resta).
+    fn stop_rx(&mut self);
 }
 
 /// Finestra TCP massima per i download: deve stare nell'anello di ricezione
@@ -114,6 +119,13 @@ pub static EXTRA: Mutex<Vec<(PciDevice, Box<dyn NetDevice>)>> = Mutex::new(Vec::
 /// Esito dell'ultima prova delle schede in più.
 pub static EXTRA_TEST: Mutex<String> = Mutex::new(String::new());
 
+/// Sorveglianza della scheda principale: trame ricevute, trame rifiutate di fila
+/// (trasmissione bloccata), riavvii della scheda e motivo dell'ultimo.
+pub static RX_FRAMES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub static TX_FAILS: AtomicU32 = AtomicU32::new(0);
+pub static NIC_RESTARTS: AtomicU32 = AtomicU32::new(0);
+pub static NIC_LAST: Mutex<String> = Mutex::new(String::new());
+
 /// `GET /api/rete`: schede in più (nome, MAC, collegamento, registri) ed esito dell'ultima prova.
 pub fn extra_json() -> String {
     let esc = http::json_escape;
@@ -139,7 +151,15 @@ pub fn extra_json() -> String {
         None => String::new(),
     };
     let test = EXTRA_TEST.try_lock().map(|t| t.clone()).unwrap_or_default();
-    format!("{{\"altre\":[{}],\"prova\":\"{}\"}}", list, esc(&test))
+    let last = NIC_LAST.try_lock().map(|t| t.clone()).unwrap_or_default();
+    format!(
+        "{{\"principale\":{{\"riavvii\":{},\"ultimo_riavvio\":\"{}\",\"trame_ricevute\":{}}},\"altre\":[{}],\"prova\":\"{}\"}}",
+        NIC_RESTARTS.load(Ordering::Relaxed),
+        esc(&last),
+        RX_FRAMES.load(Ordering::Relaxed),
+        list,
+        esc(&test)
+    )
 }
 
 /// Prova delle schede in più (dal ciclo principale): ricezione accesa, una richiesta ARP del
@@ -227,6 +247,14 @@ pub fn install(dev: Box<dyn NetDevice>) {
     *NET.lock() = Some(Net { dev, stack: None });
 }
 
+/// Prova della sorveglianza della rete (dal ciclo principale): la scheda principale smette di
+/// ricevere; entro ~20 s la sorveglianza deve accorgersene e reinizializzarla.
+pub fn make_deaf() {
+    if with_dev(|d| d.stop_rx()).is_some() {
+        crate::warn!("Prova della sorveglianza della rete: ricezione della scheda principale spenta di proposito");
+    }
+}
+
 /// Invia una trama già pronta. `None` se la scheda è occupata o assente.
 pub fn send_raw(frame: &[u8]) -> Option<bool> {
     let mut g = NET.try_lock()?;
@@ -249,6 +277,7 @@ pub fn start_stack() -> bool {
 /// Fa avanzare la rete: da chiamare spesso. Stampa gli eventi dopo aver
 /// rilasciato il lock.
 pub fn poll() {
+    crate::sorveglianza::beat();
     let mut events: Vec<String> = Vec::new();
     {
         let Some(mut g) = NET.try_lock() else { return };

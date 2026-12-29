@@ -107,6 +107,11 @@ pub fn init_heap() {
     unsafe { HEAP.lock().init(p, HEAP_SIZE) };
 }
 
+/// Heap preso da qualcuno (la sorveglianza non alloca se la CPU ferma lo tiene).
+pub fn busy() -> bool {
+    HEAP.is_locked() || SMALL.is_locked()
+}
+
 pub fn heap_used() -> usize {
     HEAP.lock().used()
 }

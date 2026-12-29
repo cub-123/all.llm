@@ -513,6 +513,34 @@ impl NetDevice for Rtl8125 {
         true
     }
 
+    fn stop_rx(&mut self) {
+        self.regs.w8(CHIP_CMD, CMD_TX_ENB);
+    }
+
+    fn restart(&mut self) -> String {
+        let r = self.regs;
+        let ring = self.rx_ring;
+        let own = (0..NRX).filter(|&i| unsafe { read_volatile(&raw const (*ring.add(i)).opts1) } & DESC_OWN != 0).count();
+        let cur = unsafe { read_volatile(&raw const (*ring.add(self.rx_cur)).opts1) };
+        let before = format!(
+            "TX_CONFIG {:#010x}, interrupt {:#010x}, comando {:#04x}, RX_CONFIG {:#010x}, MCU {:#04x}, PHY {:#04x}, descrittori RX alla scheda {}/{} (prossimo {}: {:#010x})",
+            r.r32(TX_CONFIG),
+            r.r32(INTR_STATUS_8125),
+            r.r8(CHIP_CMD),
+            r.r32(RX_CONFIG),
+            r.r8(MCU),
+            r.r8(PHY_STATUS),
+            own,
+            NRX,
+            self.rx_cur,
+            cur
+        );
+        match self.init() {
+            Ok(()) => format!("prima: {}; scheda reinizializzata", before),
+            Err(e) => format!("prima: {}; reinizializzazione fallita: {}", before, e),
+        }
+    }
+
     fn resume(&mut self) -> String {
         // Dopo ExitBootServices il firmware può aver tolto il bus mastering
         // o resettato la scheda: si controlla e, se serve, si riparte da capo.

@@ -32,7 +32,7 @@ kernel:
 	@mkdir -p $(BUILD)
 	cp $(EFI_OUT) $(BUILD)/allm.efi
 	@tools/firma-avvio.sh firma $(BUILD)/allm.efi
-	@echo "Kernel: $(BUILD)/allm.efi ($$(stat -c %s $(BUILD)/allm.efi) byte)"
+	@echo "Kernel: $(BUILD)/allm.efi ($$(stat -c %s $(BUILD)/allm.efi) byte), simboli in $(BUILD)/simboli/$$(python3 tools/simboli.py archivia)"
 
 image: kernel
 	tools/mkimage.sh $(BUILD)/allm.efi $(IMG)

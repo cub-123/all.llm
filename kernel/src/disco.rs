@@ -1459,6 +1459,11 @@ fn with_data<R>(f: impl FnOnce(&mut Nvme, &mut DataPart) -> Result<R, String>) -
     })
 }
 
+/// Disco di sistema preso da qualcuno (vedi `mem::busy`).
+pub fn busy() -> bool {
+    SYSTEM.is_locked()
+}
+
 /// C'è l'archivio dei modelli sull'SSD.
 pub fn archive_ready() -> bool {
     SYSTEM.lock().as_ref().is_some_and(|sd| sd.data.is_some())
@@ -1715,7 +1720,7 @@ pub fn status_json() -> String {
         None => String::from("[]"),
     };
     format!(
-        "{{\"installato\":{},\"disco\":\"{}\",\"avviato_da\":\"{}\",\"posti\":{},\"aggiornamenti\":{},\"nonce\":\"{}\",\"stato\":\"{}\",\"secure_boot\":\"{}\",\"firme\":{}}}",
+        "{{\"installato\":{},\"disco\":\"{}\",\"avviato_da\":\"{}\",\"posti\":{},\"aggiornamenti\":{},\"nonce\":\"{}\",\"stato\":\"{}\",\"secure_boot\":\"{}\",\"firme\":{},\"sorveglianza\":\"{}\",\"ultimo_blocco\":\"{}\"}}",
         g.is_some(),
         g.as_ref().map(|sd| crate::net::http::json_escape(&sd.nvme.model)).unwrap_or_default(),
         match bi.slot {
@@ -1729,7 +1734,9 @@ pub fn status_json() -> String {
         NONCE.lock(),
         crate::net::http::json_escape(&UPDATE.lock()),
         crate::secureboot::state().0,
-        Some(SIGNATURES.lock().clone()).filter(|s| !s.is_empty()).unwrap_or_else(|| String::from("null"))
+        Some(SIGNATURES.lock().clone()).filter(|s| !s.is_empty()).unwrap_or_else(|| String::from("null")),
+        crate::net::http::json_escape(&crate::sorveglianza::summary()),
+        crate::net::http::json_escape(&crate::sorveglianza::previous())
     )
 }
 
@@ -1775,6 +1782,8 @@ pub fn run_job(job: crate::net::http::Action) {
         }
         Action::NetTest => crate::net::test_extra(),
         Action::IommuTest => crate::iommu::self_test(),
+        Action::HangTest => crate::sorveglianza::test_hang(),
+        Action::DeafTest => crate::net::make_deaf(),
         Action::Shutdown => {
             crate::section!("Spegnimento");
             crate::ok!("Spegnimento richiesto dalla pagina web");

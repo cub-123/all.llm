@@ -199,6 +199,17 @@ except Exception as e:
             [[ "$prova" == ok:* ]] || { net_result="prova della protezione dell'IOMMU: ${prova:-nessun esito}"; return; }
         fi
     fi
+    # Sorveglianza della rete: la scheda principale smette di ricevere di proposito; entro ~20 s
+    # (15 s senza trame, poi 3 s per la risposta ARP del gateway) va reinizializzata da sola.
+    curl -sf --max-time 5 -X POST "$api/api/rete/prova-sorda" >/dev/null || { net_result="POST /api/rete/prova-sorda rifiutata"; return; }
+    local riavvii=0 t_sorda=$SECONDS
+    for _ in $(seq 1 60); do
+        sleep 1
+        riavvii=$(curl -sf --max-time 2 "$api/api/rete" | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["principale"]["riavvii"])' 2>/dev/null) || riavvii=0
+        [ "${riavvii:-0}" -ge 1 ] && break
+    done
+    [ "${riavvii:-0}" -ge 1 ] || { net_result="sorveglianza della rete: scheda sorda non reinizializzata entro 60 s"; return; }
+    deaf_note="scheda sorda reinizializzata dalla sorveglianza in $((SECONDS - t_sorda)) s"
     mkdir -p "$build/web"
     [ -f "$build/web/prova.bin" ] || head -c $((64 * 1024 * 1024)) /dev/urandom > "$build/web/prova.bin"
     local want; want=$(sha256sum "$build/web/prova.bin" | cut -d' ' -f1)
@@ -375,6 +386,8 @@ test)
     echo "OK ${https_all:-}"
     echo "${access_note:-}"
     echo "OK prova della memoria con la rete attiva: ${memtest_note:-}"
+    echo "OK sorveglianza della rete: ${deaf_note:-}"
+    grep -q "Sorveglianza del sistema: CPU" "$build/serial.log" || { echo "PROVA FALLITA: sorveglianza del sistema non avviata" >&2; exit 1; }
     # Il registro di avvio deve essere stato scritto sulla chiavetta.
     if ! mcopy -n -i "$img@@1M" ::/allm/boot-log.txt "$build/boot-log.txt" 2>/dev/null; then
         echo "PROVA FALLITA: boot-log.txt non trovato sulla chiavetta" >&2

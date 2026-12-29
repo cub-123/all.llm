@@ -145,6 +145,31 @@ pub fn _print(args: fmt::Arguments) {
     }
 }
 
+/// Solo schermo e seriale, anche se il lock è tenuto da una CPU ferma (sorveglianza): niente
+/// registro né console di rete, che possono allocare.
+pub fn emergency_local(args: fmt::Arguments) {
+    struct Local<'a>(&'a mut Console);
+    impl Write for Local<'_> {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            if let Some(se) = self.0.serial.as_mut() {
+                se.write_str(s);
+            }
+            if let Some(fb) = self.0.fb.as_mut() {
+                fb.write_str(s);
+            }
+            Ok(())
+        }
+    }
+    if CONSOLE.is_locked() {
+        unsafe { CONSOLE.force_unlock() };
+    }
+    let mut c = CONSOLE.lock();
+    let _ = Local(&mut c).write_fmt(args);
+    if let Some(fb) = c.fb.as_mut() {
+        fb.flush();
+    }
+}
+
 /// Stampa anche se il lock è tenuto da codice interrotto (panic, eccezioni).
 pub fn emergency(args: fmt::Arguments) {
     if CONSOLE.is_locked() {

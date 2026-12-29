@@ -255,6 +255,11 @@ const NAMES: [&str; 32] = [
 ];
 
 extern "sysv64" fn exception_handler(f: &ExceptionFrame) -> ! {
+    // NMI mandato dalla CPU di sorveglianza: annota dove si trovava e si ferma (il rapporto
+    // e il riavvio li fa l'altra CPU).
+    if f.vector == 2 && crate::sorveglianza::on_nmi(f.rip, f.rsp) {
+        super::halt_forever();
+    }
     let cr2: u64;
     unsafe { asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack)) };
     let name = if f.vector < 32 { NAMES[f.vector as usize] } else { "interrupt inatteso" };

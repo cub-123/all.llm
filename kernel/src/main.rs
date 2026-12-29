@@ -37,6 +37,7 @@ mod power;
 mod prova_memoria;
 mod sha256;
 mod smbios;
+mod sorveglianza;
 mod simd;
 mod sysinfo;
 
@@ -198,6 +199,7 @@ pub extern "efiapi" fn efi_main(image: efi::Handle, st: *mut efi::SystemTable) -
         let (base, size) = unsafe { ((*li).image_base as u64, (*li).image_size) };
         info!("Immagine di all.llm in memoria: {:#x}-{:#x} ({} KiB)", base, base + size, size / 1024);
         image = Some((base, size));
+        sorveglianza::set_image(base, size);
     }
 
     // --- Memoria ---
@@ -758,6 +760,8 @@ extern "sysv64" fn after_exit_boot_services() -> ! {
     if !boot.nvme_devs.is_empty() {
         section!("Dischi");
         disco::init_disks(&pci::Pci::new(&boot.ecam), &boot.nvme_devs);
+        // Rapporto di un blocco del sistema prima di questo avvio (riavvio della sorveglianza).
+        sorveglianza::report_previous();
     }
     // IOMMU: dopo i dischi, perché il modo scelto sta nell'archivio dell'SSD.
     if boot.ivrs.is_some() || boot.dmar.is_some() {
@@ -849,9 +853,14 @@ extern "sysv64" fn after_exit_boot_services() -> ! {
     }
     let mut last = u64::MAX;
     let mut boot_confirmed = false;
+    // Sorveglianza: un'altra CPU controlla che questo ciclo vada avanti.
+    sorveglianza::start();
+    info!("Sorveglianza del sistema: {}", sorveglianza::summary());
     loop {
         net::poll();
         if let Some(job) = net::take_job() {
+            let (what, limit) = job_kind(&job);
+            let _g = sorveglianza::job(what, limit);
             ai::run_job(job);
         }
         let s = cpu::elapsed_us(boot.boot_tsc) / 1_000_000;
@@ -862,6 +871,7 @@ extern "sysv64" fn after_exit_boot_services() -> ! {
                 boot_confirmed = true;
                 disco::confirm_boot();
             }
+            sorveglianza::tick();
             amdgpu::tick();
             nvidia::tick();
             net::certificati::tick();
@@ -889,6 +899,27 @@ extern "sysv64" fn after_exit_boot_services() -> ! {
             console::with_fb(|fb| fb.set_status(&boot.status_left, &right));
         }
         core::hint::spin_loop();
+    }
+}
+
+/// Nome del lavoro per la sorveglianza e secondi senza battiti tollerati: i passi di prova
+/// delle GPU e i caricamenti possono tenere il ciclo principale per minuti senza servire la
+/// rete; gli altri lavori hanno il limite normale (0 = quello della sorveglianza).
+fn job_kind(job: &net::http::Action) -> (&'static &'static str, u64) {
+    use net::http::Action as A;
+    match job {
+        A::Chat { .. } => (&"chat", 0),
+        A::Load(..) => (&"caricamento del modello", 15 * 60),
+        A::GpuStep(_) | A::GpuFirmware { .. } => (&"passo della GPU AMD", 30 * 60),
+        A::NvidiaStep(_) => (&"passo della GPU NVIDIA", 30 * 60),
+        A::MemTest { secs, .. } => (&"prova della memoria", secs + 15 * 60),
+        A::App(_) => (&"app", 15 * 60),
+        A::Programma(_) => (&"programma", 15 * 60),
+        A::WriteSlot { .. } | A::SystemUpdate { .. } => (&"aggiornamento del kernel", 5 * 60),
+        A::Delete(_) => (&"eliminazione di un file", 0),
+        A::NetTest => (&"prova delle schede di rete", 0),
+        A::IommuTest => (&"prova dell'IOMMU", 0),
+        _ => (&"lavoro del ciclo principale", 0),
     }
 }
 

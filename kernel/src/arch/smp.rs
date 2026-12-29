@@ -64,6 +64,30 @@ pub fn online() -> usize {
     ONLINE.load(Ordering::Acquire)
 }
 
+/// ID APIC della CPU di indice `i` (0 = principale).
+pub fn apic_of(i: usize) -> u32 {
+    CPU_APIC[i].load(Ordering::Relaxed)
+}
+
+/// Toglie l'ultima CPU dal calcolo in parallelo e le fa eseguire `f` per sempre (sorveglianza).
+/// `None` con meno di 4 CPU. Da chiamare dalla CPU principale, fuori da `run_on_all`.
+pub fn dedicate_last(f: fn(usize) -> !) -> Option<usize> {
+    let n = online();
+    if n < 4 {
+        return None;
+    }
+    let last = n - 1;
+    run_on_all(&|i| {
+        if i == last {
+            // Il lavoro risulta finito subito: la CPU poi resta in `f`.
+            JOB_DONE.fetch_add(1, Ordering::AcqRel);
+            f(i)
+        }
+    });
+    ONLINE.store(last, Ordering::Release);
+    Some(last)
+}
+
 pub fn cpu_kind(i: usize) -> char {
     CPU_KIND[i].load(Ordering::Relaxed) as char
 }
