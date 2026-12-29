@@ -938,6 +938,12 @@ fn handle(
             }
             Err(e) => json_response("403 Forbidden", &format!("{{\"ok\":false,\"errore\":\"{}\"}}", json_escape(&e))),
         },
+        // Riavvio dalla pagina (amministratore: `need` di base); all.llm riparte con l'ultimo
+        // modello. Quello firmato degli strumenti è `/api/sistema/riavvia`.
+        ("POST", "/api/riavvia") => {
+            actions.push(Action::Reboot);
+            json_response("202 Accepted", "{\"ok\":true}")
+        }
         ("POST", "/api/spegni") => {
             if crate::power::can_shutdown() {
                 actions.push(Action::Shutdown);

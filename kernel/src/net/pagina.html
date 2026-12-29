@@ -71,6 +71,7 @@
   <span style="margin-left:auto;display:flex;gap:8px;align-items:baseline;flex-wrap:wrap"><span id="who" class="dim"></span>
   <select id="lang" title="Lingua / Language"><option value="it">Italiano</option><option value="en">English</option></select>
   <button id="account" class="sec" hidden>Account</button><button id="logout" class="sec" hidden data-en="Log out">Esci</button>
+  <button id="riavvia" class="sec admin-only" title="Riavvia il PC: all.llm riparte con l'ultimo modello caricato" data-en-title="Restarts the PC: all.llm comes back with the last loaded model" data-en="Restart the PC">Riavvia il PC</button>
   <button id="spegni" class="sec admin-only" title="Spegne il PC (ACPI)" data-en-title="Turns the PC off (ACPI)" data-en="Shut down the PC">Spegni il PC</button></span></header>
 <main>
   <section id="banner" class="wide" hidden>
@@ -697,6 +698,32 @@ $('msel').onchange = () => {
   carica(m); $('msel').blur();
 };
 $('dl').onsubmit = e => { e.preventDefault(); scarica({url: $('url').value.trim()}); };
+// Riavvio del PC: la pagina aspetta che all.llm torni e si ricarica da sola.
+$('riavvia').onclick = async () => {
+  if (!confirm(T('Riavviare il PC? Le risposte in corso si interrompono; all.llm torna in circa un minuto con l\'ultimo modello.', 'Restart the PC? Answers in progress stop; all.llm is back in about a minute with the last model.'))) return;
+  try {
+    const r = await fetch('/api/riavvia', {method: 'POST'});
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) { alert(errOf(j, r)); return; }
+    clearInterval(timer);
+    const t0 = Date.now();
+    document.body.innerHTML = '<header><h1>all<span>.llm</span></h1></header><main><section><h2><span>' + T('Riavvio in corso', 'Restarting') + '</span></h2>' +
+      '<p>' + T('all.llm torna disponibile in circa un minuto, con l\'ultimo modello caricato: la pagina si ricarica da sola.', 'all.llm is back in about a minute with the last loaded model: the page reloads by itself.') + '</p>' +
+      '<p class="dim" id="attesa"></p></section></main>';
+    // Prima si aspetta che il PC si spenga davvero, poi che risponda di nuovo.
+    await new Promise(ok => setTimeout(ok, 8000));
+    for (;;) {
+      const s = Math.round((Date.now() - t0) / 1000);
+      const el = document.getElementById('attesa');
+      if (el) el.textContent = T('Attesa: ' + s + ' s', 'Waiting: ' + s + ' s');
+      try {
+        const v = await fetch('/api/version', {cache: 'no-store'});
+        if (v.ok) { location.reload(); return; }
+      } catch (e) {}
+      await new Promise(ok => setTimeout(ok, 2000));
+    }
+  } catch (e) { alert(T('Errore: ', 'Error: ') + e.message); }
+};
 // Spegnimento del PC.
 $('spegni').onclick = async () => {
   if (!confirm(T('Spegnere il PC? Per riaccenderlo servirà il pulsante di accensione.', 'Shut down the PC? You will need the power button to turn it back on.'))) return;

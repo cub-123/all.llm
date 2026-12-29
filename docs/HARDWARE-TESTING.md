@@ -52,8 +52,9 @@ result", the GPU preparation and finally the network address:
 `all.llm è raggiungibile a http://…/` ("all.llm is reachable at …"). Open that address from
 any device on the network to chat and download a model.
 
-There is no keyboard input after boot: to leave all.llm, use the "Power off" button of the
-web page (`POST /api/spegni`), press reset, or hold the power button.
+There is no keyboard input after boot: the web page has a "Restart the PC" button
+(`POST /api/riavvia`); to leave all.llm, use its "Shut down the PC" button
+(`POST /api/spegni`), press reset, or hold the power button.
 
 ## 4. What to send back
 

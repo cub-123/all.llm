@@ -52,7 +52,8 @@ dispositivi PCI (GPU, schede di rete, dischi NVMe, controller USB), una prova di
 `all.llm è raggiungibile a http://…/`. Apri quell'indirizzo da qualsiasi dispositivo della
 rete per usare la chat e scaricare un modello.
 
-Dopo l'avvio la tastiera non serve: per uscire da all.llm si usa il pulsante "Spegni il PC"
+Dopo l'avvio la tastiera non serve: per riavviare c'è il pulsante "Riavvia il PC" della pagina
+web (`POST /api/riavvia`); per uscire da all.llm si usa il pulsante "Spegni il PC"
 della pagina web (`POST /api/spegni`), il tasto di reset o il pulsante di accensione tenuto
 premuto.
 

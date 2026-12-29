@@ -340,6 +340,20 @@ shutdown_checks() {
     shutdown_result="la macchina non si è spenta"
 }
 
+# Riavvio dalla pagina: POST /api/riavvia, poi QEMU deve terminare (gira con -no-reboot).
+reboot_checks() {
+    local log="$1" api="http://127.0.0.1:$http_port"
+    for _ in $(seq 1 60); do grep -q "Rete configurata via DHCP" "$log" && break; sleep 0.5; done
+    local r
+    r=$(curl -s --max-time 5 -X POST "$api/api/riavvia")
+    grep -q '"ok":true' <<<"$r" || { reboot_result="richiesta rifiutata: $r"; return; }
+    for _ in $(seq 1 30); do
+        pgrep -f "file:$log" >/dev/null || { reboot_result=ok; return; }
+        sleep 0.5
+    done
+    reboot_result="la macchina non si è riavviata"
+}
+
 # Prova con un modello vero: download dal PC di sviluppo, caricamento, chat OpenAI.
 model_checks() {
     local log="$1" api="http://127.0.0.1:$http_port" name
@@ -445,6 +459,17 @@ test)
         exit 1
     fi
     echo "OK riavvio automatico: la macchina si è riavviata da sola dopo l'avvio"
+    # 3b) Riavvio chiesto dalla pagina web.
+    reboot_result="non eseguita"
+    boot_and_wait "$img" "$build/serial-riavvia.log" "$build/screen-riavvia.png" "ALLM-BOOT-OK" \
+        "ERRORE FATALE|ECCEZIONE CPU" reboot_checks
+    rm -f "$build/screen-riavvia.png"
+    if [ "$reboot_result" != ok ] || ! grep -q "Riavvio richiesto dalla rete" "$build/serial-riavvia.log"; then
+        show_log "$build/serial-riavvia.log" 20
+        echo "PROVA FALLITA (riavvio dalla pagina): $reboot_result" >&2
+        exit 1
+    fi
+    echo "OK riavvio dalla pagina: POST /api/riavvia riavvia la macchina"
     # 4) Spegnimento chiesto dalla pagina web.
     shutdown_result="non eseguita"
     boot_and_wait "$img" "$build/serial-spegni.log" "$build/screen-spegni.png" "ALLM-BOOT-OK" \
