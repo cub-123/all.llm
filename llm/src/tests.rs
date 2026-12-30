@@ -610,6 +610,118 @@ fn bpe_uguale_a_prima() {
     eprintln!("BPE confrontato con {} vocabolari", provati);
 }
 
+#[test]
+fn token_speciali_uguali_a_prima() {
+    // La ricerca dei token speciali in una passata trova lo stesso token (posizione, lunghezza,
+    // id) della ricerca di prima, con i vocabolari veri se ci sono in build/modelli: testo con
+    // token speciali interi, spezzati, prefissi l'uno dell'altro, caratteri non ASCII.
+    use std::io::Read;
+    let mut base = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/strumenti.rs")).unwrap_or_default();
+    base.truncate(base.floor_char_boundary(60_000));
+    let mut provati = 0;
+    for f in ["Qwen3-0.6B-Q8_0", "qwen2.5-0.5b", "Muse-Glimmer-1.5-30B-INT4-Q4_K", "Qwen4-35B-A3B-Q4_K_S"] {
+        let path = format!("{}/../build/modelli/{}.gguf", env!("CARGO_MANIFEST_DIR"), f);
+        let Ok(mut file) = std::fs::File::open(&path) else { continue };
+        let len = file.metadata().unwrap().len();
+        let mut head = vec![0u8; 96 << 20];
+        let mut got = 0;
+        while got < head.len() {
+            match file.read(&mut head[got..]) {
+                Ok(0) | Err(_) => break,
+                Ok(k) => got += k,
+            }
+        }
+        head.truncate(got);
+        let g = Gguf::parse_parts(len, vec![(0, &head[..])]).unwrap();
+        let tok = Tokenizer::load(&g).unwrap();
+        let specials = tok.special_texts();
+        // Testo: pezzi del sorgente alternati a token speciali (uno ogni tanto spezzato a metà
+        // o attaccato a un altro), più accenti e ideogrammi.
+        let mut text = String::new();
+        let mut seed = 12345u64;
+        let mut rnd = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n.max(1)
+        };
+        let mut pos = 0;
+        while pos < base.len() {
+            let mut end = (pos + 50 + rnd(400)).min(base.len());
+            while !base.is_char_boundary(end) {
+                end += 1;
+            }
+            text.push_str(&base[pos..end]);
+            pos = end;
+            let s = &specials[rnd(specials.len())];
+            match rnd(4) {
+                0 => text.push_str(&s[..s.floor_char_boundary(s.len() / 2)]),
+                1 => {
+                    text.push_str(s);
+                    text.push_str(&specials[rnd(specials.len())]);
+                }
+                _ => text.push_str(s),
+            }
+            text.push_str(" è così 你好 ");
+        }
+        // Tutti i punti del testo come inizio della ricerca.
+        let mut n = 0;
+        let mut start = 0;
+        while start < text.len() {
+            let rest = &text[start..];
+            assert_eq!(tok.next_special_new(rest), tok.next_special_ref(rest), "{}: dal byte {}", f, start);
+            n += 1;
+            start += 1 + rnd(200);
+            while !text.is_char_boundary(start.min(text.len())) {
+                start += 1;
+            }
+        }
+        eprintln!("{}: {} token speciali, {} ricerche uguali", f, specials.len(), n);
+        provati += 1;
+    }
+    eprintln!("token speciali confrontati con {} vocabolari", provati);
+}
+
+#[test]
+fn richiesta_grande_in_tempo_lineare() {
+    // Richiesta come quella di una sessione lunga di OpenCode (~1 MB, 300 chiamate agli
+    // strumenti con i risultati): lettura del JSON e testo della conversazione nei tre formati
+    // devono restare in tempo lineare (un passo quadratico qui ferma il ciclo principale di
+    // all.llm per minuti, e la rete con lui).
+    use crate::json::{self, Json};
+    use crate::strumenti::{chat_prompt, Effort, Msg, ToolCall};
+    let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/strumenti.rs")).unwrap();
+    let mut msgs = alloc::vec![
+        Msg { role: "system".into(), content: src[..src.floor_char_boundary(20_000)].into(), ..Default::default() },
+        Msg { role: "user".into(), content: "Leggi i file e spiega il codice.".into(), ..Default::default() },
+    ];
+    let mut body = String::from("{\"model\":\"x\",\"messages\":[");
+    for i in 0..300 {
+        let piece = &src[src.floor_char_boundary((i * 997) % (src.len() - 4000))..][..3000];
+        let piece = &piece[..piece.floor_char_boundary(3000)];
+        let id = alloc::format!("call_{}", i);
+        let args = json::parse(&alloc::format!("{{\"filePath\":\"/lavoro/file{}.rs\",\"limit\":200}}", i)).unwrap();
+        msgs.push(Msg { role: "assistant".into(), calls: alloc::vec![ToolCall { id: id.clone(), name: "read".into(), args }], ..Default::default() });
+        msgs.push(Msg { role: "tool".into(), content: piece.into(), tool_call_id: Some(id), name: Some("read".into()), ..Default::default() });
+        body.push_str(&alloc::format!("{{\"role\":\"tool\",\"content\":{}}},", Json::Str(piece.into()).dump()));
+    }
+    body.push_str("{\"role\":\"user\",\"content\":\"ok\"}]}");
+    let tools: Vec<Json> = (0..12)
+        .map(|i| json::parse(&alloc::format!("{{\"type\":\"function\",\"function\":{{\"name\":\"t{}\",\"description\":{},\"parameters\":{{\"type\":\"object\",\"properties\":{{\"path\":{{\"type\":\"string\"}}}}}}}}}}", i, Json::Str(src[..2000].into()).dump())).unwrap())
+        .collect();
+    let t0 = std::time::Instant::now();
+    let j = json::parse(&body).unwrap();
+    let t_json = t0.elapsed().as_secs_f64();
+    assert_eq!(j.get("messages").and_then(|m| m.as_arr()).map(|a| a.len()), Some(301));
+    for arch in ["muse-glimmer", "qwen3", "qwen4exp"] {
+        let t0 = std::time::Instant::now();
+        let p = chat_prompt(arch, &msgs, &tools, Effort::default());
+        let t = t0.elapsed().as_secs_f64();
+        eprintln!("{}: testo della conversazione {} byte in {:.3} s", arch, p.len(), t);
+        assert!(t < 5.0, "{}: {:.1} s", arch, t);
+    }
+    eprintln!("JSON della richiesta: {} byte in {:.3} s", body.len(), t_json);
+    assert!(t_json < 5.0, "JSON: {:.1} s", t_json);
+}
+
 // --- Programmi WebAssembly: assemblatore WAT ed esecuzione ---
 
 #[test]

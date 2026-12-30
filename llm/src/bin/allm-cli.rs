@@ -125,7 +125,10 @@ fn main() {
     // "--token": solo i token del testo (per confrontarli con llama-tokenize).
     if args[2] == "--token" {
         let text = std::fs::read_to_string(&args[3]).expect("lettura del testo");
-        println!("{:?}", tk.encode(&text, tk.add_bos));
+        let t0 = std::time::Instant::now();
+        let ids = tk.encode(&text, tk.add_bos);
+        eprintln!("{} token da {} byte in {:.3} s", ids.len(), text.len(), t0.elapsed().as_secs_f64());
+        println!("{:?}", ids);
         return;
     }
     let simd = if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") && is_x86_feature_detected!("f16c") {

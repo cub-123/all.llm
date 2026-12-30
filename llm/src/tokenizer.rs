@@ -24,8 +24,12 @@ pub struct Tokenizer {
     kinds: Vec<i32>,
     vocab: BTreeMap<String, u32>,
     merges: BTreeMap<u64, u32>,
-    /// Token speciali (controllo / definiti dall'utente), dal più lungo.
-    specials: Vec<(String, u32)>,
+    /// Token speciali (controllo / definiti dall'utente), cercati nel testo in una passata:
+    /// testo → id, lunghezze diverse (dalla più lunga) e byte con cui comincia almeno un
+    /// token speciale.
+    special_map: BTreeMap<String, u32>,
+    special_lens: Vec<usize>,
+    special_first: [bool; 256],
     byte_enc: [char; 256],
     byte_dec: BTreeMap<char, u8>,
     max_digits: usize,
@@ -331,6 +335,13 @@ impl Tokenizer {
             .map(|(i, t)| (t.clone(), i as u32))
             .collect();
         specials.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        let special_map: BTreeMap<String, u32> = specials.iter().cloned().collect();
+        let mut special_lens: Vec<usize> = specials.iter().map(|(s, _)| s.len()).collect();
+        special_lens.dedup();
+        let mut special_first = [false; 256];
+        for (s, _) in &specials {
+            special_first[s.as_bytes()[0] as usize] = true;
+        }
         let byte_enc = bytes_to_unicode();
         let byte_dec = byte_enc.iter().enumerate().map(|(b, c)| (*c, b as u8)).collect();
         let pre = String::from(g.get_str("tokenizer.ggml.pre").unwrap_or("default"));
@@ -355,7 +366,9 @@ impl Tokenizer {
             kinds,
             vocab,
             merges,
-            specials,
+            special_map,
+            special_lens,
+            special_first,
             byte_enc,
             byte_dec,
             max_digits,
@@ -375,7 +388,31 @@ impl Tokenizer {
     /// `<|endoftext|>`, perché `<think>`/`</think>` sono testo della risposta).
     /// Id di un token speciale dal suo testo.
     pub fn special_id(&self, text: &str) -> Option<u32> {
-        self.specials.iter().find(|(s, _)| s == text).map(|(_, id)| *id)
+        self.special_map.get(text).copied()
+    }
+
+    /// Primo token speciale nel testo: posizione, lunghezza, id; a parità di posizione il più
+    /// lungo. Una sola passata sul testo: si prova solo dove comincia un token speciale, con le
+    /// poche lunghezze possibili. (Prima ogni token speciale si cercava in tutto il testo
+    /// restante, per ogni pezzo fra due token speciali: una conversazione di OpenCode da 800 KB
+    /// con 263 chiamate agli strumenti richiedeva 163 s.)
+    fn next_special(&self, text: &str) -> Option<(usize, usize, u32)> {
+        let b = text.as_bytes();
+        for i in 0..b.len() {
+            if !self.special_first[b[i] as usize] {
+                continue;
+            }
+            // Il primo byte di un token speciale non è mai un byte di continuazione UTF-8:
+            // `i` è l'inizio di un carattere.
+            for &l in &self.special_lens {
+                if i + l <= b.len() && text.is_char_boundary(i + l) {
+                    if let Some(&id) = self.special_map.get(&text[i..i + l]) {
+                        return Some((i, l, id));
+                    }
+                }
+            }
+        }
+        None
     }
 
     pub fn is_end(&self, t: u32) -> bool {
@@ -452,6 +489,31 @@ impl Tokenizer {
     }
 
     /// Versione di prima, quadratica (solo per la prova di equivalenza).
+    /// Ricerca dei token speciali di prima (ogni token speciale cercato in tutto il testo),
+    /// per la prova che quella nuova dà lo stesso risultato.
+    #[cfg(test)]
+    pub(crate) fn next_special_ref(&self, rest: &str) -> Option<(usize, usize, u32)> {
+        let mut found: Option<(usize, &str, u32)> = None;
+        for (s, id) in &self.special_map {
+            if let Some(p) = rest.find(s.as_str()) {
+                if found.is_none_or(|(fp, fs, _)| p < fp || (p == fp && s.len() > fs.len())) {
+                    found = Some((p, s.as_str(), *id));
+                }
+            }
+        }
+        found.map(|(p, s, id)| (p, s.len(), id))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn next_special_new(&self, rest: &str) -> Option<(usize, usize, u32)> {
+        self.next_special(rest)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn special_texts(&self) -> Vec<String> {
+        self.special_map.keys().cloned().collect()
+    }
+
     #[cfg(test)]
     pub(crate) fn bpe_ref(&self, piece: &str, out: &mut Vec<u32>) {
         let mut buf = [0u8; 4];
@@ -514,16 +576,8 @@ impl Tokenizer {
         let mut rest = text;
         while !rest.is_empty() {
             // Primo token speciale nel testo restante.
-            let mut found: Option<(usize, &str, u32)> = None;
-            for (s, id) in &self.specials {
-                if let Some(p) = rest.find(s.as_str()) {
-                    if found.is_none_or(|(fp, fs, _)| p < fp || (p == fp && s.len() > fs.len())) {
-                        found = Some((p, s.as_str(), *id));
-                    }
-                }
-            }
-            let (plain, special) = match found {
-                Some((p, s, id)) => (&rest[..p], Some((s.len(), id, p))),
+            let (plain, special) = match self.next_special(rest) {
+                Some((p, len, id)) => (&rest[..p], Some((len, id, p))),
                 None => (rest, None),
             };
             let pieces = if self.o200k { pretokenize_o200k(plain) } else { pretokenize_with(plain, self.max_digits, self.qwen4) };
