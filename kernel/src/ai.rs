@@ -2087,10 +2087,20 @@ fn ensure_model(requested: &str, num_ctx: usize) -> Result<(), String> {
         .iter()
         .find(|f| !req_n.is_empty() && http::is_model_file(&f.name) && (f.name.eq_ignore_ascii_case(req_n) || http::model_id(&f.name).eq_ignore_ascii_case(req_n)))
         .map(|f| f.name.clone());
+    // Come un caricamento dalla pagina, anche quello chiesto da un client diventa l'ultimo
+    // modello usato, che si ricarica al prossimo avvio (prima all'avvio tornava il modello
+    // caricato dalla pagina, non quello che il client stava usando).
+    let load_client = |name: &str| -> Result<(), String> {
+        crate::info!("Caricamento di {} chiesto da un client ...", name);
+        let s = load(name, num_ctx)?;
+        crate::ok!("Modello pronto: {}", s);
+        remember_model(name, num_ctx);
+        Ok(())
+    };
     match (loaded, wanted) {
-        (Some(l), Some(w)) if l != w => load(&w, num_ctx).map(|_| ()),
-        (None, Some(w)) => load(&w, num_ctx).map(|_| ()),
-        (Some(l), _) if num_ctx > 0 && num_ctx != loaded_req => load(&l, num_ctx).map(|_| ()),
+        (Some(l), Some(w)) if l != w => load_client(&w),
+        (None, Some(w)) => load_client(&w),
+        (Some(l), _) if num_ctx > 0 && num_ctx != loaded_req => load_client(&l),
         (Some(_), _) => Ok(()),
         (None, None) => Err(String::from("nessun modello caricato: scaricalo e caricalo prima")),
     }
