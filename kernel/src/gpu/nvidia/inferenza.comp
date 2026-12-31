@@ -1960,6 +1960,370 @@ void main() {
     }
 }
 
+#elif defined(PROG_ATTN_GQA)
+// Attenzione per un token come attn_rope (norma e RoPE di Q e K, K e V della posizione
+// corrente nella cache, blocchi da 256 posizioni uniti poi da attn_combine, stesse uscite
+// per testa di Q e blocco), ma un gruppo per (testa KV, blocco): le GQA teste di Q che
+// condividono la testa KV leggono K e V una volta sola. attn_rope li rileggeva per ogni
+// testa di Q: con Muse-Glimmer (16 teste di Q per testa KV) a 480 000 posizioni erano
+// ~57 GB per token invece di ~3,6. head_dim 128, GQA = 16 (costanti: i punteggi di tutte
+// le teste stanno nei registri). Al massimo `nch` posti per testa (come attn_tc_b): il
+// gruppo g fa i blocchi g, g + nch, g + 2·nch... con il softmax "online" e lascia un solo
+// parziale nel posto g (attn_combine legge al massimo `nch` posti): a 460 000 posizioni 256
+// parziali per testa invece di 1795. Fasi: Q delle 16 teste (due per warp, una volta per
+// gruppo) e, nel blocco della posizione corrente, K e V della posizione (warp 0); per ogni
+// blocco punteggi con un thread per posizione (K letto una volta per le 16 teste), poi
+// softmax e somma pesata dei V con un warp per due teste (V letto una volta per le due).
+layout(push_constant) uniform P {
+    F32R q;
+    F32R k;
+    F32R v;
+    F32R qn;
+    F32R kn;
+    F32R rope;
+    U4R kc;
+    U32R vc;
+#ifdef KV8
+    U32W kcw;
+    U32W vcw;
+#else
+    H16W kcw;
+    H16W vcw;
+#endif
+    F32W part_o;
+    F32W part_ms;
+    U32R ctl;
+    uint n_head;
+    uint n_head_kv;
+    uint head_dim;
+    uint nch;
+    float scale;
+    uint neox;
+    uint norm;
+    float eps;
+    uint rope_on;
+    uint win;
+    uint ring;
+#ifdef KV8
+    F32 ksc;
+    F32 vsc;
+#endif
+} p;
+
+#ifndef GQA
+#define GQA 16
+#endif
+#if GQA != 16
+#error "attn_gqa: GQA = 16 (due teste per warp)"
+#endif
+#define HD 128u
+
+// Q delle teste dopo norma e RoPE (4 dimensioni per lane), punteggi e poi esponenziali,
+// K e V della posizione corrente come nella cache (con la cache a 8 bit K come valori
+// interi e scale, per fare gli stessi conti della lettura dalla cache).
+shared vec4 qs[GQA][32];
+shared float e[GQA][256];
+shared vec4 kp4[32];
+shared vec4 vp4[32];
+shared float ks4[4];
+
+uint slot_of(uint t) {
+    return p.ring > 0u ? t % p.ring : t;
+}
+
+// Norma (se norm != 0) e RoPE alla posizione `pos` della testa x[base .. base + 128] come
+// norm_rope di attn_rope: le dimensioni 4·lane .. 4·lane + 3. La chiama un warp intero.
+vec4 norm_rope4(F32R x, F32R w, uint base, uint lane, uint pos) {
+    uint d0 = 4u * lane;
+    vec4 v = vec4(x.v[base + d0], x.v[base + d0 + 1u], x.v[base + d0 + 2u], x.v[base + d0 + 3u]);
+    if (p.norm != 0u) {
+        float ss = subgroupAdd(dot(v, v));
+        v = v / sqrt(ss / float(HD) + p.eps) * vec4(w.v[d0], w.v[d0 + 1u], w.v[d0 + 2u], w.v[d0 + 3u]);
+    }
+    if (p.rope_on == 0u) {
+        return v;
+    }
+    if (p.neox != 0u) {
+        // Coppie (i, i + 64): l'altra metà sta nel lane lane ^ 16.
+        vec4 o = subgroupShuffleXor(v, 16u);
+        bool first = lane < 16u;
+        vec4 r;
+        [[unroll]] for (uint k = 0u; k < 4u; k++) {
+            uint ro = pos * HD + 2u * ((d0 + k) & 63u);
+            float c = p.rope.v[ro];
+            float sn = p.rope.v[ro + 1u];
+            r[k] = first ? v[k] * c - o[k] * sn : o[k] * sn + v[k] * c;
+        }
+        return r;
+    }
+    // Coppie adiacenti (d0, d0 + 1) e (d0 + 2, d0 + 3).
+    uint ro = pos * HD + d0;
+    float c0 = p.rope.v[ro];
+    float s0 = p.rope.v[ro + 1u];
+    float c1 = p.rope.v[ro + 2u];
+    float s1 = p.rope.v[ro + 3u];
+    return vec4(v.x * c0 - v.y * s0, v.x * s0 + v.y * c0, v.z * c1 - v.w * s1, v.z * s1 + v.w * c1);
+}
+
+#ifdef KV8
+// Quattro valori int8 di una parola, senza le conversioni intero → float (I2F: sulla 4090
+// circa 8 volte più lente di una ffma, ed erano più dei conti): il byte con il segno
+// invertito (0..255) va nella mantissa di 2^23, poi si toglie 2^23 + 128. Esatto.
+vec4 i8x4(uint w) {
+    uint x = w ^ 0x80808080u;
+    return vec4(uintBitsToFloat(0x4B000000u | (x & 0xFFu)), uintBitsToFloat(0x4B000000u | ((x >> 8) & 0xFFu)),
+                uintBitsToFloat(0x4B000000u | ((x >> 16) & 0xFFu)), uintBitsToFloat(0x4B000000u | (x >> 24))) - 8388736.0;
+}
+#endif
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint lane = gl_SubgroupInvocationID;
+    uint wq = gl_SubgroupID;
+    // Testa KV che varia più in fretta: la griglia (teste KV * blocchi fino alla posizione)
+    // la aggiorna la CPU a ogni token.
+    uint kvh = gl_WorkGroupID.x % p.n_head_kv;
+    uint pos = p.ctl.v[0];
+    uint lo = p.win > 0u && pos + 1u > p.win ? pos + 1u - p.win : 0u;
+    uint c0 = lo / 256u + gl_WorkGroupID.x / p.n_head_kv;
+    if (c0 * 256u > pos) {
+        return;
+    }
+    uint kv_dim = p.n_head_kv * HD;
+    uint h0 = kvh * uint(GQA);
+    for (uint j = wq; j < uint(GQA); j += 8u) {
+        qs[j][lane] = norm_rope4(p.q, p.qn, (h0 + j) * HD, lane, pos);
+    }
+    // Stato del softmax online delle due teste del warp: massimo, somma, uscita.
+    uint ja = wq;
+    uint jb = wq + 8u;
+    float ma = neg_inf();
+    float mb = neg_inf();
+    float sa = 0.0;
+    float sb = 0.0;
+    vec4 oa = vec4(0.0);
+    vec4 ob = vec4(0.0);
+    for (uint c = c0; c * 256u <= pos; c += p.nch) {
+        uint t0 = c * 256u;
+        // Blocco della posizione corrente: K e V della posizione calcolati qui (arrotondati
+        // come nella cache) e scritti nella cache per i token successivi.
+        bool cur = pos - t0 < 256u;
+        if (cur && wq == 0u) {
+            vec4 kv = norm_rope4(p.k, p.kn, kvh * HD, lane, pos);
+            uint d0 = 4u * lane;
+            vec4 vv = vec4(p.v.v[kvh * HD + d0], p.v.v[kvh * HD + d0 + 1u], p.v.v[kvh * HD + d0 + 2u], p.v.v[kvh * HD + d0 + 3u]);
+            uint o = slot_of(pos) * kv_dim + kvh * HD + d0;
+#ifdef KV8
+            // Una scala ogni 32 dimensioni = 8 lane.
+            float km = max(max(abs(kv.x), abs(kv.y)), max(abs(kv.z), abs(kv.w)));
+            float vm = max(max(abs(vv.x), abs(vv.y)), max(abs(vv.z), abs(vv.w)));
+            for (uint sh = 1u; sh < 8u; sh <<= 1) {
+                km = max(km, subgroupShuffleXor(km, sh));
+                vm = max(vm, subgroupShuffleXor(vm, sh));
+            }
+            float kd = km / 127.0;
+            float vd = vm / 127.0;
+            ivec4 kq = kd > 0.0 ? ivec4(round(kv / kd)) : ivec4(0);
+            ivec4 vq = vd > 0.0 ? ivec4(round(vv / vd)) : ivec4(0);
+            kp4[lane] = vec4(kq);
+            vp4[lane] = vec4(vq) * vd;
+            if ((lane & 7u) == 0u) {
+                ks4[lane >> 3] = kd;
+            }
+            p.kcw.v[o >> 2] = (uint(kq.x) & 0xffu) | ((uint(kq.y) & 0xffu) << 8) | ((uint(kq.z) & 0xffu) << 16) | ((uint(kq.w) & 0xffu) << 24);
+            p.vcw.v[o >> 2] = (uint(vq.x) & 0xffu) | ((uint(vq.y) & 0xffu) << 8) | ((uint(vq.z) & 0xffu) << 16) | ((uint(vq.w) & 0xffu) << 24);
+            if ((lane & 7u) == 0u) {
+                p.ksc.v[o >> 5] = kd;
+                p.vsc.v[o >> 5] = vd;
+            }
+#else
+            f16vec4 k16 = f16vec4(kv);
+            f16vec4 v16 = f16vec4(vv);
+            kp4[lane] = vec4(k16);
+            vp4[lane] = vec4(v16);
+            p.kcw.v[o] = k16.x;
+            p.kcw.v[o + 1u] = k16.y;
+            p.kcw.v[o + 2u] = k16.z;
+            p.kcw.v[o + 3u] = k16.w;
+            p.vcw.v[o] = v16.x;
+            p.vcw.v[o + 1u] = v16.y;
+            p.vcw.v[o + 2u] = v16.z;
+            p.vcw.v[o + 3u] = v16.w;
+#endif
+        }
+        // Q pronta (il primo giro), K e V correnti pronti, esponenziali del blocco
+        // precedente già usati.
+        barrier();
+        // Punteggi: un thread per posizione; la riga di K si legge una volta per le 16 teste.
+        uint t = t0 + lid;
+        bool valid = t <= pos && t >= lo;
+        float sc[GQA];
+        [[unroll]] for (uint j = 0u; j < uint(GQA); j++) {
+            sc[j] = 0.0;
+        }
+        // (La posizione corrente legge K dalla memoria condivisa, nello stesso formato.)
+        bool here = t == pos;
+        if (valid) {
+#ifdef KV8
+            uint kb8 = slot_of(t) * kv_dim + kvh * HD;
+            [[unroll]] for (uint b = 0u; b < 4u; b++) {
+                // 32 dimensioni con la loro scala.
+                vec4 kf0, kf1, kf2, kf3, kf4, kf5, kf6, kf7;
+                float s8;
+                if (here) {
+                    kf0 = kp4[8u * b]; kf1 = kp4[8u * b + 1u]; kf2 = kp4[8u * b + 2u]; kf3 = kp4[8u * b + 3u];
+                    kf4 = kp4[8u * b + 4u]; kf5 = kp4[8u * b + 5u]; kf6 = kp4[8u * b + 6u]; kf7 = kp4[8u * b + 7u];
+                    s8 = ks4[b];
+                } else {
+                    uvec4 k0 = p.kc.v[(kb8 >> 4) + 2u * b];
+                    uvec4 k1 = p.kc.v[(kb8 >> 4) + 2u * b + 1u];
+                    s8 = p.ksc.v[(kb8 >> 5) + b];
+                    kf0 = i8x4(k0.x); kf1 = i8x4(k0.y); kf2 = i8x4(k0.z); kf3 = i8x4(k0.w);
+                    kf4 = i8x4(k1.x); kf5 = i8x4(k1.y); kf6 = i8x4(k1.z); kf7 = i8x4(k1.w);
+                }
+                uint q0 = 8u * b;
+                [[unroll]] for (uint j = 0u; j < uint(GQA); j++) {
+                    float d = dot(qs[j][q0], kf0) + dot(qs[j][q0 + 1u], kf1) + dot(qs[j][q0 + 2u], kf2) + dot(qs[j][q0 + 3u], kf3) +
+                              dot(qs[j][q0 + 4u], kf4) + dot(qs[j][q0 + 5u], kf5) + dot(qs[j][q0 + 6u], kf6) + dot(qs[j][q0 + 7u], kf7);
+                    sc[j] += s8 * d;
+                }
+            }
+#else
+            uint kb = (slot_of(t) * kv_dim + kvh * HD) >> 3;
+            [[unroll]] for (uint i = 0u; i < 16u; i++) {
+                vec4 a, b;
+                if (here) {
+                    a = kp4[2u * i];
+                    b = kp4[2u * i + 1u];
+                } else {
+                    uvec4 kk = p.kc.v[kb + i];
+                    a = vec4(unpackHalf2x16(kk.x), unpackHalf2x16(kk.y));
+                    b = vec4(unpackHalf2x16(kk.z), unpackHalf2x16(kk.w));
+                }
+                [[unroll]] for (uint j = 0u; j < uint(GQA); j++) {
+                    sc[j] += dot(qs[j][2u * i], a) + dot(qs[j][2u * i + 1u], b);
+                }
+            }
+#endif
+        }
+        [[unroll]] for (uint j = 0u; j < uint(GQA); j++) {
+            e[j][lid] = valid ? sc[j] * p.scale : neg_inf();
+        }
+        barrier();
+        // Softmax online e somma pesata dei V: il warp wq fa le teste wq e wq + 8.
+        float xa = neg_inf();
+        float xb = neg_inf();
+        for (uint k = 0u; k < 8u; k++) {
+            xa = max(xa, e[ja][lane + 32u * k]);
+            xb = max(xb, e[jb][lane + 32u * k]);
+        }
+        float na = max(ma, subgroupMax(xa));
+        float nb = max(mb, subgroupMax(xb));
+        float aa = ma > neg_inf() ? exp(ma - na) : 0.0;
+        float ab = mb > neg_inf() ? exp(mb - nb) : 0.0;
+        float ya = 0.0;
+        float yb = 0.0;
+        for (uint k = 0u; k < 8u; k++) {
+            uint tt = lane + 32u * k;
+            float va = e[ja][tt];
+            float vb2 = e[jb][tt];
+            float ea = va > neg_inf() ? exp(va - na) : 0.0;
+            float eb = vb2 > neg_inf() ? exp(vb2 - nb) : 0.0;
+            e[ja][tt] = ea;
+            e[jb][tt] = eb;
+            ya += ea;
+            yb += eb;
+        }
+        sa = sa * aa + subgroupAdd(ya);
+        sb = sb * ab + subgroupAdd(yb);
+        ma = na;
+        mb = nb;
+        oa *= aa;
+        ob *= ab;
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+        uint last = min(pos - t0, 255u);
+        // Posizioni lette dalla cache: dalla prima nella finestra, nel blocco corrente tutte
+        // tranne l'ultima (il suo V è vp4).
+        uint j = t0 >= lo ? 0u : lo - t0;
+        uint nread = cur ? last : last + 1u;
+        // Il blocco non attraversa la fine dell'anello (anello multiplo di 256).
+        uint s0 = slot_of(t0);
+#ifdef KV8
+        uint vrow = kv_dim >> 2;
+        uint vb = ((s0 + j) * kv_dim + kvh * HD) / 4u + lane;
+        // Quattro posizioni per giro: prima le letture, poi i conti.
+        for (; j + 3u < nread; j += 4u) {
+            uint w0 = p.vc.v[vb];
+            uint w1 = p.vc.v[vb + vrow];
+            uint w2 = p.vc.v[vb + 2u * vrow];
+            uint w3 = p.vc.v[vb + 3u * vrow];
+            float c0s = p.vsc.v[(vb * 4u) >> 5];
+            float c1s = p.vsc.v[((vb + vrow) * 4u) >> 5];
+            float c2s = p.vsc.v[((vb + 2u * vrow) * 4u) >> 5];
+            float c3s = p.vsc.v[((vb + 3u * vrow) * 4u) >> 5];
+            vec4 f0 = c0s * i8x4(w0);
+            vec4 f1 = c1s * i8x4(w1);
+            vec4 f2 = c2s * i8x4(w2);
+            vec4 f3 = c3s * i8x4(w3);
+            oa += e[ja][j] * f0 + e[ja][j + 1u] * f1 + e[ja][j + 2u] * f2 + e[ja][j + 3u] * f3;
+            ob += e[jb][j] * f0 + e[jb][j + 1u] * f1 + e[jb][j + 2u] * f2 + e[jb][j + 3u] * f3;
+            vb += 4u * vrow;
+        }
+        for (; j < nread; j++) {
+            vec4 f = p.vsc.v[(vb * 4u) >> 5] * i8x4(p.vc.v[vb]);
+            oa += e[ja][j] * f;
+            ob += e[jb][j] * f;
+            vb += vrow;
+        }
+#else
+        uint vrow = kv_dim >> 1;
+        uint vb = ((s0 + j) * kv_dim + kvh * HD) / 2u + 2u * lane;
+        for (; j + 3u < nread; j += 4u) {
+            uvec2 v0 = uvec2(p.vc.v[vb], p.vc.v[vb + 1u]);
+            uvec2 v1 = uvec2(p.vc.v[vb + vrow], p.vc.v[vb + vrow + 1u]);
+            uvec2 v2 = uvec2(p.vc.v[vb + 2u * vrow], p.vc.v[vb + 2u * vrow + 1u]);
+            uvec2 v3 = uvec2(p.vc.v[vb + 3u * vrow], p.vc.v[vb + 3u * vrow + 1u]);
+            vec4 f0 = vec4(unpackHalf2x16(v0.x), unpackHalf2x16(v0.y));
+            vec4 f1 = vec4(unpackHalf2x16(v1.x), unpackHalf2x16(v1.y));
+            vec4 f2 = vec4(unpackHalf2x16(v2.x), unpackHalf2x16(v2.y));
+            vec4 f3 = vec4(unpackHalf2x16(v3.x), unpackHalf2x16(v3.y));
+            oa += e[ja][j] * f0 + e[ja][j + 1u] * f1 + e[ja][j + 2u] * f2 + e[ja][j + 3u] * f3;
+            ob += e[jb][j] * f0 + e[jb][j + 1u] * f1 + e[jb][j + 2u] * f2 + e[jb][j + 3u] * f3;
+            vb += 4u * vrow;
+        }
+        for (; j < nread; j++) {
+            vec4 f = vec4(unpackHalf2x16(p.vc.v[vb]), unpackHalf2x16(p.vc.v[vb + 1u]));
+            oa += e[ja][j] * f;
+            ob += e[jb][j] * f;
+            vb += vrow;
+        }
+#endif
+        if (cur) {
+            oa += e[ja][last] * vp4[lane];
+            ob += e[jb][last] * vp4[lane];
+        }
+    }
+    uint slot = c0 % p.nch;
+    uint sla = (h0 + ja) * p.nch + slot;
+    uint slb = (h0 + jb) * p.nch + slot;
+    uint d0 = 4u * lane;
+    p.part_o.v[sla * HD + d0] = oa.x;
+    p.part_o.v[sla * HD + d0 + 1u] = oa.y;
+    p.part_o.v[sla * HD + d0 + 2u] = oa.z;
+    p.part_o.v[sla * HD + d0 + 3u] = oa.w;
+    p.part_o.v[slb * HD + d0] = ob.x;
+    p.part_o.v[slb * HD + d0 + 1u] = ob.y;
+    p.part_o.v[slb * HD + d0 + 2u] = ob.z;
+    p.part_o.v[slb * HD + d0 + 3u] = ob.w;
+    if (lane == 0u) {
+        p.part_ms.v[2u * sla] = ma;
+        p.part_ms.v[2u * sla + 1u] = sa;
+        p.part_ms.v[2u * slb] = mb;
+        p.part_ms.v[2u * slb + 1u] = sb;
+    }
+}
+
 #elif defined(PROG_ATTN_COMBINE)
 // Un gruppo per testa: unisce i blocchi di attn_part.
 layout(push_constant) uniform P {

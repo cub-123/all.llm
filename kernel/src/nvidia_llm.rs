@@ -765,6 +765,14 @@ pub static TC: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize
 /// int8, matmul_q6k_tc con f16) al posto di matmul_q4k_q8/matmul_q6k_q8 (passo
 /// tcmm-0/tcmm-1, al prossimo caricamento).
 pub static TC_MM: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+/// Attenzione di un token negli strati senza finestra con un gruppo per testa KV
+/// (attn_gqa16_*: K e V letti una volta per le 16 teste di Q che li condividono, al massimo
+/// GQA_SLOTS parziali per testa) al posto di attn_rope, dalla posizione GQA_FROM in poi (0 =
+/// mai; passo gqa-N, vale subito). Prima conviene attn_rope: con pochi blocchi i gruppi per
+/// testa KV sono troppo pochi per la GPU.
+pub static GQA_FROM: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(16384);
+/// Posti (gruppi) per testa KV di attn_gqa16 (passo gqa-posti-N, al prossimo caricamento).
+pub static GQA_SLOTS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(192);
 
 impl Batch {
     /// Lista dei lanci per il blocco preparato: attn_part_b al posto di attn_flash_b se il
@@ -787,7 +795,7 @@ macro_rules! programma {
 }
 
 /// Programmi del motore (tools/gpu-programmi-nvidia.sh).
-static PROGRAMMI: [(&str, Bins); 67] = [
+static PROGRAMMI: [(&str, Bins); 69] = [
     // Attenzione a piastrelle della domanda a blocchi (K e V letti una volta per 32 domande).
     programma!("attn_flash_b_h128"),
     programma!("attn_flash_b_h128_kv8"),
@@ -806,6 +814,9 @@ static PROGRAMMI: [(&str, Bins); 67] = [
     programma!("attn_rope_h128_kv8"),
     programma!("attn_rope_h64_kv8"),
     programma!("attn_rope_kv8"),
+    // Attenzione di un token con le 16 teste di Q di una testa KV insieme (Muse-Glimmer).
+    programma!("attn_gqa16_h128"),
+    programma!("attn_gqa16_h128_kv8"),
     // Formati Q2_K, Q3_K, IQ4_XS, Q5_K (kformati.glsl).
     programma!("matvec_q5k_q8"),
     programma!("matvec_q2k_q8"),
@@ -1181,10 +1192,14 @@ pub struct NvModel {
     logits: Buf,
     /// Logit scritti dalla GPU nella VRAM (indirizzo virtuale), copiati poi in `logits`.
     logits_vram: u64,
-    /// Posti dei QMD di attn_part (griglia aggiornata a ogni token), con la finestra dello
-    /// strato (0 = tutte le posizioni), e teste di Q.
-    attn_slots: Vec<(usize, usize)>,
-    n_head: usize,
+    /// Posti dei QMD dell'attenzione di un token (griglia aggiornata a ogni token), con la
+    /// finestra dello strato (0 = tutte le posizioni), i gruppi per blocco da 256 posizioni
+    /// (teste di Q con attn_rope, teste KV con attn_gqa16) e i blocchi al massimo (0 =
+    /// tutti; attn_gqa16: i posti).
+    attn_slots: Vec<(usize, usize, usize, usize)>,
+    /// Lanci alternativi (posizione nella lista, lancio) dalla posizione GQA_FROM:
+    /// attn_gqa16 e la sua attn_combine al posto di attn_rope e attn_combine.
+    alt: Vec<(usize, Launch)>,
     arena: Arena,
     codes: Vec<Code>,
     vram: VramSet,
@@ -1483,7 +1498,7 @@ pub fn load(m: &Model, ctx: usize, exact: bool) -> Result<NvModel, String> {
         Ok(mut b) => Ok(NvModel {
             logits_vram: b.logits_vram,
             attn_slots: b.attn_slots,
-            n_head: c.n_head,
+            alt: core::mem::take(&mut b.alt),
             cmds: b.cmds,
             ctl: b.ctl,
             logits: b.logits,
@@ -1590,7 +1605,8 @@ struct Batch {
 }
 
 struct Built {
-    attn_slots: Vec<(usize, usize)>,
+    attn_slots: Vec<(usize, usize, usize, usize)>,
+    alt: Vec<(usize, Launch)>,
     cmds: Vec<Launch>,
     arena: Arena,
     ctl: Buf,
@@ -1810,7 +1826,8 @@ fn build_inner(
     // successivo legge i suoi risultati). Q, K, V e gate, up sono indipendenti.
     let mut cmds: Vec<Launch> = Vec::new();
     // Posti dei QMD di attn_part: la loro griglia segue la posizione (vedi `set_pos`).
-    let mut attn_slots: Vec<(usize, usize)> = Vec::new();
+    let mut attn_slots: Vec<(usize, usize, usize, usize)> = Vec::new();
+    let mut alt: Vec<(usize, Launch)> = Vec::new();
     // Muse-Glimmer: un vettore di uni per la norma dell'embedding, buffer del gate.
     let ones = if c.embd_norm { Some(floats(gpu, rpc, st, vram, &alloc::vec![1.0f32; c.n_embd])?) } else { None };
     let gate_buf = if m.layers.iter().any(|l| l.attn_gate.is_some()) { Some(vram.take(q_dim as u64 * 4)?) } else { None };
@@ -1958,7 +1975,11 @@ fn build_inner(
             last.1 = true;
         }
         // Norma e RoPE di Q e K, K e V nella cache e attenzione in un lancio (attn_rope:
-        // niente lancio e barriera di qk_rope); variante con head_dim costante, se c'è.
+        // niente lancio e barriera di qk_rope); variante con head_dim costante, se c'è. Negli
+        // strati senza finestra con 16 teste di Q per testa KV (Muse-Glimmer) anche
+        // attn_gqa16 con la sua attn_combine, scelti a ogni token dalla posizione GQA_FROM.
+        let gqa = c.head_dim == 128 && c.n_head == 16 * c.n_head_kv && !c.is_swa(l);
+        let gslots = nch.min(GQA_SLOTS.load(core::sync::atomic::Ordering::Relaxed).max(1));
         let attn = match (c.head_dim, kv8) {
             (128, false) => "attn_rope_h128",
             (64, false) => "attn_rope_h64",
@@ -1967,79 +1988,98 @@ fn build_inner(
             (64, true) => "attn_rope_h64_kv8",
             (_, true) => "attn_rope_kv8",
         };
-        let mut rargs = Args::new()
-            .ptr(a(q))
-            .ptr(a(k))
-            .ptr(a(v))
-            .ptr(qn)
-            .ptr(kn)
-            .ptr(a(rope))
-            .ptr(kcl)
-            .ptr(vcl)
-            .ptr(kcl)
-            .ptr(vcl)
-            .ptr(a(part_o))
-            .ptr(a(part_ms))
-            .ptr(ctl_va)
-            .u(c.n_head as u32)
-            .u(c.n_head_kv as u32)
-            .u(c.head_dim as u32)
-            .u(nch as u32)
-            .f(1.0 / sqrt(c.head_dim as f32))
-            .u((c.rope == Rope::Neox) as u32)
-            .u((qn != 0) as u32)
-            .f(c.rms_eps)
-            .u(c.has_rope(l) as u32)
-            .u(if c.is_swa(l) { c.swa as u32 } else { 0 })
-            .u(ring_of(l) as u32);
-        if kv8 {
-            rargs = rargs.ptr(kscl).ptr(vscl);
-        }
-        call(&mut cmds, &mut arena, attn, rargs, (c.n_head * nch) as u32)?;
+        let rargs = |nch: usize| {
+            let mut rargs = Args::new()
+                .ptr(a(q))
+                .ptr(a(k))
+                .ptr(a(v))
+                .ptr(qn)
+                .ptr(kn)
+                .ptr(a(rope))
+                .ptr(kcl)
+                .ptr(vcl)
+                .ptr(kcl)
+                .ptr(vcl)
+                .ptr(a(part_o))
+                .ptr(a(part_ms))
+                .ptr(ctl_va)
+                .u(c.n_head as u32)
+                .u(c.n_head_kv as u32)
+                .u(c.head_dim as u32)
+                .u(nch as u32)
+                .f(1.0 / sqrt(c.head_dim as f32))
+                .u((c.rope == Rope::Neox) as u32)
+                .u((qn != 0) as u32)
+                .f(c.rms_eps)
+                .u(c.has_rope(l) as u32)
+                .u(if c.is_swa(l) { c.swa as u32 } else { 0 })
+                .u(ring_of(l) as u32);
+            if kv8 {
+                rargs = rargs.ptr(kscl).ptr(vscl);
+            }
+            rargs
+        };
+        call(&mut cmds, &mut arena, attn, rargs(nch), (c.n_head * nch) as u32)?;
         let win = if c.is_swa(l) { c.swa } else { 0 };
-        attn_slots.push((arena.used - 1, win));
+        attn_slots.push((arena.used - 1, win, c.n_head, 0));
+        if gqa {
+            let i = cmds.len() - 1;
+            let name = if kv8 { "attn_gqa16_h128_kv8" } else { "attn_gqa16_h128" };
+            call(&mut cmds, &mut arena, name, rargs(gslots), (c.n_head_kv * gslots) as u32)?;
+            alt.push((i, cmds.pop().unwrap()));
+            attn_slots.push((arena.used - 1, 0, c.n_head_kv, gslots));
+        }
         let (gate_va, gated) = match (wgate.is_some(), gate_buf) {
             (true, Some(gb)) => (a(gb), 1u32),
             _ => (0, 0),
         };
-        if kq(&[&wo]) {
-            // attn_combine e quantizzazione per il prodotto O in un lancio.
-            call(
-                &mut cmds,
-                &mut arena,
-                "attn_combine_q8k",
-                Args::new()
-                    .ptr(a(part_o))
-                    .ptr(a(part_ms))
-                    .ptr(a(att_out))
-                    .ptr(ctl_va)
-                    .ptr(a(xq))
-                    .ptr(a(xd))
-                    .ptr(a(xs))
-                    .u(c.head_dim as u32)
-                    .u(nch as u32)
-                    .ptr(gate_va)
-                    .u(gated)
-                    .u(win as u32),
-                (c.n_head * c.head_dim / 256) as u32,
-            )?;
-        } else {
-            call(
-                &mut cmds,
-                &mut arena,
-                "attn_combine",
-                Args::new()
-                    .ptr(a(part_o))
-                    .ptr(a(part_ms))
-                    .ptr(a(att_out))
-                    .ptr(ctl_va)
-                    .u(c.head_dim as u32)
-                    .u(nch as u32)
-                    .ptr(gate_va)
-                    .u(gated)
-                    .u(win as u32),
-                c.n_head as u32,
-            )?;
+        // Unione dei blocchi (con attn_gqa16 al massimo `gslots` posti, la sua alternativa).
+        let combine = |cmds: &mut Vec<Launch>, arena: &mut Arena, nch: usize| -> Result<(), String> {
+            if kq(&[&wo]) {
+                // attn_combine e quantizzazione per il prodotto O in un lancio.
+                call(
+                    cmds,
+                    arena,
+                    "attn_combine_q8k",
+                    Args::new()
+                        .ptr(a(part_o))
+                        .ptr(a(part_ms))
+                        .ptr(a(att_out))
+                        .ptr(ctl_va)
+                        .ptr(a(xq))
+                        .ptr(a(xd))
+                        .ptr(a(xs))
+                        .u(c.head_dim as u32)
+                        .u(nch as u32)
+                        .ptr(gate_va)
+                        .u(gated)
+                        .u(win as u32),
+                    (c.n_head * c.head_dim / 256) as u32,
+                )
+            } else {
+                call(
+                    cmds,
+                    arena,
+                    "attn_combine",
+                    Args::new()
+                        .ptr(a(part_o))
+                        .ptr(a(part_ms))
+                        .ptr(a(att_out))
+                        .ptr(ctl_va)
+                        .u(c.head_dim as u32)
+                        .u(nch as u32)
+                        .ptr(gate_va)
+                        .u(gated)
+                        .u(win as u32),
+                    c.n_head as u32,
+                )
+            }
+        };
+        combine(&mut cmds, &mut arena, nch)?;
+        if gqa {
+            let i = cmds.len() - 1;
+            combine(&mut cmds, &mut arena, gslots)?;
+            alt.push((i, cmds.pop().unwrap()));
         }
         let (n, args, gr) = matvec(&wo, att_out, a(xb2));
         call(&mut cmds, &mut arena, n, args, gr)?;
@@ -2122,6 +2162,7 @@ fn build_inner(
         ring_snap,
         side,
         kv_parts,
+        alt,
     })
 }
 
@@ -3079,7 +3120,7 @@ impl NvModel {
             return Err(String::from("posizione oltre il contesto"));
         }
         self.set_pos(token, pos);
-        let (n, total, us, top) = Self::profile_list(&self.cmds)?;
+        let (n, total, us, top) = Self::profile_list(&self.launches(pos))?;
         Ok(format!(
             "un token alla posizione {}: {} lanci, {:.0} us di GPU (timestamp), {} us in tutto; per programma (nome x gruppi): {}",
             pos,
@@ -3298,7 +3339,8 @@ impl NvModel {
             let b = barrier_words(BARRIER.load(core::sync::atomic::Ordering::Relaxed));
             let mut cmds: Vec<u32> = Vec::with_capacity(self.cmds.len() * 6);
             let skip = if with_x { self.embed_cmds } else { 0 };
-            for (l, wait, _, _) in &self.cmds[skip..] {
+            let list = self.launches(pos);
+            for (l, wait, _, _) in &list[skip..] {
                 cmds.extend_from_slice(l);
                 if *wait {
                     cmds.extend_from_slice(&b);
@@ -3323,16 +3365,30 @@ impl NvModel {
         Ok(unsafe { core::slice::from_raw_parts(self.logits.pa as *const f32, self.n_vocab) })
     }
 
+    /// Lista dei lanci di un token alla posizione `pos`: con le alternative (attn_gqa16) dalla
+    /// posizione GQA_FROM.
+    fn launches(&self, pos: usize) -> Vec<Launch> {
+        let mut v = self.cmds.clone();
+        let from = GQA_FROM.load(core::sync::atomic::Ordering::Relaxed);
+        if from > 0 && pos >= from {
+            for &(i, l) in &self.alt {
+                v[i] = l;
+            }
+        }
+        v
+    }
+
     /// Posizione e token per i programmi; griglia di attn_part = teste * blocchi da 256
     /// posizioni fino a quella corrente (gli altri gruppi uscirebbero subito).
     fn set_pos(&self, token: u32, pos: usize) {
         self.ctl.w32(0, pos as u32);
         self.ctl.w32(4, token);
         crate::arch::cpu::clflush_range(self.ctl.pa, 8);
-        for &(slot, win) in &self.attn_slots {
+        for &(slot, win, heads, cap) in &self.attn_slots {
             // Con la finestra i gruppi partono dal primo blocco da 256 che la tocca.
             let lo = if win > 0 && pos + 1 > win { pos + 1 - win } else { 0 };
-            let groups = (self.n_head * (pos / 256 - lo / 256 + 1)) as u32;
+            let blocks = pos / 256 - lo / 256 + 1;
+            let groups = (heads * if cap > 0 { blocks.min(cap) } else { blocks }) as u32;
             let off = slot * QMD_SLOT + canale::QMD_GRID_X[ada() as usize] * 4;
             self.arena.qmds.w32(off, groups);
             crate::arch::cpu::clflush_range(self.arena.qmds.pa + off as u64, 4);

@@ -29,6 +29,10 @@ for hd in 128 64; do
     NAK_DEFINES="-DPROG_ATTN_ROPE -DHEAD_DIM=$hd -DKV8" nak "$dir/inferenza.comp" "$out/attn_rope_h${hd}_kv8"
 done
 NAK_DEFINES="-DPROG_ATTN_ROPE -DKV8" nak "$dir/inferenza.comp" "$out/attn_rope_kv8"
+# Attenzione di un token con le 16 teste di Q di una testa KV in un gruppo (K e V letti una
+# volta per tutte: Muse-Glimmer).
+NAK_DEFINES="-DPROG_ATTN_GQA -DGQA=16" nak "$dir/inferenza.comp" "$out/attn_gqa16_h128"
+NAK_DEFINES="-DPROG_ATTN_GQA -DGQA=16 -DKV8" nak "$dir/inferenza.comp" "$out/attn_gqa16_h128_kv8"
 # Prodotto F16 in f32 (4 righe per thread).
 NAK_DEFINES="-DPROG_MATVEC_F16 -DROWS=4" nak "$dir/inferenza.comp" "$out/matvec_f16"
 for u in 1 2 4; do

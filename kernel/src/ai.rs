@@ -890,6 +890,17 @@ pub fn gpu_profile() -> Result<String, String> {
             let tok = e.tok.encode("Ciao", false).first().copied().unwrap_or(0);
             let t = g.time_tokens(tok, 100)?;
             let mut r = format!("{}; {}", t, g.profile(tok, 100)?);
+            // Un token alla volta più in profondità, dove pesa l'attenzione (solo tempi: la
+            // cache in quelle posizioni ha valori qualsiasi), e il profilo a metà contesto.
+            for at in [4096usize, 65536, 262144, 524288, g.ctx.saturating_sub(64) & !255] {
+                if at > 100 && at + 32 < g.ctx {
+                    r.push_str(&format!("; a {} posizioni: {}", at, g.time_tokens(tok, at)?));
+                    net::poll();
+                }
+            }
+            if g.ctx > 8192 {
+                r.push_str(&format!("; a metà contesto: {}", g.profile(tok, (g.ctx / 2) & !255)?));
+            }
             if g.batch_size() > 0 && g.ctx > 512 {
                 r.push_str(&format!("; {}", g.profile_batch(tok, 480)?));
             }

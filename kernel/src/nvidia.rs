@@ -124,6 +124,8 @@ pub fn is_step(name: &str) -> bool {
         || name.strip_prefix("tc-").is_some_and(|n| n.parse::<usize>().is_ok())
         || name == "tcmm-0"
         || name == "tcmm-1"
+        || name.strip_prefix("gqa-").is_some_and(|n| n.parse::<usize>().is_ok())
+        || name.strip_prefix("gqa-posti-").is_some_and(|n| n.parse::<usize>().is_ok())
         || name.strip_prefix("posti-").is_some_and(|n| n.parse::<usize>().is_ok())
         || name == "prefetch-0"
         || name == "prefetch-1"
@@ -205,6 +207,20 @@ pub fn step(name: &str) -> bool {
             } else {
                 "al prossimo caricamento prodotti Q4_K e Q6_K della domanda a blocchi con dp4a (matmul_q4k_q8, matmul_q6k_q8)"
             }))
+        }
+        n if n.starts_with("gqa-posti-") => {
+            let k: usize = n[10..].parse().unwrap_or(256).max(1);
+            gsp::llm::GQA_SLOTS.store(k, core::sync::atomic::Ordering::Relaxed);
+            Ok(format!("al prossimo caricamento attn_gqa16 con al massimo {} posti per testa KV", k))
+        }
+        n if n.starts_with("gqa-") => {
+            let from: usize = n[4..].parse().unwrap_or(0);
+            gsp::llm::GQA_FROM.store(from, core::sync::atomic::Ordering::Relaxed);
+            Ok(if from == 0 {
+                String::from("attenzione di un token sempre con un gruppo per testa di Q (attn_rope)")
+            } else {
+                format!("attenzione di un token negli strati senza finestra con un gruppo per testa KV (attn_gqa16) dalla posizione {}", from)
+            })
         }
         b if b.starts_with("barriera-") => gsp::set_barrier(b[9..].parse().unwrap_or(99)),
         // Modello caricato: gli stessi token sulla CPU e sulla GPU (come per la GPU AMD).
