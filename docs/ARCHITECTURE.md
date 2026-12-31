@@ -259,6 +259,19 @@ controller's AGP aperture. The GPU does not snoop CPU caches, so the CPU writes 
 before the GPU reads and invalidates lines before reading what the GPU wrote. A model is
 split by layers across cards (and with an NVIDIA card or the CPU when it does not fit).
 
+Generation runs one token per indirect buffer; the prompt runs in blocks of 32 tokens with a
+second indirect buffer (`amdgpu_llm.rs`, programs `*_b`). Block buffers are laid out by
+dimension (value i of token t at i · 32 + t) so that one scalar load brings 16 tokens. In
+`matmul_*_b` each thread owns one weight row and all 32 tokens: weights are unpacked once
+into registers and used for every token, the tokens' inputs come from the scalar cache, and
+the 4 (or 8, for small matrices, Q8_0 and F16) waves of a group split the columns and sum in
+LDS. Q4_K reaches about 3.5 TFLOPS on an RX 580 (step `matmul-b`). `attn_b_gN` runs one
+group per KV head and token with the N query heads together, 256-position chunks with an
+online softmax. The KV cache is stored per KV head (position-major within a head): with one
+2048-byte row per position all reads of a head landed on the same memory channel, and
+attention deep in the context was about four times slower (step `attn-b`). A model split
+with the CPU gets its residual states from the CPU's own block pass.
+
 ## Security
 
 - Secure Boot (`secureboot.rs`): each user signs `allm.efi` (Authenticode, with `sbsign`) with

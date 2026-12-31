@@ -134,8 +134,10 @@ Legenda: ✅ fatto · 🔨 in corso · ⏳ da fare
   freddo di una seconda scheda non inizializzata dal firmware.
 - ✅ Motore di inferenza con programmi OpenCL C compilati da LLVM: Q4_K, Q6_K, Q8_0, F16,
   modelli divisi fra GPU e CPU, più schede insieme. RX 580: Qwen3-8B a 28,5 token/s.
-- ⏳ Generazioni AMD più recenti (Vega, RDNA), meno barriere e prodotti fusi, domanda a
-  blocchi, gestione dinamica dell'energia con lo SMC.
+- ✅ Domanda a blocchi di 32 token (pesi letti una volta per blocco, attenzione per testa KV,
+  cache KV per testa): Qwen3-8B su due RX 580 173 token/s su 512 token invece di 27.
+- ⏳ Generazioni AMD più recenti (Vega, RDNA), meno barriere e prodotti fusi, attenzione della
+  generazione per testa KV, gestione dell'energia dinamica con lo SMC.
 
 ## Fase 7 — Più GPU 🔨
 

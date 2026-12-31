@@ -129,8 +129,10 @@ Legend: ✅ done · 🔨 in progress · ⏳ to do
   second card that the firmware did not initialize.
 - ✅ Inference engine with OpenCL C programs compiled by LLVM: Q4_K, Q6_K, Q8_0, F16, models
   split between GPU and CPU, several cards together. RX 580: Qwen3-8B 28.5 tokens/s.
-- ⏳ Newer AMD generations (Vega, RDNA), fewer barriers and fused products, prompt in blocks,
-  dynamic power management with the SMC.
+- ✅ Prompt in blocks of 32 tokens (weights read once per block, attention per KV head, KV
+  cache stored per head): Qwen3-8B on two RX 580 173 tokens/s on 512 tokens instead of 27.
+- ⏳ Newer AMD generations (Vega, RDNA), fewer barriers and fused products, generation
+  attention per KV head, dynamic power management with the SMC.
 
 ## Phase 7 — Several GPUs 🔨
 

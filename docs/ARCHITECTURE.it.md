@@ -271,6 +271,19 @@ quindi la CPU le svuota prima che la GPU legga e invalida le righe prima di legg
 GPU ha scritto. Un modello si divide per strati fra le schede (e con una scheda NVIDIA o con la
 CPU quando non entra).
 
+La generazione va un token per indirect buffer; la domanda va a blocchi di 32 token con un
+secondo indirect buffer (`amdgpu_llm.rs`, programmi `*_b`). I buffer del blocco sono disposti
+per dimensione (valore i del token t in i · 32 + t), così una lettura scalare porta 16 token.
+In `matmul_*_b` ogni thread ha una riga dei pesi e tutti i 32 token: i pesi si spacchettano una
+volta nei registri e servono a ogni token, gli ingressi dei token arrivano dalla cache scalare
+e le 4 wave del gruppo (8 per le matrici piccole, Q8_0 e F16) si dividono le colonne e sommano
+nella LDS. Q4_K arriva a circa 3,5 TFLOPS su una RX 580 (passo `matmul-b`). `attn_b_gN` usa un
+gruppo per testa KV e token con le N teste di Q insieme, pezzi di 256 posizioni con il softmax
+online. La cache KV sta per testa KV (posizioni consecutive dentro una testa): con una riga da
+2048 byte per posizione tutte le letture di una testa finivano sullo stesso canale della
+memoria e l'attenzione in profondità era circa quattro volte più lenta (passo `attn-b`). Un
+modello diviso con la CPU riceve gli stati residui dal passaggio a blocchi della CPU.
+
 ## Sicurezza
 
 - Secure Boot (`secureboot.rs`): ogni utente firma `allm.efi` (Authenticode, con `sbsign`) con
