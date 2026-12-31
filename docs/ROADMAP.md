@@ -76,7 +76,8 @@ Legend: ✅ done · 🔨 in progress · ⏳ to do
 - ✅ Web interface: chat, model catalog, downloads, model loading, system and GPU status,
   accounts, apps; a manual for setting up other computers (`/manuale`).
 - ✅ KV cache reused between requests (also when agents rewrite earlier turns or ask side
-  questions) and several conversations at once, with the idle ones in system RAM.
+  questions) and several conversations at once, with the idle ones in system RAM; the long
+  conversation is also saved on the SSD and read back after a restart.
 - ⏳ `allm.local` name (mDNS).
 - ✅ Intel I225/I226 (2.5 GbE, line rate on the LAN); the first card with a link carries the
   traffic, the others stay on for tests (`/api/rete`).

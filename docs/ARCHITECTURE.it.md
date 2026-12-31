@@ -162,6 +162,16 @@ driver NVMe lavora a interrogazione con fino a 32 comandi in volo.
   riscritta non costringe a rifare tutto; le domande brevi di passaggio (titoli, messaggi di
   commit) salvano e rimettono a posto le posizioni che sovrascrivono. Una conversazione
   lasciata va nella RAM di sistema e torna quando il suo client riprende.
+- `kernel/src/ai_cache.rs` salva la cache KV della conversazione sull'SSD, in un file nascosto
+  dell'archivio per modello (`cache/<file del modello>.kv`, grande quanto la cache del contesto
+  intero). Dopo ogni risposta si scrivono solo le posizioni nuove e gli anelli, poi
+  l'intestazione (due copie con un numero di sequenza: un riavvio a metà lascia valido il
+  salvataggio precedente). Quando una richiesta continua la conversazione salvata molto più
+  avanti di quella in memoria (dopo un riavvio la memoria è vuota), le posizioni si rileggono
+  invece di ricalcolarle. Le conversazioni più corte di 2048 token non si salvano; una
+  conversazione diversa e più corta sostituisce quella salvata solo se questa non si usa da 10
+  minuti. Il salvataggio vale per il file del modello, la disposizione della cache e i
+  programmi della GPU: se uno cambia, si ignora.
 
 ## Driver NVIDIA
 

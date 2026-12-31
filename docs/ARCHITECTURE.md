@@ -154,6 +154,16 @@ up to 32 commands in flight.
   that a rewritten previous answer does not force a full recomputation; short side
   questions (titles, commit messages) save and restore the positions they overwrite. A
   conversation that is left moves to system RAM and comes back when its client resumes.
+- `kernel/src/ai_cache.rs` saves the KV cache of the conversation on the SSD, in a hidden
+  archive file per model (`cache/<model file>.kv`, as large as the cache for the whole
+  context). After every answer only the new positions and the rings are written, then the
+  header (two copies with a sequence number: a restart halfway leaves the previous save
+  valid). When a request continues the saved conversation much further than what is in
+  memory (after a restart memory is empty), the positions are read back instead of being
+  recomputed. Conversations shorter than 2048 tokens are not saved; a different, shorter
+  conversation replaces the saved one only after it has been unused for 10 minutes. The
+  save is tied to the model file, the cache layout and the GPU programs: if any of them
+  changes, it is ignored.
 
 ## NVIDIA driver
 
