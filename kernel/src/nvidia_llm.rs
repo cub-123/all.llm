@@ -2480,9 +2480,18 @@ fn build_batch_inner(b: &BatchCtx, gpu: &mut Gpu, vram: &mut VramSet, sysl: &mut
         if b.kv8 {
             pargs = pargs.ptr(lg.ksc).ptr(lg.vsc);
         }
-        // attn_flash_b/attn_tc_b: un gruppo per testa KV e blocco da 256, qn domande (token ×
-        // teste di Q della testa KV) per gruppo in y.
-        let grid = if flash { [c.n_head_kv as u32, (NB * (c.n_head / c.n_head_kv)).div_ceil(qn) as u32, 1] } else { [c.n_head as u32, nbu, 1] };
+        // attn_flash_b: un gruppo per testa KV e blocco da 256, qn domande (token × teste di Q
+        // della testa KV) per gruppo in y. attn_tc_b: gruppi di domande, teste KV e blocchi tutti
+        // in x, con il gruppo di domande che varia più in fretta (K e V letti dalla L2).
+        let nqg = (NB * (c.n_head / c.n_head_kv)).div_ceil(qn);
+        let tc_attn = attn.starts_with("attn_tc_b");
+        let grid = if flash && tc_attn {
+            [(c.n_head_kv * nqg) as u32, 1, 1]
+        } else if flash {
+            [c.n_head_kv as u32, nqg as u32, 1]
+        } else {
+            [c.n_head as u32, nbu, 1]
+        };
         if flash {
             // Anche attn_part_b, per i blocchi con poche posizioni.
             let part = if b.kv8 { "attn_part_b_h128_kv8" } else { "attn_part_b_h128" };
@@ -2490,7 +2499,7 @@ fn build_batch_inner(b: &BatchCtx, gpu: &mut Gpu, vram: &mut VramSet, sysl: &mut
             attn_slots.push((arena.used - 1, lg.win as usize, c.n_head));
             let l = cmds.pop().ok_or("lista vuota")?;
             call(&mut cmds, &mut arena, attn, pargs, grid, true)?;
-            attn_slots.push((arena.used - 1, lg.win as usize, c.n_head_kv));
+            attn_slots.push((arena.used - 1, lg.win as usize, c.n_head_kv * if tc_attn { nqg } else { 1 }));
             alt.push((cmds.len() - 1, l));
         } else {
             call(&mut cmds, &mut arena, attn, pargs, grid, true)?;

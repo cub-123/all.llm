@@ -800,9 +800,27 @@ layout(push_constant) uniform P {
 #define CMB8 coopmat<float16_t, gl_ScopeSubgroup, 16, 8, gl_MatrixUseB>
 #define CMC8 coopmat<float, gl_ScopeSubgroup, 16, 8, gl_MatrixUseAccumulator>
 // Prima le QN domande, poi le tessere di K (righe 0..KT-1) e V (righe KT..2KT-1).
+#ifdef KV8
+// Q·Kᵀ con le mma int8 (4 volte le f16 sulla 4090): Q quantizzata in int8 con una scala ogni
+// 32 dimensioni (come K nella cache), K int8 così com'è nella cache, una mma 16×16×32 per
+// blocco di 32 dimensioni, poi le due scale; P·V resta in f16. Righe in parole: Q e K da QW
+// (128 byte + 16), V da SW (136 f16).
+#define QK8
+#define QW 36u
+#define SW 68u
+#define CA8 coopmat<int8_t, gl_ScopeSubgroup, 16, 32, gl_MatrixUseA>
+#define CB8 coopmat<int8_t, gl_ScopeSubgroup, 32, 16, gl_MatrixUseB>
+#define CC8 coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define SHU_Q (QN * QW)
+#define SHU_KV (KT * QW + KT * SW)
+shared uint shu[SHU_Q > SHU_KV ? SHU_Q : SHU_KV];
+shared float sqs[QN * 4u]; // scale di Q per domanda e blocco da 32
+shared float skc[KT * 4u]; // scale di K della tessera
+#else
 #define SH_Q (QN * SSTR)
 #define SH_KV (2u * KT * SSTR)
 shared float16_t sh[SH_Q > SH_KV ? SH_Q : SH_KV];
+#endif
 
 uint slot_of(uint t) {
     return p.ring > 0u ? t % p.ring : t;
@@ -829,6 +847,7 @@ float sum4(float x) {
     return x + subgroupShuffleXor(x, 2u);
 }
 
+#ifndef KV8
 // 8 valori f16 (uvec4) nella memoria condivisa.
 void put8(uint at, uvec4 w) {
     [[unroll]] for (uint k = 0u; k < 4u; k++) {
@@ -837,16 +856,21 @@ void put8(uint at, uvec4 w) {
         sh[at + 2u * k + 1u] = h.y;
     }
 }
+#endif
 
 #ifdef KV8
-// 16 valori int8 (uvec4) per la scala, in f16 nella memoria condivisa.
-void put16(uint at, uvec4 w, float sc) {
+// 16 valori int8 (uvec4) per la scala, come 8 parole di coppie f16 da `at` (parole): il
+// byte con il segno invertito nella mantissa di 1024 (0x6400) meno 1152 (esatto), poi per la
+// scala, due valori per istruzione.
+void put16w(uint at, uvec4 w, float sc) {
+    f16vec2 off = f16vec2(float16_t(1152.0));
+    f16vec2 s2 = f16vec2(float16_t(sc));
     [[unroll]] for (uint k = 0u; k < 4u; k++) {
-        int x = int(w[k]);
-        sh[at + 4u * k] = float16_t(sc * float(bitfieldExtract(x, 0, 8)));
-        sh[at + 4u * k + 1u] = float16_t(sc * float(bitfieldExtract(x, 8, 8)));
-        sh[at + 4u * k + 2u] = float16_t(sc * float(bitfieldExtract(x, 16, 8)));
-        sh[at + 4u * k + 3u] = float16_t(sc * float(x >> 24));
+        uint u = w[k] ^ 0x80808080u;
+        uint p0 = (u & 0xffu) | ((u << 8) & 0x00ff0000u) | 0x64006400u;
+        uint p1 = ((u >> 16) & 0xffu) | ((u >> 8) & 0x00ff0000u) | 0x64006400u;
+        shu[at + 2u * k] = packFloat2x16((unpackFloat2x16(p0) - off) * s2);
+        shu[at + 2u * k + 1u] = packFloat2x16((unpackFloat2x16(p1) - off) * s2);
     }
 }
 #endif
@@ -856,13 +880,60 @@ void main() {
     uint warp = gl_SubgroupID, lane = gl_SubgroupInvocationID;
     uint quad = lane >> 2u, tq = lane & 3u;
     uint grp = p.n_head / p.n_head_kv;
-    uint kvh = gl_WorkGroupID.x % p.n_head_kv;
+    // Gruppo di domande che varia più in fretta (poi testa KV, poi pezzo): i gruppi che leggono
+    // le stesse posizioni di K e V partono insieme, così K e V arrivano dalla memoria una volta
+    // e per gli altri dalla L2 (con il gruppo di domande in y si rileggevano per ognuno: a
+    // 450 000 posizioni ~4 GB per strato e blocco).
+    uint nqg = (uint(NB_TOK) * grp + QN - 1u) / QN;
+    uint qg = gl_WorkGroupID.x % nqg;
+    uint gx = gl_WorkGroupID.x / nqg;
+    uint kvh = gx % p.n_head_kv;
     uint first = p.ctl.v[0];
     uint lo_first = p.win > 0u && first + 1u > p.win ? first + 1u - p.win : 0u;
-    uint cs = lo_first / 256u + gl_WorkGroupID.x / p.n_head_kv;
+    uint cs = lo_first / 256u + gx / p.n_head_kv;
     uint last = p.ctl.v[2];
     uint kv_dim = p.n_head_kv * HD;
-    uint q0 = gl_WorkGroupID.y * QN;
+    uint q0 = qg * QN;
+#ifdef QK8
+    // Le QN domande in int8 (già moltiplicate per la scala), una scala ogni 32 dimensioni
+    // (zeri per quelle che non servono).
+    for (uint e = lid; e < QN * 4u; e += uint(WG)) {
+        uint i = e >> 2, b = e & 3u;
+        uint posq, loq, ht;
+        bool live;
+        query_of(q0 + i, kvh, grp, posq, loq, ht, live);
+        uint qo = ht * HD + 32u * b;
+        float mx = 0.0;
+        if (live) {
+            for (uint d = 0u; d < 32u; d++) {
+                mx = max(mx, abs(p.q.v[qo + d]));
+            }
+        }
+        float qd = mx * p.scale / 127.0;
+        for (uint w = 0u; w < 8u; w++) {
+            uint word = 0u;
+            if (qd > 0.0) {
+                [[unroll]] for (uint k = 0u; k < 4u; k++) {
+                    int qi = int(round(p.q.v[qo + 4u * w + k] * p.scale / qd));
+                    word |= (uint(qi) & 0xffu) << (8u * k);
+                }
+            }
+            shu[i * QW + 8u * b + w] = word;
+        }
+        sqs[e] = qd;
+    }
+    barrier();
+    CA8 qa[4];
+    [[unroll]] for (uint b = 0u; b < 4u; b++) {
+        coopMatLoad(qa[b], shu, (warp * 16u) * QW + b * 8u, QW, gl_CooperativeMatrixLayoutRowMajor);
+    }
+    // Scale di Q delle due righe di questo thread.
+    float qs0[4], qs1[4];
+    [[unroll]] for (uint b = 0u; b < 4u; b++) {
+        qs0[b] = sqs[(warp * 16u + quad) * 4u + b];
+        qs1[b] = sqs[(warp * 16u + quad + 8u) * 4u + b];
+    }
+#else
     // Le QN domande in f16, già moltiplicate per la scala (zeri per quelle che non servono).
     for (uint e = lid; e < QN * HD; e += uint(WG)) {
         uint i = e / HD, d = e % HD;
@@ -876,6 +947,7 @@ void main() {
     [[unroll]] for (uint k = 0u; k < 8u; k++) {
         coopMatLoad(qa[k], sh, (warp * 16u) * SSTR + k * 16u, SSTR, gl_CooperativeMatrixLayoutRowMajor);
     }
+#endif
     // Le due righe di questo thread (domande quad e quad + 8 del warp) e il loro stato.
     uint pq0, lq0, ht0, pq1, lq1, ht1;
     bool lv0, lv1;
@@ -908,8 +980,16 @@ void main() {
                 uvec4 vw = ok ? vc4.v[o8 >> 4] : uvec4(0u);
                 float ks = ok ? p.ksc.v[o8 >> 5] : 0.0;
                 float vs = ok ? p.vsc.v[o8 >> 5] : 0.0;
-                put16(r * SSTR + 16u * cc, kw, ks);
-                put16((KT + r) * SSTR + 16u * cc, vw, vs);
+                // K int8 come nella cache e le sue scale; V in f16.
+                uint kb = r * QW + 4u * cc;
+                shu[kb] = kw.x;
+                shu[kb + 1u] = kw.y;
+                shu[kb + 2u] = kw.z;
+                shu[kb + 3u] = kw.w;
+                if ((cc & 1u) == 0u) {
+                    skc[r * 4u + (cc >> 1)] = ks;
+                }
+                put16w(KT * QW + r * SW + 8u * cc, vw, vs);
             }
 #else
             for (uint e = lid; e < KT * (HD / 8u); e += uint(WG)) {
@@ -924,6 +1004,24 @@ void main() {
             barrier();
             // Punteggi S = Q·Kᵀ: KT/16 tessere 16×16 di posizioni.
             CMC sc[2];
+#ifdef QK8
+            // Somme intere per blocco di 32 dimensioni (|somma| < 2^22: in float con il trucco
+            // della mantissa di 1,5·2^23), per le scale di Q e di K.
+            [[unroll]] for (uint n = 0u; n < 2u; n++) {
+                sc[n] = CMC(0.0);
+                [[unroll]] for (uint b = 0u; b < 4u; b++) {
+                    CB8 kb;
+                    coopMatLoad(kb, shu, (n * 16u) * QW + b * 8u, QW, gl_CooperativeMatrixLayoutColumnMajor);
+                    CC8 ci = coopMatMulAdd(qa[b], kb, CC8(0));
+                    [[unroll]] for (uint i = 0u; i < 8u; i++) {
+                        uint col = n * 16u + 2u * tq + (i & 1u) + 8u * ((i >> 2u) & 1u);
+                        bool r1 = ((i >> 1u) & 1u) != 0u;
+                        float f = uintBitsToFloat(uint(ci[i] + 0x4B400000)) - 12582912.0;
+                        sc[n][i] += (r1 ? qs1[b] : qs0[b]) * skc[col * 4u + b] * f;
+                    }
+                }
+            }
+#else
             [[unroll]] for (uint n = 0u; n < 2u; n++) {
                 sc[n] = CMC(0.0);
                 [[unroll]] for (uint k = 0u; k < 8u; k++) {
@@ -932,6 +1030,7 @@ void main() {
                     sc[n] = coopMatMulAdd(qa[k], kb, sc[n]);
                 }
             }
+#endif
             // Maschera (posizioni fuori da [loq, posq] di ogni riga) e massimo per riga.
             float x0 = neg_inf(), x1 = neg_inf();
             [[unroll]] for (uint n = 0u; n < 2u; n++) {
@@ -978,7 +1077,11 @@ void main() {
                 }
                 [[unroll]] for (uint n = 0u; n < 2u; n++) {
                     CMB8 vb;
+#ifdef QK8
+                    coopMatLoad(vb, shu, KT * QW + (n * 16u) * SW + k * 4u, SW, gl_CooperativeMatrixLayoutRowMajor);
+#else
                     coopMatLoad(vb, sh, (KT + n * 16u) * SSTR + k * 8u, SSTR, gl_CooperativeMatrixLayoutRowMajor);
+#endif
                     o[k] = coopMatMulAdd(pa[n], vb, o[k]);
                 }
             }
