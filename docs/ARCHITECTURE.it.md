@@ -229,9 +229,10 @@ niente driver Linux o CUDA, non niente firmware.
   strati a finestra, risultati parziali dell'attenzione in un numero fisso di posti per testa,
   così la loro dimensione non cresce con il contesto: Muse-Glimmer gira a 1 048 576 token in
   24 GB. Quando si genera in profondità in un contesto lungo, gli strati senza finestra
-  passano (da 16 384 posizioni) a un programma dell'attenzione con un gruppo per testa KV:
-  le 16 teste di Q che la condividono leggono K e V una volta sola invece di 16 (Muse-Glimmer
-  a 524 288 posizioni: 29 token/s invece di 17,6).
+  passano (da 4096 posizioni) a un programma dell'attenzione con un gruppo per testa KV: le
+  16 teste di Q che la condividono leggono K e V una volta sola invece di 16 e sono le 16 righe
+  delle matrici delle unità tensoriali (Q·Kᵀ e P·V), così il programma va circa alla banda
+  della VRAM (Muse-Glimmer a 524 288 posizioni: 37,7 token/s invece di 17,6).
 - Qwen4-35B-A3B (`nvidia_qwen4.rs`, `gpu/nvidia/qwen4.comp`): circa 750 lanci per token per
   iper-connessioni, Gated DeltaNet, attenzione sparsa con l'indicizzatore e MoE. Le domande vanno
   a blocchi di 128 token costruiti da prototipi di lancio (replicati per token o lanciati una
