@@ -1064,10 +1064,20 @@ shared bool s_last;
 
 #ifdef PROG_MATMUL_TC8
 #define RSTR 68u // righe della memoria condivisa in parole da 32 bit (272 byte)
+#if defined(FMT_Q6K)
+// Q6_K (valori −32..31, scala int8 ogni 16): matrici int8 16×16×16 (mma m16n8k16, due per
+// 16 token), gruppi da 16 con le somme intere come gli altri formati TC8.
+#define K16
+#define NG 16u
+#define CA coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define CB coopmat<int8_t, gl_ScopeSubgroup, 16, 8, gl_MatrixUseB>
+#define CC coopmat<int, gl_ScopeSubgroup, 16, 8, gl_MatrixUseAccumulator>
+#else
 #define NG 8u    // gruppi da 32 per blocco
 #define CA coopmat<int8_t, gl_ScopeSubgroup, 16, 32, gl_MatrixUseA>
 #define CB coopmat<int8_t, gl_ScopeSubgroup, 32, 16, gl_MatrixUseB>
 #define CC coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#endif
 shared uint swt[NWARP * WR * RSTR]; // pesi int8 delle righe del gruppo
 shared uint sx[uint(TT) * RSTR];     // attivazioni int8 dei token
 #else
@@ -1185,8 +1195,13 @@ void unpack(uint row, uint b, uint nb, uint u, uint sr) {
     // − 32 in ogni byte senza riporti fra i byte (valori 0..63 → −32..31 in complemento a
     // due): q ≥ 32 → q & 31, q < 32 → q | 0xe0.
     v = (v & 0x1f1f1f1fu) | (((~v) & 0x20202020u) * 7u);
+#ifdef PROG_MATMUL_TC8
+    uint at = sr * RSTR + (hf * 128u + q * 32u + part * 16u) / 4u;
+    swt[at] = v.x; swt[at + 1u] = v.y; swt[at + 2u] = v.z; swt[at + 3u] = v.w;
+#else
     uint at = sr * RSTR + (hf * 128u + q * 32u + part * 16u) / 2u;
     put4s(at, v.x); put4s(at + 2u, v.y); put4s(at + 4u, v.z); put4s(at + 6u, v.w);
+#endif
 }
 #elif defined(FMT_Q2K)
 #define NU 8u
@@ -1324,7 +1339,9 @@ void main() {
 #endif
         [[unroll]] for (uint g = 0u; g < NG; g++) {
             CA wa;
-#ifdef PROG_MATMUL_TC8
+#if defined(K16)
+            coopMatLoad(wa, swt, (warp * WR) * RSTR + g * 4u, RSTR, gl_CooperativeMatrixLayoutRowMajor);
+#elif defined(PROG_MATMUL_TC8)
             coopMatLoad(wa, swt, (warp * WR) * RSTR + g * 8u, RSTR, gl_CooperativeMatrixLayoutRowMajor);
 #else
             coopMatLoad(wa, swt, (warp * WR) * RSTR + g * 8u, RSTR, gl_CooperativeMatrixLayoutRowMajor);
@@ -1336,6 +1353,8 @@ void main() {
             int scb = int(((kbyte(hb, 4u + g / 2u) >> (4u * (g & 1u))) & 0xfu) | ((((hb.x >> 16) >> (2u * g)) & 3u) << 4)) - 32;
 #elif defined(FMT_Q8)
             float sca = oka ? p.wsc.v[wsa + g] : 0.0, scb = okb ? p.wsc.v[wsb + g] : 0.0;
+#elif defined(FMT_Q6K) && defined(K16)
+            int sca = sbyte(kbyte(sa, g)), scb = sbyte(kbyte(sbv, g));
 #elif defined(FMT_Q6K)
             float sca = float(sbyte(kbyte(sa, g))), scb = float(sbyte(kbyte(sbv, g)));
 #elif defined(FMT_Q2K)
@@ -1343,6 +1362,19 @@ void main() {
 #elif defined(FMT_Q3K)
             float sca = float(q3k_scale(sa, g)), scb = float(q3k_scale(sbv, g));
 #endif
+#if defined(K16)
+            // Due matrici di 8 token per ogni 16: elemento i8 della metà h → elemento
+            // i8 | (h << 2) della disposizione 16×16 (colonna + 8).
+            [[unroll]] for (uint n8 = 0u; n8 < 2u * NTT; n8++) {
+                CB xb;
+                coopMatLoad(xb, sx, (n8 * 8u) * RSTR + g * 4u, RSTR, gl_CooperativeMatrixLayoutColumnMajor);
+                CC cc = coopMatMulAdd(wa, xb, CC(0));
+                [[unroll]] for (uint i8 = 0u; i8 < 4u; i8++) {
+                    bool r1 = ((i8 >> 1u) & 1u) != 0u;
+                    mi[(n8 >> 1) * 8u + (i8 | ((n8 & 1u) << 2))] += (r1 ? scb : sca) * cc[i8];
+                }
+            }
+#else
             [[unroll]] for (uint n = 0u; n < NTT; n++) {
                 CB xb;
 #ifdef PROG_MATMUL_TC8
@@ -1363,6 +1395,7 @@ void main() {
 #endif
                 }
             }
+#endif
         }
         [[unroll]] for (uint i = 0u; i < 8u * NTT; i++) {
             bool r1 = ((i >> 1u) & 1u) != 0u;
@@ -1375,7 +1408,7 @@ void main() {
                      int(m1 & 0xffu) * b1.x + int((m1 >> 8) & 0xffu) * b1.y + int((m1 >> 16) & 0xffu) * b1.z + int(m1 >> 24) * b1.w;
             vec2 dm = r1 ? dmb : dma;
             acc[i] += sdx[t] * (dm.x * float(mi[i]) - dm.y * float(mn));
-#elif defined(FMT_IQ4XS)
+#elif defined(FMT_IQ4XS) || (defined(FMT_Q6K) && defined(K16))
             acc[i] += sdx[t] * (r1 ? db : da) * float(mi[i]);
 #elif defined(FMT_Q8)
             acc[i] += sdx[t] * mf[i];
