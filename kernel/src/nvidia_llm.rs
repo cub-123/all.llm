@@ -96,7 +96,7 @@ pub(super) fn measure_bandwidth(gpu: &mut Gpu, rpc: &mut Rpc) -> Result<f64, Str
 const MATVEC_ROWS_PER_GROUP: u32 = 8;
 /// Domanda a blocchi: token per blocco e token per piastrella dei prodotti nei formati K
 /// (NT dei programmi matmul_*).
-pub const NB: usize = 32;
+pub const NB: usize = 64;
 const NT: usize = 8;
 /// Posti dei risultati parziali dell'attenzione della domanda a blocchi, per token e testa:
 /// il pezzo da 256 posizioni c va nel posto c % posti (attn_part_b, attn_flash_b,
@@ -489,6 +489,7 @@ pub(super) fn formats_test() -> Result<String, String> {
                     .u(rows as u32)
                     .u(cols as u32)
                     .u(ks)
+                    .u(if t32 { 1 } else { 2 })
                     .ptr(part)
                     .ptr(cnt);
                 if m.kind == Kind::Q8 {
@@ -2261,11 +2262,11 @@ fn build_batch_inner(b: &BatchCtx, gpu: &mut Gpu, vram: &mut VramSet, sysl: &mut
     let g256 = |n: usize| (n as u32).div_ceil(256);
     // Prodotti tensoriali con le colonne divise in ks pezzi quando i gruppi sarebbero pochi
     // (K e V di Muse: 256 righe, 8 gruppi): almeno ~256 gruppi, almeno 2 blocchi da 256
-    // colonne per pezzo, al massimo 16 pezzi. Gruppi in x: 1 (32 token, matrici con almeno
-    // 16 384 righe) o 2.
+    // colonne per pezzo, al massimo 16 pezzi. Gruppi in x: NB / 32 (32 token per gruppo,
+    // matrici con almeno 16 384 righe) o NB / 16.
     let tc_mm = TC_MM.load(core::sync::atomic::Ordering::Relaxed);
     const SPLIT_TARGET: u32 = 256;
-    let tc_gx = |rows: u32| if rows >= 16384 { 1u32 } else { 2 };
+    let tc_gx = |rows: u32| if rows >= 16384 { (NB / 32) as u32 } else { (NB / 16) as u32 };
     let split_of = |rows: u32, cols: u32| -> u32 {
         let groups = tc_gx(rows) * rows.div_ceil(64);
         if groups >= SPLIT_TARGET { 1 } else { SPLIT_TARGET.div_ceil(groups).min(cols / 256 / 2).clamp(1, 16) }
@@ -2308,14 +2309,17 @@ fn build_batch_inner(b: &BatchCtx, gpu: &mut Gpu, vram: &mut VramSet, sysl: &mut
                 [w.rows.div_ceil(MATVEC_ROWS_PER_GROUP), nbu, 1],
             ),
             // Con le unità tensoriali (tutti i formati tranne F16): gruppi di 64 righe (4 warp)
-            // e 16 token (due gruppi in x); con almeno 16 384 righe tutti i 32 token (pesi letti
-            // una volta: lì conta la banda, altrove il numero dei gruppi). x in Q8_K anche per
-            // Q8_0 (scale di Q8_0 in fondo ai parametri).
+            // e 16 token (NB / 16 gruppi in x); con almeno 16 384 righe 32 token per gruppo
+            // (meno gruppi che rileggono gli stessi pesi: lì conta la banda, altrove il numero
+            // dei gruppi). I gruppi in x delle stesse righe partono insieme: i pesi arrivano
+            // dalla memoria una volta e per gli altri dalla L2. x in Q8_K anche per Q8_0 (scale
+            // di Q8_0 in fondo ai parametri).
             k if tc_mm && k.tc_prog(false).is_some() => {
                 let big = w.rows >= 16384;
                 let ks = split_of(w.rows, w.cols);
                 let (part, cnt) = if ks > 1 { (a(sites[site].0), a(sites[site].1)) } else { (0, 0) };
-                let mut args = Args::new().ptr(a(w.qs)).ptr(a(xq)).ptr(a(xd)).ptr(a(xs)).ptr(a(dst)).u(w.rows).u(w.cols).u(ks).ptr(part).ptr(cnt);
+                let mut args =
+                    Args::new().ptr(a(w.qs)).ptr(a(xq)).ptr(a(xd)).ptr(a(xs)).ptr(a(dst)).u(w.rows).u(w.cols).u(ks).u(tc_gx(w.rows)).ptr(part).ptr(cnt);
                 if k == Kind::Q8 {
                     args = args.ptr(a(w.sc));
                 }

@@ -84,7 +84,7 @@ block.u 0 L3 [] -> {
       ur10      = r2ur r8                                              // delay=1 wt=100000 wr:2
       ur1       = shf.l.w.i32 ur1 rZ 0x7                               // delay=1
       ur7       = shf.l.w.i32 ur4 rZ 0x6                               // delay=1 wt=000010
-      ur9       = shf.l.w.i32 ur2 rZ 0x5                               // delay=1
+      ur9       = shf.l.w.i32 ur2 rZ 0x6                               // delay=1
       ur5       = iadd3 ur5 ur11 rZ                                    // delay=1
       b0        = bclear                                               // delay=1
       b0        = bssy b0 pT L1                                        // delay=1

@@ -71,7 +71,7 @@ block.u 0 L3 [] -> {
       ur9      = iadd3 ur9 ur11 ur12                               // delay=1
       p0       = isetp.lt.u32 r0 0x1000                            // delay=10 wt=000001
       ur11     = shf.l.w.i32 ur5 rZ 0x5                            // delay=1 wt=000100
-      ur12     = shf.l.w.i32 ur3 rZ 0x5                            // delay=1
+      ur12     = shf.l.w.i32 ur3 rZ 0x6                            // delay=1
       b0       = bclear                                            // delay=1
       b0       = bssy b0 pT L1                                     // delay=1
 @!p0             bra pT L121                                       // delay=1 wt=000010

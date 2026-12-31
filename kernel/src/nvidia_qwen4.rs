@@ -706,6 +706,7 @@ fn build(
                 .u(w.rows)
                 .u(w.cols)
                 .u(ks)
+                .u(TC_GX)
                 .ptr(part)
                 .ptr(cnt)
                 .ptr(a(w.sc));

@@ -1,8 +1,8 @@
 sm 89
-codice 22960 byte
+codice 22976 byte
 registri 64
 barriere 1
-istruzioni 1435
+istruzioni 1436
 memoria locale 0
 memoria condivisa 22356
 crs 0
@@ -172,19 +172,19 @@ block.u 12 L6 [3] -> {
 @!p0             bra pT L26                                           // delay=1
 } -> [13, 14]
 block 13 L27 [12] -> {
-      r16      = mov ur2                                              // delay=4
-      r16      = lea r16 5 r2                                         // delay=3
-      r17      = mov ur2                                              // delay=2
-      r16      = imad r16 c[0x0][0x28] r3                             // delay=2
-      r17      = lea r17 5 r1                                         // delay=3
-      r18      = prmt r16 [0xbbbb] rZ                                 // delay=1
-      r20 p2   = lea r16 2 c[0x0][0x38]                               // delay=1
-      r17      = imad r17 c[0x0][0x28] r3                             // delay=4
-      r21      = lea.x.hi r16 2 c[0x0][0x3c] r18 p2                   // delay=1
-      r19      = prmt r17 [0xbbbb] rZ                                 // delay=1
-      r22 p3   = lea r17 2 c[0x0][0x38]                               // delay=3
+      r16      = mov ur2                                              // delay=5
+      r16      = imad r16 c[0x0][0x34] rZ                             // delay=5
+      r17      = lea r16 4 r2                                         // delay=5
+      r17      = imad r17 c[0x0][0x28] r3                             // delay=2
+      r16      = lea r16 4 r1                                         // delay=3
+      r18      = prmt r17 [0xbbbb] rZ                                 // delay=1
+      r20 p2   = lea r17 2 c[0x0][0x38]                               // delay=1
+      r16      = imad r16 c[0x0][0x28] r3                             // delay=4
+      r21      = lea.x.hi r17 2 c[0x0][0x3c] r18 p2                   // delay=1
+      r19      = prmt r16 [0xbbbb] rZ                                 // delay=1
+      r22 p3   = lea r16 2 c[0x0][0x38]                               // delay=3
                  st.global.a64.strong.gpu.b32 [r20..22+rZ] r14        // delay=1 rd:0
-      r23      = lea.x.hi r17 2 c[0x0][0x3c] r19 p3                   // delay=1
+      r23      = lea.x.hi r16 2 c[0x0][0x3c] r19 p3                   // delay=1
                  membar.sc.gpu                                        // delay=6
                  nop                                                  // delay=2
                  st.global.a64.strong.gpu.b32 [r22..24+rZ] r13        // delay=1 rd:1
@@ -199,19 +199,19 @@ block.u 14 L26 [12, 13] -> {
 @!p1             bra pT L30                                           // delay=1 wt=000011
 } -> [15, 16]
 block 15 L31 [14] -> {
-      r13      = mov ur2                                              // delay=4
-      r13      = lea r13 5 r2                                         // delay=3
-      r14      = mov ur2                                              // delay=2
-      r13      = imad r13 c[0x0][0x28] r6                             // delay=2
-      r14      = lea r14 5 r4                                         // delay=3
-      r16      = prmt r13 [0xbbbb] rZ                                 // delay=1
-      r18 p2   = lea r13 2 c[0x0][0x38]                               // delay=1
-      r14      = imad r14 c[0x0][0x28] r6                             // delay=4
-      r19      = lea.x.hi r13 2 c[0x0][0x3c] r16 p2                   // delay=1
-      r17      = prmt r14 [0xbbbb] rZ                                 // delay=1
-      r20 p3   = lea r14 2 c[0x0][0x38]                               // delay=3
+      r13      = mov ur2                                              // delay=5
+      r13      = imad r13 c[0x0][0x34] rZ                             // delay=5
+      r14      = lea r13 4 r2                                         // delay=5
+      r14      = imad r14 c[0x0][0x28] r6                             // delay=2
+      r13      = lea r13 4 r4                                         // delay=3
+      r16      = prmt r14 [0xbbbb] rZ                                 // delay=1
+      r18 p2   = lea r14 2 c[0x0][0x38]                               // delay=1
+      r13      = imad r13 c[0x0][0x28] r6                             // delay=4
+      r19      = lea.x.hi r14 2 c[0x0][0x3c] r16 p2                   // delay=1
+      r17      = prmt r13 [0xbbbb] rZ                                 // delay=1
+      r20 p3   = lea r13 2 c[0x0][0x38]                               // delay=3
                  st.global.a64.strong.gpu.b32 [r18..20+rZ] r12        // delay=1 rd:0
-      r21      = lea.x.hi r14 2 c[0x0][0x3c] r17 p3                   // delay=1
+      r21      = lea.x.hi r13 2 c[0x0][0x3c] r17 p3                   // delay=1
                  membar.sc.gpu                                        // delay=6
                  nop                                                  // delay=2
                  st.global.a64.strong.gpu.b32 [r20..22+rZ] r11        // delay=1 rd:1
@@ -226,19 +226,19 @@ block.u 16 L30 [14, 15] -> {
 @!p0             bra pT L34                                           // delay=1 wt=000011
 } -> [17, 18]
 block 17 L35 [16] -> {
-      r11      = mov ur2                                              // delay=4
-      r11      = lea r11 5 r5                                         // delay=3
-      r12      = mov ur2                                              // delay=2
-      r11      = imad r11 c[0x0][0x28] r3                             // delay=2
-      r12      = lea r12 5 r15                                        // delay=3
-      r13      = prmt r11 [0xbbbb] rZ                                 // delay=1
-      r16 p2   = lea r11 2 c[0x0][0x38]                               // delay=1
-      r12      = imad r12 c[0x0][0x28] r3                             // delay=4
-      r17      = lea.x.hi r11 2 c[0x0][0x3c] r13 p2                   // delay=1
-      r14      = prmt r12 [0xbbbb] rZ                                 // delay=1
-      r18 p3   = lea r12 2 c[0x0][0x38]                               // delay=3
+      r11      = mov ur2                                              // delay=5
+      r11      = imad r11 c[0x0][0x34] rZ                             // delay=5
+      r12      = lea r11 4 r5                                         // delay=5
+      r12      = imad r12 c[0x0][0x28] r3                             // delay=2
+      r11      = lea r11 4 r15                                        // delay=3
+      r13      = prmt r12 [0xbbbb] rZ                                 // delay=1
+      r16 p2   = lea r12 2 c[0x0][0x38]                               // delay=1
+      r11      = imad r11 c[0x0][0x28] r3                             // delay=4
+      r17      = lea.x.hi r12 2 c[0x0][0x3c] r13 p2                   // delay=1
+      r14      = prmt r11 [0xbbbb] rZ                                 // delay=1
+      r18 p3   = lea r11 2 c[0x0][0x38]                               // delay=3
                  st.global.a64.strong.gpu.b32 [r16..18+rZ] r10        // delay=1 rd:0
-      r19      = lea.x.hi r12 2 c[0x0][0x3c] r14 p3                   // delay=1
+      r19      = lea.x.hi r11 2 c[0x0][0x3c] r14 p3                   // delay=1
                  membar.sc.gpu                                        // delay=6
                  nop                                                  // delay=2
                  st.global.a64.strong.gpu.b32 [r18..20+rZ] r9         // delay=1 rd:1
@@ -253,21 +253,21 @@ block.u 18 L34 [16, 17] -> {
 @!p1             bra pT L38                                           // delay=1 wt=000011
 } -> [19, 20]
 block 19 L39 [18] -> {
-      r9       = mov ur2                                              // delay=4
-      r9       = lea r9 5 r5                                          // delay=3
-      r10      = mov ur2                                              // delay=2
-      r9       = imad r9 c[0x0][0x28] r6                              // delay=2
-      r10      = lea r10 5 r15                                        // delay=3
-      r11      = prmt r9 [0xbbbb] rZ                                  // delay=1
-      r12 p2   = lea r9 2 c[0x0][0x38]                                // delay=1
-      r10      = imad r10 c[0x0][0x28] r6                             // delay=4
-      r19      = lea.x.hi r9 2 c[0x0][0x3c] r11 p2                    // delay=1
-      r13      = prmt r10 [0xbbbb] rZ                                 // delay=1
-      r16 p3   = lea r10 2 c[0x0][0x38]                               // delay=3
-      r11      = mov r19                                              // delay=1
-      r17      = lea.x.hi r10 2 c[0x0][0x3c] r13 p3                   // delay=1
-      r10      = mov r12                                              // delay=5
-                 st.global.a64.strong.gpu.b32 [r10..12+rZ] r8         // delay=1 rd:0
+      r9       = mov ur2                                              // delay=5
+      r9       = imad r9 c[0x0][0x34] rZ                              // delay=5
+      r10      = lea r9 4 r5                                          // delay=5
+      r10      = imad r10 c[0x0][0x28] r6                             // delay=5
+      r11      = prmt r10 [0xbbbb] rZ                                 // delay=1
+      r12 p2   = lea r10 2 c[0x0][0x38]                               // delay=1
+      r9       = lea r9 4 r15                                         // delay=4
+      r11      = lea.x.hi r10 2 c[0x0][0x3c] r11 p2                   // delay=1
+      r9       = imad r9 c[0x0][0x28] r6                              // delay=3
+      r19      = mov r11                                              // delay=1
+      r18      = mov r12                                              // delay=1
+      r13      = prmt r9 [0xbbbb] rZ                                  // delay=1
+      r16 p3   = lea r9 2 c[0x0][0x38]                                // delay=3
+                 st.global.a64.strong.gpu.b32 [r18..20+rZ] r8         // delay=1 rd:0
+      r17      = lea.x.hi r9 2 c[0x0][0x3c] r13 p3                    // delay=1
                  membar.sc.gpu                                        // delay=6
                  nop                                                  // delay=2
                  st.global.a64.strong.gpu.b32 [r16..18+rZ] r7         // delay=1 rd:1
@@ -285,8 +285,9 @@ block.u 20 L38 [18, 19] -> {
                  nop                                                  // delay=2
                  cctl.global.a64                                      // delay=11
                  nop                                                  // delay=2
+      ur2      = ldc.b32 c[0x0][+0x34]                                // delay=1 wr:2
       p2       = isetp.eq.i32 r0 rZ                                   // delay=8
-      ur0      = iadd3 ur1 ur1 ur0                                    // delay=3
+      ur0      = imad ur1 ur2 ur0                                     // delay=3 wt=000100
       b0       = bclear                                               // delay=1
       b0       = bssy b0 pT L40                                       // delay=1
 @!p2             bra pT L42                                           // delay=1 wt=000011
@@ -443,28 +444,28 @@ block.u 36 L70 [24] -> {
 @!p0             bra pT L73                                           // delay=1
 } -> [37, 38]
 block 37 L74 [36] -> {
-      r14      = mov ur1                                              // delay=4
-      r14      = lea r14 5 r2                                         // delay=3
-      r16      = mov ur1                                              // delay=2
+      r14      = mov ur1                                              // delay=5
+      r14      = imad r14 c[0x0][0x34] rZ                             // delay=5
+      r16      = lea r14 4 r2                                         // delay=3
+      r14      = lea r14 4 r1                                         // delay=2
+      r16      = imad r16 c[0x0][0x28] r3                             // delay=3
       r14      = imad r14 c[0x0][0x28] r3                             // delay=2
-      r16      = lea r16 5 r1                                         // delay=3
-      r17      = prmt r14 [0xbbbb] rZ                                 // delay=1
-      r18 p3   = lea r14 2 c[0x0][0x38]                               // delay=1
-      r16      = imad r16 c[0x0][0x28] r3                             // delay=4
-      r23      = lea.x.hi r14 2 c[0x0][0x3c] r17 p3                   // delay=1
-      r19      = prmt r16 [0xbbbb] rZ                                 // delay=1
-      r20 p4   = lea r16 2 c[0x0][0x38]                               // delay=3
-      r17      = mov r23                                              // delay=1
-      r21      = lea.x.hi r16 2 c[0x0][0x3c] r19 p4                   // delay=1
-      r16      = mov r18                                              // delay=1
+      r17      = prmt r16 [0xbbbb] rZ                                 // delay=1
+      r18 p3   = lea r16 2 c[0x0][0x38]                               // delay=2
+      r19      = prmt r14 [0xbbbb] rZ                                 // delay=1
+      r20 p4   = lea r14 2 c[0x0][0x38]                               // delay=1
+      r17      = lea.x.hi r16 2 c[0x0][0x3c] r17 p3                   // delay=3
+      r21      = lea.x.hi r14 2 c[0x0][0x3c] r19 p4                   // delay=1
+      r23      = mov r17                                              // delay=1
+      r22      = mov r18                                              // delay=1
                  membar.sc.gpu                                        // delay=6
                  nop                                                  // delay=2
-      r14      = ld.global.a64.strong.gpu.b32 [r16..18+rZ], pT        // delay=1 rd:0 wr:1
+      r14      = ld.global.a64.strong.gpu.b32 [r22..24+rZ], pT        // delay=1 wr:0
                  membar.sc.gpu                                        // delay=6
                  nop                                                  // delay=2
-      r16      = ld.global.a64.strong.gpu.b32 [r20..22+rZ], pT        // delay=1 wt=000001 wr:0
-      r13      = fadd.ftz r13 r14                                     // delay=1 wt=000010
-      r12      = fadd.ftz r12 r16                                     // delay=1 wt=000001
+      r16      = ld.global.a64.strong.gpu.b32 [r20..22+rZ], pT        // delay=1 wr:1
+      r13      = fadd.ftz r13 r14                                     // delay=1 wt=000001
+      r12      = fadd.ftz r12 r16                                     // delay=1 wt=000010
 } -> [38]
 block.u 38 L73 [36, 37] -> {
                  bsync b0 pT                                          // delay=1 yld
@@ -474,28 +475,28 @@ block.u 38 L73 [36, 37] -> {
 @!p1             bra pT L77                                           // delay=1
 } -> [39, 40]
 block 39 L78 [38] -> {
-      r14      = mov ur1                                              // delay=4
-      r14      = lea r14 5 r2                                         // delay=3
-      r16      = mov ur1                                              // delay=2
+      r14      = mov ur1                                              // delay=5
+      r14      = imad r14 c[0x0][0x34] rZ                             // delay=5
+      r16      = lea r14 4 r2                                         // delay=3
+      r14      = lea r14 4 r4                                         // delay=2
+      r16      = imad r16 c[0x0][0x28] r6                             // delay=3
       r14      = imad r14 c[0x0][0x28] r6                             // delay=2
-      r16      = lea r16 5 r4                                         // delay=3
-      r17      = prmt r14 [0xbbbb] rZ                                 // delay=1
-      r18 p3   = lea r14 2 c[0x0][0x38]                               // delay=1
-      r16      = imad r16 c[0x0][0x28] r6                             // delay=4
-      r23      = lea.x.hi r14 2 c[0x0][0x3c] r17 p3                   // delay=1
-      r19      = prmt r16 [0xbbbb] rZ                                 // delay=1
-      r20 p4   = lea r16 2 c[0x0][0x38]                               // delay=3
-      r17      = mov r23                                              // delay=1
-      r21      = lea.x.hi r16 2 c[0x0][0x3c] r19 p4                   // delay=1
-      r16      = mov r18                                              // delay=1
+      r17      = prmt r16 [0xbbbb] rZ                                 // delay=1
+      r18 p3   = lea r16 2 c[0x0][0x38]                               // delay=2
+      r19      = prmt r14 [0xbbbb] rZ                                 // delay=1
+      r20 p4   = lea r14 2 c[0x0][0x38]                               // delay=1
+      r17      = lea.x.hi r16 2 c[0x0][0x3c] r17 p3                   // delay=3
+      r21      = lea.x.hi r14 2 c[0x0][0x3c] r19 p4                   // delay=1
+      r23      = mov r17                                              // delay=1
+      r22      = mov r18                                              // delay=1
                  membar.sc.gpu                                        // delay=6
                  nop                                                  // delay=2
-      r14      = ld.global.a64.strong.gpu.b32 [r16..18+rZ], pT        // delay=1 rd:0 wr:1
+      r14      = ld.global.a64.strong.gpu.b32 [r22..24+rZ], pT        // delay=1 wr:0
                  membar.sc.gpu                                        // delay=6
                  nop                                                  // delay=2
-      r16      = ld.global.a64.strong.gpu.b32 [r20..22+rZ], pT        // delay=1 wt=000001 wr:0
-      r11      = fadd.ftz r11 r14                                     // delay=1 wt=000010
-      r10      = fadd.ftz r10 r16                                     // delay=1 wt=000001
+      r16      = ld.global.a64.strong.gpu.b32 [r20..22+rZ], pT        // delay=1 wr:1
+      r11      = fadd.ftz r11 r14                                     // delay=1 wt=000001
+      r10      = fadd.ftz r10 r16                                     // delay=1 wt=000010
 } -> [40]
 block.u 40 L77 [38, 39] -> {
                  bsync b0 pT                                          // delay=1 yld
@@ -505,28 +506,28 @@ block.u 40 L77 [38, 39] -> {
 @!p0             bra pT L81                                           // delay=1
 } -> [41, 42]
 block 41 L82 [40] -> {
-      r14      = mov ur1                                              // delay=4
-      r14      = lea r14 5 r5                                         // delay=3
-      r16      = mov ur1                                              // delay=2
+      r14      = mov ur1                                              // delay=5
+      r14      = imad r14 c[0x0][0x34] rZ                             // delay=5
+      r16      = lea r14 4 r5                                         // delay=3
+      r14      = lea r14 4 r15                                        // delay=2
+      r16      = imad r16 c[0x0][0x28] r3                             // delay=3
       r14      = imad r14 c[0x0][0x28] r3                             // delay=2
-      r16      = lea r16 5 r15                                        // delay=3
-      r17      = prmt r14 [0xbbbb] rZ                                 // delay=1
-      r18 p3   = lea r14 2 c[0x0][0x38]                               // delay=1
-      r16      = imad r16 c[0x0][0x28] r3                             // delay=4
-      r23      = lea.x.hi r14 2 c[0x0][0x3c] r17 p3                   // delay=1
-      r19      = prmt r16 [0xbbbb] rZ                                 // delay=1
-      r20 p4   = lea r16 2 c[0x0][0x38]                               // delay=3
-      r17      = mov r23                                              // delay=1
-      r21      = lea.x.hi r16 2 c[0x0][0x3c] r19 p4                   // delay=1
-      r16      = mov r18                                              // delay=1
+      r17      = prmt r16 [0xbbbb] rZ                                 // delay=1
+      r18 p3   = lea r16 2 c[0x0][0x38]                               // delay=2
+      r19      = prmt r14 [0xbbbb] rZ                                 // delay=1
+      r20 p4   = lea r14 2 c[0x0][0x38]                               // delay=1
+      r17      = lea.x.hi r16 2 c[0x0][0x3c] r17 p3                   // delay=3
+      r21      = lea.x.hi r14 2 c[0x0][0x3c] r19 p4                   // delay=1
+      r23      = mov r17                                              // delay=1
+      r22      = mov r18                                              // delay=1
                  membar.sc.gpu                                        // delay=6
                  nop                                                  // delay=2
-      r14      = ld.global.a64.strong.gpu.b32 [r16..18+rZ], pT        // delay=1 rd:0 wr:1
+      r14      = ld.global.a64.strong.gpu.b32 [r22..24+rZ], pT        // delay=1 wr:0
                  membar.sc.gpu                                        // delay=6
                  nop                                                  // delay=2
-      r16      = ld.global.a64.strong.gpu.b32 [r20..22+rZ], pT        // delay=1 wt=000001 wr:0
-      r9       = fadd.ftz r9 r14                                      // delay=1 wt=000010
-      r8       = fadd.ftz r8 r16                                      // delay=1 wt=000001
+      r16      = ld.global.a64.strong.gpu.b32 [r20..22+rZ], pT        // delay=1 wr:1
+      r9       = fadd.ftz r9 r14                                      // delay=1 wt=000001
+      r8       = fadd.ftz r8 r16                                      // delay=1 wt=000010
 } -> [42]
 block.u 42 L81 [40, 41] -> {
                  bsync b0 pT                                          // delay=1 yld
@@ -536,28 +537,28 @@ block.u 42 L81 [40, 41] -> {
 @!p1             bra pT L85                                           // delay=1
 } -> [43, 44]
 block 43 L86 [42] -> {
-      r14      = mov ur1                                              // delay=4
-      r14      = lea r14 5 r5                                         // delay=3
-      r16      = mov ur1                                              // delay=2
+      r14      = mov ur1                                              // delay=5
+      r14      = imad r14 c[0x0][0x34] rZ                             // delay=5
+      r16      = lea r14 4 r5                                         // delay=3
+      r14      = lea r14 4 r15                                        // delay=2
+      r16      = imad r16 c[0x0][0x28] r6                             // delay=3
       r14      = imad r14 c[0x0][0x28] r6                             // delay=2
-      r16      = lea r16 5 r15                                        // delay=3
-      r17      = prmt r14 [0xbbbb] rZ                                 // delay=1
-      r18 p3   = lea r14 2 c[0x0][0x38]                               // delay=1
-      r16      = imad r16 c[0x0][0x28] r6                             // delay=4
-      r23      = lea.x.hi r14 2 c[0x0][0x3c] r17 p3                   // delay=1
-      r19      = prmt r16 [0xbbbb] rZ                                 // delay=1
-      r20 p4   = lea r16 2 c[0x0][0x38]                               // delay=3
-      r17      = mov r23                                              // delay=1
-      r21      = lea.x.hi r16 2 c[0x0][0x3c] r19 p4                   // delay=1
-      r16      = mov r18                                              // delay=1
+      r17      = prmt r16 [0xbbbb] rZ                                 // delay=1
+      r18 p3   = lea r16 2 c[0x0][0x38]                               // delay=2
+      r19      = prmt r14 [0xbbbb] rZ                                 // delay=1
+      r20 p4   = lea r14 2 c[0x0][0x38]                               // delay=1
+      r17      = lea.x.hi r16 2 c[0x0][0x3c] r17 p3                   // delay=3
+      r21      = lea.x.hi r14 2 c[0x0][0x3c] r19 p4                   // delay=1
+      r23      = mov r17                                              // delay=1
+      r22      = mov r18                                              // delay=1
                  membar.sc.gpu                                        // delay=6
                  nop                                                  // delay=2
-      r14      = ld.global.a64.strong.gpu.b32 [r16..18+rZ], pT        // delay=1 rd:0 wr:1
+      r14      = ld.global.a64.strong.gpu.b32 [r22..24+rZ], pT        // delay=1 wr:0
                  membar.sc.gpu                                        // delay=6
                  nop                                                  // delay=2
-      r16      = ld.global.a64.strong.gpu.b32 [r20..22+rZ], pT        // delay=1 wt=000001 wr:0
-      r7       = fadd.ftz r7 r14                                      // delay=1 wt=000010
-      r0       = fadd.ftz r0 r16                                      // delay=1 wt=000001
+      r16      = ld.global.a64.strong.gpu.b32 [r20..22+rZ], pT        // delay=1 wr:1
+      r7       = fadd.ftz r7 r14                                      // delay=1 wt=000001
+      r0       = fadd.ftz r0 r16                                      // delay=1 wt=000010
 } -> [44]
 block.u 44 L85 [42, 43] -> {
                  bsync b0 pT                                          // delay=1 yld
