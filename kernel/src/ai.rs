@@ -22,6 +22,8 @@ mod qwen4;
 mod file;
 #[path = "ai_visione.rs"]
 mod vision;
+#[path = "ai_cache.rs"]
+mod cache;
 pub use vision::{enabled as vision_enabled, gpu_test as vision_gpu_test, loaded_file as vision_file};
 
 /// Scelta del modulo visivo per i prossimi caricamenti (dal gestore HTTP: solo un atomico).
@@ -76,6 +78,9 @@ struct Engine {
     saved: Vec<SavedConv>,
     /// Contatore per scegliere la conversazione usata meno di recente.
     conv_clock: u64,
+    /// Cache della conversazione salvata sull'SSD (None: non ancora aperta o non salvabile).
+    disk: Option<cache::DiskCache>,
+    disk_open: bool,
     /// Memoria del file letto dall'SSD (ultimo campo: si libera dopo il modello).
     _mem: Option<file::Resident>,
 }
@@ -509,6 +514,30 @@ pub fn autoload() {
     net::push_job(http::Action::Load(name, ctx));
 }
 
+/// C'è una risposta nuova da salvare nella cache sull'SSD.
+static CACHE_DIRTY: AtomicBool = AtomicBool::new(false);
+
+/// Dopo ogni lavoro del ciclo principale: salva sull'SSD la conversazione dell'ultima risposta
+/// (prima del lavoro successivo, anche un riavvio chiesto subito dopo).
+pub fn save_cache() {
+    if !CACHE_DIRTY.load(Ordering::Relaxed) {
+        return;
+    }
+    let Some(mut g) = ENGINE.try_lock() else { return };
+    CACHE_DIRTY.store(false, Ordering::Relaxed);
+    if let Some(e) = g.as_mut() {
+        cache::open(e);
+        cache::save(e);
+    }
+}
+
+/// Dopo il caricamento: legge l'intestazione della cache salvata sull'SSD per il modello.
+fn open_cache() {
+    if let Some(e) = ENGINE.lock().as_mut() {
+        cache::open(e);
+    }
+}
+
 /// Dove gira il modello caricato (per i messaggi).
 fn loaded_device() -> String {
     if let Some(e) = ENGINE.lock().as_ref() {
@@ -698,7 +727,7 @@ fn load_inner(file_name: &str, ctx_req: usize) -> Result<String, String> {
         state.kv_bytes() >> 20,
         gpu_note
     );
-    let mut e = Engine { name, file: String::from(file_name), model, tok, state, gpu: None, ctx_req, cached: Mutex::new(Vec::new()), ring_keys: Vec::new(), ring_live: true, side_keys: Vec::new(), saved: Vec::new(), conv_clock: 0, _mem: mem };
+    let mut e = Engine { name, file: String::from(file_name), model, tok, state, gpu: None, ctx_req, cached: Mutex::new(Vec::new()), ring_keys: Vec::new(), ring_live: true, side_keys: Vec::new(), saved: Vec::new(), conv_clock: 0, disk: None, disk_open: false, _mem: mem };
     if let Some(g) = gpu {
         let kv8 = match &g {
             Gpu::Nvidia(n) | Gpu::Mixed { nv: n, .. } => n.kv8,
@@ -1375,6 +1404,13 @@ pub fn chat(
             start = 0;
         }
     }
+    // Conversazione salvata sull'SSD (dopo un riavvio la cache è vuota): si rilegge se fa
+    // ripartire molto più avanti.
+    if let Some((s, k)) = cache::resume(e, &keys, start, &prev, conv_saved, &mut conv_notes) {
+        start = s;
+        prev = k;
+        restore = false;
+    }
     // Domanda di passaggio: breve e diversa da una conversazione lunga già nella cache (con
     // OpenCode il titolo della sessione, chiesto fra un passo e l'altro). Le posizioni degli
     // strati senza anello che sovrascrive si salvano prima e si rimettono a posto dopo: la
@@ -1576,6 +1612,8 @@ pub fn chat(
             *e.cached.lock() = done_keys;
         }
     }
+    // La conversazione si salva sull'SSD dopo la risposta (`save_cache`, dal ciclo principale).
+    CACHE_DIRTY.store(true, Ordering::Relaxed);
     for n in conv_notes.iter().chain(&notes) {
         crate::kprintln!("\n\x1b[90m[{}]\x1b[0m", n);
     }
@@ -1610,6 +1648,7 @@ pub fn run_job(job: http::Action) {
                 Ok(s) => {
                     crate::ok!("Modello pronto: {}", s);
                     remember_model(&name, ctx);
+                    open_cache();
                     // Prova: una domanda breve, con la risposta mostrata a schermo.
                     let q = "Qual è la capitale d'Italia? Rispondi in una frase.";
                     crate::kprint!("         Domanda di prova: {}\n         Risposta: ", q);
@@ -1657,6 +1696,9 @@ pub fn run_job(job: http::Action) {
                 let r = if f.disk.is_some() { crate::disco::archive_delete(&name) } else { Ok(()) };
                 match r {
                     Ok(()) => {
+                        if f.disk.is_some() {
+                            cache::forget(&name);
+                        }
                         http::FILES.lock().retain(|x| x.name != name);
                         if f.addr != 0 {
                             crate::phys::free(f.addr, f.len);
@@ -2095,6 +2137,7 @@ fn ensure_model(requested: &str, num_ctx: usize) -> Result<(), String> {
         let s = load(name, num_ctx)?;
         crate::ok!("Modello pronto: {}", s);
         remember_model(name, num_ctx);
+        open_cache();
         Ok(())
     };
     match (loaded, wanted) {

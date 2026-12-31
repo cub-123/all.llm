@@ -864,6 +864,20 @@ static PROGRAMMI: [(&str, Bins); 67] = [
     programma!("matvec_q8_u2"),
 ];
 
+/// SHA-256 dei programmi del motore per il chip della GPU (nome, codice e QMD): con
+/// programmi diversi la cache KV salvata sull'SSD non vale più.
+pub fn programs_hash() -> [u8; 32] {
+    let mut h = crate::sha256::Sha256::new();
+    for (name, b) in PROGRAMMI.iter() {
+        let (code, qmd) = b.get();
+        h.update(name.as_bytes());
+        h.update(&(code.len() as u64).to_le_bytes());
+        h.update(code);
+        h.update(qmd);
+    }
+    h.finish()
+}
+
 /// Codice di un programma nella VRAM.
 struct Code {
     pa: u64,
@@ -1201,6 +1215,10 @@ pub struct NvModel {
     /// Appoggio per le posizioni degli strati senza anello sovrascritte da una domanda di
     /// passaggio (None se il modello non sta tutto sulla GPU).
     side: Option<SideSave>,
+    /// Cache KV degli strati senza anello per il salvataggio sull'SSD: per strato e parte (K,
+    /// V e le loro scale) indirizzo virtuale della posizione 0 e byte per posizione (vuoto se
+    /// il modello non sta tutto sulla GPU).
+    kv_parts: Vec<(u64, u64)>,
 }
 
 /// Posizioni della cache KV degli strati senza anello salvate nella RAM di sistema prima
@@ -1483,6 +1501,7 @@ pub fn load(m: &Model, ctx: usize, exact: bool) -> Result<NvModel, String> {
             batch_note: core::mem::take(&mut b.batch_note),
             ring_snap: b.ring_snap.take(),
             side: b.side.take(),
+            kv_parts: core::mem::take(&mut b.kv_parts),
             kv8,
             vram,
             n_vocab: m.output.rows,
@@ -1586,6 +1605,7 @@ struct Built {
     batch_note: String,
     ring_snap: Option<RingSnap>,
     side: Option<SideSave>,
+    kv_parts: Vec<(u64, u64)>,
 }
 
 /// Un lancio della lista di un token: comandi, barriera dopo, programma, gruppi.
@@ -1720,7 +1740,9 @@ fn build_inner(
         None
     };
     // Appoggio per le domande di passaggio: strati senza anello, solo con il modello tutto
-    // sulla GPU (gli strati della CPU hanno la loro cache).
+    // sulla GPU (gli strati della CPU hanno la loro cache). Le stesse parti servono al
+    // salvataggio della cache sull'SSD.
+    let mut kv_parts: Vec<(u64, u64)> = Vec::new();
     let side = {
         let mut parts: Vec<(u64, u64, u64)> = Vec::new();
         for l in first..c.n_layer {
@@ -1738,6 +1760,9 @@ fn build_inner(
             }
         }
         let per_pos: u64 = parts.iter().map(|p| p.1).sum();
+        if first == 0 {
+            kv_parts = parts.iter().map(|p| (p.0, p.1)).collect();
+        }
         let cap = if first > 0 || per_pos == 0 { 0 } else { ((SIDE_BYTES / per_pos) as usize).min(SIDE_MAX).min(ctx) / 256 * 256 };
         if cap >= 1024 {
             let mut off = 0;
@@ -2096,6 +2121,7 @@ fn build_inner(
         batch_note,
         ring_snap,
         side,
+        kv_parts,
     })
 }
 
@@ -2904,6 +2930,39 @@ impl NvModel {
         let mut gl = GPU.lock();
         let gpu = gl.as_mut().ok_or("canale di calcolo non pronto")?;
         gpu.copy_list(rpc, &regions)
+    }
+
+    /// Cache KV per il salvataggio sull'SSD: byte per posizione di ogni parte degli strati
+    /// senza anello (ognuna ha `ctx` posizioni) e byte della copia degli anelli (0 = niente
+    /// anelli). None se il modello non sta tutto sulla GPU.
+    pub fn disk_layout(&self) -> Option<(Vec<u64>, u64)> {
+        if self.kv_parts.is_empty() {
+            return None;
+        }
+        Some((self.kv_parts.iter().map(|p| p.1).collect(), self.ring_snap.as_ref().map_or(0, |r| r.buf.len)))
+    }
+
+    /// Copia i byte `off..off + len` della parte `i` (vedi `disk_layout`) fra la VRAM e un
+    /// buffer nella RAM di sistema (`buf_va`, indirizzo virtuale della GPU): `save` dalla VRAM
+    /// al buffer, se no il contrario. Restituisce i microsecondi.
+    pub fn disk_copy(&self, save: bool, i: usize, off: u64, len: u64, buf_va: u64) -> Result<u64, String> {
+        let &(vram, bpp) = self.kv_parts.get(i).ok_or("parte della cache KV inesistente")?;
+        if off + len > bpp * self.ctx as u64 {
+            return Err(format!("byte {}..{} fuori dalla parte {} della cache KV", off, off + len, i));
+        }
+        let region = if save { (vram + off, buf_va, len) } else { (buf_va, vram + off, len) };
+        let mut g = RPC.lock();
+        let rpc = g.as_mut().ok_or("GSP-RM non avviato")?;
+        let mut gl = GPU.lock();
+        let gpu = gl.as_mut().ok_or("canale di calcolo non pronto")?;
+        gpu.copy_list(rpc, &[region])
+    }
+
+    /// Copia degli anelli fatta alla fine della domanda (`ring_copy(true)`): indirizzo fisico
+    /// e byte, per scriverla sull'SSD o rileggerla (poi `ring_copy(false)`). La CPU non la
+    /// tocca mai: la scrivono e la leggono solo la GPU e l'SSD.
+    pub fn ring_snap_phys(&self) -> Option<(u64, u64)> {
+        self.ring_snap.as_ref().map(|r| (r.buf.pa, r.buf.len))
     }
 
     /// Posizioni che l'appoggio delle domande di passaggio può tenere (0 = niente appoggio).

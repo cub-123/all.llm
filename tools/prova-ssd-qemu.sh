@@ -6,7 +6,8 @@
 #  4) di nuovo il kernel di base; 5) aggiornamento definitivo: avvio dal posto A;
 #  6) una firma sbagliata viene rifiutata; firmware della GPU salvati sull'SSD e ritrovati;
 #  archivio dei modelli: un file .gguf scaricato va sull'SSD, resta dopo i riavvii, si
-#  elimina (con build/modelli/Qwen3-0.6B-Q8_0.gguf, se c'è, anche caricamento dall'SSD e chat);
+#  elimina (con build/modelli/Qwen3-0.6B-Q8_0.gguf, se c'è, anche caricamento dall'SSD e chat,
+#  e la cache della conversazione salvata sull'SSD e riletta dopo il riavvio);
 #  kernel di base aggiornato dalla rete (riletto con mtools).
 #  Con sbsign (sbsigntool) e virt-fw-vars (virt-firmware) tutto con Secure Boot attivo: chiavi
 #  Microsoft più il certificato di una chiave di avvio usa e getta, kernel firmati con quella;
@@ -327,6 +328,18 @@ if [ -f "$piccolo" ]; then
     grep -q "Parigi\|Paris" <<<"$r" || fail "risposta inattesa: $r"
     echo "   risposta: $(python3 -c 'import json,sys; print(json.load(sys.stdin)["choices"][0]["message"]["content"])' <<<"$r" | tr '\n' ' ')"
     echo "OK modello caricato dall'SSD: $(sed -n "s/.*Letto dall'SSD: //p" "$log" | head -1 | tr -d '\r')"
+    # Cache della conversazione sull'SSD (solo i modelli del motore principale, non Qwen4):
+    # una domanda lunga si salva dopo la risposta; dopo il riavvio la stessa domanda la rilegge
+    # e deve dare la stessa risposta.
+    if [[ "$piccolo_nome" != Qwen4* ]]; then
+        lunga=$(python3 -c '
+import json
+testo = " ".join(f"Frase numero {i}: il gatto numero {i} dorme sul divano numero {i % 7}." for i in range(220))
+print(json.dumps({"messages": [{"role": "user", "content": testo + "\nQuante frasi ci sono? Rispondi con un numero."}], "max_tokens": 16, "temperature": 0}))')
+        r1=$(curl -sf --max-time 900 -X POST -H 'Content-Type: application/json' -d "$lunga" "$api/v1/chat/completions") || fail "domanda lunga"
+        wait_log "cache sull'SSD: conversazione di" 120
+        echo "   $(grep -a -o "cache sull'SSD: conversazione di[^]]*" "$log" | head -1)"
+    fi
 fi
 curl -sf --max-time 5 -X POST --data prova-archivio.gguf "$api/api/elimina" >/dev/null || fail "eliminazione rifiutata"
 wait_log "File prova-archivio.gguf eliminato dall'SSD" 30
@@ -341,6 +354,34 @@ if [ -f "$piccolo" ]; then
     grep -q "Ultimo modello usato: $piccolo_nome" "$log" || fail "ultimo modello non ricaricato all'avvio"
     grep -q "Prova di generazione:" "$log" || fail "ultimo modello non caricato all'avvio"
     echo "OK all'avvio ricaricato da solo l'ultimo modello usato ($piccolo_nome)"
+    if [[ "$piccolo_nome" != Qwen4* ]]; then
+        r2=$(curl -sf --max-time 900 -X POST -H 'Content-Type: application/json' -d "$lunga" "$api/v1/chat/completions") || fail "domanda lunga dopo il riavvio"
+        grep -q "cache sull'SSD: riletta" "$log" || fail "cache della conversazione non riletta dall'SSD"
+        esito=$(python3 -c '
+import json, sys
+a, b = json.loads(sys.argv[1]), json.loads(sys.argv[2])
+ta, tb = a["choices"][0]["message"]["content"], b["choices"][0]["message"]["content"]
+riuso = b["usage"]["prompt_tokens_details"]["cached_tokens"]
+n = b["usage"]["prompt_tokens"]
+if ta != tb:
+    print(f"risposte diverse: {ta!r} / {tb!r}")
+elif riuso < n - 1:
+    print(f"riusati {riuso} token su {n}")
+else:
+    print(f"ok {riuso} token riusati su {n}, risposta {tb!r}")' "$r1" "$r2")
+        [[ "$esito" == ok* ]] || fail "cache riletta dall'SSD: $esito"
+        echo "   $(grep -a -o "cache sull'SSD: riletta[^]]*" "$log" | head -1)"
+        echo "OK cache della conversazione salvata sull'SSD e riletta dopo il riavvio (${esito#ok }, stessa risposta)"
+        # Un'altra conversazione più lunga prende il posto di quella salvata (riletta al
+        # prossimo avvio, nel passo 10).
+        lunga2=$(python3 -c '
+import json
+testo = " ".join(f"Riga {i}: il cane numero {i} corre nel prato numero {i % 5}." for i in range(300))
+print(json.dumps({"messages": [{"role": "user", "content": testo + "\nQuante righe ci sono? Rispondi con un numero."}], "max_tokens": 16, "temperature": 0}))')
+        r3=$(curl -sf --max-time 900 -X POST -H 'Content-Type: application/json' -d "$lunga2" "$api/v1/chat/completions") || fail "seconda domanda lunga"
+        wait_log "cache sull'SSD: conversazione di [0-9]+ token al posto di quella salvata" 120
+        echo "OK conversazione più lunga al posto di quella salvata: $(grep -a -o "cache sull'SSD: conversazione di [0-9]* token al posto[^]]*" "$log" | head -1)"
+    fi
 fi
 echo "quit" | socat - "UNIX-CONNECT:$mon" >/dev/null 2>&1 || true
 wait "$qpid" 2>/dev/null || true
@@ -351,6 +392,14 @@ echo "OK archivio dopo i riavvii: file ritrovati, eliminazione salvata"
 # rapporto sull'SSD e riavvia il PC; all'avvio dopo il rapporto è nel registro e in /api/sistema.
 boot blocco
 wait_log "Rete configurata via DHCP" 60
+if [ -f "$piccolo" ] && [[ "$piccolo_nome" != Qwen4* ]]; then
+    wait_log "Prova di generazione|Modello non caricato" "$attesa"
+    r4=$(curl -sf --max-time 900 -X POST -H 'Content-Type: application/json' -d "$lunga2" "$api/v1/chat/completions") || fail "seconda domanda lunga dopo il riavvio"
+    grep -q "cache sull'SSD: riletta" "$log" || fail "conversazione sostituita non riletta dall'SSD"
+    [ "$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["choices"][0]["message"]["content"] == json.loads(sys.argv[2])["choices"][0]["message"]["content"])' "$r3" "$r4")" = True ] \
+        || fail "risposta diversa con la conversazione sostituita riletta dall'SSD"
+    echo "OK conversazione sostituita riletta all'avvio dopo: $(grep -a -o "cache sull'SSD: riletta[^]]*" "$log" | head -1)"
+fi
 grep -q "Sorveglianza del sistema: CPU" "$log" || fail "sorveglianza del sistema non avviata"
 curl -sf --max-time 5 -X POST "$api/api/prova/blocco" >/dev/null || fail "prova del blocco rifiutata"
 wait_log "BLOCCO DEL SISTEMA" 30

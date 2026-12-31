@@ -863,6 +863,8 @@ extern "sysv64" fn after_exit_boot_services() -> ! {
             let _g = sorveglianza::job(what, limit);
             ai::run_job(job);
         }
+        // Conversazione dell'ultima risposta sulla cache dell'SSD, prima del lavoro successivo.
+        ai::save_cache();
         let s = cpu::elapsed_us(boot.boot_tsc) / 1_000_000;
         if s != last {
             last = s;

@@ -1322,9 +1322,10 @@ struct DataPart {
     rows: u64,
 }
 
-/// File di sistema dell'archivio (firmware NVIDIA, impostazioni): non compaiono fra i file.
+/// File di sistema dell'archivio (firmware NVIDIA, impostazioni, cache KV delle
+/// conversazioni): non compaiono fra i file.
 pub fn arc_hidden(name: &str) -> bool {
-    name.starts_with("nvidia/") || name.starts_with("impostazioni/")
+    name.starts_with("nvidia/") || name.starts_with("impostazioni/") || name.starts_with("cache/")
 }
 
 fn arc_parse(b: &[u8]) -> Option<(u64, Vec<ArcFile>)> {
@@ -1398,7 +1399,7 @@ impl DataPart {
             dp.files.len() - hidden,
             human(dp.used()),
             human(dp.bytes - ARC_START),
-            if hidden > 0 { format!(" (più {} file di sistema: firmware, impostazioni)", hidden) } else { String::new() }
+            if hidden > 0 { format!(" (più {} file di sistema: firmware, impostazioni, cache delle conversazioni)", hidden) } else { String::new() }
         );
         for f in dp.files.iter().filter(|f| !arc_hidden(&f.name)) {
             crate::info!("  {} ({})", f.name, human(f.len));
@@ -1507,6 +1508,11 @@ pub fn archive_write(at: u64, phys: u64, bytes: usize) -> Result<(), String> {
         }
         n.write_phys(&[crate::drivers::nvme::Io { lba: dp.first + at / bs, phys, bytes }])
     })
+}
+
+/// Aspetta che le scritture già fatte siano sulla memoria permanente dell'SSD.
+pub fn archive_flush() -> Result<(), String> {
+    with_data(|n, _| n.flush())
 }
 
 /// File scritto e verificato: entra nella tabella (al posto di uno con lo stesso nome).

@@ -399,6 +399,18 @@ impl State {
     pub fn kv_bytes(&self) -> usize {
         (self.k_cache.len() + self.v_cache.len()) * 2
     }
+
+    /// Cache KV in byte (K, poi V): strato dopo strato, in ogni strato `ctx` posizioni da
+    /// `n_head_kv · head_dim` valori f16. Per salvarla e rileggerla (cache sull'SSD).
+    pub fn kv_raw(&mut self) -> (&mut [u8], &mut [u8]) {
+        let as_bytes = |v: &mut Vec<u16>| -> &mut [u8] {
+            // u16 → u8: stessa memoria, allineamento minore.
+            unsafe { core::slice::from_raw_parts_mut(v.as_mut_ptr() as *mut u8, v.len() * 2) }
+        };
+        let k = as_bytes(&mut self.k_cache);
+        let v = as_bytes(&mut self.v_cache);
+        (k, v)
+    }
 }
 
 fn rmsnorm(out: &mut [f32], x: &[f32], w: &[f32], eps: f32) {
