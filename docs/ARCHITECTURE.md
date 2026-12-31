@@ -214,8 +214,11 @@ CUDA drivers, not no firmware.
   Q8_K and use the same integer dot products as the CPU.
 - Prompts are processed in blocks (64 tokens for dense models: weights are read once per
   block) with a second launch list: products with tensor cores (Vulkan cooperative matrices
-  compiled by NAK into int8 and f16 MMA instructions), attention in FlashAttention-2 style,
-  columns split across workgroups when a matrix has few rows.
+  compiled by NAK into int8 and f16 MMA instructions; Q6_K on int8 MMA with k = 16),
+  attention in FlashAttention-2 style, columns split across workgroups when a matrix has few
+  rows. With the 8-bit cache Q·Kᵀ runs on int8 MMA (Q quantized with one scale every 32
+  values, like K) and the query groups that read the same K and V positions are launched
+  next to each other, so K and V come from L2 for all but the first.
 - Long contexts: 8-bit KV cache (int8 with one f32 scale every 32 values), ring buffers for
   sliding-window layers, partial attention results in a fixed number of slots per head so
   that their size does not grow with the context: Muse-Glimmer runs at 1 048 576 tokens on

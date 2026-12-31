@@ -54,7 +54,7 @@ dal resto del sistema, così da supportare molto hardware diverso:
 |---|---|---|---|
 | RTX 4090 (Ada) | Qwen4-35B-A3B Q4_K_S | 110 token/s | 2315 token/s (556 token), 1899 (13 000), 1252 (50 000) |
 | RTX 4090 | Muse-Glimmer 1.5 30B INT4 | 50 token/s | 907 token/s (512 token) |
-| RTX 4090 | Muse-Glimmer 1.5 30B Q4_K_M, contesto di 902 144 token | 46 token/s; 37,7 a 524 288 token di profondità, 33,9 a 901 888 | 850 token/s (un blocco di 64 token); 273 190 token in 403 s |
+| RTX 4090 | Muse-Glimmer 1.5 30B Q4_K_M, contesto di 902 144 token | 46 token/s; 37,7 a 524 288 token di profondità, 33,9 a 901 888 | 998 token/s (un blocco di 64 token); 273 190 token in 341 s |
 | RTX 4090 | qwen3:32b Q4_K_M | 39,8 token/s | 531 token/s |
 | RTX 4090 | Qwen3-8B Q4_K_M | 145 token/s | 2995 token/s (512 token) |
 | RTX 5080 Laptop (Blackwell) | Qwen3-8B Q4_K_M | 105 token/s | 993 token/s |
