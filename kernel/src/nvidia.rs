@@ -126,6 +126,8 @@ pub fn is_step(name: &str) -> bool {
         || name == "tcmm-1"
         || name.strip_prefix("gqa-").is_some_and(|n| n.parse::<usize>().is_ok())
         || name.strip_prefix("gqa-posti-").is_some_and(|n| n.parse::<usize>().is_ok())
+        || name == "gqa-tc-0"
+        || name == "gqa-tc-1"
         || name.strip_prefix("posti-").is_some_and(|n| n.parse::<usize>().is_ok())
         || name == "prefetch-0"
         || name == "prefetch-1"
@@ -208,10 +210,23 @@ pub fn step(name: &str) -> bool {
                 "al prossimo caricamento prodotti Q4_K e Q6_K della domanda a blocchi con dp4a (matmul_q4k_q8, matmul_q6k_q8)"
             }))
         }
+        "gqa-tc-0" | "gqa-tc-1" => {
+            let on = name == "gqa-tc-1";
+            gsp::llm::GQA_TC.store(on, core::sync::atomic::Ordering::Relaxed);
+            Ok(String::from(if on {
+                "al prossimo caricamento attn_gqa16 con le unità tensoriali"
+            } else {
+                "al prossimo caricamento attn_gqa16 senza unità tensoriali"
+            }))
+        }
         n if n.starts_with("gqa-posti-") => {
-            let k: usize = n[10..].parse().unwrap_or(256).max(1);
+            let k: usize = n[10..].parse().unwrap_or(0);
             gsp::llm::GQA_SLOTS.store(k, core::sync::atomic::Ordering::Relaxed);
-            Ok(format!("al prossimo caricamento attn_gqa16 con al massimo {} posti per testa KV", k))
+            Ok(if k == 0 {
+                String::from("al prossimo caricamento attn_gqa16 con i posti automatici")
+            } else {
+                format!("al prossimo caricamento attn_gqa16 con al massimo {} posti per testa KV", k)
+            })
         }
         n if n.starts_with("gqa-") => {
             let from: usize = n[4..].parse().unwrap_or(0);

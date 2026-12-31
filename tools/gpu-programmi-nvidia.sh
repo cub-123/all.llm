@@ -33,6 +33,9 @@ NAK_DEFINES="-DPROG_ATTN_ROPE -DKV8" nak "$dir/inferenza.comp" "$out/attn_rope_k
 # volta per tutte: Muse-Glimmer).
 NAK_DEFINES="-DPROG_ATTN_GQA -DGQA=16" nak "$dir/inferenza.comp" "$out/attn_gqa16_h128"
 NAK_DEFINES="-DPROG_ATTN_GQA -DGQA=16 -DKV8" nak "$dir/inferenza.comp" "$out/attn_gqa16_h128_kv8"
+# La stessa con le unità tensoriali (gruppi da 4 warp).
+NAK_DEFINES="-DPROG_ATTN_GQA_TC -DWG=128" nak "$dir/inferenza.comp" "$out/attn_gqa16tc_h128"
+NAK_DEFINES="-DPROG_ATTN_GQA_TC -DWG=128 -DKV8" nak "$dir/inferenza.comp" "$out/attn_gqa16tc_h128_kv8"
 # Prodotto F16 in f32 (4 righe per thread).
 NAK_DEFINES="-DPROG_MATVEC_F16 -DROWS=4" nak "$dir/inferenza.comp" "$out/matvec_f16"
 for u in 1 2 4; do

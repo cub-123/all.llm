@@ -771,9 +771,13 @@ pub static TC_MM: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBoo
 /// GQA_SLOTS parziali per testa) al posto di attn_rope, dalla posizione GQA_FROM in poi (0 =
 /// mai; passo gqa-N, vale subito). Prima conviene attn_rope: con pochi blocchi i gruppi per
 /// testa KV sono troppo pochi per la GPU.
-pub static GQA_FROM: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(16384);
-/// Posti (gruppi) per testa KV di attn_gqa16 (passo gqa-posti-N, al prossimo caricamento).
-pub static GQA_SLOTS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(192);
+pub static GQA_FROM: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(4096);
+/// Posti (gruppi) per testa KV di attn_gqa16 (passo gqa-posti-N, al prossimo caricamento; 0 =
+/// automatico: 128 con le unità tensoriali, 2 gruppi da 4 warp per SM sulla 4090; 192 senza,
+/// 3 gruppi da 8 warp per SM).
+pub static GQA_SLOTS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+/// attn_gqa16 con le unità tensoriali (passo gqa-tc-0/gqa-tc-1, al prossimo caricamento).
+pub static GQA_TC: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
 
 impl Batch {
     /// Lista dei lanci per il blocco preparato: attn_part_b al posto di attn_flash_b se il
@@ -796,7 +800,7 @@ macro_rules! programma {
 }
 
 /// Programmi del motore (tools/gpu-programmi-nvidia.sh).
-static PROGRAMMI: [(&str, Bins); 69] = [
+static PROGRAMMI: [(&str, Bins); 71] = [
     // Attenzione a piastrelle della domanda a blocchi (K e V letti una volta per 32 domande).
     programma!("attn_flash_b_h128"),
     programma!("attn_flash_b_h128_kv8"),
@@ -818,6 +822,9 @@ static PROGRAMMI: [(&str, Bins); 69] = [
     // Attenzione di un token con le 16 teste di Q di una testa KV insieme (Muse-Glimmer).
     programma!("attn_gqa16_h128"),
     programma!("attn_gqa16_h128_kv8"),
+    // La stessa con le unità tensoriali (Q·Kᵀ e P·V con le mma, gruppi da 4 warp).
+    programma!("attn_gqa16tc_h128"),
+    programma!("attn_gqa16tc_h128_kv8"),
     // Formati Q2_K, Q3_K, IQ4_XS, Q5_K (kformati.glsl).
     programma!("matvec_q5k_q8"),
     programma!("matvec_q2k_q8"),
@@ -1980,7 +1987,12 @@ fn build_inner(
         // strati senza finestra con 16 teste di Q per testa KV (Muse-Glimmer) anche
         // attn_gqa16 con la sua attn_combine, scelti a ogni token dalla posizione GQA_FROM.
         let gqa = c.head_dim == 128 && c.n_head == 16 * c.n_head_kv && !c.is_swa(l);
-        let gslots = nch.min(GQA_SLOTS.load(core::sync::atomic::Ordering::Relaxed).max(1));
+        let gqa_tc = GQA_TC.load(core::sync::atomic::Ordering::Relaxed);
+        let gslots = nch.min(match GQA_SLOTS.load(core::sync::atomic::Ordering::Relaxed) {
+            0 if gqa_tc => 128,
+            0 => 192,
+            k => k,
+        });
         let attn = match (c.head_dim, kv8) {
             (128, false) => "attn_rope_h128",
             (64, false) => "attn_rope_h64",
@@ -2025,7 +2037,12 @@ fn build_inner(
         attn_slots.push((arena.used - 1, win, c.n_head, 0));
         if gqa {
             let i = cmds.len() - 1;
-            let name = if kv8 { "attn_gqa16_h128_kv8" } else { "attn_gqa16_h128" };
+            let name = match (gqa_tc, kv8) {
+                (true, true) => "attn_gqa16tc_h128_kv8",
+                (true, false) => "attn_gqa16tc_h128",
+                (false, true) => "attn_gqa16_h128_kv8",
+                (false, false) => "attn_gqa16_h128",
+            };
             call(&mut cmds, &mut arena, name, rargs(gslots), (c.n_head_kv * gslots) as u32)?;
             alt.push((i, cmds.pop().unwrap()));
             attn_slots.push((arena.used - 1, 0, c.n_head_kv, gslots));

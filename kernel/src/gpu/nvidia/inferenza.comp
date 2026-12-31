@@ -13,7 +13,7 @@
 #extension GL_EXT_integer_dot_product : require
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_GOOGLE_include_directive : require
-#if defined(PROG_ATTN_TC) || defined(PROG_MATMUL_TC8) || defined(PROG_MATMUL_TC16)
+#if defined(PROG_ATTN_TC) || defined(PROG_MATMUL_TC8) || defined(PROG_MATMUL_TC16) || defined(PROG_ATTN_GQA_TC)
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
@@ -2331,6 +2331,372 @@ void main() {
         p.part_ms.v[2u * sla + 1u] = sa;
         p.part_ms.v[2u * slb] = mb;
         p.part_ms.v[2u * slb + 1u] = sb;
+    }
+}
+
+#elif defined(PROG_ATTN_GQA_TC)
+// Come attn_gqa (un gruppo per testa KV e posto, al massimo `nch` posti per testa, stesse
+// uscite per attn_combine; solo strati senza finestra), ma con le unità tensoriali come
+// attn_tc_b: le 16 teste di Q sono le 16 righe delle matrici A. Gruppi da NW warp: ogni warp
+// scorre per conto suo tessere da KT posizioni (posizioni w·64 + passo·KT di ogni blocco da
+// 256), senza barriere di gruppo nel ciclo: K e V della tessera in f16 nella sua zona della
+// memoria condivisa (valori int8 resi f16 con il trucco della mantissa di 1024, poi per la
+// scala: due valori per istruzione), S = Q·Kᵀ e O += P·V con le mma, softmax online nei
+// registri (elementi come in attn_tc_b). Alla fine i warp si uniscono nella memoria
+// condivisa. K e V della posizione corrente: calcolati dal warp 0 (norma, RoPE, cache) e usati
+// dalla memoria condivisa negli stessi byte della cache: stessi conti della lettura.
+layout(push_constant) uniform P {
+    F32R q;
+    F32R k;
+    F32R v;
+    F32R qn;
+    F32R kn;
+    F32R rope;
+    U4R kc;
+    U4R vc;
+#ifdef KV8
+    U32W kcw;
+    U32W vcw;
+#else
+    H16W kcw;
+    H16W vcw;
+#endif
+    F32W part_o;
+    F32W part_ms;
+    U32R ctl;
+    uint n_head;
+    uint n_head_kv;
+    uint head_dim;
+    uint nch;
+    float scale;
+    uint neox;
+    uint norm;
+    float eps;
+    uint rope_on;
+    uint win;
+    uint ring;
+#ifdef KV8
+    F32 ksc;
+    F32 vsc;
+#endif
+} p;
+
+#define HD 128u
+#define GQA 16u
+#define NW (uint(WG) / 32u)
+#define KT 16u
+// Righe della memoria condivisa in parole (136 f16 = 272 byte, allineate a 16).
+#define SW 68u
+#define CMA coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define CMB coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define CMC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define CMB8 coopmat<float16_t, gl_ScopeSubgroup, 16, 8, gl_MatrixUseB>
+#define CMC8 coopmat<float, gl_ScopeSubgroup, 16, 8, gl_MatrixUseAccumulator>
+// Righe: Q delle 16 teste, poi per ogni warp K (KT righe) e V (KT righe).
+shared uint sh[(16u + NW * 2u * KT) * SW];
+// K e V della posizione corrente come nella cache (parole), con le scale (8 bit).
+shared uint kcur[HD / 2u];
+shared uint vcur[HD / 2u];
+shared float kscur[4];
+shared float vscur[4];
+// Unione dei warp: massimi e somme per riga, uscita.
+shared float mrow[NW][16];
+shared float srow[NW][16];
+shared float red[16 * HD];
+
+uint slot_of(uint t) {
+    return p.ring > 0u ? t % p.ring : t;
+}
+
+vec4 norm_rope4(F32R x, F32R w, uint base, uint lane, uint pos) {
+    uint d0 = 4u * lane;
+    vec4 v = vec4(x.v[base + d0], x.v[base + d0 + 1u], x.v[base + d0 + 2u], x.v[base + d0 + 3u]);
+    if (p.norm != 0u) {
+        float ss = subgroupAdd(dot(v, v));
+        v = v / sqrt(ss / float(HD) + p.eps) * vec4(w.v[d0], w.v[d0 + 1u], w.v[d0 + 2u], w.v[d0 + 3u]);
+    }
+    if (p.rope_on == 0u) {
+        return v;
+    }
+    if (p.neox != 0u) {
+        vec4 o = subgroupShuffleXor(v, 16u);
+        bool first = lane < 16u;
+        vec4 r;
+        [[unroll]] for (uint k = 0u; k < 4u; k++) {
+            uint ro = pos * HD + 2u * ((d0 + k) & 63u);
+            float c = p.rope.v[ro];
+            float sn = p.rope.v[ro + 1u];
+            r[k] = first ? v[k] * c - o[k] * sn : o[k] * sn + v[k] * c;
+        }
+        return r;
+    }
+    uint ro = pos * HD + d0;
+    float c0 = p.rope.v[ro];
+    float s0 = p.rope.v[ro + 1u];
+    float c1 = p.rope.v[ro + 2u];
+    float s1 = p.rope.v[ro + 3u];
+    return vec4(v.x * c0 - v.y * s0, v.x * s0 + v.y * c0, v.z * c1 - v.w * s1, v.z * s1 + v.w * c1);
+}
+
+float max4(float x) {
+    x = max(x, subgroupShuffleXor(x, 1u));
+    return max(x, subgroupShuffleXor(x, 2u));
+}
+float sum4(float x) {
+    x += subgroupShuffleXor(x, 1u);
+    return x + subgroupShuffleXor(x, 2u);
+}
+
+#ifdef KV8
+// Quattro valori int8 di una parola per la scala, come due parole di coppie f16: il byte con
+// il segno invertito nella mantissa di 1024 (0x6400) meno 1152 (esatto), poi per la scala.
+uvec2 i8x4_hs(uint w, f16vec2 sc) {
+    uint u = w ^ 0x80808080u;
+    uint p0 = (u & 0xffu) | ((u << 8) & 0x00ff0000u) | 0x64006400u;
+    uint p1 = ((u >> 16) & 0xffu) | ((u >> 8) & 0x00ff0000u) | 0x64006400u;
+    f16vec2 off = f16vec2(float16_t(1152.0));
+    return uvec2(packFloat2x16((unpackFloat2x16(p0) - off) * sc), packFloat2x16((unpackFloat2x16(p1) - off) * sc));
+}
+#endif
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint warp = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    uint quad = lane >> 2u, tq = lane & 3u;
+    uint kvh = gl_WorkGroupID.x % p.n_head_kv;
+    uint pos = p.ctl.v[0];
+    uint c0 = gl_WorkGroupID.x / p.n_head_kv;
+    if (c0 * 256u > pos) {
+        return;
+    }
+    uint kv_dim = p.n_head_kv * HD;
+    uint h0 = kvh * GQA;
+    // Q delle 16 teste (già moltiplicata per la scala) in f16 nelle prime 16 righe.
+    for (uint j = warp; j < GQA; j += NW) {
+        vec4 qv = norm_rope4(p.q, p.qn, (h0 + j) * HD, lane, pos) * p.scale;
+        sh[j * SW + 2u * lane] = packFloat2x16(f16vec2(qv.xy));
+        sh[j * SW + 2u * lane + 1u] = packFloat2x16(f16vec2(qv.zw));
+    }
+    // Il gruppo che fa il blocco della posizione corrente: K e V della posizione (warp 0),
+    // nella cache e nella memoria condivisa.
+    bool has_cur = (pos / 256u - c0) % p.nch == 0u;
+    if (has_cur && warp == 0u) {
+        vec4 kv = norm_rope4(p.k, p.kn, kvh * HD, lane, pos);
+        uint d0 = 4u * lane;
+        vec4 vv = vec4(p.v.v[kvh * HD + d0], p.v.v[kvh * HD + d0 + 1u], p.v.v[kvh * HD + d0 + 2u], p.v.v[kvh * HD + d0 + 3u]);
+        uint o = slot_of(pos) * kv_dim + kvh * HD + d0;
+#ifdef KV8
+        float km = max(max(abs(kv.x), abs(kv.y)), max(abs(kv.z), abs(kv.w)));
+        float vm = max(max(abs(vv.x), abs(vv.y)), max(abs(vv.z), abs(vv.w)));
+        for (uint sh_ = 1u; sh_ < 8u; sh_ <<= 1) {
+            km = max(km, subgroupShuffleXor(km, sh_));
+            vm = max(vm, subgroupShuffleXor(vm, sh_));
+        }
+        float kd = km / 127.0;
+        float vd = vm / 127.0;
+        ivec4 kq = kd > 0.0 ? ivec4(round(kv / kd)) : ivec4(0);
+        ivec4 vq = vd > 0.0 ? ivec4(round(vv / vd)) : ivec4(0);
+        uint kw = (uint(kq.x) & 0xffu) | ((uint(kq.y) & 0xffu) << 8) | ((uint(kq.z) & 0xffu) << 16) | ((uint(kq.w) & 0xffu) << 24);
+        uint vw = (uint(vq.x) & 0xffu) | ((uint(vq.y) & 0xffu) << 8) | ((uint(vq.z) & 0xffu) << 16) | ((uint(vq.w) & 0xffu) << 24);
+        p.kcw.v[o >> 2] = kw;
+        p.vcw.v[o >> 2] = vw;
+        kcur[lane] = kw;
+        vcur[lane] = vw;
+        if ((lane & 7u) == 0u) {
+            p.ksc.v[o >> 5] = kd;
+            p.vsc.v[o >> 5] = vd;
+            kscur[lane >> 3] = kd;
+            vscur[lane >> 3] = vd;
+        }
+#else
+        f16vec4 k16 = f16vec4(kv);
+        f16vec4 v16 = f16vec4(vv);
+        p.kcw.v[o] = k16.x;
+        p.kcw.v[o + 1u] = k16.y;
+        p.kcw.v[o + 2u] = k16.z;
+        p.kcw.v[o + 3u] = k16.w;
+        p.vcw.v[o] = v16.x;
+        p.vcw.v[o + 1u] = v16.y;
+        p.vcw.v[o + 2u] = v16.z;
+        p.vcw.v[o + 3u] = v16.w;
+        kcur[2u * lane] = packFloat2x16(k16.xy);
+        kcur[2u * lane + 1u] = packFloat2x16(k16.zw);
+        vcur[2u * lane] = packFloat2x16(v16.xy);
+        vcur[2u * lane + 1u] = packFloat2x16(v16.zw);
+#endif
+    }
+    barrier();
+    CMA qa[8];
+    [[unroll]] for (uint k = 0u; k < 8u; k++) {
+        coopMatLoad(qa[k], sh, k * 8u, SW, gl_CooperativeMatrixLayoutRowMajor);
+    }
+    // Zona del warp: K dalla riga kr, V dalla riga kr + KT.
+    uint kr = 16u + warp * 2u * KT;
+    float m0 = neg_inf(), s0 = 0.0, m1 = neg_inf(), s1 = 0.0;
+    CMC8 o[16];
+    [[unroll]] for (uint k = 0u; k < 16u; k++) {
+        o[k] = CMC8(0.0);
+    }
+    // Ogni lane carica mezza riga (64 dimensioni) di K e V di una posizione della tessera.
+    uint r = lane >> 1, hh = lane & 1u;
+    for (uint c = c0; c * 256u <= pos; c += p.nch) {
+        for (uint st = 0u; st < 256u / (NW * KT); st++) {
+            uint tb = c * 256u + warp * (256u / NW) + st * KT;
+            if (tb > pos) {
+                break; // uniforme nel warp
+            }
+            uint t = tb + r;
+            bool ok = t <= pos;
+            bool here = t == pos;
+            uint wk = (kr + r) * SW + hh * 32u;
+            uint wv = (kr + KT + r) * SW + hh * 32u;
+#ifdef KV8
+            uint o8 = slot_of(t) * kv_dim + kvh * HD + hh * 64u;
+            [[unroll]] for (uint cc = 0u; cc < 4u; cc++) {
+                uvec4 kw4 = uvec4(0u), vw4 = uvec4(0u);
+                float ks = 0.0, vs = 0.0;
+                if (here) {
+                    uint b = hh * 16u + cc * 4u;
+                    kw4 = uvec4(kcur[b], kcur[b + 1u], kcur[b + 2u], kcur[b + 3u]);
+                    vw4 = uvec4(vcur[b], vcur[b + 1u], vcur[b + 2u], vcur[b + 3u]);
+                    ks = kscur[(hh * 64u + cc * 16u) >> 5];
+                    vs = vscur[(hh * 64u + cc * 16u) >> 5];
+                } else if (ok) {
+                    kw4 = p.kc.v[(o8 >> 4) + cc];
+                    vw4 = p.vc.v[(o8 >> 4) + cc];
+                    ks = p.ksc.v[(o8 + cc * 16u) >> 5];
+                    vs = p.vsc.v[(o8 + cc * 16u) >> 5];
+                }
+                f16vec2 ks2 = f16vec2(float16_t(ks));
+                f16vec2 vs2 = f16vec2(float16_t(vs));
+                [[unroll]] for (uint k = 0u; k < 4u; k++) {
+                    uvec2 a = i8x4_hs(kw4[k], ks2);
+                    uvec2 b = i8x4_hs(vw4[k], vs2);
+                    sh[wk + cc * 8u + 2u * k] = a.x;
+                    sh[wk + cc * 8u + 2u * k + 1u] = a.y;
+                    sh[wv + cc * 8u + 2u * k] = b.x;
+                    sh[wv + cc * 8u + 2u * k + 1u] = b.y;
+                }
+            }
+#else
+            uint o16 = (slot_of(t) * kv_dim + kvh * HD + hh * 64u) >> 3;
+            [[unroll]] for (uint cc = 0u; cc < 8u; cc++) {
+                uvec4 kw4 = uvec4(0u), vw4 = uvec4(0u);
+                if (here) {
+                    uint b = hh * 32u + cc * 4u;
+                    kw4 = uvec4(kcur[b], kcur[b + 1u], kcur[b + 2u], kcur[b + 3u]);
+                    vw4 = uvec4(vcur[b], vcur[b + 1u], vcur[b + 2u], vcur[b + 3u]);
+                } else if (ok) {
+                    kw4 = p.kc.v[o16 + cc];
+                    vw4 = p.vc.v[o16 + cc];
+                }
+                [[unroll]] for (uint k = 0u; k < 4u; k++) {
+                    sh[wk + cc * 4u + k] = kw4[k];
+                    sh[wv + cc * 4u + k] = vw4[k];
+                }
+            }
+#endif
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+            // Punteggi S = Q·Kᵀ (16 teste × KT posizioni).
+            CMC sc = CMC(0.0);
+            [[unroll]] for (uint k = 0u; k < 8u; k++) {
+                CMB kb;
+                coopMatLoad(kb, sh, kr * SW + k * 8u, SW, gl_CooperativeMatrixLayoutColumnMajor);
+                sc = coopMatMulAdd(qa[k], kb, sc);
+            }
+            // Maschera (posizioni oltre quella corrente), massimo per riga, P = exp(S − max).
+            float x0 = neg_inf(), x1 = neg_inf();
+            [[unroll]] for (uint i = 0u; i < 8u; i++) {
+                uint tt = tb + 2u * tq + (i & 1u) + 8u * ((i >> 2u) & 1u);
+                bool r1 = ((i >> 1u) & 1u) != 0u;
+                float v = tt <= pos ? sc[i] : neg_inf();
+                sc[i] = v;
+                if (r1) {
+                    x1 = max(x1, v);
+                } else {
+                    x0 = max(x0, v);
+                }
+            }
+            float n0 = max(m0, max4(x0)), n1 = max(m1, max4(x1));
+            float a0 = m0 > neg_inf() ? exp(m0 - n0) : 0.0;
+            float a1 = m1 > neg_inf() ? exp(m1 - n1) : 0.0;
+            CMA pa;
+            float y0 = 0.0, y1 = 0.0;
+            [[unroll]] for (uint i = 0u; i < 8u; i++) {
+                bool r1 = ((i >> 1u) & 1u) != 0u;
+                float v = sc[i];
+                float ev = v > neg_inf() ? exp(v - (r1 ? n1 : n0)) : 0.0;
+                pa[i] = float16_t(ev);
+                if (r1) {
+                    y1 += ev;
+                } else {
+                    y0 += ev;
+                }
+            }
+            s0 = s0 * a0 + sum4(y0);
+            s1 = s1 * a1 + sum4(y1);
+            m0 = n0;
+            m1 = n1;
+            // O = O·a + P·V (V come matrici B 16×8: posizioni × dimensioni).
+            [[unroll]] for (uint k = 0u; k < 16u; k++) {
+                [[unroll]] for (uint i = 0u; i < 4u; i++) {
+                    o[k][i] *= ((i >> 1u) & 1u) != 0u ? a1 : a0;
+                }
+                CMB8 vb;
+                coopMatLoad(vb, sh, (kr + KT) * SW + k * 4u, SW, gl_CooperativeMatrixLayoutRowMajor);
+                o[k] = coopMatMulAdd(pa, vb, o[k]);
+            }
+            // La tessera successiva riscrive la zona del warp.
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+        }
+    }
+    // Unione dei warp: massimo per riga, poi uscite e somme riscalate e sommate.
+    if (tq == 0u) {
+        mrow[warp][quad] = m0;
+        mrow[warp][quad + 8u] = m1;
+    }
+    barrier();
+    float mt0 = neg_inf(), mt1 = neg_inf();
+    for (uint w = 0u; w < NW; w++) {
+        mt0 = max(mt0, mrow[w][quad]);
+        mt1 = max(mt1, mrow[w][quad + 8u]);
+    }
+    float f0 = m0 > neg_inf() ? exp(m0 - mt0) : 0.0;
+    float f1 = m1 > neg_inf() ? exp(m1 - mt1) : 0.0;
+    if (tq == 0u) {
+        srow[warp][quad] = s0 * f0;
+        srow[warp][quad + 8u] = s1 * f1;
+    }
+    for (uint w = 0u; w < NW; w++) {
+        if (warp == w) {
+            [[unroll]] for (uint k = 0u; k < 16u; k++) {
+                [[unroll]] for (uint i = 0u; i < 4u; i++) {
+                    bool r1 = ((i >> 1u) & 1u) != 0u;
+                    uint e = (quad + (r1 ? 8u : 0u)) * HD + k * 8u + 2u * tq + (i & 1u);
+                    float v = o[k][i] * (r1 ? f1 : f0);
+                    red[e] = w == 0u ? v : red[e] + v;
+                }
+            }
+        }
+        barrier();
+    }
+    uint slot = c0 % p.nch;
+    for (uint e = lid; e < 16u * HD; e += uint(WG)) {
+        uint row = e / HD;
+        p.part_o.v[((h0 + row) * p.nch + slot) * HD + e % HD] = red[e];
+    }
+    if (lid < 16u) {
+        float st = 0.0;
+        float mt = neg_inf();
+        for (uint w = 0u; w < NW; w++) {
+            st += srow[w][lid];
+            mt = max(mt, mrow[w][lid]);
+        }
+        uint sl = (h0 + lid) * p.nch + slot;
+        p.part_ms.v[2u * sl] = mt;
+        p.part_ms.v[2u * sl + 1u] = st;
     }
 }
 
