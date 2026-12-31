@@ -219,7 +219,10 @@ CUDA drivers, not no firmware.
 - Long contexts: 8-bit KV cache (int8 with one f32 scale every 32 values), ring buffers for
   sliding-window layers, partial attention results in a fixed number of slots per head so
   that their size does not grow with the context: Muse-Glimmer runs at 1 048 576 tokens on
-  24 GB.
+  24 GB. When generating deep into a long context, layers without a window switch (from
+  16 384 positions) to an attention program with one workgroup per KV head: the 16 query
+  heads that share it read K and V once instead of 16 times (Muse-Glimmer at 524 288
+  positions: 29 tokens/s instead of 17.6).
 - Qwen4-35B-A3B (`nvidia_qwen4.rs`, `gpu/nvidia/qwen4.comp`): about 750 launches per token
   for hyper-connections, Gated DeltaNet, sparse attention with the indexer and MoE. Prompts
   go in 128-token blocks built from launch prototypes (replicated per token or launched once
