@@ -12,6 +12,8 @@
 #      tools/gpu-amd.sh http://IP sistema    la GPU legge e scrive la RAM di sistema (apertura AGP), banda PCIe
 #      tools/gpu-amd.sh http://IP matvec     prodotto matrice x vettore Q8_0 4096x4096 sulla GPU, confronto con la CPU
 #      tools/gpu-amd.sh http://IP matvec-k   prodotti Q4_K e Q6_K su matrici casuali, confronto con la CPU e banda
+#      tools/gpu-amd.sh http://IP matmul-b   prodotti a blocchi di 32 token (domanda a blocchi): confronto con la CPU, tempo e TFLOPS
+#      tools/gpu-amd.sh http://IP attn-b     attenzione a blocchi di 32 token a 256, 1024 e 4096 posizioni: confronto con la CPU e tempo
 #      tools/gpu-amd.sh http://IP attenzione attenzione in due passi su dati casuali, confronto con la CPU
 #      tools/gpu-amd.sh http://IP modello    modello caricato anche sulla GPU: logit e generazione confrontati con la CPU
 #      tools/gpu-amd.sh http://IP strati-N   al massimo N strati sulla GPU dal prossimo caricamento (0 = in base alla VRAM)
@@ -84,7 +86,7 @@ firmware)
     done
     echo "Firmware in all.llm: $got"
     ;;
-smc|carica|calcolo|tabelle|misura|clock|clock-memoria|ventola|carico|sistema|flat|matvec|matvec-k|attenzione|riduci|modello|modello-bias|salva|dimentica|vram|sporca|vram-campioni|orologi|scratch-cp|registri|grafica|kiq|strati-*|schede-*|scheda-*|attiva|post|golden|hdp|mc|vm|cg-leggi|cg-voto|cg)
+smc|carica|calcolo|tabelle|misura|clock|clock-memoria|ventola|carico|sistema|flat|matvec|matvec-k|matmul-b|attn-b|attenzione|riduci|modello|modello-bias|salva|dimentica|vram|sporca|vram-campioni|orologi|scratch-cp|registri|grafica|kiq|strati-*|schede-*|scheda-*|attiva|post|golden|hdp|mc|vm|cg-leggi|cg-voto|cg)
     before=$(rapporto | grep -c "^passo " || true)
     f=$(firma "gpu-passo|$cmd|$(nonce)")
     # La risposta arriva quando il ciclo principale riparte, cioè anche a passo finito.

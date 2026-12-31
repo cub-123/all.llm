@@ -1315,6 +1315,8 @@ pub fn step(name: &str) -> bool {
         "flat" => step_flat(),
         "matvec" => step_matvec(),
         "matvec-k" => step_matvec_k(),
+        "matmul-b" => step_matmul_b(),
+        "attn-b" => step_attn_b(),
         "attenzione" => step_attention(),
         "riduci" => step_reduce(),
         "modello" => crate::ai::gpu_test(),
@@ -1918,6 +1920,11 @@ fn cl_kernel(name: &str) -> Result<ClKernel, String> {
 /// Lancia un programma compilato con clang: argomenti nella VRAM della coda,
 /// registri utente come vuole il descrittore (ABI HSA), `groups` gruppi da 256 thread.
 fn cl_dispatch(t: &Target, name: &str, args: &[u8], groups: u32) -> Result<(u64, String), String> {
+    cl_dispatch_t(t, name, args, groups, 256)
+}
+
+/// Come `cl_dispatch` con `threads` thread per gruppo (quelli di reqd_work_group_size).
+fn cl_dispatch_t(t: &Target, name: &str, args: &[u8], groups: u32, threads: u32) -> Result<(u64, String), String> {
     let k = cl_kernel(name)?;
     if args.len() as u32 != k.kernarg_size {
         return Err(format!("{}: {} byte di argomenti invece di {}", name, args.len(), k.kernarg_size));
@@ -1952,7 +1959,7 @@ fn cl_dispatch(t: &Target, name: &str, args: &[u8], groups: u32) -> Result<(u64,
             prefix: &[],
             entry: k.entry,
             rsrc: Some((k.rsrc1, rsrc2)),
-            threads: 256,
+            threads,
         },
     )
 }
@@ -3454,6 +3461,238 @@ fn step_reduce() -> Result<String, String> {
     if ok { Ok(msg) } else { Err(msg) }
 }
 
+/// Passo "matmul-b": prodotti a blocchi di 32 token (`matmul_*_b`, X e Y disposti per
+/// dimensione) su matrici casuali: confronto di 64 righe con la CPU, tempo e TFLOPS (il tempo
+/// di un lancio vuoto, con 0 token, è il costo fisso della coda).
+fn step_matmul_b() -> Result<String, String> {
+    use allm_llm::gguf::GgmlType;
+    const NB: usize = 32;
+    let t = target()?;
+    let (w_off, x_off, y_off, p_off) = (212u64 << 20, 232u64 << 20, 236u64 << 20, 239u64 << 20);
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut rnd = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let saved = *SH_MEM.lock();
+    let mut out = Vec::new();
+    for (ty, rows, cols) in [
+        (GgmlType::Q4K, 4096usize, 4096usize),
+        (GgmlType::Q4K, 8192, 4096),
+        (GgmlType::Q4K, 1024, 4096),
+        (GgmlType::Q6K, 4096, 4096),
+        (GgmlType::Q8_0, 4096, 4096),
+        (GgmlType::F16, 2048, 4096),
+    ] {
+        let nb = cols / 256;
+        // Pesi nel formato della GPU e righe dequantizzate (solo le prime 64) per la CPU.
+        let mut ref_rows = vec![0f32; 64 * cols];
+        let (gpu_w, sc): (Vec<u8>, Vec<u8>) = match ty {
+            GgmlType::Q4K | GgmlType::Q6K => {
+                let (bb, gb) = if ty == GgmlType::Q4K { (144, 144) } else { (210, 224) };
+                let mut w = vec![0u8; rows * nb * bb];
+                for blk in w.chunks_mut(bb) {
+                    for v in blk.iter_mut() {
+                        *v = rnd() as u8;
+                    }
+                    let d = allm_llm::quant::f32_to_f16(((rnd() % 1000) as f32 + 1.0) * 1e-5);
+                    if ty == GgmlType::Q4K {
+                        blk[0..2].copy_from_slice(&d.to_le_bytes());
+                        let dm = allm_llm::quant::f32_to_f16(((rnd() % 1000) as f32 + 1.0) * 1e-5);
+                        blk[2..4].copy_from_slice(&dm.to_le_bytes());
+                    } else {
+                        blk[208..210].copy_from_slice(&d.to_le_bytes());
+                    }
+                }
+                for r in 0..64 {
+                    allm_llm::quant::dequant(ty, &w[r * nb * bb..(r + 1) * nb * bb], &mut ref_rows[r * cols..(r + 1) * cols]);
+                }
+                let g = if gb == bb { w } else { w.chunks(bb).flat_map(|c| c.iter().copied().chain(core::iter::repeat_n(0u8, gb - bb))).collect() };
+                (g, Vec::new())
+            }
+            GgmlType::Q8_0 => {
+                let qs: Vec<u8> = (0..rows * cols).map(|_| rnd() as u8).collect();
+                let s: Vec<f32> = (0..rows * cols / 32).map(|_| ((rnd() % 1000) as f32 + 1.0) * 1e-5).collect();
+                for r in 0..64 {
+                    for k in 0..cols {
+                        ref_rows[r * cols + k] = qs[r * cols + k] as i8 as f32 * s[(r * cols + k) / 32];
+                    }
+                }
+                (qs, s.iter().flat_map(|v| v.to_le_bytes()).collect())
+            }
+            _ => {
+                let h: Vec<u16> = (0..rows * cols).map(|_| allm_llm::quant::f32_to_f16(((rnd() % 2001) as f32 / 1000.0 - 1.0) * 0.05)).collect();
+                for r in 0..64 {
+                    for k in 0..cols {
+                        ref_rows[r * cols + k] = allm_llm::quant::f16_to_f32(h[r * cols + k]);
+                    }
+                }
+                (h.iter().flat_map(|v| v.to_le_bytes()).collect(), Vec::new())
+            }
+        };
+        let sc_off = w_off + (gpu_w.len() as u64).div_ceil(1 << 20) * (1 << 20);
+        if sc_off + sc.len() as u64 > x_off {
+            return Err(String::from("matrice troppo grande per la zona di prova"));
+        }
+        vram_write(&t, w_off, &gpu_w);
+        vram_write(&t, sc_off, &sc);
+        let x: Vec<f32> = (0..cols * NB).map(|_| (rnd() % 2001) as f32 / 1000.0 - 1.0).collect();
+        vram_write(&t, x_off, &x.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
+        for i in 0..(64 * NB) as u64 {
+            vram_w32(&t, y_off + i * 4, 0x7fc0_0000);
+        }
+        let mut args = Vec::new();
+        args.extend_from_slice(&(t.fb_base + w_off).to_le_bytes());
+        if ty == GgmlType::Q8_0 {
+            args.extend_from_slice(&(t.fb_base + sc_off).to_le_bytes());
+        }
+        for off in [x_off, y_off] {
+            args.extend_from_slice(&(t.fb_base + off).to_le_bytes());
+        }
+        let ngr_at = args.len() + 8;
+        for v in [rows as u32, cols as u32, 0, 0] {
+            args.extend_from_slice(&v.to_le_bytes());
+        }
+        args.extend_from_slice(&(t.fb_base + p_off).to_le_bytes());
+        let name = match ty {
+            GgmlType::Q4K => "matmul_q4_k_b",
+            GgmlType::Q6K => "matmul_q6_k_b",
+            GgmlType::Q8_0 => "matmul_q8_0r_b",
+            _ => "matmul_f16_b",
+        };
+        // Varianti: 4 o 8 wave per gruppo, una o due righe per thread.
+        let variants = vec![(String::from(name), 256u32, 64u32), (format!("{}8", name), 512, 64)];
+        for (name, threads, rpg) in variants {
+            let ngr = (rows as u32).div_ceil(rpg);
+            args[ngr_at..ngr_at + 4].copy_from_slice(&ngr.to_le_bytes());
+            for i in 0..(64 * NB) as u64 {
+                vram_w32(&t, y_off + i * 4, 0x7fc0_0000);
+            }
+            *SH_MEM.lock() = ((1 << 5) | (1 << 8) | (3 << 3), saved.1);
+            let mut times = Vec::new();
+            for n in [0u32, NB as u32, NB as u32, NB as u32] {
+                vram_w32(&t, p_off + 4, n);
+                match cl_dispatch_t(&t, &name, &args, ngr, threads) {
+                    Ok((us, _)) => times.push(us),
+                    Err(e) => {
+                        *SH_MEM.lock() = saved;
+                        return Err(format!("{}: {}", name, e));
+                    }
+                }
+            }
+            *SH_MEM.lock() = saved;
+            let mut max_err = 0f32;
+            for r in 0..64 {
+                for tk in 0..NB {
+                    let want: f32 = (0..cols).map(|k| ref_rows[r * cols + k] * x[k * NB + tk]).sum();
+                    let got = f32::from_bits(vram_r32(&t, y_off + ((r * NB + tk) * 4) as u64));
+                    let err = (got - want).abs() / want.abs().max(1e-2);
+                    if !(err <= max_err) {
+                        max_err = if err.is_nan() { f32::INFINITY } else { err };
+                    }
+                }
+            }
+            let best = times[1..].iter().copied().min().unwrap_or(0);
+            let us = best.saturating_sub(times[0]).max(1);
+            out.push(format!(
+                "{} {}x{}: {} us (lancio vuoto {} us), {:.2} TFLOPS, pesi {:.0} GB/s, errore {:.1e}",
+                name,
+                rows,
+                cols,
+                best,
+                times[0],
+                2.0 * (rows * cols * NB) as f64 / us as f64 / 1e6,
+                gpu_w.len() as f64 / us as f64 / 1e3,
+                max_err
+            ));
+            crate::net::poll();
+        }
+    }
+    Ok(out.join("; "))
+}
+
+/// Passo "attn-b": attenzione a blocchi (`attn_b_gN`, 32 token, teste da 128) su una cache K/V
+/// casuale di 4096 posizioni con 8 teste KV, confronto di qualche uscita con la CPU e tempo.
+fn step_attn_b() -> Result<String, String> {
+    const NB: usize = 32;
+    let t = target()?;
+    let (hd, nkv, ctx) = (128usize, 8usize, 4096usize);
+    let kv_dim = nkv * hd;
+    let (k_off, v_off, q_off, o_off, p_off) = (212u64 << 20, 220u64 << 20, 228u64 << 20, 232u64 << 20, 239u64 << 20);
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut rnd = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % 2001) as f32 / 1000.0 - 1.0
+    };
+    let kh: Vec<u16> = (0..ctx * kv_dim).map(|_| allm_llm::quant::f32_to_f16(rnd())).collect();
+    let vh: Vec<u16> = (0..ctx * kv_dim).map(|_| allm_llm::quant::f32_to_f16(rnd())).collect();
+    vram_write(&t, k_off, &kh.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
+    vram_write(&t, v_off, &vh.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
+    let saved = *SH_MEM.lock();
+    let mut out = Vec::new();
+    for g in [4usize, 8] {
+        let nh = nkv * g;
+        let q: Vec<f32> = (0..NB * nh * hd).map(|_| rnd()).collect();
+        vram_write(&t, q_off, &q.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
+        let scale = 1.0 / 11.313_708f32;
+        for depth in [256usize, 1024, 4096] {
+            let pos0 = depth - NB;
+            vram_w32(&t, p_off, pos0 as u32);
+            vram_w32(&t, p_off + 4, NB as u32);
+            vram_w32(&t, p_off + 8, NB as u32 - 1);
+            let mut args = Vec::new();
+            for off in [q_off, k_off, v_off, o_off, p_off] {
+                args.extend_from_slice(&(t.fb_base + off).to_le_bytes());
+            }
+            args.extend_from_slice(&(nh as u32).to_le_bytes());
+            args.extend_from_slice(&(nkv as u32).to_le_bytes());
+            args.extend_from_slice(&scale.to_le_bytes());
+            args.extend_from_slice(&(ctx as u32).to_le_bytes());
+            *SH_MEM.lock() = ((1 << 5) | (1 << 8) | (3 << 3), saved.1);
+            let mut best = u64::MAX;
+            for _ in 0..3 {
+                match cl_dispatch(&t, &format!("attn_b_g{}", g), &args, (nkv * NB) as u32) {
+                    Ok((us, _)) => best = best.min(us),
+                    Err(e) => {
+                        *SH_MEM.lock() = saved;
+                        return Err(e);
+                    }
+                }
+            }
+            *SH_MEM.lock() = saved;
+            // CPU: token 0 e ultimo, testa 0 e ultima.
+            let mut max_err = 0f32;
+            for (tk, h) in [(0usize, 0usize), (NB - 1, nh - 1), (NB / 2, g)] {
+                let pos = pos0 + tk;
+                let kvh = h / g;
+                let qv = &q[(tk * nh + h) * hd..(tk * nh + h + 1) * hd];
+                let sc: Vec<f32> = (0..=pos)
+                    .map(|p| (0..hd).map(|d| qv[d] * allm_llm::quant::f16_to_f32(kh[(kvh * ctx + p) * hd + d])).sum::<f32>() * scale)
+                    .collect();
+                let m = sc.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                let w: Vec<f32> = sc.iter().map(|s| allm_llm::model::exp(s - m)).collect();
+                let tot: f32 = w.iter().sum();
+                for d in 0..hd {
+                    let want: f32 = (0..=pos).map(|p| w[p] * allm_llm::quant::f16_to_f32(vh[(kvh * ctx + p) * hd + d])).sum::<f32>() / tot;
+                    let got = f32::from_bits(vram_r32(&t, o_off + (((h * hd + d) * NB + tk) * 4) as u64));
+                    let err = (got - want).abs();
+                    if !(err <= max_err) {
+                        max_err = if err.is_nan() { f32::INFINITY } else { err };
+                    }
+                }
+            }
+            let flops = 4.0 * (NB * nh * hd) as f64 * (depth - NB / 2) as f64;
+            out.push(format!("G {} a {} posizioni: {} us ({:.2} TFLOPS), errore {:.1e}", g, depth, best, flops / best as f64 / 1e6, max_err));
+            crate::net::poll();
+        }
+    }
+    Ok(out.join("; "))
+}
+
 /// Passo "matvec-k": prodotti Q4_K e Q6_K sulla GPU (quattro righe per thread)
 /// su matrici casuali, confronto con la dequantizzazione della CPU e banda.
 fn step_matvec_k() -> Result<String, String> {
@@ -3633,14 +3872,14 @@ fn step_attention() -> Result<String, String> {
             let kvh = h / (nh / nkv);
             let sc: Vec<f32> = (0..=pos)
                 .map(|ti| {
-                    (0..hd).map(|d| q[h * hd + d] * allm_llm::quant::f16_to_f32(kh[ti * kv_dim + kvh * hd + d])).sum::<f32>() * scale
+                    (0..hd).map(|d| q[h * hd + d] * allm_llm::quant::f16_to_f32(kh[(kvh * ctx + ti) * hd + d])).sum::<f32>() * scale
                 })
                 .collect();
             let m = sc.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
             let e: Vec<f32> = sc.iter().map(|s| allm_llm::model::exp(s - m)).collect();
             let sum: f32 = e.iter().sum();
             for d in 0..hd {
-                let want: f32 = (0..=pos).map(|ti| e[ti] * allm_llm::quant::f16_to_f32(vh[ti * kv_dim + kvh * hd + d])).sum::<f32>() / sum;
+                let want: f32 = (0..=pos).map(|ti| e[ti] * allm_llm::quant::f16_to_f32(vh[(kvh * ctx + ti) * hd + d])).sum::<f32>() / sum;
                 let got = f32::from_bits(vram_r32(&t, out_off + ((h * hd + d) * 4) as u64));
                 let err = (got - want).abs();
                 if !(err <= max_err) {

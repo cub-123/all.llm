@@ -7,6 +7,10 @@
 //! VRAM, con una barriera fra un programma e l'altro: per ogni token la CPU
 //! scrive solo posizione e numero del token, poi lancia l'indirect buffer. I
 //! logit arrivano direttamente nella RAM di sistema.
+//!
+//! La domanda va a blocchi di `NB` token con un secondo indirect buffer: prodotti che
+//! leggono i pesi una volta per blocco (`matmul_*_b`) e attenzione per testa KV e token
+//! (`attn_b_gN`).
 
 use super::*;
 use allm_llm::gguf::GgmlType;
@@ -16,10 +20,19 @@ use allm_llm::quant::Tensor;
 // Zona di controllo nella finestra BAR0 (la CPU la scrive direttamente).
 const CTL_PROG: u64 = 240 << 20;
 const CTL_IB: u64 = 241 << 20;
-const CTL_IB_MAX: u64 = 2 << 20;
+const CTL_IB_MAX: u64 = 1 << 20;
+/// Indirect buffer e argomenti della domanda a blocchi.
+const CTL_IB_B: u64 = 242 << 20;
 const CTL_ARGS: u64 = 243 << 20;
-const CTL_ARGS_MAX: u64 = 2 << 20;
+const CTL_ARGS_MAX: u64 = 1 << 20;
+const CTL_ARGS_B: u64 = 244 << 20;
 const CTL_PARAMS: u64 = 245 << 20;
+/// Parametri del blocco: posizione del primo token, numero di token, indice dell'ultimo, 0,
+/// poi i token.
+const CTL_PARAMS_B: u64 = (245 << 20) + 4096;
+/// Token per blocco della domanda a blocchi (multiplo di TT = 32 dei prodotti a blocchi).
+pub const NB: usize = 32;
+const TT: usize = 32;
 /// Pesi, cache KV e buffer: dalla fine delle zone di misura del driver.
 pub const VRAM_BASE: u64 = 768 << 20;
 /// Buffer di appoggio nella RAM di sistema per le copie verso la VRAM.
@@ -78,6 +91,10 @@ pub struct GpuModel {
     pub vram_bytes: u64,
     pub upload_ms: u64,
     pub dispatches: usize,
+    /// Domanda a blocchi: stati residui dei token del blocco nella RAM di sistema (0 se il
+    /// modello non la permette: il motivo è in `batch_note`).
+    sys_xb: u64,
+    pub batch_note: String,
 }
 
 /// VRAM occupata dal modello caricato su ogni scheda (pesi, cache KV, buffer).
@@ -90,6 +107,9 @@ impl Drop for GpuModel {
         }
         crate::phys::free(self.logits, (self.n_vocab as u64 * 4).div_ceil(4096) * 4096);
         crate::phys::free(self.sys_x, (self.n_embd as u64 * 4).div_ceil(4096) * 4096);
+        if self.sys_xb != 0 {
+            crate::phys::free(self.sys_xb, (NB as u64 * self.n_embd as u64 * 4).div_ceil(4096) * 4096);
+        }
     }
 }
 
@@ -120,18 +140,54 @@ impl Args {
 /// Costruzione dell'indirect buffer: un lancio per programma, poi la barriera.
 struct Builder {
     fb: u64,
+    /// Zona degli argomenti (CTL_ARGS o CTL_ARGS_B).
+    args_at: u64,
     ib: Vec<u32>,
     args: Vec<u8>,
     calls: usize,
+    /// Thread per gruppo impostati nel COMPUTE_NUM_THREAD_X.
+    threads: u32,
 }
 
 impl Builder {
+    fn new(fb: u64, args_at: u64) -> Builder {
+        let mut b = Builder { fb, args_at, ib: Vec::new(), args: Vec::new(), calls: 0, threads: 256 };
+        let mut set_sh = |reg: u32, vals: &[u32]| {
+            b.ib.push(pkt3(PKT3_SET_SH_REG, vals.len() as u32));
+            b.ib.push(reg - SH_REG_START);
+            b.ib.extend_from_slice(vals);
+        };
+        set_sh(COMPUTE_START_X, &[0, 0, 0]);
+        set_sh(COMPUTE_NUM_THREAD_X, &[256, 1, 1]);
+        set_sh(COMPUTE_RESOURCE_LIMITS, &[0]);
+        set_sh(COMPUTE_STATIC_THREAD_MGMT_SE0, &[0xffff_ffff, 0xffff_ffff]);
+        set_sh(COMPUTE_TMPRING_SIZE, &[0]);
+        set_sh(COMPUTE_STATIC_THREAD_MGMT_SE2, &[0xffff_ffff, 0xffff_ffff]);
+        b
+    }
+
+    /// Scrive codice, argomenti e indirect buffer nella zona di controllo della scheda.
+    fn write(&self, t: &Target, ib_at: u64) -> Result<(), String> {
+        if self.ib.len() as u64 * 4 > CTL_IB_MAX || self.args.len() as u64 > CTL_ARGS_MAX {
+            return Err(String::from("troppi lanci per la zona di controllo"));
+        }
+        vram_write(t, self.args_at, &self.args);
+        let ib_bytes: Vec<u8> = self.ib.iter().flat_map(|w| w.to_le_bytes()).collect();
+        vram_write(t, ib_at, &ib_bytes);
+        Ok(())
+    }
+
     fn call(&mut self, name: &str, args: Args, groups: u32) -> Result<(), String> {
+        self.call_t(name, args, groups, 256)
+    }
+
+    /// Lancio con `threads` thread per gruppo (quelli di reqd_work_group_size del programma).
+    fn call_t(&mut self, name: &str, args: Args, groups: u32, threads: u32) -> Result<(), String> {
         let k = cl_kernel(name)?;
         if args.0.len() as u32 != k.kernarg_size {
             return Err(format!("{}: {} byte di argomenti invece di {}", name, args.0.len(), k.kernarg_size));
         }
-        let karg = self.fb + CTL_ARGS + self.args.len() as u64;
+        let karg = self.fb + self.args_at + self.args.len() as u64;
         let mut a = args.0;
         a.resize(ARG_SLOT, 0);
         self.args.extend_from_slice(&a);
@@ -144,6 +200,9 @@ impl Builder {
             ib.push(reg - SH_REG_START);
             ib.extend_from_slice(vals);
         };
+        if threads != self.threads {
+            set_sh(COMPUTE_NUM_THREAD_X, &[threads, 1, 1]);
+        }
         set_sh(COMPUTE_PGM_LO, &[(pgm >> 8) as u32, (pgm >> 40) as u32]);
         set_sh(COMPUTE_PGM_RSRC1, &[k.rsrc1, rsrc2]);
         set_sh(COMPUTE_USER_DATA_0, &user);
@@ -154,6 +213,7 @@ impl Builder {
         // scalari (indirizzo uguale per tutto il gruppo) vede i dati del lancio precedente.
         self.ib.extend_from_slice(&[pkt3(PKT3_EVENT_WRITE, 0), 7 | (4 << 8)]);
         self.ib.extend_from_slice(&[pkt3(PKT3_ACQUIRE_MEM, 5), (1 << 22) | (1 << 27), 0xffff_ffff, 0xff, 0, 0, 0x0a]);
+        self.threads = threads;
         self.calls += 1;
         Ok(())
     }
@@ -342,6 +402,10 @@ pub static MAX_GPUS: core::sync::atomic::AtomicUsize = core::sync::atomic::Atomi
 struct Part {
     card: usize,
     ib_dwords: u32,
+    /// Indirect buffer della domanda a blocchi: lunghezza intera e senza l'uscita (blocchi
+    /// che non chiedono i logit); 0 se non c'è.
+    ib_b: u32,
+    ib_b_nolog: u32,
     first: usize,
     last: usize,
 }
@@ -376,12 +440,14 @@ fn assign(
     out_w: u64,
     embed: Option<u64>,
     max_layers: usize,
+    ws: u64,
 ) -> Option<(usize, Vec<(usize, usize, usize)>)> {
     let n = layers.len();
     let mut idx = n;
     let mut parts = Vec::new();
     for (ci, &(card, avail)) in cards.iter().enumerate().rev() {
-        let mut budget = avail.saturating_sub(ctx * head_dim * 4 + (1 << 20));
+        // Tabella RoPE, buffer della domanda a blocchi (`ws`) e margine.
+        let mut budget = avail.saturating_sub(ctx * head_dim * 4 + ws + (1 << 20));
         if ci + 1 == cards.len() {
             budget = budget.checked_sub(out_w + 4096)?;
         }
@@ -415,8 +481,36 @@ fn assign(
     Some((idx, parts))
 }
 
+/// Il modello permette la domanda a blocchi sulla GPU AMD? Altrimenti il motivo.
+fn block_check(m: &Model) -> Result<(), String> {
+    let c = &m.cfg;
+    if c.n_head_kv == 0 || c.n_head % c.n_head_kv != 0 || c.n_head / c.n_head_kv > 8 {
+        return Err(format!("{} teste di Q per testa KV: la domanda a blocchi ne gestisce al massimo 8", c.n_head / c.n_head_kv.max(1)));
+    }
+    if c.head_dim != 128 {
+        return Err(format!("teste da {} valori: l'attenzione a blocchi è per teste da 128", c.head_dim));
+    }
+    if m.tok_embd.ty == GgmlType::F16 {
+        return Err(String::from("embedding F16"));
+    }
+    Ok(())
+}
+
+/// Byte nella VRAM dei buffer della domanda a blocchi (una riga per token), 0 se non c'è.
+fn block_ws(m: &Model) -> u64 {
+    if block_check(m).is_err() {
+        return 0;
+    }
+    let c = &m.cfg;
+    let q_dim = c.n_head * c.head_dim;
+    let kv_dim = c.n_head_kv * c.head_dim;
+    let row = 2 * c.n_embd + c.n_embd.max(q_dim) + 3 * q_dim + 2 * kv_dim + 2 * c.n_ff;
+    (NB * row * 4 + 10 * 256) as u64
+}
+
 fn plan(m: &Model, ctx: usize, exact: bool, cards: &[(usize, u64)]) -> Result<Plan, String> {
     let c = &m.cfg;
+    let ws = block_ws(m);
     let n = c.n_layer;
     let tied = m.output.data.as_ptr() == m.tok_embd.data.as_ptr();
     let out_w = vram_size(&m.output);
@@ -449,7 +543,7 @@ fn plan(m: &Model, ctx: usize, exact: bool, cards: &[(usize, u64)]) -> Result<Pl
                     if embd == 0 {
                         continue;
                     }
-                    if let Some((0, parts)) = assign(&cards[..k], &layers, cx as u64, kv_dim, hd, out_w, Some(e), n) {
+                    if let Some((0, parts)) = assign(&cards[..k], &layers, cx as u64, kv_dim, hd, out_w, Some(e), n, ws) {
                         return Ok(Plan { ctx: cx, cpu_embed: false, parts });
                     }
                 }
@@ -459,7 +553,7 @@ fn plan(m: &Model, ctx: usize, exact: bool, cards: &[(usize, u64)]) -> Result<Pl
     // 2) Altrimenti la CPU fa l'embedding e i primi strati, le schede gli ultimi, con al
     //    massimo 8192 posizioni (più strati sulle schede) salvo un contesto chiesto.
     let want_ctx = if exact { want_ctx } else { want_ctx.min(8192) };
-    match assign(cards, &layers, want_ctx as u64, kv_dim, hd, out_w, None, max_layers) {
+    match assign(cards, &layers, want_ctx as u64, kv_dim, hd, out_w, None, max_layers, ws) {
         Some((first, parts)) if first < n => Ok(Plan { ctx: want_ctx, cpu_embed: true, parts }),
         _ => Err(String::from("il modello non entra nella VRAM nemmeno in parte")),
     }
@@ -474,7 +568,7 @@ pub fn load(m: &Model, ctx: usize, exact: bool) -> Result<GpuModel, String> {
     check_dims(m)?;
     let cards = cards_ready()?;
     let p = plan(m, ctx, exact, &cards)?;
-    load_plan(m, p, true, t0)
+    load_plan(m, p, true, t0, block_check(m))
 }
 
 /// Solo strati, senza uscita, per una GPU di un'altra marca che fa gli strati successivi e
@@ -491,10 +585,10 @@ pub fn load_layers(m: &Model, ctx: usize, end: usize) -> Result<GpuModel, String
     let (kv_dim, hd) = ((c.n_head_kv * c.head_dim) as u64, c.head_dim as u64);
     let ctx = ctx / 256 * 256;
     let embd = vram_size(&m.tok_embd);
-    let with_embed = if embd > 0 { assign(&cards, &layers, ctx as u64, kv_dim, hd, 0, Some(embd), end) } else { None };
+    let with_embed = if embd > 0 { assign(&cards, &layers, ctx as u64, kv_dim, hd, 0, Some(embd), end, 0) } else { None };
     let mut p = match with_embed {
         Some((0, parts)) => Plan { ctx, cpu_embed: false, parts },
-        _ => match assign(&cards, &layers, ctx as u64, kv_dim, hd, 0, None, end) {
+        _ => match assign(&cards, &layers, ctx as u64, kv_dim, hd, 0, None, end, 0) {
             Some((first, parts)) if first < end => Plan { ctx, cpu_embed: true, parts },
             _ => return Err(String::from("nessuno strato entra nelle schede AMD")),
         },
@@ -505,7 +599,8 @@ pub fn load_layers(m: &Model, ctx: usize, end: usize) -> Result<GpuModel, String
     if p.parts.is_empty() {
         return Err(String::from("nessuno strato entra nelle schede AMD"));
     }
-    load_plan(m, p, false, t0)
+    // Con la NVIDIA dopo, la domanda va un token alla volta (niente blocchi qui).
+    load_plan(m, p, false, t0, Err(String::from("modello diviso con la GPU NVIDIA")))
 }
 
 fn check_dims(m: &Model) -> Result<(), String> {
@@ -545,7 +640,7 @@ fn cards_ready() -> Result<Vec<(usize, u64)>, String> {
 
 /// Carica i pesi secondo la divisione `p`; con `logits` l'ultima scheda fa l'uscita,
 /// altrimenti lascia lo stato residuo nella RAM di sistema.
-fn load_plan(m: &Model, p: Plan, logits_out: bool, t0: u64) -> Result<GpuModel, String> {
+fn load_plan(m: &Model, p: Plan, logits_out: bool, t0: u64, block: Result<(), String>) -> Result<GpuModel, String> {
     let c = &m.cfg;
     let n = c.n_layer;
     let staging = crate::phys::alloc(STAGING, 2 << 20, Some(AGP_END)).ok_or("RAM per il buffer di appoggio non disponibile")?;
@@ -563,6 +658,16 @@ fn load_plan(m: &Model, p: Plan, logits_out: bool, t0: u64) -> Result<GpuModel, 
     };
     // Le schede scrivono e leggono lo stato senza avvisare le cache della CPU.
     crate::arch::cpu::clflush_range(sys_x, x_len);
+    // Stati residui dei token di un blocco (dalla CPU o fra una scheda e l'altra).
+    let xb_len = (NB as u64 * c.n_embd as u64 * 4).div_ceil(4096) * 4096;
+    let block = block.and_then(|_| crate::phys::alloc(xb_len, 4096, Some(AGP_END)).ok_or_else(|| String::from("RAM per gli stati del blocco non disponibile")));
+    let (sys_xb, batch_note) = match block {
+        Ok(a) => {
+            crate::arch::cpu::clflush_range(a, xb_len);
+            (a, String::new())
+        }
+        Err(e) => (0, e),
+    };
     let mut g = GpuModel {
         parts: Vec::new(),
         logits,
@@ -576,6 +681,8 @@ fn load_plan(m: &Model, p: Plan, logits_out: bool, t0: u64) -> Result<GpuModel, 
         vram_bytes: 0,
         upload_ms: 0,
         dispatches: 0,
+        sys_xb,
+        batch_note,
     };
     let last = p.parts.len() - 1;
     for (pi, &(card, first, end)) in p.parts.iter().enumerate() {
@@ -584,15 +691,15 @@ fn load_plan(m: &Model, p: Plan, logits_out: bool, t0: u64) -> Result<GpuModel, 
             let mut alloc = Alloc { next: VRAM_BASE, end: vram_end };
             let input = if pi == 0 && !p.cpu_embed { None } else { Some(sys_x) };
             let out = if pi == last && logits_out { Out::Logits(logits) } else { Out::State(sys_x) };
-            let r = build(m, p.ctx, &t, &mut alloc, staging, first, end, input, out);
+            let r = build(m, p.ctx, &t, &mut alloc, staging, first, end, input, out, sys_xb);
             MODEL_VRAM[card].store(alloc.next - VRAM_BASE, core::sync::atomic::Ordering::Relaxed);
             g.vram_bytes += alloc.next - VRAM_BASE;
             r
         });
         match res {
-            Ok((ib_dwords, calls)) => {
+            Ok((ib_dwords, calls, (ib_b, ib_b_nolog))) => {
                 g.dispatches += calls;
-                g.parts.push(Part { card, ib_dwords, first, last: end });
+                g.parts.push(Part { card, ib_dwords, ib_b, ib_b_nolog, first, last: end });
             }
             Err(e) => {
                 crate::phys::free(staging, STAGING);
@@ -606,6 +713,25 @@ fn load_plan(m: &Model, p: Plan, logits_out: bool, t0: u64) -> Result<GpuModel, 
     Ok(g)
 }
 
+/// Buffer della domanda a blocchi nella VRAM, disposti per dimensione (valore i del token t
+/// in i · NB + t), tranne `qr` (Q dopo la RoPE, una riga per token, per l'attenzione).
+struct BlockBufs {
+    x: u64,
+    xb: u64,
+    xb2: u64,
+    q: u64,
+    qr: u64,
+    k: u64,
+    v: u64,
+    att: u64,
+    hb: u64,
+    hb2: u64,
+}
+
+/// Carica pesi e tabelle degli strati `first..last` nella VRAM della scheda e scrive gli
+/// indirect buffer: quello di un token e, se `sys_xb` non è 0, quello della domanda a
+/// blocchi. Restituisce le dword dell'indirect buffer di un token, i lanci per token e le
+/// lunghezze di quello a blocchi (intero, senza l'uscita).
 #[allow(clippy::too_many_arguments)]
 fn build(
     m: &Model,
@@ -617,7 +743,8 @@ fn build(
     last: usize,
     sys_x: Option<u64>,
     out: Out,
-) -> Result<(u32, usize), String> {
+    sys_xb: u64,
+) -> Result<(u32, usize, (u32, u32)), String> {
     let c = &m.cfg;
     let mut up = Uploader { t, staging, bytes: 0 };
     let fb = t.fb_base;
@@ -638,7 +765,24 @@ fn build(
     let part_ms = buf(c.n_head * nch * 2)?;
     let hb = buf(c.n_ff)?;
     let hb2 = buf(c.n_ff)?;
+    let bk = if sys_xb != 0 {
+        Some(BlockBufs {
+            x: buf(NB * c.n_embd)?,
+            xb: buf(NB * c.n_embd.max(q_dim))?,
+            xb2: buf(NB * c.n_embd)?,
+            q: buf(NB * q_dim)?,
+            qr: buf(NB * q_dim)?,
+            k: buf(NB * kv_dim)?,
+            v: buf(NB * kv_dim)?,
+            att: buf(NB * q_dim)?,
+            hb: buf(NB * c.n_ff)?,
+            hb2: buf(NB * c.n_ff)?,
+        })
+    } else {
+        None
+    };
     let rope = alloc.take((ctx * c.head_dim * 4) as u64)?;
+    // Cache in half per testa KV: (testa · ctx + posizione) · head_dim (vedi qk_rope).
     let kv_layer = (ctx * kv_dim * 2) as u64;
     let gpu_layers = (last - first) as u64;
     let kc = alloc.take(kv_layer * gpu_layers)?;
@@ -670,20 +814,11 @@ fn build(
     };
     let out_norm = if output.is_some() { vec_f32(alloc, &mut up, &m.out_norm)? } else { 0 };
 
-    let mut b = Builder { fb, ib: Vec::new(), args: Vec::new(), calls: 0 };
-    let set_sh = |ib: &mut Vec<u32>, reg: u32, vals: &[u32]| {
-        ib.push(pkt3(PKT3_SET_SH_REG, vals.len() as u32));
-        ib.push(reg - SH_REG_START);
-        ib.extend_from_slice(vals);
-    };
-    set_sh(&mut b.ib, COMPUTE_START_X, &[0, 0, 0]);
-    set_sh(&mut b.ib, COMPUTE_NUM_THREAD_X, &[256, 1, 1]);
-    set_sh(&mut b.ib, COMPUTE_RESOURCE_LIMITS, &[0]);
-    set_sh(&mut b.ib, COMPUTE_STATIC_THREAD_MGMT_SE0, &[0xffff_ffff, 0xffff_ffff]);
-    set_sh(&mut b.ib, COMPUTE_TMPRING_SIZE, &[0]);
-    set_sh(&mut b.ib, COMPUTE_STATIC_THREAD_MGMT_SE2, &[0xffff_ffff, 0xffff_ffff]);
+    let mut b = Builder::new(fb, CTL_ARGS);
+    let mut bb = Builder::new(fb, CTL_ARGS_B);
     let a = |off: u64| fb + off;
     let params = a(CTL_PARAMS);
+    let pb = a(CTL_PARAMS_B);
     let matvec = |b: &mut Builder, w: &Q8, src: u64, dst_addr: u64| -> Result<(), String> {
         match w.kind {
             Kind::Q8 => b.call(
@@ -710,6 +845,27 @@ fn build(
             }
         }
     };
+    // Prodotto a blocchi: 64 righe e TT token per gruppo. Variante a 8 wave (colonne divise
+    // in 8, gruppi da 512 thread) con poche righe e per Q8_0 e F16 (passo matmul-b sulla RX
+    // 580: Q4_K 1024 righe 1,1 → 1,7 TFLOPS, Q8_0 1,0 → 1,8, F16 0,7 → 1,2; da 4096 righe
+    // Q4_K e Q6_K uguali).
+    let matmul = |b: &mut Builder, w: &Q8, src: u64, dst: u64| -> Result<(), String> {
+        let ngr = w.rows.div_ceil(64);
+        let groups = ngr * (NB / TT) as u32;
+        let args = match w.kind {
+            Kind::Q8 => Args::new().ptr(a(w.qs)).ptr(a(w.sc)),
+            _ => Args::new().ptr(a(w.qs)),
+        };
+        let name = match w.kind {
+            Kind::Q8 => "matmul_q8_0r_b",
+            Kind::Q4K => "matmul_q4_k_b",
+            Kind::Q6K => "matmul_q6_k_b",
+            Kind::F16 => "matmul_f16_b",
+        };
+        let wide = matches!(w.kind, Kind::Q8 | Kind::F16) || w.rows < 4096;
+        let args = args.ptr(a(src)).ptr(a(dst)).u(w.rows).u(w.cols).u(ngr).ptr(pb);
+        if wide { b.call_t(&format!("{}8", name), args, groups, 512) } else { b.call(name, args, groups) }
+    };
     let g256 = |n: usize| (n as u32).div_ceil(256);
     match (tok, sys_x) {
         (Some(tok), _) => match tok.kind {
@@ -722,6 +878,25 @@ fn build(
         (None, Some(sx)) => b.call("copia", Args::new().ptr(sx).ptr(a(x)).u((c.n_embd / 4) as u32), g256(c.n_embd / 4))?,
         (None, None) => return Err(String::from("né embedding né stato dalla CPU")),
     }
+    if let Some(bk) = &bk {
+        let groups = (NB * c.n_embd / 256) as u32;
+        match (tok, sys_x) {
+            (Some(tok), _) => match tok.kind {
+                Kind::Q8 => bb.call("embed_q8_0r_b", Args::new().ptr(a(tok.qs)).ptr(a(tok.sc)).ptr(a(bk.x)).ptr(pb).u(c.n_embd as u32), groups)?,
+                Kind::Q4K => bb.call("embed_q4_k_b", Args::new().ptr(a(tok.qs)).ptr(a(bk.x)).ptr(pb).u(c.n_embd as u32), groups)?,
+                Kind::Q6K => bb.call("embed_q6_k_b", Args::new().ptr(a(tok.qs)).ptr(a(bk.x)).ptr(pb).u(c.n_embd as u32), groups)?,
+                Kind::F16 => return Err(String::from("embedding F16 sulla GPU non ancora supportato")),
+            },
+            // Stati dei token del blocco dalla CPU o dalla scheda precedente.
+            _ => bb.call("copia", Args::new().ptr(sys_xb).ptr(a(bk.x)).u((NB * c.n_embd / 4) as u32), g256(NB * c.n_embd / 4))?,
+        }
+    }
+    let attn_b = match c.n_head / c.n_head_kv.max(1) {
+        0..=2 => "attn_b_g2",
+        3..=4 => "attn_b_g4",
+        _ => "attn_b_g8",
+    };
+    let scale = 1.0 / libm_sqrt(c.head_dim as f32);
     for (l, layer) in m.layers.iter().enumerate().take(last).skip(first) {
         let wq = up.matrix(alloc, &layer.wq)?;
         let wk = up.matrix(alloc, &layer.wk)?;
@@ -740,18 +915,21 @@ fn build(
             Some(v) => a(vec_f32(alloc, &mut up, v)?),
             None => 0,
         };
+        // Bias di Q, K, V (Qwen2/Qwen2.5).
+        let mut biases = Vec::new();
+        for (dst, dst_b, bias) in [(q, 0usize, &layer.q_bias), (k, 1, &layer.k_bias), (v, 2, &layer.v_bias)] {
+            if let Some(bv) = bias {
+                biases.push((dst, dst_b, vec_f32(alloc, &mut up, bv)?, bv.len()));
+            }
+        }
         let gl = (l - first) as u64;
         let (kcl, vcl) = (a(kc + gl * kv_layer), a(vc + gl * kv_layer));
         b.call("rmsnorm", Args::new().ptr(a(x)).ptr(a(attn_norm)).ptr(a(xb)).u(c.n_embd as u32).f(c.rms_eps), 1)?;
         matvec(&mut b, &wq, xb, a(q))?;
         matvec(&mut b, &wk, xb, a(k))?;
         matvec(&mut b, &wv, xb, a(v))?;
-        // Bias di Q, K, V (Qwen2/Qwen2.5).
-        for (dst, bias) in [(q, &layer.q_bias), (k, &layer.k_bias), (v, &layer.v_bias)] {
-            if let Some(bv) = bias {
-                let at = vec_f32(alloc, &mut up, bv)?;
-                b.call("add", Args::new().ptr(a(dst)).ptr(a(at)).u(bv.len() as u32), g256(bv.len()))?;
-            }
+        for &(dst, _, at, len) in &biases {
+            b.call("add", Args::new().ptr(a(dst)).ptr(a(at)).u(len as u32), g256(len))?;
         }
         b.call(
             "qk_rope",
@@ -769,7 +947,8 @@ fn build(
                 .u(c.n_head_kv as u32)
                 .u(c.head_dim as u32)
                 .u((c.rope == Rope::Neox) as u32)
-                .f(c.rms_eps),
+                .f(c.rms_eps)
+                .u(ctx as u32),
             (c.n_head + c.n_head_kv) as u32,
         )?;
         b.call(
@@ -785,7 +964,7 @@ fn build(
                 .u(c.n_head_kv as u32)
                 .u(c.head_dim as u32)
                 .u(nch as u32)
-                .f(1.0 / libm_sqrt(c.head_dim as f32)),
+                .f(scale),
             (c.n_head * nch) as u32,
         )?;
         b.call(
@@ -801,25 +980,93 @@ fn build(
         b.call("swiglu", Args::new().ptr(a(hb)).ptr(a(hb2)).u(c.n_ff as u32), g256(c.n_ff))?;
         matvec(&mut b, &wd, hb, a(xb2))?;
         b.call("add", Args::new().ptr(a(x)).ptr(a(xb2)).u(c.n_embd as u32), g256(c.n_embd))?;
+
+        // Lo stesso strato per i token del blocco.
+        let Some(bk) = &bk else { continue };
+        let nbu = NB as u32;
+        bb.call("rmsnorm_b", Args::new().ptr(a(bk.x)).ptr(a(attn_norm)).ptr(a(bk.xb)).u(c.n_embd as u32).f(c.rms_eps), 1)?;
+        matmul(&mut bb, &wq, bk.xb, bk.q)?;
+        matmul(&mut bb, &wk, bk.xb, bk.k)?;
+        matmul(&mut bb, &wv, bk.xb, bk.v)?;
+        for &(_, which, at, len) in &biases {
+            let dst = [bk.q, bk.k, bk.v][which];
+            bb.call("add_bias_b", Args::new().ptr(a(dst)).ptr(a(at)).u((NB * len) as u32), g256(NB * len))?;
+        }
+        bb.call(
+            "qk_rope_b",
+            Args::new()
+                .ptr(a(bk.q))
+                .ptr(a(bk.k))
+                .ptr(a(bk.v))
+                .ptr(a(bk.qr))
+                .ptr(qn)
+                .ptr(kn)
+                .ptr(a(rope))
+                .ptr(kcl)
+                .ptr(vcl)
+                .ptr(pb)
+                .u(c.n_head as u32)
+                .u(c.n_head_kv as u32)
+                .u(c.head_dim as u32)
+                .u((c.rope == Rope::Neox) as u32)
+                .f(c.rms_eps)
+                .u(ctx as u32),
+            nbu * (c.n_head + c.n_head_kv) as u32,
+        )?;
+        bb.call(
+            attn_b,
+            Args::new()
+                .ptr(a(bk.qr))
+                .ptr(kcl)
+                .ptr(vcl)
+                .ptr(a(bk.att))
+                .ptr(pb)
+                .u(c.n_head as u32)
+                .u(c.n_head_kv as u32)
+                .f(scale)
+                .u(ctx as u32),
+            c.n_head_kv as u32 * nbu,
+        )?;
+        matmul(&mut bb, &wo, bk.att, bk.xb2)?;
+        bb.call("add", Args::new().ptr(a(bk.x)).ptr(a(bk.xb2)).u((NB * c.n_embd) as u32), g256(NB * c.n_embd))?;
+        bb.call("rmsnorm_b", Args::new().ptr(a(bk.x)).ptr(a(ffn_norm)).ptr(a(bk.xb)).u(c.n_embd as u32).f(c.rms_eps), 1)?;
+        matmul(&mut bb, &wg, bk.xb, bk.hb)?;
+        matmul(&mut bb, &wu, bk.xb, bk.hb2)?;
+        bb.call("swiglu", Args::new().ptr(a(bk.hb)).ptr(a(bk.hb2)).u((NB * c.n_ff) as u32), g256(NB * c.n_ff))?;
+        matmul(&mut bb, &wd, bk.hb, bk.xb2)?;
+        bb.call("add", Args::new().ptr(a(bk.x)).ptr(a(bk.xb2)).u((NB * c.n_embd) as u32), g256(NB * c.n_embd))?;
     }
+    let nolog = bb.ib.len() as u32;
     match (out, output) {
         (Out::Logits(logits), Some(output)) => {
             b.call("rmsnorm", Args::new().ptr(a(x)).ptr(a(out_norm)).ptr(a(xb)).u(c.n_embd as u32).f(c.rms_eps), 1)?;
             // I logit vanno direttamente nella RAM di sistema (indirizzo fisico = indirizzo GPU).
             matvec(&mut b, &output, xb, logits)?;
+            if let Some(bk) = &bk {
+                // Solo l'ultimo token del blocco (p[2]).
+                bb.call("rmsnorm_last", Args::new().ptr(a(bk.x)).ptr(a(out_norm)).ptr(a(xb)).u(c.n_embd as u32).f(c.rms_eps).ptr(pb), 1)?;
+                matvec(&mut bb, &output, xb, logits)?;
+            }
         }
         // Stato residuo nella RAM di sistema per la scheda successiva.
-        (Out::State(sx), _) => b.call("copia", Args::new().ptr(a(x)).ptr(sx).u((c.n_embd / 4) as u32), g256(c.n_embd / 4))?,
+        (Out::State(sx), _) => {
+            b.call("copia", Args::new().ptr(a(x)).ptr(sx).u((c.n_embd / 4) as u32), g256(c.n_embd / 4))?;
+            if let Some(bk) = &bk {
+                bb.call("copia", Args::new().ptr(a(bk.x)).ptr(sys_xb).u((NB * c.n_embd / 4) as u32), g256(NB * c.n_embd / 4))?;
+            }
+        }
         (Out::Logits(_), None) => return Err(String::from("uscita mancante")),
     }
-    if b.ib.len() as u64 * 4 > CTL_IB_MAX || b.args.len() as u64 > CTL_ARGS_MAX {
-        return Err(String::from("troppi lanci per la zona di controllo"));
-    }
     vram_write(t, CTL_PROG, cl_code());
-    vram_write(t, CTL_ARGS, &b.args);
-    let ib_bytes: Vec<u8> = b.ib.iter().flat_map(|w| w.to_le_bytes()).collect();
-    vram_write(t, CTL_IB, &ib_bytes);
-    Ok((b.ib.len() as u32, b.calls))
+    b.write(t, CTL_IB)?;
+    let blk = if bk.is_some() {
+        bb.write(t, CTL_IB_B)?;
+        let full = bb.ib.len() as u32;
+        (full, if matches!(out, Out::State(_)) { full } else { nolog })
+    } else {
+        (0, 0)
+    };
+    Ok((b.ib.len() as u32, b.calls, blk))
 }
 
 fn libm_sqrt(x: f32) -> f32 {
@@ -892,19 +1139,96 @@ impl GpuModel {
         Ok(unsafe { core::slice::from_raw_parts(self.sys_x as *const f32, self.n_embd) })
     }
 
-    /// Le parti di tutte le schede, una dopo l'altra.
-    fn run(&self, token: u32, pos: usize) -> Result<(), String> {
-        if pos >= self.ctx {
+    /// Token per blocco della domanda a blocchi (0 se non c'è).
+    pub fn batch_size(&self) -> usize {
+        if self.sys_xb != 0 { NB } else { 0 }
+    }
+
+    /// Domanda a blocchi: elabora `tokens` (da 1 a NB) alle posizioni da `pos0` con un lancio
+    /// dell'indirect buffer a blocchi per scheda e ne scrive K e V nella cache; con `logits`
+    /// restituisce i logit dell'ultimo token.
+    pub fn forward_batch(&self, tokens: &[u32], pos0: usize, logits: bool) -> Result<Option<&[f32]>, String> {
+        if self.cpu_embed {
+            return Err(String::from("modello diviso: servono gli stati residui della CPU (forward_batch_x)"));
+        }
+        self.run_batch(tokens.len(), tokens, pos0, logits)
+    }
+
+    /// Come `forward_batch`, a partire dagli stati residui dei token calcolati dalla CPU
+    /// (n × n_embd): solo per i modelli divisi con la CPU.
+    pub fn forward_batch_x(&self, vecs: &[f32], pos0: usize, logits: bool) -> Result<Option<&[f32]>, String> {
+        if !self.cpu_embed {
+            return Err(String::from("embedding sulla GPU AMD: vettori d'ingresso non gestiti"));
+        }
+        let n = vecs.len() / self.n_embd;
+        if n == 0 || n > NB || vecs.len() != n * self.n_embd || self.sys_xb == 0 {
+            return Err(String::from("vettori del blocco non validi"));
+        }
+        // Nella disposizione per dimensione dei programmi a blocchi (valore i del token t in i · NB + t).
+        let dst = unsafe { core::slice::from_raw_parts_mut(self.sys_xb as *mut f32, NB * self.n_embd) };
+        for (t, row) in vecs.chunks(self.n_embd).enumerate() {
+            for (i, &v) in row.iter().enumerate() {
+                dst[i * NB + t] = v;
+            }
+        }
+        crate::arch::cpu::clflush_range(self.sys_xb, (NB * self.n_embd * 4) as u64);
+        self.run_batch(n, &[], pos0, logits)
+    }
+
+    fn run_batch(&self, n: usize, tokens: &[u32], pos0: usize, logits: bool) -> Result<Option<&[f32]>, String> {
+        if self.sys_xb == 0 {
+            return Err(format!("domanda a blocchi non disponibile: {}", self.batch_note));
+        }
+        if n == 0 || n > NB {
+            return Err(String::from("blocco vuoto o troppo lungo"));
+        }
+        if pos0 + n > self.ctx {
             return Err(String::from("contesto pieno"));
         }
-        // Durante una generazione lunga il ciclo principale è fermo: ventola e
-        // protezione termica da qui, una volta al secondo.
+        let mut prm = alloc::vec![0u32; 4 + NB];
+        prm[0] = pos0 as u32;
+        prm[1] = n as u32;
+        prm[2] = n as u32 - 1;
+        prm[4..4 + tokens.len()].copy_from_slice(tokens);
+        let bytes: Vec<u8> = prm.iter().flat_map(|w| w.to_le_bytes()).collect();
+        self.tick();
+        let saved = *SH_MEM.lock();
+        *SH_MEM.lock() = ((1 << 5) | (1 << 8) | (3 << 3), saved.1);
+        let last = self.parts.len() - 1;
+        let res = self.parts.iter().enumerate().try_for_each(|(i, p)| {
+            let t = target_of(p.card)?;
+            vram_write(&t, CTL_PARAMS_B, &bytes);
+            let len = if i == last && !logits { p.ib_b_nolog } else { p.ib_b };
+            let ib = t.fb_base + CTL_IB_B;
+            let body = [pkt3(PKT3_INDIRECT_BUFFER, 2), ib as u32 & !3, (ib >> 32) as u32 & 0xffff, (1 << 23) | len];
+            run_ring(&t, &body, t.fb_base + CTL_PROG).map(|_| ())
+        });
+        *SH_MEM.lock() = saved;
+        res?;
+        if !logits {
+            return Ok(None);
+        }
+        crate::arch::cpu::clflush_range(self.logits, self.n_vocab as u64 * 4);
+        Ok(Some(unsafe { core::slice::from_raw_parts(self.logits as *const f32, self.n_vocab) }))
+    }
+
+    /// Durante una generazione lunga il ciclo principale è fermo: ventola e protezione
+    /// termica da qui, una volta al secondo.
+    fn tick(&self) {
         let now = crate::arch::cpu::rdtsc();
         let last = LAST_TICK.load(core::sync::atomic::Ordering::Relaxed);
         if crate::arch::cpu::elapsed_us(last) >= 1_000_000 || last == 0 {
             LAST_TICK.store(now, core::sync::atomic::Ordering::Relaxed);
             tick();
         }
+    }
+
+    /// Le parti di tutte le schede, una dopo l'altra.
+    fn run(&self, token: u32, pos: usize) -> Result<(), String> {
+        if pos >= self.ctx {
+            return Err(String::from("contesto pieno"));
+        }
+        self.tick();
         // Cache NC della GPU per tutto il passo (UC rallenta i prodotti del 30%).
         let saved = *SH_MEM.lock();
         *SH_MEM.lock() = ((1 << 5) | (1 << 8) | (3 << 3), saved.1);

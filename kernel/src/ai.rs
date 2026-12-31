@@ -344,7 +344,7 @@ impl Gpu {
     /// Perché la domanda a blocchi non c'è.
     fn batch_note(&self) -> String {
         match self {
-            Gpu::Amd(_) => String::from("solo sulla GPU NVIDIA"),
+            Gpu::Amd(g) => g.batch_note.clone(),
             Gpu::Nvidia(g) => g.batch_note.clone(),
             Gpu::Mixed { .. } => String::from("solo con il modello tutto sulla GPU NVIDIA"),
         }
@@ -353,20 +353,23 @@ impl Gpu {
     fn batch(&self) -> usize {
         match self {
             Gpu::Nvidia(g) => g.batch_size(),
-            _ => 0,
+            Gpu::Amd(g) => g.batch_size(),
+            Gpu::Mixed { .. } => 0,
         }
     }
     fn forward_batch(&self, t: &[u32], pos: usize, logits: bool) -> Result<Option<&[f32]>, String> {
         match self {
             Gpu::Nvidia(g) => g.forward_batch(t, pos, logits),
-            _ => Err(String::from("domanda a blocchi non disponibile")),
+            Gpu::Amd(g) => g.forward_batch(t, pos, logits),
+            Gpu::Mixed { .. } => Err(String::from("domanda a blocchi non disponibile")),
         }
     }
     /// Blocco con i vettori d'ingresso già pronti (n × n_embd).
     fn forward_batch_x(&self, v: &[f32], pos: usize, logits: bool) -> Result<Option<&[f32]>, String> {
         match self {
             Gpu::Nvidia(g) => g.forward_batch_x(v, pos, logits),
-            _ => Err(String::from("domanda a blocchi non disponibile")),
+            Gpu::Amd(g) => g.forward_batch_x(v, pos, logits),
+            Gpu::Mixed { .. } => Err(String::from("domanda a blocchi non disponibile")),
         }
     }
 }
