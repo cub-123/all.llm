@@ -55,8 +55,9 @@ hardware:
 |---|---|---|---|
 | RTX 4090 (Ada) | Qwen4-35B-A3B Q4_K_S | 110 tokens/s | 2315 tokens/s (556 tokens), 1899 (13 000), 1252 (50 000) |
 | RTX 4090 | Muse-Glimmer 1.5 30B INT4 | 50 tokens/s | 907 tokens/s (512 tokens) |
+| RTX 4090 | Muse-Glimmer 1.5 30B Q4_K_M, 902 144-token context | 46 tokens/s; 29 at 524 288 tokens deep, 23 at 901 888 | 850 tokens/s (one 64-token block); 273 190 tokens in 403 s |
 | RTX 4090 | qwen3:32b Q4_K_M | 39.8 tokens/s | 531 tokens/s |
-| RTX 4090 | Qwen3-8B Q4_K_M | 145 tokens/s | |
+| RTX 4090 | Qwen3-8B Q4_K_M | 145 tokens/s | 2995 tokens/s (512 tokens) |
 | RTX 5080 Laptop (Blackwell) | Qwen3-8B Q4_K_M | 105 tokens/s | 993 tokens/s |
 | RTX 5080 Laptop | qwen3:14b | 57.4 tokens/s | |
 | Radeon RX 580 (Polaris) | Qwen3-8B Q4_K_M | 28.5 tokens/s | |

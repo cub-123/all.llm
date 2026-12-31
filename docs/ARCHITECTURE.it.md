@@ -221,10 +221,10 @@ niente driver Linux o CUDA, non niente firmware.
   barriere fra lanci dipendenti) si prepara una volta al caricamento; per ogni token la CPU
   scrive solo posizione e token. I prodotti nei formati K quantizzano le attivazioni in Q8_K e
   usano gli stessi prodotti interi della CPU.
-- Le domande si elaborano a blocchi (32 token per i modelli densi) con una seconda lista di
-  lanci: prodotti con le unità tensoriali (matrici cooperative di Vulkan che NAK compila in
-  istruzioni MMA int8 e f16), attenzione in stile FlashAttention-2, colonne divise fra più
-  gruppi quando una matrice ha poche righe.
+- Le domande si elaborano a blocchi (64 token per i modelli densi: i pesi si leggono una volta
+  per blocco) con una seconda lista di lanci: prodotti con le unità tensoriali (matrici
+  cooperative di Vulkan che NAK compila in istruzioni MMA int8 e f16), attenzione in stile
+  FlashAttention-2, colonne divise fra più gruppi quando una matrice ha poche righe.
 - Contesti lunghi: cache KV a 8 bit (int8 con una scala f32 ogni 32 valori), anelli per gli
   strati a finestra, risultati parziali dell'attenzione in un numero fisso di posti per testa,
   così la loro dimensione non cresce con il contesto: Muse-Glimmer gira a 1 048 576 token in
