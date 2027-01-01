@@ -48,6 +48,10 @@ struct Q8 {
     sc: u64,
     rows: u32,
     cols: u32,
+    /// Passo delle righe in blocchi da 16 byte (righe allungate di `row_pad`).
+    rs: u32,
+    /// Passo delle righe delle scale di Q8_0 in float.
+    ss: u32,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -62,14 +66,30 @@ enum Kind {
     F16,
 }
 
+/// Byte in più per riga dei pesi e delle scale (Q8_0). Con un passo potenza di due (Q8_0 e F16
+/// da 4096 colonne: 4096 e 8192 byte) o vicino (Q6_K: 3584) le righe lette insieme dai thread
+/// vicini finiscono su pochi canali della memoria: passo `matmul-b` sulla RX 580, prodotti a
+/// blocchi F16 1,16 → 2,52 TFLOPS con 16 byte, Q6_K 1,78 → 2,22 con 64, Q8_0 1,88 → 2,08 con
+/// 64; Q4_K (2304 byte) invariato.
+fn row_pad(ty: GgmlType) -> (usize, usize) {
+    match ty {
+        GgmlType::Q8_0 => (64, 16),
+        GgmlType::Q6K => (64, 0),
+        GgmlType::F16 => (16, 0),
+        _ => (0, 0),
+    }
+}
+
 /// Byte nella VRAM di una matrice del modello (per decidere il contesto).
 fn vram_size(t: &Tensor) -> u64 {
     let n = (t.rows * t.cols) as u64;
+    let (pad, spad) = row_pad(t.ty);
+    let extra = t.rows as u64 * (pad + spad) as u64;
     match t.ty {
-        GgmlType::Q8_0 => n + n / 8,
+        GgmlType::Q8_0 => n + n / 8 + extra,
         GgmlType::Q4K => n / 256 * 144,
-        GgmlType::Q6K => n / 256 * 224,
-        GgmlType::F16 if t.cols % 8 == 0 => n * 2,
+        GgmlType::Q6K => n / 256 * 224 + extra,
+        GgmlType::F16 if t.cols % 8 == 0 => n * 2 + extra,
         _ => 0,
     }
 }
@@ -278,14 +298,14 @@ impl Uploader<'_> {
         match t.ty {
             GgmlType::Q8_0 => self.q8(alloc, t),
             GgmlType::Q4K => self.raw(alloc, t, Kind::Q4K),
-            GgmlType::F16 if t.cols % 8 == 0 => self.raw(alloc, t, Kind::F16),
+            GgmlType::F16 if t.cols % 8 == 0 => self.f16(alloc, t),
             GgmlType::Q6K => self.q6k(alloc, t),
             other => Err(format!("formato {:?} non ancora supportato sulla GPU (Q8_0, Q4_K, Q6_K, F16)", other)),
         }
     }
 
-    /// Q4_K (blocchi da 144 byte) e F16: già allineati a 16, la GPU li copia
-    /// direttamente dal file nella RAM, senza appoggio.
+    /// Q4_K (blocchi da 144 byte): già allineati a 16, la GPU li copia direttamente dal file
+    /// nella RAM, senza appoggio.
     fn raw(&mut self, alloc: &mut Alloc, t: &Tensor, kind: Kind) -> Result<Q8, String> {
         let len = t.data.len() as u64;
         let at = alloc.take(len + 256)?;
@@ -305,60 +325,102 @@ impl Uploader<'_> {
             }
             self.bytes += len;
         }
-        Ok(Q8 { kind, qs: at, sc: 0, rows: t.rows as u32, cols: t.cols as u32 })
+        let rs = (len / t.rows as u64 / 16) as u32;
+        Ok(Q8 { kind, qs: at, sc: 0, rows: t.rows as u32, cols: t.cols as u32, rs, ss: 0 })
     }
 
-    /// Q6_K: blocchi da 210 byte allargati a 224 (letture allineate a 16).
-    fn q6k(&mut self, alloc: &mut Alloc, t: &Tensor) -> Result<Q8, String> {
-        let blocks = t.data.len() / 210;
-        let at = alloc.take(blocks as u64 * 224 + 256)?;
-        let per = STAGING as usize / 224;
-        let mut b0 = 0;
-        while b0 < blocks {
-            let n = per.min(blocks - b0);
+    /// F16: righe di half allungate di `row_pad` byte, attraverso il buffer di appoggio.
+    fn f16(&mut self, alloc: &mut Alloc, t: &Tensor) -> Result<Q8, String> {
+        let row = t.cols * 2;
+        let stride = row + row_pad(GgmlType::F16).0;
+        let at = alloc.take((t.rows * stride) as u64 + 256)?;
+        let per = (STAGING as usize / stride).max(1);
+        let mut r0 = 0;
+        while r0 < t.rows {
+            let n = per.min(t.rows - r0);
             {
                 let st = self.stage();
                 for i in 0..n {
-                    st[i * 224..i * 224 + 210].copy_from_slice(&t.data[(b0 + i) * 210..(b0 + i + 1) * 210]);
-                    st[i * 224 + 210..i * 224 + 224].fill(0);
+                    st[i * stride..i * stride + row].copy_from_slice(&t.data[(r0 + i) * row..(r0 + i + 1) * row]);
+                    st[i * stride + row..(i + 1) * stride].fill(0);
                 }
             }
-            self.flush(at + (b0 * 224) as u64, n * 224)?;
-            b0 += n;
+            self.flush(at + (r0 * stride) as u64, n * stride)?;
+            r0 += n;
         }
-        Ok(Q8 { kind: Kind::Q6K, qs: at, sc: 0, rows: t.rows as u32, cols: t.cols as u32 })
+        Ok(Q8 { kind: Kind::F16, qs: at, sc: 0, rows: t.rows as u32, cols: t.cols as u32, rs: (stride / 16) as u32, ss: 0 })
     }
 
-    /// Q8_0 dal formato GGUF (blocchi da 34 byte) al formato riordinato.
+    /// Q6_K: blocchi da 210 byte allargati a 224 (letture allineate a 16), righe allungate di
+    /// `row_pad` byte.
+    fn q6k(&mut self, alloc: &mut Alloc, t: &Tensor) -> Result<Q8, String> {
+        let nb = t.cols / 256;
+        let row = nb * 224;
+        let stride = row + row_pad(GgmlType::Q6K).0;
+        let at = alloc.take((t.rows * stride) as u64 + 256)?;
+        let per = (STAGING as usize / stride).max(1);
+        let mut r0 = 0;
+        while r0 < t.rows {
+            let n = per.min(t.rows - r0);
+            {
+                let st = self.stage();
+                for i in 0..n {
+                    let dst = &mut st[i * stride..(i + 1) * stride];
+                    dst.fill(0);
+                    for b in 0..nb {
+                        let src = ((r0 + i) * nb + b) * 210;
+                        dst[b * 224..b * 224 + 210].copy_from_slice(&t.data[src..src + 210]);
+                    }
+                }
+            }
+            self.flush(at + (r0 * stride) as u64, n * stride)?;
+            r0 += n;
+        }
+        Ok(Q8 { kind: Kind::Q6K, qs: at, sc: 0, rows: t.rows as u32, cols: t.cols as u32, rs: (stride / 16) as u32, ss: 0 })
+    }
+
+    /// Q8_0 dal formato GGUF (blocchi da 34 byte) al formato riordinato, righe dei valori e
+    /// delle scale allungate di `row_pad` byte.
     fn q8(&mut self, alloc: &mut Alloc, t: &Tensor) -> Result<Q8, String> {
         let (rows, cols) = (t.rows, t.cols);
         let nb = cols / 32;
-        let qs = alloc.take((rows * cols) as u64 + 256)?;
-        let sc = alloc.take((rows * nb * 4) as u64 + 256)?;
+        let (pad, spad) = row_pad(GgmlType::Q8_0);
+        let (qstride, sstride) = (cols + pad, nb * 4 + spad);
+        let qs = alloc.take((rows * qstride) as u64 + 256)?;
+        let sc = alloc.take((rows * sstride) as u64 + 256)?;
         let row_bytes = nb * 34;
-        let chunk = (STAGING as usize / cols).max(1);
+        let chunk = (STAGING as usize / qstride).max(1);
         let mut r0 = 0;
         while r0 < rows {
             let n = chunk.min(rows - r0);
-            let src = &t.data[r0 * row_bytes..(r0 + n) * row_bytes];
             {
                 let st = self.stage();
-                for (i, blk) in src.chunks(34).enumerate() {
-                    st[i * 32..i * 32 + 32].copy_from_slice(&blk[2..34]);
+                for i in 0..n {
+                    let dst = &mut st[i * qstride..(i + 1) * qstride];
+                    dst[cols..].fill(0);
+                    let src = &t.data[(r0 + i) * row_bytes..(r0 + i + 1) * row_bytes];
+                    for (j, blk) in src.chunks(34).enumerate() {
+                        dst[j * 32..j * 32 + 32].copy_from_slice(&blk[2..34]);
+                    }
                 }
             }
-            self.flush(qs + (r0 * cols) as u64, n * cols)?;
+            self.flush(qs + (r0 * qstride) as u64, n * qstride)?;
             {
                 let st = self.stage();
-                for (i, blk) in src.chunks(34).enumerate() {
-                    let d = allm_llm::quant::f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
-                    st[i * 4..i * 4 + 4].copy_from_slice(&d.to_le_bytes());
+                for i in 0..n {
+                    let dst = &mut st[i * sstride..(i + 1) * sstride];
+                    dst[nb * 4..].fill(0);
+                    let src = &t.data[(r0 + i) * row_bytes..(r0 + i + 1) * row_bytes];
+                    for (j, blk) in src.chunks(34).enumerate() {
+                        let d = allm_llm::quant::f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                        dst[j * 4..j * 4 + 4].copy_from_slice(&d.to_le_bytes());
+                    }
                 }
             }
-            self.flush(sc + (r0 * nb * 4) as u64, n * nb * 4)?;
+            self.flush(sc + (r0 * sstride) as u64, n * sstride)?;
             r0 += n;
         }
-        Ok(Q8 { kind: Kind::Q8, qs, sc, rows: rows as u32, cols: cols as u32 })
+        Ok(Q8 { kind: Kind::Q8, qs, sc, rows: rows as u32, cols: cols as u32, rs: (qstride / 16) as u32, ss: (sstride / 4) as u32 })
     }
 }
 
@@ -394,6 +456,14 @@ fn layer_size(l: &allm_llm::model::Layer) -> Option<u64> {
     let bias: usize = [&l.q_bias, &l.k_bias, &l.v_bias].iter().map(|b| b.as_ref().map_or(0, |v| v.len() + 16)).sum();
     Some(n + ((l.attn_norm.len() + l.ffn_norm.len() + bias) as u64 + 512) * 4 + 1024)
 }
+
+/// Attenzione di un token per testa KV (`attn_gqa_gN` + `attn_combine_s`: K e V letti una volta
+/// per le teste di Q della testa KV) invece che per testa di Q (`attn_part`); passi "gqa-0/1".
+pub static GQA: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+/// Posti (gruppi) per testa KV di attn_gqa: ogni posto fa i pezzi da 256 posizioni s, s + posti,
+/// ... (passo "gqa-posti-N").
+pub const GQA_SLOTS_DEFAULT: u32 = 32;
+pub static GQA_SLOTS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(GQA_SLOTS_DEFAULT);
 
 /// Limite di schede per l'inferenza nelle prove (0 = tutte quelle pronte), dal passo "schede-N".
 pub static MAX_GPUS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
@@ -765,6 +835,14 @@ fn build(
     let part_ms = buf(c.n_head * nch * 2)?;
     let hb = buf(c.n_ff)?;
     let hb2 = buf(c.n_ff)?;
+    // Attenzione di un token per testa KV (stesse condizioni dell'attenzione a blocchi).
+    let gqa_slots = GQA_SLOTS.load(core::sync::atomic::Ordering::Relaxed).max(1);
+    let gqa = GQA.load(core::sync::atomic::Ordering::Relaxed) && block_check(m).is_ok();
+    let (gpart_o, gpart_ms) = if gqa {
+        (buf(c.n_head * gqa_slots as usize * c.head_dim)?, buf(c.n_head * gqa_slots as usize * 2)?)
+    } else {
+        (0, 0)
+    };
     let bk = if sys_xb != 0 {
         Some(BlockBufs {
             x: buf(NB * c.n_embd)?,
@@ -823,7 +901,7 @@ fn build(
         match w.kind {
             Kind::Q8 => b.call(
                 "matvec_q8_0r",
-                Args::new().ptr(a(w.qs)).ptr(a(w.sc)).ptr(a(src)).ptr(dst_addr).u(w.rows).u(w.cols),
+                Args::new().ptr(a(w.qs)).ptr(a(w.sc)).ptr(a(src)).ptr(dst_addr).u(w.rows).u(w.cols).u(w.rs).u(w.ss),
                 w.rows.div_ceil(4),
             ),
             Kind::Q4K | Kind::Q6K | Kind::F16 => {
@@ -833,15 +911,14 @@ fn build(
                 let lpr = per_row.next_power_of_two().clamp(4, 64);
                 // 4 wave per gruppo, 64/lpr gruppi di thread per wave, 4 righe ciascuno.
                 let rows_per_group = 4 * (64 / lpr) * 4;
-                b.call(
-                    match w.kind {
-                        Kind::Q4K => "matvec_q4_k",
-                        Kind::Q6K => "matvec_q6_k",
-                        _ => "matvec_f16",
-                    },
-                    Args::new().ptr(a(w.qs)).ptr(a(src)).ptr(dst_addr).u(w.rows).u(w.cols).u(lpr),
-                    w.rows.div_ceil(rows_per_group),
-                )
+                let args = Args::new().ptr(a(w.qs)).ptr(a(src)).ptr(dst_addr).u(w.rows).u(w.cols).u(lpr);
+                // Q4_K ha le righe contigue (niente passo); Q6_K e F16 il passo allungato.
+                let (name, args) = match w.kind {
+                    Kind::Q4K => ("matvec_q4_k", args),
+                    Kind::Q6K => ("matvec_q6_k", args.u(w.rs)),
+                    _ => ("matvec_f16", args.u(w.rs)),
+                };
+                b.call(name, args, w.rows.div_ceil(rows_per_group))
             }
         }
     };
@@ -863,15 +940,19 @@ fn build(
             Kind::F16 => "matmul_f16_b",
         };
         let wide = matches!(w.kind, Kind::Q8 | Kind::F16) || w.rows < 4096;
-        let args = args.ptr(a(src)).ptr(a(dst)).u(w.rows).u(w.cols).u(ngr).ptr(pb);
+        let args = args.ptr(a(src)).ptr(a(dst)).u(w.rows).u(w.cols).u(ngr).u(w.rs).u(w.ss).ptr(pb);
         if wide { b.call_t(&format!("{}8", name), args, groups, 512) } else { b.call(name, args, groups) }
     };
     let g256 = |n: usize| (n as u32).div_ceil(256);
     match (tok, sys_x) {
         (Some(tok), _) => match tok.kind {
-            Kind::Q8 => b.call("embed_q8_0r", Args::new().ptr(a(tok.qs)).ptr(a(tok.sc)).ptr(a(x)).ptr(params).u(c.n_embd as u32), g256(c.n_embd))?,
+            Kind::Q8 => b.call(
+                "embed_q8_0r",
+                Args::new().ptr(a(tok.qs)).ptr(a(tok.sc)).ptr(a(x)).ptr(params).u(c.n_embd as u32).u(tok.rs).u(tok.ss),
+                g256(c.n_embd),
+            )?,
             Kind::Q4K => b.call("embed_q4_k", Args::new().ptr(a(tok.qs)).ptr(a(x)).ptr(params).u(c.n_embd as u32), g256(c.n_embd))?,
-            Kind::Q6K => b.call("embed_q6_k", Args::new().ptr(a(tok.qs)).ptr(a(x)).ptr(params).u(c.n_embd as u32), g256(c.n_embd))?,
+            Kind::Q6K => b.call("embed_q6_k", Args::new().ptr(a(tok.qs)).ptr(a(x)).ptr(params).u(c.n_embd as u32).u(tok.rs), g256(c.n_embd))?,
             Kind::F16 => return Err(String::from("embedding F16 sulla GPU non ancora supportato")),
         },
         // Stato residuo calcolato dalla CPU (embedding e primi strati), dalla RAM di sistema.
@@ -882,19 +963,23 @@ fn build(
         let groups = (NB * c.n_embd / 256) as u32;
         match (tok, sys_x) {
             (Some(tok), _) => match tok.kind {
-                Kind::Q8 => bb.call("embed_q8_0r_b", Args::new().ptr(a(tok.qs)).ptr(a(tok.sc)).ptr(a(bk.x)).ptr(pb).u(c.n_embd as u32), groups)?,
+                Kind::Q8 => bb.call(
+                    "embed_q8_0r_b",
+                    Args::new().ptr(a(tok.qs)).ptr(a(tok.sc)).ptr(a(bk.x)).ptr(pb).u(c.n_embd as u32).u(tok.rs).u(tok.ss),
+                    groups,
+                )?,
                 Kind::Q4K => bb.call("embed_q4_k_b", Args::new().ptr(a(tok.qs)).ptr(a(bk.x)).ptr(pb).u(c.n_embd as u32), groups)?,
-                Kind::Q6K => bb.call("embed_q6_k_b", Args::new().ptr(a(tok.qs)).ptr(a(bk.x)).ptr(pb).u(c.n_embd as u32), groups)?,
+                Kind::Q6K => bb.call("embed_q6_k_b", Args::new().ptr(a(tok.qs)).ptr(a(bk.x)).ptr(pb).u(c.n_embd as u32).u(tok.rs), groups)?,
                 Kind::F16 => return Err(String::from("embedding F16 sulla GPU non ancora supportato")),
             },
             // Stati dei token del blocco dalla CPU o dalla scheda precedente.
             _ => bb.call("copia", Args::new().ptr(sys_xb).ptr(a(bk.x)).u((NB * c.n_embd / 4) as u32), g256(NB * c.n_embd / 4))?,
         }
     }
-    let attn_b = match c.n_head / c.n_head_kv.max(1) {
-        0..=2 => "attn_b_g2",
-        3..=4 => "attn_b_g4",
-        _ => "attn_b_g8",
+    let (attn_b, attn_gqa) = match c.n_head / c.n_head_kv.max(1) {
+        0..=2 => ("attn_b_g2", "attn_gqa_g2"),
+        3..=4 => ("attn_b_g4", "attn_gqa_g4"),
+        _ => ("attn_b_g8", "attn_gqa_g8"),
     };
     let scale = 1.0 / libm_sqrt(c.head_dim as f32);
     for (l, layer) in m.layers.iter().enumerate().take(last).skip(first) {
@@ -951,27 +1036,51 @@ fn build(
                 .u(ctx as u32),
             (c.n_head + c.n_head_kv) as u32,
         )?;
-        b.call(
-            "attn_part",
-            Args::new()
-                .ptr(a(q))
-                .ptr(kcl)
-                .ptr(vcl)
-                .ptr(a(part_o))
-                .ptr(a(part_ms))
-                .ptr(params)
-                .u(c.n_head as u32)
-                .u(c.n_head_kv as u32)
-                .u(c.head_dim as u32)
-                .u(nch as u32)
-                .f(scale),
-            (c.n_head * nch) as u32,
-        )?;
-        b.call(
-            "attn_combine",
-            Args::new().ptr(a(part_o)).ptr(a(part_ms)).ptr(a(att_out)).ptr(params).u(c.head_dim as u32).u(nch as u32),
-            c.n_head as u32,
-        )?;
+        if gqa {
+            b.call(
+                attn_gqa,
+                Args::new()
+                    .ptr(a(q))
+                    .ptr(kcl)
+                    .ptr(vcl)
+                    .ptr(a(gpart_o))
+                    .ptr(a(gpart_ms))
+                    .ptr(params)
+                    .u(c.n_head as u32)
+                    .u(c.n_head_kv as u32)
+                    .f(scale)
+                    .u(ctx as u32)
+                    .u(gqa_slots),
+                c.n_head_kv as u32 * gqa_slots,
+            )?;
+            b.call(
+                "attn_combine_s",
+                Args::new().ptr(a(gpart_o)).ptr(a(gpart_ms)).ptr(a(att_out)).ptr(params).u(c.head_dim as u32).u(gqa_slots),
+                c.n_head as u32,
+            )?;
+        } else {
+            b.call(
+                "attn_part",
+                Args::new()
+                    .ptr(a(q))
+                    .ptr(kcl)
+                    .ptr(vcl)
+                    .ptr(a(part_o))
+                    .ptr(a(part_ms))
+                    .ptr(params)
+                    .u(c.n_head as u32)
+                    .u(c.n_head_kv as u32)
+                    .u(c.head_dim as u32)
+                    .u(nch as u32)
+                    .f(scale),
+                (c.n_head * nch) as u32,
+            )?;
+            b.call(
+                "attn_combine",
+                Args::new().ptr(a(part_o)).ptr(a(part_ms)).ptr(a(att_out)).ptr(params).u(c.head_dim as u32).u(nch as u32),
+                c.n_head as u32,
+            )?;
+        }
         matvec(&mut b, &wo, att_out, a(xb2))?;
         b.call("add", Args::new().ptr(a(x)).ptr(a(xb2)).u(c.n_embd as u32), g256(c.n_embd))?;
         b.call("rmsnorm", Args::new().ptr(a(x)).ptr(a(ffn_norm)).ptr(a(xb)).u(c.n_embd as u32).f(c.rms_eps), 1)?;

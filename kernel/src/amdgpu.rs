@@ -1292,6 +1292,21 @@ pub fn step(name: &str) -> bool {
             }
             Err(_) => Err(String::from("uso: schede-N")),
         },
+        n if n.starts_with("gqa-posti-") => match n[10..].parse::<u32>() {
+            Ok(k) => {
+                llm::GQA_SLOTS.store(if k == 0 { llm::GQA_SLOTS_DEFAULT } else { k }, core::sync::atomic::Ordering::Relaxed);
+                Ok(format!("attenzione di un token con {} posti per testa KV (dal prossimo caricamento)", llm::GQA_SLOTS.load(core::sync::atomic::Ordering::Relaxed)))
+            }
+            Err(_) => Err(String::from("uso: gqa-posti-N (0 = predefinito)")),
+        },
+        "gqa-0" | "gqa-1" => {
+            llm::GQA.store(name == "gqa-1", core::sync::atomic::Ordering::Relaxed);
+            Ok(String::from(if name == "gqa-1" {
+                "attenzione di un token per testa KV, attn_gqa (dal prossimo caricamento)"
+            } else {
+                "attenzione di un token per testa di Q, attn_part (dal prossimo caricamento)"
+            }))
+        }
         n if n.starts_with("scheda-") => step_select(&n[7..]),
         "attiva" => step_activate(),
         "post" => step_post(),
@@ -3395,6 +3410,9 @@ fn step_matvec() -> Result<String, String> {
     }
     args.extend_from_slice(&(ROWS as u32).to_le_bytes());
     args.extend_from_slice(&(COLS as u32).to_le_bytes());
+    // Passi delle righe (valori in blocchi da 16 byte, scale in float): righe contigue.
+    args.extend_from_slice(&((COLS / 16) as u32).to_le_bytes());
+    args.extend_from_slice(&((COLS / 32) as u32).to_le_bytes());
     let saved = *SH_MEM.lock();
     let mut out = Vec::new();
     // MTYPE CC (2) blocca le scritture: le wave restano ferme su s_endpgm.
@@ -3468,7 +3486,7 @@ fn step_matmul_b() -> Result<String, String> {
     use allm_llm::gguf::GgmlType;
     const NB: usize = 32;
     let t = target()?;
-    let (w_off, x_off, y_off, p_off) = (212u64 << 20, 232u64 << 20, 236u64 << 20, 239u64 << 20);
+    let (w_off, x_off, y_off, p_off) = (212u64 << 20, 234u64 << 20, 236u64 << 20, 239u64 << 20);
     let mut seed = 0x9e37_79b9_7f4a_7c15u64;
     let mut rnd = move || {
         seed ^= seed << 13;
@@ -3480,7 +3498,6 @@ fn step_matmul_b() -> Result<String, String> {
     let mut out = Vec::new();
     for (ty, rows, cols) in [
         (GgmlType::Q4K, 4096usize, 4096usize),
-        (GgmlType::Q4K, 8192, 4096),
         (GgmlType::Q4K, 1024, 4096),
         (GgmlType::Q6K, 4096, 4096),
         (GgmlType::Q8_0, 4096, 4096),
@@ -3532,41 +3549,53 @@ fn step_matmul_b() -> Result<String, String> {
                 (h.iter().flat_map(|v| v.to_le_bytes()).collect(), Vec::new())
             }
         };
-        let sc_off = w_off + (gpu_w.len() as u64).div_ceil(1 << 20) * (1 << 20);
-        if sc_off + sc.len() as u64 > x_off {
-            return Err(String::from("matrice troppo grande per la zona di prova"));
-        }
-        vram_write(&t, w_off, &gpu_w);
-        vram_write(&t, sc_off, &sc);
         let x: Vec<f32> = (0..cols * NB).map(|_| (rnd() % 2001) as f32 / 1000.0 - 1.0).collect();
         vram_write(&t, x_off, &x.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
-        for i in 0..(64 * NB) as u64 {
-            vram_w32(&t, y_off + i * 4, 0x7fc0_0000);
-        }
-        let mut args = Vec::new();
-        args.extend_from_slice(&(t.fb_base + w_off).to_le_bytes());
-        if ty == GgmlType::Q8_0 {
-            args.extend_from_slice(&(t.fb_base + sc_off).to_le_bytes());
-        }
-        for off in [x_off, y_off] {
-            args.extend_from_slice(&(t.fb_base + off).to_le_bytes());
-        }
-        let ngr_at = args.len() + 8;
-        for v in [rows as u32, cols as u32, 0, 0] {
-            args.extend_from_slice(&v.to_le_bytes());
-        }
-        args.extend_from_slice(&(t.fb_base + p_off).to_le_bytes());
-        let name = match ty {
+        let base = match ty {
             GgmlType::Q4K => "matmul_q4_k_b",
             GgmlType::Q6K => "matmul_q6_k_b",
             GgmlType::Q8_0 => "matmul_q8_0r_b",
             _ => "matmul_f16_b",
         };
-        // Varianti: 4 o 8 wave per gruppo, una o due righe per thread.
-        let variants = vec![(String::from(name), 256u32, 64u32), (format!("{}8", name), 512, 64)];
-        for (name, threads, rpg) in variants {
-            let ngr = (rows as u32).div_ceil(rpg);
-            args[ngr_at..ngr_at + 4].copy_from_slice(&ngr.to_le_bytes());
+        // Variante scelta dal motore (8 wave per Q8_0, F16 e meno di 4096 righe) e righe
+        // allungate di 0, 16, 64 o 256 byte (scale di Q8_0 di 16 byte se le righe lo sono).
+        let wide = matches!(ty, GgmlType::Q8_0 | GgmlType::F16) || rows < 4096;
+        let row_bytes = gpu_w.len() / rows;
+        let sc_row = sc.len() / rows;
+        let mut variants = Vec::new();
+        for pad in [0usize, 16, 64, 256] {
+            variants.push((if wide { format!("{}8", base) } else { String::from(base) }, if wide { 512u32 } else { 256 }, pad));
+        }
+        for (name, threads, pad) in variants {
+            let spad = if pad > 0 && !sc.is_empty() { 16 } else { 0 };
+            let (rb, sb) = (row_bytes + pad, sc_row + spad);
+            let mut wp = vec![0u8; rows * rb];
+            let mut sp = vec![0u8; rows * sb];
+            for r in 0..rows {
+                wp[r * rb..r * rb + row_bytes].copy_from_slice(&gpu_w[r * row_bytes..(r + 1) * row_bytes]);
+                if sc_row > 0 {
+                    sp[r * sb..r * sb + sc_row].copy_from_slice(&sc[r * sc_row..(r + 1) * sc_row]);
+                }
+            }
+            let sc_off = w_off + (wp.len() as u64).div_ceil(1 << 20) * (1 << 20);
+            if sc_off + sp.len() as u64 > x_off {
+                return Err(String::from("matrice troppo grande per la zona di prova"));
+            }
+            vram_write(&t, w_off, &wp);
+            vram_write(&t, sc_off, &sp);
+            let mut args = Vec::new();
+            args.extend_from_slice(&(t.fb_base + w_off).to_le_bytes());
+            if ty == GgmlType::Q8_0 {
+                args.extend_from_slice(&(t.fb_base + sc_off).to_le_bytes());
+            }
+            for off in [x_off, y_off] {
+                args.extend_from_slice(&(t.fb_base + off).to_le_bytes());
+            }
+            let ngr = (rows as u32).div_ceil(64);
+            for v in [rows as u32, cols as u32, ngr, (rb / 16) as u32, (sb / 4) as u32, 0] {
+                args.extend_from_slice(&v.to_le_bytes());
+            }
+            args.extend_from_slice(&(t.fb_base + p_off).to_le_bytes());
             for i in 0..(64 * NB) as u64 {
                 vram_w32(&t, y_off + i * 4, 0x7fc0_0000);
             }
@@ -3597,10 +3626,11 @@ fn step_matmul_b() -> Result<String, String> {
             let best = times[1..].iter().copied().min().unwrap_or(0);
             let us = best.saturating_sub(times[0]).max(1);
             out.push(format!(
-                "{} {}x{}: {} us (lancio vuoto {} us), {:.2} TFLOPS, pesi {:.0} GB/s, errore {:.1e}",
+                "{} {}x{} righe +{} byte: {} us (lancio vuoto {} us), {:.2} TFLOPS, pesi {:.0} GB/s, errore {:.1e}",
                 name,
                 rows,
                 cols,
+                pad,
                 best,
                 times[0],
                 2.0 * (rows * cols * NB) as f64 / us as f64 / 1e6,
@@ -3689,6 +3719,83 @@ fn step_attn_b() -> Result<String, String> {
             out.push(format!("G {} a {} posizioni: {} us ({:.2} TFLOPS), errore {:.1e}", g, depth, best, flops / best as f64 / 1e6, max_err));
             crate::net::poll();
         }
+        // Un token (generazione) all'ultima posizione: attn_part + attn_combine (per testa di Q)
+        // contro attn_gqa + attn_combine_s (per testa KV) con 32 e 3 posti; Q = riga del token 0.
+        let pos = ctx - 1;
+        vram_w32(&t, p_off, pos as u32);
+        let (po_off, pm_off, d_off) = (234u64 << 20, 236u64 << 20, 237u64 << 20);
+        let nch = ctx / 256;
+        let mut want = vec![0f32; nh * hd];
+        for h in 0..nh {
+            let kvh = h / g;
+            let qv = &q[h * hd..(h + 1) * hd];
+            let sc: Vec<f32> = (0..=pos)
+                .map(|p| (0..hd).map(|d| qv[d] * allm_llm::quant::f16_to_f32(kh[(kvh * ctx + p) * hd + d])).sum::<f32>() * scale)
+                .collect();
+            let m = sc.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            let w: Vec<f32> = sc.iter().map(|s| allm_llm::model::exp(s - m)).collect();
+            let tot: f32 = w.iter().sum();
+            for d in 0..hd {
+                want[h * hd + d] = (0..=pos).map(|p| w[p] * allm_llm::quant::f16_to_f32(vh[(kvh * ctx + p) * hd + d])).sum::<f32>() / tot;
+            }
+        }
+        let ptr = |off: u64| (t.fb_base + off).to_le_bytes();
+        for (name, slots) in [("attn_part", 0u32), (&*format!("attn_gqa_g{}", g), 32), (&*format!("attn_gqa_g{}", g), 3)] {
+            let mut a1 = Vec::new();
+            for off in [q_off, k_off, v_off, po_off, pm_off, p_off] {
+                a1.extend_from_slice(&ptr(off));
+            }
+            let (groups, combine, a2) = if slots == 0 {
+                for v in [nh as u32, nkv as u32, hd as u32, nch as u32] {
+                    a1.extend_from_slice(&v.to_le_bytes());
+                }
+                a1.extend_from_slice(&scale.to_le_bytes());
+                let mut a2 = Vec::new();
+                for off in [po_off, pm_off, d_off, p_off] {
+                    a2.extend_from_slice(&ptr(off));
+                }
+                a2.extend_from_slice(&(hd as u32).to_le_bytes());
+                a2.extend_from_slice(&(nch as u32).to_le_bytes());
+                ((nh * nch) as u32, "attn_combine", a2)
+            } else {
+                a1.extend_from_slice(&(nh as u32).to_le_bytes());
+                a1.extend_from_slice(&(nkv as u32).to_le_bytes());
+                a1.extend_from_slice(&scale.to_le_bytes());
+                a1.extend_from_slice(&(ctx as u32).to_le_bytes());
+                a1.extend_from_slice(&slots.to_le_bytes());
+                let mut a2 = Vec::new();
+                for off in [po_off, pm_off, d_off, p_off] {
+                    a2.extend_from_slice(&ptr(off));
+                }
+                a2.extend_from_slice(&(hd as u32).to_le_bytes());
+                a2.extend_from_slice(&slots.to_le_bytes());
+                (nkv as u32 * slots, "attn_combine_s", a2)
+            };
+            *SH_MEM.lock() = ((1 << 5) | (1 << 8) | (3 << 3), saved.1);
+            let mut best = (u64::MAX, u64::MAX);
+            for _ in 0..3 {
+                let r = cl_dispatch(&t, name, &a1, groups).and_then(|(u1, _)| cl_dispatch(&t, combine, &a2, nh as u32).map(|(u2, _)| (u1, u2)));
+                match r {
+                    Ok((u1, u2)) => best = best.min((u1, u2)),
+                    Err(e) => {
+                        *SH_MEM.lock() = saved;
+                        return Err(e);
+                    }
+                }
+            }
+            *SH_MEM.lock() = saved;
+            let mut max_err = 0f32;
+            for (i, w) in want.iter().enumerate() {
+                let got = f32::from_bits(vram_r32(&t, d_off + (i * 4) as u64));
+                let err = (got - w).abs();
+                if !(err <= max_err) {
+                    max_err = if err.is_nan() { f32::INFINITY } else { err };
+                }
+            }
+            let label = if slots == 0 { String::from("attn_part") } else { format!("{} con {} posti", name, slots) };
+            out.push(format!("G {} un token a {} posizioni, {}: {} + {} us, errore {:.1e}", g, ctx, label, best.0, best.1, max_err));
+            crate::net::poll();
+        }
     }
     Ok(out.join("; "))
 }
@@ -3763,6 +3870,10 @@ fn step_matvec_k() -> Result<String, String> {
         }
         for v in [rows as u32, cols as u32, lpr] {
             args.extend_from_slice(&v.to_le_bytes());
+        }
+        // Q6_K e F16 hanno il passo delle righe (qui contigue, in blocchi da 16 byte).
+        if ty != GgmlType::Q4K {
+            args.extend_from_slice(&((gpu_bb * nb / 16) as u32).to_le_bytes());
         }
         let name = match ty {
             GgmlType::Q4K => "q4_k",

@@ -227,25 +227,27 @@ __kernel void add(__global float *x, __global const float *y, uint n) {
 }
 
 // y = W x con W Q8_0 riordinata dalla CPU per letture allineate: prima tutti i
-// valori int8 (riga dopo riga), poi le scale in f32 (una ogni 32 valori).
+// valori int8 (riga dopo riga, passo `rs` in blocchi da 16 byte), poi le scale in f32 (una
+// ogni 32 valori, passo `ss`). Le righe sono allungate (amdgpu_llm.rs, `row_pad`): con un
+// passo potenza di due le righe vicine finiscono sullo stesso canale della memoria.
 // Una wave per riga, 4 righe per gruppo; ogni thread 16 valori per volta.
 #define DOT4(Q, X) ((float)(char)(Q) * (X).x + (float)(char)((Q) >> 8) * (X).y + \
                     (float)(char)((Q) >> 16) * (X).z + (float)((Q) >> 24) * (X).w)
 __attribute__((reqd_work_group_size(256, 1, 1)))
 __kernel void matvec_q8_0r(__global const int4 *qs, __global const float *sc, __global const float4 *x,
-                           __global float *y, uint rows, uint cols) {
+                           __global float *y, uint rows, uint cols, uint rs, uint ss) {
     uint lane = LID & 63;
     uint row = GRP * 4 + (LID >> 6);
     if (row >= rows) return;
     uint n16 = cols >> 4;
-    __global const int4 *rq = qs + (ulong)row * n16;
-    __global const float *rs = sc + (ulong)row * (cols >> 5);
+    __global const int4 *rq = qs + (ulong)row * rs;
+    __global const float *rsc = sc + (ulong)row * ss;
     float acc = 0.0f;
     for (uint c = lane; c < n16; c += 64) {
         int4 q = rq[c];
         __global const float4 *xv = x + c * 4;
         float s = DOT4(q.x, xv[0]) + DOT4(q.y, xv[1]) + DOT4(q.z, xv[2]) + DOT4(q.w, xv[3]);
-        acc += rs[c >> 1] * s;
+        acc += rsc[c >> 1] * s;
     }
     acc = wave_sum(acc);
     if (lane == 0) y[row] = acc;
@@ -274,10 +276,10 @@ __kernel void riduci_perm(__global const float *x, __global float *out) {
 // x = riga p[1] (il token) della matrice di embedding Q8_0 riordinata.
 __attribute__((reqd_work_group_size(256, 1, 1)))
 __kernel void embed_q8_0r(__global const char *qs, __global const float *sc, __global float *x,
-                          __global const uint *p, uint cols) {
+                          __global const uint *p, uint cols, uint rs, uint ss) {
     uint i = GRP * 256 + LID;
     ulong row = p[1];
-    if (i < cols) x[i] = sc[row * (cols >> 5) + (i >> 5)] * (float)qs[row * cols + i];
+    if (i < cols) x[i] = sc[row * ss + (i >> 5)] * (float)qs[row * rs * 16 + i];
 }
 
 // --- Quantizzazioni K (blocchi da 256 valori, come ggml) ---
@@ -329,10 +331,10 @@ __kernel void embed_q4_k(__global const uchar *w, __global float *x, __global co
 
 // Embedding del token p[1] da una matrice Q6_K con blocchi da 224 byte.
 __attribute__((reqd_work_group_size(256, 1, 1)))
-__kernel void embed_q6_k(__global const uchar *w, __global float *x, __global const uint *p, uint cols) {
+__kernel void embed_q6_k(__global const uchar *w, __global float *x, __global const uint *p, uint cols, uint rs) {
     uint i = GRP * 256 + LID;
     if (i >= cols) return;
-    __global const uchar *blk = w + ((ulong)p[1] * (cols >> 8) + (i >> 8)) * 224;
+    __global const uchar *blk = w + (ulong)p[1] * rs * 16 + (i >> 8) * 224;
     uint r = i & 255, hf = r >> 7, rr = r & 127, q = rr >> 5, l = rr & 31;
     uint ql = blk[hf * 64 + l + (q & 1) * 32];
     uint lo = (ql >> ((q >> 1) * 4)) & 0xf;
@@ -396,7 +398,7 @@ __kernel void matvec_q4_k(__global const uint4 *w, __global const float4 *x, __g
 // 4 thread per blocco, 4 righe per thread con lo stesso pezzo di x.
 __attribute__((reqd_work_group_size(256, 1, 1)))
 __kernel void matvec_q6_k(__global const uint4 *w, __global const float4 *x, __global float *y,
-                           uint rows, uint cols, uint lpr) {
+                           uint rows, uint cols, uint lpr, uint rs) {
     uint lane = LID & 63;
     uint rpw = 64 / lpr;
     uint row0 = ((GRP * 4 + (LID >> 6)) * rpw + lane / lpr) * 4;
@@ -417,7 +419,7 @@ __kernel void matvec_q6_k(__global const uint4 *w, __global const float4 *x, __g
                 x3[k] = xv[24 + k];
             }
             for (uint r = 0; r < nr; r++) {
-                __global const uint4 *blk = w + ((ulong)(row0 + r) * nb + b) * 14;
+                __global const uint4 *blk = w + (ulong)(row0 + r) * rs + b * 14;
                 uint4 qa = blk[hf * 4 + part], qb = blk[hf * 4 + 2 + part], qh = blk[8 + hf * 2 + part];
                 uint4 sv = blk[12];
                 float d = half_lo(blk[13].x);
@@ -453,7 +455,7 @@ __kernel void matvec_q6_k(__global const uint4 *w, __global const float4 *x, __g
 // lettura, `lpr` thread per riga, 4 righe per thread con lo stesso pezzo di x.
 __attribute__((reqd_work_group_size(256, 1, 1)))
 __kernel void matvec_f16(__global const uint4 *w, __global const float4 *x, __global float *y,
-                         uint rows, uint cols, uint lpr) {
+                         uint rows, uint cols, uint lpr, uint rs) {
     uint lane = LID & 63;
     uint rpw = 64 / lpr;
     uint row0 = ((GRP * 4 + (LID >> 6)) * rpw + lane / lpr) * 4;
@@ -465,7 +467,7 @@ __kernel void matvec_f16(__global const uint4 *w, __global const float4 *x, __gl
         for (uint u = sub; u < nc; u += lpr) {
             float4 xa = x[2 * u], xb = x[2 * u + 1];
             for (uint r = 0; r < nr; r++) {
-                uint4 h = w[(ulong)(row0 + r) * nc + u];
+                uint4 h = w[(ulong)(row0 + r) * rs + u];
                 acc[r] += half_lo(h.x) * xa.x + half_hi(h.x) * xa.y + half_lo(h.y) * xa.z + half_hi(h.y) * xa.w +
                           half_lo(h.z) * xb.x + half_hi(h.z) * xb.y + half_lo(h.w) * xb.z + half_hi(h.w) * xb.w;
             }
@@ -501,11 +503,11 @@ static inline float wave_max(float v) {
 // Embedding dei token del blocco: gruppo t · (cols / 256) + pezzo di 256 colonne.
 __attribute__((reqd_work_group_size(256, 1, 1)))
 __kernel void embed_q8_0r_b(__global const char *qs, __global const float *sc, __global float *x,
-                            __global const uint *p, uint cols) {
+                            __global const uint *p, uint cols, uint rs, uint ss) {
     uint ng = cols >> 8, t = GRP / ng, i = (GRP % ng) * 256 + LID;
     if (t >= p[1]) return;
     ulong row = p[4 + t];
-    x[(ulong)i * NBT + t] = sc[row * (cols >> 5) + (i >> 5)] * (float)qs[row * cols + i];
+    x[(ulong)i * NBT + t] = sc[row * ss + (i >> 5)] * (float)qs[row * rs * 16 + i];
 }
 
 __attribute__((reqd_work_group_size(256, 1, 1)))
@@ -523,10 +525,10 @@ __kernel void embed_q4_k_b(__global const uchar *w, __global float *x, __global 
 }
 
 __attribute__((reqd_work_group_size(256, 1, 1)))
-__kernel void embed_q6_k_b(__global const uchar *w, __global float *x, __global const uint *p, uint cols) {
+__kernel void embed_q6_k_b(__global const uchar *w, __global float *x, __global const uint *p, uint cols, uint rs) {
     uint ng = cols >> 8, t = GRP / ng, i = (GRP % ng) * 256 + LID;
     if (t >= p[1]) return;
-    __global const uchar *blk = w + ((ulong)p[4 + t] * (cols >> 8) + (i >> 8)) * 224;
+    __global const uchar *blk = w + (ulong)p[4 + t] * rs * 16 + (i >> 8) * 224;
     uint r = i & 255, hf = r >> 7, rr = r & 127, q = rr >> 5, l = rr & 31;
     uint ql = blk[hf * 64 + l + (q & 1) * 32];
     uint lo = (ql >> ((q >> 1) * 4)) & 0xf;
@@ -630,25 +632,19 @@ __kernel void qk_rope_b(__global const float *q, __global const float *k, __glob
 // hanno peso 0 e leggono la riga di `pos` (sempre scritta: niente valori qualsiasi
 // moltiplicati per 0).
 #define HDB 128
-#define ATTN_B(NAME, G)                                                                                        \
-__attribute__((reqd_work_group_size(256, 1, 1)))                                                               \
-__kernel void NAME(__constant const float *q, __global const uint4 *kc, __global const uint *vc,              \
-                   __global float *out, __global const uint *p, uint n_head, uint n_head_kv, float scale,     \
-                   uint ctx) {                                                                                 \
+// Stato del softmax online di un gruppo (per le G teste) e zone della LDS.
+#define ATTN_STATE(G)                                                                                          \
     __local float e[256 * G];                                                                                  \
     __local float red[G][4];                                                                                   \
     __local float acc[4][G][HDB];                                                                              \
     uint g = n_head / n_head_kv;                                                                               \
-    uint kvh = GRP / NBT, t = GRP % NBT;                                                                       \
-    if (t >= p[1]) return;                                                                                     \
-    uint pos = p[0] + t;                                                                                       \
-    uint q_dim = n_head * HDB;                                                                                 \
-    __constant const float *qt = q + (ulong)t * q_dim + kvh * g * HDB;                                         \
     uint lane = LID & 63, wv = __builtin_amdgcn_readfirstlane(LID >> 6);                                       \
     float m[G], ls[G], o0[G], o1[G];                                                                           \
-    _Pragma("unroll") for (uint hh = 0; hh < G; hh++) { m[hh] = -INFINITY; ls[hh] = 0.0f; o0[hh] = 0.0f; o1[hh] = 0.0f; } \
-    uint nc = pos / 256 + 1;                                                                                   \
-    for (uint c = 0; c < nc; c++) {                                                                            \
+    _Pragma("unroll") for (uint hh = 0; hh < G; hh++) { m[hh] = -INFINITY; ls[hh] = 0.0f; o0[hh] = 0.0f; o1[hh] = 0.0f; }
+
+// Un pezzo c di 256 posizioni (fino a `pos`) della testa KV `kvh` per le G teste di Q in `qt`.
+#define ATTN_CHUNK(G)                                                                                          \
+    {                                                                                                          \
         uint tp = c * 256 + LID;                                                                               \
         bool valid = tp <= pos;                                                                                \
         __global const uint4 *kr = kc + ((ulong)kvh * ctx + (valid ? tp : pos)) * HDB / 8;                     \
@@ -707,14 +703,32 @@ __kernel void NAME(__constant const float *q, __global const uint4 *kc, __global
             }                                                                                                  \
         }                                                                                                      \
         BARRIER();                                                                                             \
-    }                                                                                                          \
+    }
+
+// Somme delle 4 wave nella LDS: red[h][·] = somme degli esponenziali, acc[·][h][d] = V pesati.
+#define ATTN_REDUCE(G)                                                                                         \
     _Pragma("unroll") for (uint hh = 0; hh < G; hh++) {                                                        \
         float sv = wave_sum(ls[hh]);                                                                           \
         if (lane == 0) red[hh][wv] = sv;                                                                       \
         acc[wv][hh][2 * lane] = o0[hh];                                                                        \
         acc[wv][hh][2 * lane + 1] = o1[hh];                                                                    \
     }                                                                                                          \
-    BARRIER();                                                                                                 \
+    BARRIER();
+
+#define ATTN_B(NAME, G)                                                                                        \
+__attribute__((reqd_work_group_size(256, 1, 1)))                                                               \
+__kernel void NAME(__constant const float *q, __global const uint4 *kc, __global const uint *vc,              \
+                   __global float *out, __global const uint *p, uint n_head, uint n_head_kv, float scale,     \
+                   uint ctx) {                                                                                 \
+    ATTN_STATE(G)                                                                                              \
+    uint kvh = GRP / NBT, t = GRP % NBT;                                                                       \
+    if (t >= p[1]) return;                                                                                     \
+    uint pos = p[0] + t;                                                                                       \
+    uint q_dim = n_head * HDB;                                                                                 \
+    __constant const float *qt = q + (ulong)t * q_dim + kvh * g * HDB;                                         \
+    uint nc = pos / 256 + 1;                                                                                   \
+    for (uint c = 0; c < nc; c++) ATTN_CHUNK(G)                                                                \
+    ATTN_REDUCE(G)                                                                                             \
     if (LID < HDB) {                                                                                           \
         _Pragma("unroll") for (uint hh = 0; hh < G; hh++) {                                                    \
             if (hh < g) {                                                                                      \
@@ -729,13 +743,68 @@ ATTN_B(attn_b_g2, 2)
 ATTN_B(attn_b_g4, 4)
 ATTN_B(attn_b_g8, 8)
 
+// Attenzione di un token (generazione) per testa KV: come attn_b, ma per leggere K e V una
+// volta sola per le G teste di Q e avere abbastanza gruppi anche con 8 teste KV, ogni testa KV
+// ha `nslot` gruppi (posti): il posto s fa i pezzi s, s + nslot, ... con il softmax online e
+// lascia massimo, somma degli esponenziali e V pesati non normalizzati (come attn_part);
+// attn_combine_s li unisce. Q (una riga, dopo qk_rope) con letture scalari.
+#define ATTN_GQA(NAME, G)                                                                                      \
+__attribute__((reqd_work_group_size(256, 1, 1)))                                                               \
+__kernel void NAME(__constant const float *q, __global const uint4 *kc, __global const uint *vc,              \
+                   __global float *part_o, __global float *part_ms, __global const uint *p, uint n_head,      \
+                   uint n_head_kv, float scale, uint ctx, uint nslot) {                                        \
+    ATTN_STATE(G)                                                                                              \
+    uint kvh = GRP / nslot, slot = GRP % nslot;                                                                \
+    uint pos = p[0];                                                                                           \
+    uint nc = pos / 256 + 1;                                                                                   \
+    if (slot >= nc) return;                                                                                    \
+    __constant const float *qt = q + kvh * g * HDB;                                                            \
+    for (uint c = slot; c < nc; c += nslot) ATTN_CHUNK(G)                                                      \
+    ATTN_REDUCE(G)                                                                                             \
+    if (LID < HDB) {                                                                                           \
+        _Pragma("unroll") for (uint hh = 0; hh < G; hh++) {                                                    \
+            if (hh < g) {                                                                                      \
+                ulong sl = (ulong)(kvh * g + hh) * nslot + slot;                                               \
+                part_o[sl * HDB + LID] = acc[0][hh][LID] + acc[1][hh][LID] + acc[2][hh][LID] + acc[3][hh][LID]; \
+                if (LID == 0) {                                                                                \
+                    part_ms[2 * sl] = m[hh];                                                                   \
+                    part_ms[2 * sl + 1] = red[hh][0] + red[hh][1] + red[hh][2] + red[hh][3];                   \
+                }                                                                                              \
+            }                                                                                                  \
+        }                                                                                                      \
+    }                                                                                                          \
+}
+ATTN_GQA(attn_gqa_g2, 2)
+ATTN_GQA(attn_gqa_g4, 4)
+ATTN_GQA(attn_gqa_g8, 8)
+
+// Unione dei posti di attn_gqa_gN: un gruppo per testa di Q.
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__kernel void attn_combine_s(__global const float *part_o, __global const float *part_ms, __global float *out,
+                             __global const uint *p, uint head_dim, uint nslot) {
+    uint h = GRP;
+    uint nc = p[0] / 256 + 1;
+    nc = nc < nslot ? nc : nslot;
+    __global const float *ms = part_ms + (ulong)h * nslot * 2;
+    float mx = -INFINITY;
+    for (uint c = 0; c < nc; c++) mx = fmax(mx, ms[2 * c]);
+    float tot = 0.0f;
+    for (uint c = 0; c < nc; c++) tot += __builtin_expf(ms[2 * c] - mx) * ms[2 * c + 1];
+    for (uint d = LID; d < head_dim; d += 256) {
+        float o = 0.0f;
+        for (uint c = 0; c < nc; c++) o += __builtin_expf(ms[2 * c] - mx) * part_o[((ulong)h * nslot + c) * head_dim + d];
+        out[h * head_dim + d] = o / tot;
+    }
+}
+
 // Prodotti a blocchi: Y[riga][t] = Σ W[riga][k] · X[k][t] per i TT token. Ogni thread ha una
 // riga (64 righe per gruppo) e i TT token: i pesi si spacchettano nei registri e servono a
 // tutti i token; X (uguale per tutta la wave) arriva con letture scalari, 16 token per
 // lettura con l'indirizzo base della colonna e spostamenti costanti. Le WV wave del gruppo
 // (4 o 8: con poche righe più wave per riempire la GPU) si dividono le colonne a pezzi di
 // 256 e sommano alla fine nella LDS, a giri di 64/WV token. Gruppi: (passo di TT token) ·
-// ngr + gruppo di righe.
+// ngr + gruppo di righe. `rs` = passo delle righe dei pesi in blocchi da 16 byte, `ss` = passo
+// delle righe delle scale di Q8_0 in float (righe allungate: vedi amdgpu_llm.rs, `row_pad`).
 #define TT 32
 #define MM_HEAD                                                                                                \
     uint lane = LID & 63, wv = __builtin_amdgcn_readfirstlane(LID >> 6);                                       \
@@ -778,7 +847,7 @@ ATTN_B(attn_b_g8, 8)
 #define MM_KERNEL_A(NAME, BODY, WV_, ATTR, ...)                                                                \
 __attribute__((reqd_work_group_size(64 * WV_, 1, 1))) ATTR                                                     \
 __kernel void NAME(__VA_ARGS__, __constant const float *x, __global float *y, uint rows, uint cols, uint ngr,  \
-                   __global const uint *p) {                                                                   \
+                   uint rs, uint ss, __global const uint *p) {                                                 \
     __local float red[64 * 65];                                                                                \
     const uint WV = WV_;                                                                                       \
     BODY(WV)                                                                                                   \
@@ -820,7 +889,7 @@ __kernel void NAME(__VA_ARGS__, __constant const float *x, __global float *y, ui
 #define MM_Q4K(WV)                                                                                             \
     MM_HEAD                                                                                                    \
     for (uint u = wv; u < nu; u += WV) {                                                                       \
-        __global const uint4 *blk = w + ((ulong)rr * nu + u) * 9;                                              \
+        __global const uint4 *blk = w + (ulong)rr * rs + u * 9;                                                \
         uint4 h = blk[0];                                                                                      \
         _Pragma("unroll 1") for (uint j = 0; j < 4; j++) {                                                     \
             _Pragma("unroll 1") for (uint hl = 0; hl < 2; hl++) {                                              \
@@ -839,7 +908,7 @@ __kernel void NAME(__VA_ARGS__, __constant const float *x, __global float *y, ui
 #define MM_Q6K(WV)                                                                                             \
     MM_HEAD                                                                                                    \
     for (uint u = wv; u < nu; u += WV) {                                                                       \
-        __global const uint4 *blk = w + ((ulong)rr * nu + u) * 14;                                             \
+        __global const uint4 *blk = w + (ulong)rr * rs + u * 14;                                               \
         uint4 sv = blk[12];                                                                                    \
         float d = half_lo(blk[13].x);                                                                          \
         _Pragma("unroll 1") for (uint hp = 0; hp < 4; hp++) {                                                  \
@@ -859,12 +928,12 @@ __kernel void NAME(__VA_ARGS__, __constant const float *x, __global float *y, ui
 // Q8_0 riordinata (int8 per righe, scale f32 ogni 32 valori).
 #define MM_Q8(WV)                                                                                              \
     MM_HEAD                                                                                                    \
-    __global const uint4 *rq = qs + (ulong)rr * (cols >> 4);                                                   \
-    __global const float *rs = sc + (ulong)rr * (cols >> 5);                                                   \
+    __global const uint4 *rq = qs + (ulong)rr * rs;                                                            \
+    __global const float *rsc = sc + (ulong)rr * ss;                                                           \
     for (uint u = wv; u < nu; u += WV) {                                                                       \
         _Pragma("unroll 1") for (uint j = 0; j < 8; j++) {                                                     \
             uint4 q0 = rq[u * 16 + 2 * j], q1 = rq[u * 16 + 2 * j + 1];                                        \
-            float s = rs[u * 8 + j];                                                                           \
+            float s = rsc[u * 8 + j];                                                                          \
             uint qa[4] = {q0.x, q0.y, q0.z, q0.w}, qb[4] = {q1.x, q1.y, q1.z, q1.w};                           \
             float W[32];                                                                                       \
             _Pragma("unroll") for (uint k = 0; k < 4; k++) {                                                   \
@@ -882,7 +951,7 @@ __kernel void NAME(__VA_ARGS__, __constant const float *x, __global float *y, ui
 // F16 (righe di half).
 #define MM_F16(WV)                                                                                             \
     MM_HEAD                                                                                                    \
-    __global const uint4 *rw = w + (ulong)rr * (cols >> 3);                                                    \
+    __global const uint4 *rw = w + (ulong)rr * rs;                                                             \
     for (uint u = wv; u < nu; u += WV) {                                                                       \
         _Pragma("unroll 1") for (uint j = 0; j < 8; j++) {                                                     \
             float W[32];                                                                                       \
