@@ -98,7 +98,10 @@ leads to an automatic reboot after 30 s, and slot A has a boot-attempt counter.
   `GET /api/rete` (`principale`); if a reset does not help, the next one waits twice as long
   (up to 15 minutes). `POST /api/rete/prova-sorda` turns reception off on purpose.
 - TCP/IP with smoltcp (`no_std`), DHCP, DNS, NTP (the firmware clock can be years off and
-  TLS certificates need the right time).
+  TLS certificates need the right time): again every 24 hours, and every 10 minutes while
+  no server answers, so a PC started without Internet gets the right time as soon as the
+  network reaches out. The server certificate is renewed 30 days before it expires and when
+  the clock moves outside its validity (`certificati::tick`).
 - `net/http.rs` serves ports 80, 443 and 11434; on 443 and 11434 TLS is recognized from the
   first byte. Responses can be deferred (they wait for the inference engine) or streamed;
   each one is delivered to the right connection through a connection epoch. The HTTP handler

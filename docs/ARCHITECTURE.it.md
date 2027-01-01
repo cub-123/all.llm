@@ -104,7 +104,10 @@ tentativi di avvio.
   `GET /api/rete` (`principale`); se un riavvio non basta, il successivo aspetta il doppio
   (fino a 15 minuti). `POST /api/rete/prova-sorda` spegne la ricezione di proposito.
 - TCP/IP con smoltcp (`no_std`), DHCP, DNS, NTP (l'orologio del firmware può sbagliare di
-  anni e i certificati TLS vogliono l'ora giusta).
+  anni e i certificati TLS vogliono l'ora giusta): di nuovo ogni 24 ore, e ogni 10 minuti
+  finché nessun server risponde, così un PC avviato senza Internet prende l'ora giusta
+  appena la rete esce. Il certificato del server si rinnova 30 giorni prima della scadenza e
+  quando l'orologio esce dalla validità (`certificati::tick`).
 - `net/http.rs` serve le porte 80, 443 e 11434; sulla 443 e sulla 11434 il TLS si riconosce
   dal primo byte. Le risposte possono essere rimandate (aspettano il motore di inferenza) o a
   flusso; ognuna arriva alla connessione giusta grazie a un'epoca della connessione. Il

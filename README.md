@@ -194,7 +194,11 @@ the local names `allm`, `allm.local` and `localhost` besides IP addresses (X.509
 constraints): it cannot sign the domain name of any Internet site, even if its private
 key, stored unencrypted on the SSD, were read by someone with access to the disk. IP
 addresses are not constrained because BoringSSL (used by Bun, and therefore by the
-OpenCode service) rejects certificate chains with IP address constraints.
+OpenCode service) rejects certificate chains with IP address constraints. The server
+certificate (395 days) is issued again at every boot, when the IP address changes, 30 days
+before it expires and when the clock moves outside its validity (time from NTP arriving
+after a certificate made with the firmware clock): a PC that stays on for years keeps a
+valid certificate, with nothing to do on the clients.
 
 An administrator can replace the authority (for example one created by an older version
 without name constraints, or one whose key may have been read) with

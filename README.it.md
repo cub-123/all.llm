@@ -195,7 +195,11 @@ può firmare solo i nomi locali `allm`, `allm.local` e `localhost` (vincoli sui 
 non può firmare il nome di nessun sito di Internet, nemmeno se la sua chiave privata,
 conservata in chiaro sull'SSD, venisse letta da chi ha accesso al disco. Gli indirizzi IP
 non hanno vincoli perché BoringSSL (usato da Bun, quindi dal servizio di OpenCode) rifiuta
-le catene con vincoli sugli indirizzi IP.
+le catene con vincoli sugli indirizzi IP. Il certificato del server (395 giorni) si rifà a
+ogni avvio, quando cambia l'indirizzo IP, 30 giorni prima della scadenza e quando l'orologio
+esce dalla validità (ora dell'NTP arrivata dopo un certificato fatto con l'orologio del
+firmware): un PC acceso per anni ha sempre un certificato valido, senza niente da fare sui
+client.
 
 L'amministratore può sostituire l'autorità (per esempio una creata da una versione
 precedente senza vincoli sui nomi, o una la cui chiave potrebbe essere stata letta) con
