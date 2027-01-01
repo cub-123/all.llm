@@ -336,12 +336,17 @@ async function aggiorna() {
         vel = ' &middot; ' + mbs(d.velocita_bps) + (left ? T(' &middot; mancano ' + durata(left), ' &middot; ' + durata(left) + ' left') : '');
       } else if (d.stato == 'completato' && d.media_bps > 0) {
         vel = ' &middot; in ' + durata(d.secondi) + ' (' + mbs(d.media_bps) + T(' di media)', ' on average)');
+      } else if (d.stato == 'in attesa' && d.riprova_s != null) {
+        // Interrotto dalla rete: riprende da sé dal punto a cui era arrivato.
+        vel = ' &middot; ' + T('nuovo tentativo fra ' + durata(d.riprova_s), 'retrying in ' + durata(d.riprova_s));
       }
+      const attivo = !['completato', 'fallito'].includes(d.stato);
       const dstato = EN ? ({'ricerca del server': 'looking up the server', 'connessione': 'connecting', 'intestazione': 'waiting for the response',
-        'in corso': 'in progress', 'completato': 'completed', 'fallito': 'failed'}[d.stato] || d.stato) : d.stato;
-      $('dlst').innerHTML = '<div>' + esc(d.url) + ' &mdash; <b class="' + (d.stato == 'fallito' ? 'warn' : 'ok') + '">' + esc(dstato) + '</b> ' +
-        (d.totale ? mib(d.byte) + ' / ' + mib(d.totale) : '') + vel + (d.errore ? ' &mdash; ' + esc(K(d, 'errore')) : '') + '</div>' +
-        (d.stato == 'in corso' ? '<progress max="100" value="' + pct + '"></progress>' : '');
+        'in corso': 'in progress', 'in attesa': 'interrupted', 'completato': 'completed', 'fallito': 'failed'}[d.stato] || d.stato) : d.stato;
+      $('dlst').innerHTML = '<div>' + esc(d.url) + ' &mdash; <b class="' + (d.stato == 'fallito' || d.stato == 'in attesa' ? 'warn' : 'ok') + '">' + esc(dstato) + '</b> ' +
+        (d.totale ? mib(d.byte) + ' / ' + mib(d.totale) : '') + vel + (d.errore ? ' &mdash; ' + esc(K(d, 'errore')) : '') +
+        (attivo && isAdmin() ? ' <button class="sec" onclick="annullaDownload()">' + T('Annulla', 'Cancel') + '</button>' : '') + '</div>' +
+        (d.stato == 'in corso' || d.stato == 'in attesa' ? '<progress max="100" value="' + pct + '"></progress>' : '');
     }
     $('files').innerHTML = s.file.length ? s.file.map(f => {
       const active = loaded && loaded.file == f.nome, n = esc(JSON.stringify(f.nome)), pz = parte(f.nome);
@@ -364,6 +369,10 @@ async function carica(nome) {
   await fetch('/api/carica', {method:'POST', body: JSON.stringify({file: nome, contesto: +$('ctx').value, immagini: $('vis').checked})});
   $('mod').textContent = T('caricamento di ', 'loading ') + nome + '…';
   mselKey = '';
+}
+async function annullaDownload() {
+  if (!confirm(T('Annullare il download? La parte già scaricata si perde.', 'Cancel the download? The part already downloaded is lost.'))) return;
+  await fetch('/api/scarica/annulla', {method:'POST'}); setTimeout(aggiorna, 300);
 }
 async function elimina(nome) {
   const f = (stato.file || []).find(x => x.nome == nome);

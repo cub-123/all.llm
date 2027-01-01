@@ -3,8 +3,16 @@
 //! Una richiesta (`Fetch`) è una macchina a stati che il ciclo di rete fa
 //! avanzare. Il risultato va in memoria (risposte delle API, piccole) oppure
 //! nella memoria per i modelli (file grandi, verificati con SHA-256).
+//!
+//! Un file interrotto dalla rete (connessione caduta, server muto, errore 5xx) si riprende
+//! da dove era arrivato: nuova richiesta all'indirizzo di partenza (i redirect firmati di
+//! Hugging Face scadono) con `Range: bytes=N-`; se il server risponde 200 invece di 206 si
+//! scartano i primi N byte. Fino a `RETRY_S.len()` tentativi di fila senza progressi, con
+//! attese crescenti. Dopo un riavvio la ripresa parte dal punto salvato sull'SSD
+//! (`net::ripresa`).
 
 use super::http::{FILES, MemFile};
+use super::ripresa::{self, Part, Point, Saver};
 use super::tls::Tls;
 use crate::sha256::{self, Sha256};
 use alloc::format;
@@ -68,13 +76,20 @@ pub enum Target {
 }
 
 /// Scaricamento verso l'archivio dell'SSD: posizione del file nella partizione dati,
-/// buffer DMA, byte nel buffer, byte già scritti.
+/// buffer DMA, byte nel buffer, byte già scritti, segnaposto con il punto di ripresa e byte
+/// scritti all'ultimo punto.
 struct DiskOut {
     off: u64,
     buf: u64,
     fill: usize,
     written: u64,
+    saver: Saver,
+    saved: u64,
 }
+
+/// Attese prima dei tentativi successivi (secondi) dopo un'interruzione della rete; si
+/// ricomincia dal primo se intanto lo scaricamento è andato avanti.
+const RETRY_S: [u64; 10] = [5, 10, 20, 40, 60, 60, 60, 60, 60, 60];
 
 /// Buffer di scrittura sull'SSD (si scrive a pezzi da 4 MiB).
 const DISK_BUF: usize = 4 << 20;
@@ -85,6 +100,8 @@ pub enum State {
     Connecting,
     Headers,
     Body,
+    /// Interrotto dalla rete: nuovo tentativo a `retry_at`.
+    Waiting,
     Done,
     Failed,
 }
@@ -126,6 +143,21 @@ pub struct Fetch {
     rate: f64,
     /// Primo byte del corpo ricevuto (per la velocità media).
     body_at: Option<Instant>,
+    /// Byte già scaricati alla creazione (ripresa dopo un riavvio: la velocità conta il resto).
+    start_bytes: u64,
+    /// Ripresa: tentativi di fila senza progressi, byte a cui era arrivato l'ultimo, prossimo
+    /// tentativo, byte da scartare (server che riparte da capo), errore del server passeggero
+    /// (5xx, 429, 408), messaggi per il registro.
+    tries: usize,
+    mark: u64,
+    retry_at: Option<Instant>,
+    /// Istante dell'ultimo giro (per i secondi al prossimo tentativo nella pagina).
+    last_poll: Instant,
+    skip: u64,
+    transient: bool,
+    log: Vec<String>,
+    /// Pezzi successivi di un modello diviso (vanno nel punto di ripresa).
+    pub parts: Vec<Part>,
 }
 
 fn find(h: &[u8], needle: &[u8]) -> Option<usize> {
@@ -168,7 +200,48 @@ impl Fetch {
             rate_bytes: 0,
             rate: 0.0,
             body_at: None,
+            start_bytes: 0,
+            tries: 0,
+            mark: 0,
+            retry_at: None,
+            last_poll: now,
+            skip: 0,
+            transient: false,
+            log: Vec::new(),
+            parts: Vec::new(),
         })
+    }
+
+    /// Scaricamento interrotto da un riavvio, dal punto di ripresa salvato sull'SSD: parte al
+    /// primo giro della rete con una richiesta `Range`.
+    pub fn from_point(p: Point, saver: Saver, now: Instant) -> Result<Fetch, (String, Saver)> {
+        let mut f = match Fetch::new(&p.url, "", Target::File { name: p.name.clone(), expected_sha256: p.sha.clone() }, now) {
+            Ok(f) => f,
+            Err(e) => return Err((e, saver)),
+        };
+        if p.written % DISK_BUF as u64 != 0 {
+            return Err((String::from("punto di ripresa non valido"), saver));
+        }
+        let Some(buf) = crate::phys::alloc(DISK_BUF as u64, 4096, None) else {
+            return Err((String::from("memoria insufficiente per il buffer dell'SSD"), saver));
+        };
+        f.disk = Some(DiskOut { off: saver.off, buf, fill: 0, written: p.written, saver, saved: p.written });
+        f.sha = Sha256::resume(p.h, p.written);
+        f.received = p.written;
+        f.start_bytes = p.written;
+        f.mark = p.written;
+        f.total = Some(p.total);
+        f.parts = p.parts;
+        f.state = State::Waiting;
+        f.retry_at = Some(now);
+        Ok(f)
+    }
+
+    /// Annulla uno scaricamento (anche in attesa di un nuovo tentativo).
+    pub fn cancel(&mut self, sockets: &mut SocketSet<'static>) {
+        if self.active() {
+            self.fail(sockets, String::from("download annullato"));
+        }
     }
 
     pub fn active(&self) -> bool {
@@ -202,9 +275,66 @@ impl Fetch {
     /// Scaricamento sull'SSD non riuscito: lo spazio prenotato torna libero.
     fn drop_disk(&mut self) {
         if let Some(d) = self.disk.take() {
-            crate::disco::archive_cancel(d.off);
+            d.saver.discard();
             crate::phys::free(d.buf, DISK_BUF as u64);
         }
+    }
+
+    /// Errore della rete (o del server, passeggero): un file già cominciato aspetta e
+    /// riprova da dove era arrivato; il resto fallisce.
+    fn net_error(&mut self, sockets: &mut SocketSet<'static>, now: Instant, why: String) {
+        if !self.is_file() || self.total.is_none() {
+            return self.fail(sockets, why);
+        }
+        self.close_socket(sockets);
+        if self.received > self.mark {
+            self.tries = 0;
+            self.mark = self.received;
+        }
+        if self.tries >= RETRY_S.len() {
+            let why = format!("{} ({} tentativi senza progressi)", why, RETRY_S.len());
+            return self.fail(sockets, why);
+        }
+        let wait = RETRY_S[self.tries];
+        self.tries += 1;
+        self.retry_at = Some(now + smoltcp::time::Duration::from_secs(wait));
+        self.state = State::Waiting;
+        self.log.push(format!(
+            "  \x1b[93m[ !! ]\x1b[0m Download interrotto ({}) a {} MiB su {}: nuovo tentativo fra {} s ({} di {})",
+            why,
+            self.received >> 20,
+            self.total.unwrap_or(0) >> 20,
+            wait,
+            self.tries,
+            RETRY_S.len()
+        ));
+        self.error = why;
+    }
+
+    /// Nuovo tentativo: di nuovo dall'indirizzo di partenza, con `Range` dal punto raggiunto.
+    fn restart(&mut self, sockets: &mut SocketSet<'static>, dns_socket: SocketHandle, now: Instant) {
+        if let Some(q) = self.dns_query.take() {
+            sockets.get_mut::<dns::Socket>(dns_socket).cancel_query(q);
+        }
+        match parse_url(&self.origin) {
+            Ok(u) => self.u = u,
+            Err(e) => return self.fail(sockets, e),
+        }
+        self.url = self.origin.clone();
+        self.state = State::Resolving;
+        self.ip = None;
+        self.redirects = 0;
+        self.header.clear();
+        self.status = 0;
+        self.chunked = false;
+        self.chunk_left = None;
+        self.chunk_line.clear();
+        self.skip = 0;
+        self.transient = false;
+        self.retry_at = None;
+        self.last_activity = now;
+        self.rate_at = now;
+        self.rate_bytes = self.received;
     }
 
     /// Nuova richiesta verso `location` (redirect).
@@ -244,27 +374,57 @@ impl Fetch {
                 self.body.extend_from_slice(data);
                 self.received += data.len() as u64;
             }
-            Target::File { .. } => {
+            Target::File { name, expected_sha256 } => {
+                // Server che ha ricominciato da capo invece di riprendere: i byte già avuti.
+                let mut data = data;
+                if self.skip > 0 {
+                    let s = (self.skip as usize).min(data.len());
+                    data = &data[s..];
+                    self.skip -= s as u64;
+                }
                 let total = self.total.unwrap_or(0);
                 let n = data.len().min((total - self.received) as usize);
                 match self.disk.as_mut() {
                     Some(d) => {
+                        // Lo SHA-256 avanza con il buffer: dopo ogni scrittura il suo stato è
+                        // quello dei byte sull'SSD (serve al punto di ripresa).
                         let mut src = &data[..n];
                         while !src.is_empty() {
                             let k = src.len().min(DISK_BUF - d.fill);
                             unsafe { core::ptr::copy_nonoverlapping(src.as_ptr(), (d.buf + d.fill as u64) as *mut u8, k) };
+                            self.sha.update(&src[..k]);
                             d.fill += k;
                             src = &src[k..];
                             if d.fill == DISK_BUF {
                                 crate::disco::archive_write(d.off + d.written, d.buf, DISK_BUF)?;
                                 d.written += DISK_BUF as u64;
                                 d.fill = 0;
+                                if d.written - d.saved >= ripresa::EVERY {
+                                    if let Some((h, _)) = self.sha.export() {
+                                        let p = Point {
+                                            url: self.origin.clone(),
+                                            name: name.clone(),
+                                            sha: expected_sha256.clone(),
+                                            total,
+                                            written: d.written,
+                                            h,
+                                            parts: self.parts.clone(),
+                                        };
+                                        // I dati vanno sulla memoria permanente prima del punto.
+                                        if let Err(e) = crate::disco::archive_flush().and_then(|_| d.saver.save(&p)) {
+                                            self.log.push(format!("  \x1b[93m[ !! ]\x1b[0m Punto di ripresa del download non salvato: {}", e));
+                                        }
+                                    }
+                                    d.saved = d.written;
+                                }
                             }
                         }
                     }
-                    None => unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), (self.dest + self.received) as *mut u8, n) },
+                    None => {
+                        unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), (self.dest + self.received) as *mut u8, n) };
+                        self.sha.update(&data[..n]);
+                    }
                 }
-                self.sha.update(&data[..n]);
                 self.received += n as u64;
             }
         }
@@ -333,6 +493,7 @@ impl Fetch {
             self.status = first.split(' ').nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
             let mut location = None;
             let mut length = None;
+            let mut range = None;
             for l in lines {
                 let Some((k, v)) = l.split_once(':') else { continue };
                 let (k, v) = (k.trim(), v.trim());
@@ -342,6 +503,8 @@ impl Fetch {
                     self.chunked = true;
                 } else if k.eq_ignore_ascii_case("location") {
                     location = Some(String::from(v));
+                } else if k.eq_ignore_ascii_case("content-range") {
+                    range = Some(String::from(v));
                 }
             }
             if matches!(self.status, 301 | 302 | 303 | 307 | 308) {
@@ -349,7 +512,37 @@ impl Fetch {
                 self.redirect(sockets, &loc)?;
                 return Ok(false);
             }
+            // Ripresa di un file già cominciato (dimensione nota dalla prima risposta).
+            if let (Some(total), true) = (self.total, self.is_file()) {
+                match self.status {
+                    206 => {
+                        // Content-Range: bytes primo-ultimo/totale
+                        let want = format!("bytes {}-{}/{}", self.received, total - 1, total);
+                        if range.as_deref().map(str::trim) != Some(want.as_str()) {
+                            return Err(format!("il server ha ripreso da un punto diverso ({})", range.as_deref().unwrap_or("-")));
+                        }
+                        self.log.push(format!("         Download ripreso da {} MiB su {} (richiesta Range)", self.received >> 20, total >> 20));
+                    }
+                    200 => {
+                        if length != Some(total) {
+                            return Err(format!("il file sul server è cambiato ({} byte invece di {})", length.unwrap_or(0), total));
+                        }
+                        self.skip = self.received;
+                        self.log.push(format!(
+                            "         Download ripreso: il server riparte da capo, scarto i primi {} MiB",
+                            self.received >> 20
+                        ));
+                    }
+                    s => {
+                        self.transient = matches!(s, 408 | 429 | 500..=599);
+                        return Err(format!("risposta del server: {}", first));
+                    }
+                }
+                self.state = State::Body;
+                return self.plain(sockets, &rest);
+            }
             if self.status != 200 {
+                self.transient = self.is_file() && matches!(self.status, 408 | 429 | 500..=599);
                 return Err(format!("risposta del server: {}", first));
             }
             self.total = length;
@@ -357,13 +550,30 @@ impl Fetch {
                 let len = length.ok_or_else(|| String::from("il server non indica la dimensione del file"))?;
                 let gib = |b: u64| format!("{:.1} GiB", b as f64 / (1u64 << 30) as f64).replace('.', ",");
                 // I modelli vanno nell'archivio dell'SSD, se c'è (restano dopo un riavvio).
+                // Lo spazio entra subito nella tabella con un segnaposto e il punto di ripresa
+                // (`net::ripresa`): un riavvio a metà non fa ricominciare da capo.
                 if name.to_ascii_lowercase().ends_with(".gguf") && crate::disco::archive_ready() {
-                    let off = crate::disco::archive_reserve(len)?;
+                    let mut saver = Saver::create(len)?;
                     let Some(buf) = crate::phys::alloc(DISK_BUF as u64, 4096, None) else {
-                        crate::disco::archive_cancel(off);
+                        saver.discard();
                         return Err(String::from("memoria insufficiente per il buffer dell'SSD"));
                     };
-                    self.disk = Some(DiskOut { off, buf, fill: 0, written: 0 });
+                    let p = Point {
+                        url: self.origin.clone(),
+                        name: name.clone(),
+                        sha: match &self.target {
+                            Target::File { expected_sha256, .. } => expected_sha256.clone(),
+                            _ => None,
+                        },
+                        total: len,
+                        written: 0,
+                        h: Sha256::new().export().map(|(h, _)| h).unwrap_or([0; 8]),
+                        parts: self.parts.clone(),
+                    };
+                    if let Err(e) = saver.save(&p) {
+                        self.log.push(format!("  \x1b[93m[ !! ]\x1b[0m Punto di ripresa del download non salvato: {}", e));
+                    }
+                    self.disk = Some(DiskOut { off: saver.off, buf, fill: 0, written: 0, saver, saved: 0 });
                     self.state = State::Body;
                     return self.plain(sockets, &rest);
                 }
@@ -423,16 +633,20 @@ impl Fetch {
             }
             let disk = self.disk.take().map(|d| {
                 crate::phys::free(d.buf, DISK_BUF as u64);
+                d.saver.finish();
                 d.off
             });
             let secs = ((now - self.started).total_micros() as f64 / 1e6).max(1e-6);
             let verified = if expected_sha256.as_ref().is_some_and(|e| !e.is_empty()) { ", verificato" } else { "" };
+            let from = if self.start_bytes > 0 { format!(", ripreso da {} MiB", self.start_bytes >> 20) } else { String::new() };
             events.push(format!(
-                "  \x1b[92m[ ok ]\x1b[0m Scaricato {} ({} MiB in {:.1} s, {:.0} MB/s{}) - SHA-256 {}{}",
+                "  \x1b[92m[ ok ]\x1b[0m Scaricato {} ({} MiB{}: {} MiB in {:.1} s, {:.0} MB/s{}) - SHA-256 {}{}",
                 name,
                 total >> 20,
+                from,
+                (total - self.start_bytes) >> 20,
                 secs,
-                total as f64 / secs / 1e6,
+                (total - self.start_bytes) as f64 / secs / 1e6,
                 if disk.is_some() { ", salvato sull'SSD" } else { "" },
                 self.sha_hex,
                 verified
@@ -453,8 +667,28 @@ impl Fetch {
         now: Instant,
         events: &mut Vec<String>,
     ) {
+        self.last_poll = now;
+        self.step(iface, sockets, dns_socket, local_port, now, events);
+        events.append(&mut self.log);
+    }
+
+    fn step(
+        &mut self,
+        iface: &mut Interface,
+        sockets: &mut SocketSet<'static>,
+        dns_socket: SocketHandle,
+        local_port: &mut u16,
+        now: Instant,
+        events: &mut Vec<String>,
+    ) {
         if !self.active() {
             return;
+        }
+        if self.state == State::Waiting {
+            if self.retry_at.is_some_and(|t| now < t) {
+                return;
+            }
+            self.restart(sockets, dns_socket, now);
         }
         // Velocità del download: un campione al secondo.
         if self.state == State::Body {
@@ -471,7 +705,7 @@ impl Fetch {
             }
         }
         if (now - self.last_activity).total_millis() > 30_000 {
-            self.fail(sockets, String::from("nessuna risposta dal server per 30 secondi"));
+            self.net_error(sockets, now, String::from("nessuna risposta dal server per 30 secondi"));
             return;
         }
         if self.state == State::Resolving {
@@ -482,7 +716,7 @@ impl Fetch {
                 match self.dns_query {
                     None => match d.start_query(iface.context(), &self.u.host, DnsQueryType::A) {
                         Ok(q) => self.dns_query = Some(q),
-                        Err(e) => return self.fail(sockets, format!("DNS non disponibile: {:?}", e)),
+                        Err(e) => return self.net_error(sockets, now, format!("DNS non disponibile: {:?}", e)),
                     },
                     Some(q) => match d.get_query_result(q) {
                         Ok(addrs) => {
@@ -493,13 +727,13 @@ impl Fetch {
                                 _ => None,
                             });
                             if self.ip.is_none() {
-                                return self.fail(sockets, format!("nessun indirizzo IPv4 per {}", self.u.host));
+                                return self.net_error(sockets, now, format!("nessun indirizzo IPv4 per {}", self.u.host));
                             }
                         }
                         Err(dns::GetQueryResultError::Pending) => {}
                         Err(_) => {
                             self.dns_query = None;
-                            return self.fail(sockets, format!("nome non trovato: {}", self.u.host));
+                            return self.net_error(sockets, now, format!("nome non trovato: {}", self.u.host));
                         }
                     },
                 }
@@ -511,7 +745,7 @@ impl Fetch {
                 let mut s = tcp::Socket::new(tcp::SocketBuffer::new(vec![0u8; rx]), tcp::SocketBuffer::new(vec![0u8; 32 * 1024]));
                 *local_port = if *local_port >= 65000 { 49152 } else { *local_port + 1 };
                 if let Err(e) = s.connect(iface.context(), (ip, self.u.port), *local_port) {
-                    return self.fail(sockets, format!("connessione non avviata: {:?}", e));
+                    return self.net_error(sockets, now, format!("connessione non avviata: {:?}", e));
                 }
                 self.tcp = Some(sockets.add(s));
                 self.state = State::Connecting;
@@ -529,16 +763,19 @@ impl Fetch {
             }
             let s = sockets.get_mut::<tcp::Socket>(h);
             if !s.is_open() {
-                return self.fail(sockets, format!("connessione a {}:{} non riuscita", self.u.host, self.u.port));
+                return self.net_error(sockets, now, format!("connessione a {}:{} non riuscita", self.u.host, self.u.port));
             }
             if !s.may_send() {
                 return;
             }
+            // Ripresa di un file: dal byte a cui era arrivato.
+            let range = if self.is_file() && self.received > 0 { format!("Range: bytes={}-\r\n", self.received) } else { String::new() };
             let req = format!(
-                "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: all.llm/{}\r\nAccept: */*\r\nConnection: close\r\n{}\r\n",
+                "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: all.llm/{}\r\nAccept: */*\r\nConnection: close\r\n{}{}\r\n",
                 self.u.path,
                 self.u.host,
                 crate::VERSION,
+                range,
                 self.extra_headers
             );
             if self.u.https {
@@ -576,7 +813,7 @@ impl Fetch {
                 t.feed(&incoming);
                 t.process();
                 if let Some(e) = t.error.clone() {
-                    return self.fail(sockets, e);
+                    return self.net_error(sockets, now, e);
                 }
                 let out = t.take_outgoing();
                 self.pending_out.extend_from_slice(&out);
@@ -588,6 +825,7 @@ impl Fetch {
         if !plain.is_empty() {
             match self.plain(sockets, &plain) {
                 Ok(d) => done = d,
+                Err(e) if self.transient => return self.net_error(sockets, now, e),
                 Err(e) => return self.fail(sockets, e),
             }
             if self.state == State::Resolving {
@@ -614,10 +852,10 @@ impl Fetch {
                 return self.complete(sockets, now, events);
             }
             let why = format!("connessione chiusa dopo {} byte su {}", self.received, self.total.unwrap_or(0));
-            return self.fail(sockets, why);
+            return self.net_error(sockets, now, why);
         }
         if peer_closed && self.state == State::Headers && !s.is_open() {
-            self.fail(sockets, String::from("connessione chiusa prima della risposta"));
+            self.net_error(sockets, now, String::from("connessione chiusa prima della risposta"));
         }
     }
 
@@ -628,6 +866,7 @@ impl Fetch {
             State::Connecting => "connessione",
             State::Headers => "intestazione",
             State::Body => "in corso",
+            State::Waiting => "in attesa",
             State::Done => "completato",
             State::Failed => "fallito",
         };
@@ -640,7 +879,7 @@ impl Fetch {
         let secs = self.body_at.map(|b| (end - b).total_millis() as f64 / 1000.0).unwrap_or(0.0);
         format!(
             "{{\"url\":\"{}\",\"stato\":\"{}\",\"byte\":{},\"totale\":{},\"sha256\":\"{}\",\"errore\":\"{}\",\"errore_en\":\"{}\",\
-             \"velocita_bps\":{:.0},\"media_bps\":{:.0},\"secondi\":{:.1}}}",
+             \"velocita_bps\":{:.0},\"media_bps\":{:.0},\"secondi\":{:.1},\"riprova_s\":{}}}",
             super::http::json_escape(&self.origin),
             stato,
             self.received,
@@ -650,7 +889,11 @@ impl Fetch {
             super::http::json_escape(&crate::lingua::en(&self.error).unwrap_or_else(|| self.error.clone())),
             if self.active() { self.rate } else { avg },
             avg,
-            secs
+            secs,
+            match (self.state, self.retry_at) {
+                (State::Waiting, Some(t)) => format!("{}", (t - self.last_poll).total_millis() / 1000),
+                _ => String::from("null"),
+            }
         )
     }
 }

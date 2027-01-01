@@ -112,6 +112,8 @@ pub struct Stack {
     download: Option<Fetch>,
     /// Pezzi successivi di un modello diviso, da scaricare dopo quello in corso.
     parts: Vec<(String, String, Option<String>)>,
+    /// Scaricamento interrotto da un riavvio già cercato (una volta, a rete pronta).
+    resume_checked: bool,
     /// Richieste brevi (catalogo, manifest).
     tasks: Vec<(Fetch, Purpose)>,
     /// Ora dalla rete.
@@ -190,6 +192,7 @@ impl Stack {
             http,
             download: None,
             parts: Vec::new(),
+            resume_checked: false,
             tasks: Vec::new(),
             ntp,
             mdns,
@@ -356,6 +359,17 @@ impl Stack {
         for a in actions {
             match a {
                 Action::Download { url, name, sha256 } => self.start_download(&url, &name, sha256, "", t, events),
+                Action::CancelDownload => {
+                    let parts = core::mem::take(&mut self.parts);
+                    if let Some(d) = self.download.as_mut().filter(|d| d.active()) {
+                        d.cancel(&mut self.sockets);
+                        events.push(format!(
+                            "         Download annullato: {}{}",
+                            d.origin,
+                            if parts.is_empty() { String::new() } else { format!(" (e altri {} pezzi)", parts.len()) }
+                        ));
+                    }
+                }
                 Action::DownloadParts(mut parts) => {
                     if !parts.is_empty() {
                         let (url, name, sha256) = parts.remove(0);
@@ -419,6 +433,11 @@ impl Stack {
         }
         // Nome nella rete (mDNS): domande di prova, annunci, risposte.
         self.mdns.poll(&mut self.iface, &mut self.sockets, super::IPV4.load(Ordering::Relaxed), t, events);
+        // Scaricamento interrotto da un riavvio: riprende dal punto salvato sull'SSD.
+        if self.config.is_some() && !self.resume_checked {
+            self.resume_checked = true;
+            self.resume_saved(t, events);
+        }
         let mut next_part = false;
         if let Some(d) = self.download.as_mut() {
             let was_active = d.active();
@@ -544,11 +563,48 @@ impl Stack {
             return;
         }
         match Fetch::new(url, headers, Target::File { name: name.clone(), expected_sha256: sha256 }, t) {
-            Ok(f) => {
+            Ok(mut f) => {
                 events.push(format!("         Download avviato: {} -> {}", url, name));
+                // I pezzi successivi vanno nel punto di ripresa (riavvio a metà).
+                f.parts = self.parts.clone();
                 self.download = Some(f);
             }
             Err(e) => events.push(format!("  \x1b[93m[ !! ]\x1b[0m Download non avviato ({}): {}", url, e)),
+        }
+    }
+
+    /// All'avvio, a rete pronta: lo scaricamento interrotto dal riavvio precedente, se c'è.
+    fn resume_saved(&mut self, t: Instant, events: &mut Vec<String>) {
+        let (p, saver) = match super::ripresa::load() {
+            None => return,
+            Some(Err(e)) => {
+                events.push(format!("  \x1b[93m[ !! ]\x1b[0m Download: {}", e));
+                return;
+            }
+            Some(Ok(x)) => x,
+        };
+        if http::FILES.lock().iter().any(|f| f.name == p.name) || self.download.as_ref().is_some_and(|d| d.active()) {
+            saver.discard();
+            return;
+        }
+        let (name, written, total, parts) = (p.name.clone(), p.written, p.total, p.parts.clone());
+        match Fetch::from_point(p, saver, t) {
+            Ok(f) => {
+                events.push(format!(
+                    "         Download interrotto dal riavvio: riprendo {} da {} MiB su {}{}",
+                    name,
+                    written >> 20,
+                    total >> 20,
+                    if parts.is_empty() { String::new() } else { format!(" (poi altri {} pezzi)", parts.len()) }
+                ));
+                http::DOWNLOAD_BUSY.store(true, Ordering::Relaxed);
+                self.parts = parts;
+                self.download = Some(f);
+            }
+            Err((e, saver)) => {
+                saver.discard();
+                events.push(format!("  \x1b[93m[ !! ]\x1b[0m Download interrotto dal riavvio non ripreso ({}): spazio liberato", e));
+            }
         }
     }
 

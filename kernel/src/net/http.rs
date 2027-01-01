@@ -120,6 +120,9 @@ pub enum Action {
     DownloadParts(Vec<(String, String, Option<String>)>),
     /// Scarica un modello dal registro Ollama (manifest, poi il GGUF).
     OllamaPull { name: String, tag: String },
+    /// Annulla lo scaricamento in corso (anche in attesa di un nuovo tentativo) e i pezzi
+    /// successivi; lo spazio sull'SSD torna libero.
+    CancelDownload,
     Catalog { conn: usize, epoch: u64, kind: CatalogKind },
     /// Toglie un file dalla memoria (scaricando il modello se è in uso).
     Delete(String),
@@ -850,6 +853,11 @@ fn handle(
             } else {
                 json_response("404 Not Found", "{\"ok\":false,\"errore\":\"file non trovato: scaricalo prima\"}")
             }
+        }
+        // Annulla lo scaricamento in corso (amministratore, come gli scaricamenti).
+        ("POST", "/api/scarica/annulla") => {
+            actions.push(Action::CancelDownload);
+            json_response("202 Accepted", "{\"ok\":true}")
         }
         ("POST", "/api/scarica") => match download_action(body) {
             Ok(a) => {

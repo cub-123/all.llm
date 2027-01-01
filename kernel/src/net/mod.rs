@@ -5,6 +5,7 @@ pub mod frame;
 pub mod http;
 pub mod ntp;
 pub mod mdns;
+pub mod ripresa;
 pub mod catalogo;
 pub mod certificati;
 pub mod fetch;

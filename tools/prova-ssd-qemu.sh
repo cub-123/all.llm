@@ -250,6 +250,46 @@ echo "quit" | socat - "UNIX-CONNECT:$mon" >/dev/null 2>&1 || true
 wait "$qpid" 2>/dev/null || true
 echo "OK archivio: ${#modelli[@]} file scaricati e scritti sull'SSD (SHA-256 verificato)"
 
+# 5b2) Download interrotto da un riavvio: il server tace dopo 300 MiB, la QEMU si chiude di colpo
+# (corrente tolta); all'avvio dopo all.llm riprende dal punto salvato sull'SSD a 256 MiB con una
+# richiesta Range e il file finisce con lo SHA-256 giusto.
+head -c $((400 * 1024 * 1024 + 777)) /dev/urandom > "$arc/prova-ripresa.gguf"
+ripresa_sha=$(sha256sum "$arc/prova-ripresa.gguf" | cut -d' ' -f1)
+boot ripresa-1
+wait_log "Rete configurata via DHCP" 60
+dl_log="$build/ssd-server-download.log"
+rm -f "$dl_log"
+python3 "$(dirname "$0")/server-download.py" "$web_port" "$arc" --pausa $((300 << 20)) --registro "$dl_log" 2>/dev/null &
+web=$!
+for _ in $(seq 1 20); do curl -s --max-time 1 -o /dev/null "http://127.0.0.1:$web_port/pronto" && break; sleep 0.25; done
+curl -sf --max-time 5 -X POST --data "http://10.0.2.2:$web_port/prova-ripresa.gguf" "$api/api/scarica" >/dev/null || { kill $web; fail "download di prova-ripresa.gguf rifiutato"; }
+byte=0
+for _ in $(seq 1 240); do
+    byte=$(curl -sf --max-time 5 "$api/api/stato" | python3 -c "import json,sys; d=json.load(sys.stdin)['download']; print(d['byte'] if d else 0)" 2>/dev/null) || byte=0
+    [ "${byte:-0}" -ge $((300 << 20)) ] && break
+    sleep 0.5
+done
+[ "${byte:-0}" -ge $((300 << 20)) ] || { kill $web; fail "download di prova-ripresa.gguf fermo a ${byte:-0} byte"; }
+echo "quit" | socat - "UNIX-CONNECT:$mon" >/dev/null 2>&1 || true
+wait "$qpid" 2>/dev/null || true
+boot ripresa-2
+wait_log "Download interrotto dal riavvio: riprendo prova-ripresa.gguf da 256 MiB su 400" 90
+wait_log "Scaricato prova-ripresa.gguf|Download fallito" 180
+kill $web 2>/dev/null || true
+grep -q "Scaricato prova-ripresa.gguf .*salvato sull'SSD" "$log" || fail "prova-ripresa.gguf non finito dopo la ripresa"
+grep -q "range=bytes=268435456- 206" "$dl_log" || fail "nessuna richiesta Range da 256 MiB: $(tr '\n' ';' < "$dl_log")"
+got=$(stato_file prova-ripresa.gguf)
+[ "$got" = "True $ripresa_sha" ] || fail "file ripreso dopo il riavvio: '$got' invece di 'True $ripresa_sha'"
+curl -sf --max-time 5 -X POST --data prova-ripresa.gguf "$api/api/elimina" >/dev/null || fail "eliminazione di prova-ripresa.gguf rifiutata"
+wait_log "File prova-ripresa.gguf eliminato dall'SSD" 30
+# Avvio confermato (60 s): i due avvii chiusi di colpo non devono contare come tentativi
+# falliti del posto A per le prove dopo.
+wait_log "contatore dei tentativi del posto A azzerato" 90
+echo "quit" | socat - "UNIX-CONNECT:$mon" >/dev/null 2>&1 || true
+wait "$qpid" 2>/dev/null || true
+rm -f "$arc/prova-ripresa.gguf"
+echo "OK download interrotto da un riavvio a 300 MiB: ripreso dal punto salvato a 256 MiB (Range), SHA-256 giusto"
+
 # 5c) Kernel di base aggiornato dalla rete (sostituzione del file nella partizione EFI): con
 # Secure Boot prima un aggiornamento non firmato, che va rifiutato senza scrivere niente.
 boot base-agg

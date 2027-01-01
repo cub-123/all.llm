@@ -1516,12 +1516,13 @@ pub fn archive_flush() -> Result<(), String> {
     with_data(|n, _| n.flush())
 }
 
-/// File scritto e verificato: entra nella tabella (al posto di uno con lo stesso nome).
+/// File scritto e verificato: entra nella tabella (al posto di uno con lo stesso nome, e del
+/// segnaposto di uno scaricamento che cominciava nello stesso punto, vedi `net::ripresa`).
 pub fn archive_commit(name: &str, off: u64, len: u64, sha: [u8; 32]) -> Result<(), String> {
     with_data(|n, dp| {
         n.flush()?;
         dp.reserved.retain(|r| r.0 != off);
-        dp.files.retain(|f| f.name != name);
+        dp.files.retain(|f| f.name != name && f.off != off);
         let name = String::from(&name[..name.floor_char_boundary(ARC_NAME)]);
         dp.files.push(ArcFile { name, off, len, sha256: sha, unix: crate::sysinfo::unix_now() });
         dp.save(n)

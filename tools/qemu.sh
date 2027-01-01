@@ -213,9 +213,14 @@ except Exception as e:
     mkdir -p "$build/web"
     [ -f "$build/web/prova.bin" ] || head -c $((64 * 1024 * 1024)) /dev/urandom > "$build/web/prova.bin"
     local want; want=$(sha256sum "$build/web/prova.bin" | cut -d' ' -f1)
-    python3 -m http.server "$web_port" --bind 127.0.0.1 --directory "$build/web" >/dev/null 2>&1 &
+    # Download interrotto dalla rete: il server chiude la prima connessione dopo 20 MiB; all.llm
+    # deve riprendere da solo da lì (Range) e finire con lo SHA-256 giusto.
+    local dl_log="$build/server-download.log"
+    rm -f "$dl_log"
+    python3 "$(dirname "$0")/server-download.py" "$web_port" "$build/web" --taglia $((20 << 20)) --registro "$dl_log" 2>/dev/null &
     local web=$!
-    sleep 1
+    for _ in $(seq 1 20); do curl -s --max-time 1 -o /dev/null "http://127.0.0.1:$web_port/pronto" && break; sleep 0.25; done
+    rm -f "$dl_log"
     curl -sf --max-time 5 -X POST --data "http://10.0.2.2:$web_port/prova.bin" "$api/api/scarica" >/dev/null \
         || { kill $web; net_result="richiesta di download rifiutata"; return; }
     local stato=""
@@ -231,6 +236,34 @@ except Exception as e:
         net_result="download: stato '$stato', SHA-256 '$got' invece di '$want'"
         return
     fi
+    grep -q "Download interrotto (connessione chiusa dopo 20971520 byte" "$log" || { net_result="download: interruzione non annotata nel registro"; return; }
+    grep -q "Download ripreso da 20 MiB" "$log" || { net_result="download: ripresa non annotata nel registro"; return; }
+    grep -q "range=bytes=20971520- 206" "$dl_log" || { net_result="download: nessuna richiesta Range da 20 MiB ($(tr '\n' ';' < "$dl_log"))"; return; }
+    # Annullamento: il server tace dopo 1 MiB; il download si annulla dalla pagina e se ne può
+    # chiedere subito un altro.
+    head -c $((8 << 20)) /dev/urandom > "$build/web/prova-annulla.bin"
+    python3 "$(dirname "$0")/server-download.py" "$web_port" "$build/web" --pausa $((1 << 20)) 2>/dev/null &
+    web=$!
+    for _ in $(seq 1 20); do curl -s --max-time 1 -o /dev/null "http://127.0.0.1:$web_port/pronto" && break; sleep 0.25; done
+    curl -sf --max-time 5 -X POST --data "http://10.0.2.2:$web_port/prova-annulla.bin" "$api/api/scarica" >/dev/null \
+        || { kill $web; net_result="richiesta di download da annullare rifiutata"; return; }
+    local byte=0
+    for _ in $(seq 1 40); do
+        byte=$(curl -sf --max-time 5 "$api/api/stato" | python3 -c "import json,sys; d=json.load(sys.stdin)['download']; print(d['byte'] if d else 0)" 2>/dev/null) || byte=0
+        [ "${byte:-0}" -ge $((1 << 20)) ] && break
+        sleep 0.25
+    done
+    curl -sf --max-time 5 -X POST "$api/api/scarica/annulla" >/dev/null || { kill $web; net_result="POST /api/scarica/annulla rifiutata"; return; }
+    sleep 1
+    curl -sf --max-time 5 "$api/api/stato" > "$build/stato.json" || true
+    kill $web 2>/dev/null || true
+    local annullato; annullato=$(python3 -c "import json,sys; d=json.load(open(sys.argv[1]))['download']; print(d['stato'], d['errore'])" "$build/stato.json" 2>/dev/null)
+    [ "$annullato" = "fallito download annullato" ] || { net_result="download annullato: stato '$annullato'"; return; }
+    grep -q "Download annullato: http://10.0.2.2:$web_port/prova-annulla.bin" "$log" || { net_result="annullamento del download non annotato nel registro"; return; }
+    curl -sf --max-time 5 -X POST --data "http://10.0.2.2:$web_port/inesistente.bin" "$api/api/scarica" >/dev/null \
+        || { net_result="dopo l'annullamento un nuovo download è rifiutato"; return; }
+    rm -f "$build/web/prova-annulla.bin"
+    sleep 1
     # Prova della RAM (8 s): la rete deve rispondere anche mentre gira, poi 0 errori.
     local mt
     mt=$(curl -s --max-time 5 -X POST --data '{"secondi":8}' "$api/api/prova/memoria")
@@ -420,7 +453,7 @@ test)
     show_log "$build/serial.log"
     [ "$result" = ok ] || { echo "PROVA FALLITA (avvio): $result" >&2; exit 1; }
     [ "$net_result" = ok ] || { echo "PROVA FALLITA (rete): $net_result" >&2; exit 1; }
-    echo "OK rete: DHCP, pagina web, API (anche delle app e dei programmi WebAssembly) e download di 64 MiB con SHA-256 corretto${https_note:-}"
+    echo "OK rete: DHCP, pagina web, API (anche delle app e dei programmi WebAssembly) e download di 64 MiB con SHA-256 corretto, interrotto a 20 MiB e ripreso da lì, download annullato${https_note:-}"
     echo "OK ${https_all:-}"
     echo "OK ${renew_note:-}"
     echo "${access_note:-}"

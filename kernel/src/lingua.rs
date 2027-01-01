@@ -110,6 +110,8 @@ pub fn en(it: &str) -> Option<String> {
         "l'indirizzo deve iniziare con http:// o https://" => "the address must start with http:// or https://",
         "nome del server mancante" => "missing server name",
         "codifica chunked non valida (riga troppo lunga)" => "invalid chunked encoding (line too long)",
+        "download annullato" => "download cancelled",
+        "punto di ripresa non valido" => "invalid resume point",
         // Chat.
         "nessun modello caricato" => "no model loaded",
         "nessun modello caricato: scaricalo e caricalo prima" => "no model loaded: download and load one first",
@@ -149,7 +151,22 @@ fn dynamic(it: &str) -> Option<String> {
         return Some(format!("connection to {} failed", rest));
     }
     if let Some(rest) = it.strip_prefix("connessione chiusa dopo ") {
-        return Some(format!("connection closed after {}", rest.replace(" byte su ", " bytes of ")));
+        // Anche "… (10 tentativi senza progressi)".
+        let rest = rest.replace(" byte su ", " bytes of ").replace(" tentativi senza progressi)", " attempts without progress)");
+        return Some(format!("connection closed after {}", rest));
+    }
+    if let Some(rest) = it.strip_prefix("il server ha ripreso da un punto diverso (") {
+        return Some(format!("the server resumed from a different point ({}", rest));
+    }
+    if let Some(rest) = it.strip_prefix("il file sul server è cambiato (") {
+        return Some(format!("the file on the server has changed ({}", rest.replace(" byte invece di ", " bytes instead of ")));
+    }
+    if let Some(rest) = it.strip_suffix(" tentativi senza progressi)") {
+        // Errore della rete dopo l'ultimo tentativo: "errore (N tentativi senza progressi)".
+        if let Some((e, n)) = rest.rsplit_once(" (") {
+            let e = en(e).unwrap_or_else(|| String::from(e));
+            return Some(format!("{} ({} attempts without progress)", e, n));
+        }
     }
     if let Some(rest) = it.strip_prefix("SHA-256 diverso da quello atteso (") {
         return Some(format!("SHA-256 different from the expected one ({}", rest.replace(" invece di ", " instead of ")));

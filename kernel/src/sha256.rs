@@ -69,6 +69,17 @@ impl Sha256 {
         }
     }
 
+    /// Stato dopo un multiplo di 64 byte (per riprendere il calcolo dopo un riavvio, vedi
+    /// `net::ripresa`): parole dello stato e byte elaborati; None a metà di un blocco.
+    pub fn export(&self) -> Option<([u32; 8], u64)> {
+        (self.buf_len == 0).then_some((self.h, self.total))
+    }
+
+    /// Calcolo ripreso da uno stato di `export`.
+    pub fn resume(h: [u32; 8], total: u64) -> Self {
+        Sha256 { h, buf: [0; 64], buf_len: 0, total }
+    }
+
     pub fn update(&mut self, mut data: &[u8]) {
         self.total += data.len() as u64;
         if self.buf_len > 0 {
