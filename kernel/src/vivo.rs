@@ -23,7 +23,6 @@ struct State {
     off: u64,
     page: u64,
     seq: u64,
-    boot_unix: u64,
     kernel: [u8; 64],
     kernel_n: usize,
     last_tsc: u64,
@@ -179,7 +178,6 @@ pub fn start(kernel: &str) {
         off,
         page,
         seq,
-        boot_unix: crate::sysinfo::unix_now().saturating_sub(crate::sysinfo::uptime_s()),
         kernel: kb,
         kernel_n: kn,
         last_tsc: now,
@@ -256,14 +254,17 @@ fn write(end: Option<&str>, flush: bool) {
             s.last_act = act;
             s.act_tsc = cpu::rdtsc();
         }
+        // L'inizio si ricalcola a ogni segno: all'avvio l'ora è quella del firmware (spesso
+        // l'ora locale presa per UTC), poi arriva quella della rete.
         let up = crate::sysinfo::uptime_s();
+        let now = crate::sysinfo::unix_now();
         let mut t: Buf<3000> = Buf::new();
         let _ = write!(
             t,
             "avvio={}\nkernel={}\nora={}\nattivo={}\nlavoro={}\n",
-            s.boot_unix,
+            now.saturating_sub(up),
             core::str::from_utf8(&s.kernel[..s.kernel_n]).unwrap_or(""),
-            crate::sysinfo::unix_now(),
+            now,
             up,
             crate::sorveglianza::activity_text()
         );
