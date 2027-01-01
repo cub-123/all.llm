@@ -133,9 +133,11 @@ Legend: ✅ done · 🔨 in progress · ⏳ to do
   cache stored per head): Qwen3-8B on two RX 580 177 tokens/s on 512 tokens instead of 27.
 - ✅ Generation attention per KV head and padded weight rows: Qwen3-8B 13.7 tokens/s at
   38 758 tokens deep (4.7 before).
-- ⏳ Newer AMD generations (Vega, RDNA), fewer barriers and fused products, CPU and GPU
-  working on different blocks at the same time for split models, dynamic power management
-  with the SMC.
+- ✅ Models split with the CPU: CPU and GPU work on different prompt blocks at the same time
+  (qwen3:32b on two RX 580, 1913 tokens in 104 s instead of 120).
+- ⏳ Newer AMD generations (Vega, RDNA), fewer barriers and fused products, the second AMD
+  card overlapping too (GPU-side wait on the first one), dynamic power management with the
+  SMC.
 
 ## Phase 7 — Several GPUs 🔨
 

@@ -138,8 +138,10 @@ Legenda: ✅ fatto · 🔨 in corso · ⏳ da fare
   cache KV per testa): Qwen3-8B su due RX 580 177 token/s su 512 token invece di 27.
 - ✅ Attenzione della generazione per testa KV e righe dei pesi allungate: Qwen3-8B 13,7
   token/s a 38 758 token di profondità (prima 4,7).
-- ⏳ Generazioni AMD più recenti (Vega, RDNA), meno barriere e prodotti fusi, CPU e GPU al
-  lavoro su blocchi diversi nello stesso momento per i modelli divisi, gestione dell'energia
+- ✅ Modelli divisi con la CPU: CPU e GPU lavorano su blocchi diversi della domanda nello
+  stesso momento (qwen3:32b su due RX 580, 1913 token in 104 s invece di 120).
+- ⏳ Generazioni AMD più recenti (Vega, RDNA), meno barriere e prodotti fusi, sovrapposizione
+  anche della seconda scheda AMD (attesa della prima dalla GPU), gestione dell'energia
   dinamica con lo SMC.
 
 ## Fase 7 — Più GPU 🔨

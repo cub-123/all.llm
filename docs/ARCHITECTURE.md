@@ -151,8 +151,11 @@ up to 32 commands in flight.
   follows the same arithmetic whatever the block, so blocks and one token at a time give
   bit-identical logits (checked by the tests and by `allm-cli --blocchi`). At boot the
   AVX-512 products are checked against the scalar ones; if they differ, AVX2 is used. In
-  models split with the NVIDIA GPU the CPU layers run in blocks and the GPU layers continue
-  in blocks from the residual states (`forward_batch_x`).
+  models split with a GPU the CPU layers run in blocks and the GPU layers continue in blocks
+  from the residual states (`forward_batch_x`); the GPU works on block b while the CPU
+  computes block b + 1 (`ai::split_prompt`; on AMD the first card overlaps, the next ones
+  follow): qwen3:32b on two RX 580 with 21 layers on an i9-9900K, 1913 tokens in 104 s
+  instead of 120.
 - `kernel/src/ai.rs` connects the engine to the APIs: it chooses where the model runs
   (NVIDIA GPU, then AMD GPU, otherwise CPU; layers split with the CPU or between vendors
   when the model does not fit), plans the context size against the free VRAM, and keeps

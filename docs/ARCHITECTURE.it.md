@@ -159,8 +159,11 @@ driver NVMe lavora a interrogazione con fino a 32 comandi in volo.
   condividono una testa KV. Ogni token fa gli stessi conti in qualunque blocco: a blocchi e un
   token alla volta i logit sono identici al bit (lo controllano le prove e `allm-cli
   --blocchi`). All'avvio i prodotti AVX-512 si confrontano con quelli scalari; se non
-  coincidono si usa AVX2. Nei modelli divisi con la GPU NVIDIA gli strati della CPU vanno a
-  blocchi e quelli della GPU continuano a blocchi dagli stati residui (`forward_batch_x`).
+  coincidono si usa AVX2. Nei modelli divisi con una GPU gli strati della CPU vanno a
+  blocchi e quelli della GPU continuano a blocchi dagli stati residui (`forward_batch_x`); la
+  GPU lavora sul blocco b mentre la CPU calcola il blocco b + 1 (`ai::split_prompt`; sulle AMD
+  si sovrappone la prima scheda, le altre seguono): qwen3:32b su due RX 580 con 21 strati su un
+  i9-9900K, 1913 token in 104 s invece di 120.
 - `kernel/src/ai.rs` collega il motore alle API: sceglie dove gira il modello (GPU NVIDIA, poi
   GPU AMD, altrimenti CPU; strati divisi con la CPU o fra marche diverse quando il modello non
   entra), sceglie il contesto in base alla VRAM libera e tiene la cache KV fra le richieste.
