@@ -11,9 +11,9 @@ un'installazione da una chiavetta di installazione e la si conferma da tastiera.
 | PC | CPU | RAM | GPU | Rete |
 |---|---|---|---|---|
 | Portatile HP OMEN MAX 16 | Intel Core Ultra 9 275HX (8P + 16E, AVX2, AVX-VNNI) | 64 GB | NVIDIA RTX 5080 Laptop 16 GB (Blackwell) + Intel Arc integrata | Realtek RTL8125 |
-| PC fisso (ASUS Maximus XI Hero, Z390) | Intel Core i9-9900K | 48 GB | NVIDIA RTX 4090 24 GB (Ada) | Realtek RTL8125B |
+| PC fisso (ASUS Maximus XI Hero, Z390) | Intel Core i9-9900K | 48 GB DDR4 a 2133 MT/s | due AMD Radeon RX 580 da 8 GB (Polaris); RTX 4090 fino a dicembre 2026 | Realtek RTL8125B |
 | PC fisso (ASUS ROG Strix X670E-E, AM5) | AMD Ryzen 9 7950X3D (16 core, AVX-512) | 128 GB DDR5 | NVIDIA RTX 4090 24 GB (Ada) + AMD integrata | Intel I225-V, Realtek RTL8125B |
-| Lo stesso PC fino a dicembre 2026 (MSI Z97) | Intel Core i7-4790K | 32 GB | due AMD Radeon RX 580 da 8 GB (Polaris) | Realtek RTL8125B |
+| Lo stesso PC fino al 25 dicembre 2026 (MSI Z97) | Intel Core i7-4790K | 32 GB | due AMD Radeon RX 580 da 8 GB (Polaris) | Realtek RTL8125B |
 | QEMU con OVMF | | | | Intel e1000/e1000e |
 
 Il PC fisso non ha un sistema operativo: all.llm è installato sul suo SSD e si aggiorna dalla
@@ -43,6 +43,12 @@ come `EFI/BOOT/BOOTX64.EFI` e creare una cartella `allm` vuota.
 - La chiavetta si sceglie dal menu di avvio. Il tasto dipende dalla scheda madre: di solito
   F11 (MSI, ASRock), F8 (ASUS), F12 (Gigabyte, Dell, Lenovo) oppure Esc. Scegli la voce che
   inizia con "UEFI:".
+- RAM sopra la sua velocità predefinita (XMP o impostazioni manuali): va verificata con la CPU
+  e le GPU al lavoro insieme, non solo con una prova della memoria. Sul PC fisso Z390 quattro
+  moduli DDR4 di due kit superavano 20 minuti della prova della memoria di all.llm a
+  3000 MT/s, eppure il PC si bloccava (schermo nero, niente rete, nemmeno la sorveglianza
+  riusciva a riavviarlo) ogni quattro o cinque domande lunghe di un modello diviso fra la CPU
+  e due RX 580, a 3000 e a 2666 MT/s; a 2133 MT/s ne sono passate trenta di fila.
 
 ## 3. Cosa aspettarsi
 

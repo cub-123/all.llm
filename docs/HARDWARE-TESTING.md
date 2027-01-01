@@ -11,9 +11,9 @@ installation from an installation stick and confirm it on the keyboard.
 | PC | CPU | RAM | GPU | Network |
 |---|---|---|---|---|
 | HP OMEN MAX 16 laptop | Intel Core Ultra 9 275HX (8P + 16E, AVX2, AVX-VNNI) | 64 GB | NVIDIA RTX 5080 Laptop 16 GB (Blackwell) + Intel Arc integrated | Realtek RTL8125 |
-| Desktop (ASUS Maximus XI Hero, Z390) | Intel Core i9-9900K | 48 GB | NVIDIA RTX 4090 24 GB (Ada) | Realtek RTL8125B |
+| Desktop (ASUS Maximus XI Hero, Z390) | Intel Core i9-9900K | 48 GB DDR4 at 2133 MT/s | two AMD Radeon RX 580 8 GB (Polaris); RTX 4090 until December 2026 | Realtek RTL8125B |
 | Desktop (ASUS ROG Strix X670E-E, AM5) | AMD Ryzen 9 7950X3D (16 cores, AVX-512) | 128 GB DDR5 | NVIDIA RTX 4090 24 GB (Ada) + AMD integrated | Intel I225-V, Realtek RTL8125B |
-| Same desktop until December 2026 (MSI Z97) | Intel Core i7-4790K | 32 GB | two AMD Radeon RX 580 8 GB (Polaris) | Realtek RTL8125B |
+| Same desktop until 25 December 2026 (MSI Z97) | Intel Core i7-4790K | 32 GB | two AMD Radeon RX 580 8 GB (Polaris) | Realtek RTL8125B |
 | QEMU with OVMF | | | | Intel e1000/e1000e |
 
 The desktop has no operating system: all.llm is installed on its SSD and updated over the
@@ -43,6 +43,12 @@ to it as `EFI/BOOT/BOOTX64.EFI` and create an empty `allm` folder.
 - Choose the stick from the boot menu. The key depends on the motherboard: usually F11
   (MSI, ASRock), F8 (ASUS), F12 (Gigabyte, Dell, Lenovo) or Esc. Pick the entry that starts
   with "UEFI:".
+- RAM above its default speed (XMP or manual settings): check it with the CPU and the GPUs
+  working together, not only with a memory test. On the Z390 desktop four DDR4 modules from
+  two kits passed 20 minutes of all.llm's memory test at 3000 MT/s, yet the PC froze (black
+  screen, no network, not even the watchdog could reboot it) every four or five long prompts
+  of a model split between the CPU and two RX 580, at 3000 and at 2666 MT/s; at 2133 MT/s
+  thirty in a row went through.
 
 ## 3. What to expect
 
