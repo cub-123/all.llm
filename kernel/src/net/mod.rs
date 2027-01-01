@@ -287,6 +287,9 @@ pub fn poll() {
     for e in events {
         crate::kprintln!("{}", e);
     }
+    // Account e chiavi cambiati da una richiesta: subito sull'SSD, anche se il ciclo principale
+    // è dentro un lavoro lungo (la rete è già stata lasciata).
+    crate::accessi::save_pending(true);
 }
 
 /// Mette in coda un lavoro del ciclo principale (per esempio il caricamento all'avvio).

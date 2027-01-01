@@ -332,19 +332,49 @@ pub fn status_text() -> Option<String> {
     SETUP.try_lock()?.as_ref().map(|(c, _)| format!("codice di accesso {}", c))
 }
 
-/// Dal ciclo principale: salva gli account cambiati.
+/// Dal ciclo principale: salva gli account cambiati (e registra quelli già salvati da
+/// `net::poll` durante un lavoro).
 pub fn tick() {
-    if !DIRTY.swap(false, Ordering::AcqRel) {
+    save_pending(false);
+    let n = SAVED_IN_POLL.swap(0, Ordering::Relaxed);
+    if n > 0 {
+        crate::info!("Accesso: account salvati sull'SSD durante un lavoro del ciclo principale ({} volte)", n);
+    }
+}
+
+/// Salvataggio in corso (niente rientri: `net::poll` può essere chiamato mentre si salva).
+static SAVING: AtomicBool = AtomicBool::new(false);
+/// Salvataggi fatti da `net::poll` durante un lavoro del ciclo principale (per le prove).
+pub static SAVED_IN_POLL: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// Salva gli account cambiati. Lo chiama anche `net::poll` (dopo aver lasciato la rete,
+/// `in_poll`): durante una chat lunga il ciclo principale resta occupato per minuti e un
+/// riavvio in quel momento perdeva account e chiavi appena cambiati (successo il 29/12/2026
+/// con la chiave degli strumenti). Solo `try_lock`: chi chiama `net::poll` può avere gli
+/// account in mano.
+pub fn save_pending(in_poll: bool) {
+    if !DIRTY.load(Ordering::Acquire) || SAVING.swap(true, Ordering::AcqRel) {
         return;
     }
-    let text = to_json(&USERS.lock());
-    if !crate::disco::has_system() {
-        return;
+    let text = match USERS.try_lock() {
+        Some(u) if DIRTY.swap(false, Ordering::AcqRel) => Some(to_json(&u)),
+        _ => None,
+    };
+    if let Some(text) = text {
+        if crate::disco::has_system() {
+            match crate::disco::archive_store(ARCHIVE_NAME, text.as_bytes()) {
+                Ok(()) if in_poll => {
+                    SAVED_IN_POLL.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(()) => {}
+                Err(e) => {
+                    crate::warn!("Accesso: account non salvati sull'SSD: {}", e);
+                    DIRTY.store(true, Ordering::Release);
+                }
+            }
+        }
     }
-    if let Err(e) = crate::disco::archive_store(ARCHIVE_NAME, text.as_bytes()) {
-        crate::warn!("Accesso: account non salvati sull'SSD: {}", e);
-        DIRTY.store(true, Ordering::Release);
-    }
+    SAVING.store(false, Ordering::Release);
 }
 
 // --- Identificazione ---
