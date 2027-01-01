@@ -116,6 +116,8 @@ pub struct Stack {
     tasks: Vec<(Fetch, Purpose)>,
     /// Ora dalla rete.
     ntp: Ntp,
+    /// Nome nella rete locale (`allm.local`).
+    mdns: super::mdns::Mdns,
     /// Ultimo controllo e ultimo stato del collegamento (si aggiorna dal vivo).
     link_checked: Instant,
     link: (bool, &'static str),
@@ -176,6 +178,7 @@ impl Stack {
         let dhcp = sockets.add(dhcpv4::Socket::new());
         let dns = sockets.add(dns::Socket::new(&[], Vec::new()));
         let ntp = Ntp::new(&mut sockets);
+        let mdns = super::mdns::Mdns::new(&mut sockets, mac);
         // Porta 80: pagina web e API OpenAI; 443: le stesse in HTTPS; 11434: la porta abituale
         // di Ollama (HTTP o HTTPS, riconosciuto dal primo byte).
         let http = http::Server::new(&mut sockets, &[(80, 8), (443, 8), (11434, 4)]);
@@ -189,6 +192,7 @@ impl Stack {
             parts: Vec::new(),
             tasks: Vec::new(),
             ntp,
+            mdns,
             link_checked: Instant::from_millis(0),
             link: (false, ""),
             start_tsc,
@@ -413,6 +417,8 @@ impl Stack {
         if self.config.is_some() {
             self.ntp.poll(&mut self.iface, &mut self.sockets, dns, t, events);
         }
+        // Nome nella rete (mDNS): domande di prova, annunci, risposte.
+        self.mdns.poll(&mut self.iface, &mut self.sockets, super::IPV4.load(Ordering::Relaxed), t, events);
         let mut next_part = false;
         if let Some(d) = self.download.as_mut() {
             let was_active = d.active();
@@ -459,7 +465,7 @@ impl Stack {
         format!(
             "{{\"versione\":\"{}\",\"cpu\":\"{}\",\"cpu_logiche\":{},\"core_p\":{},\"core_e\":{},\"simd\":\"{}\",\
              \"ram_byte\":{},\"memoria_libera_byte\":{},\"memoria_blocco_max_byte\":{},\"heap_usato_byte\":{},\"heap_byte\":{},\"gflops\":{:.0},\"banda_memoria_gbs\":{:.1},\
-             \"rete\":\"{}\",\"collegamento\":\"{}\",\"ip\":\"{}\",\"gpu\":\"{}\",\"firmware\":\"{}\",\
+             \"rete\":\"{}\",\"collegamento\":\"{}\",\"ip\":\"{}\",\"nome_rete\":\"{}\",\"gpu\":\"{}\",\"firmware\":\"{}\",\
              \"attivo_da_s\":{},\"ora\":\"{}\",\"ora_da_rete\":{},\"https\":{},\"download\":{},\"file\":{},\"archivio\":{},\"caricamento\":{},\"modello\":{},\"visione\":{},\"immagini\":{},\"gpu_elenco\":{},\"iommu\":{},\"secure_boot\":{{\"stato\":\"{}\",\"testo\":\"{}\",\"testo_en\":\"{}\"}}}}",
             crate::VERSION,
             http::json_escape(&info.cpu),
@@ -477,6 +483,7 @@ impl Stack {
             http::json_escape(&info.nic),
             http::json_escape(&info.link),
             self.config.as_ref().map(|c| c.address.clone()).unwrap_or_default(),
+            http::json_escape(&super::mdns::NAME.try_lock().map(|n| n.clone()).unwrap_or_default()),
             http::json_escape(&info.gpus),
             http::json_escape(&info.firmware),
             crate::sysinfo::uptime_s(),

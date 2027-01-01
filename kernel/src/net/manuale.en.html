@@ -46,7 +46,11 @@
     <tr><td>curl, OpenAI libraries</td><td>direct requests to the APIs</td><td>only what you write in your program</td></tr>
   </table>
   <p><b>LOCAL-NETWORK-IP</b>, in the commands and addresses of this manual, is the address of all.llm on your local network: you can find it
-    on the screen of the all.llm PC (bottom bar) or in the address bar of the browser you opened this page with.</p>
+    on the screen of the all.llm PC (bottom bar) or in the address bar of the browser you opened this page with.
+    Better still is the name <b>allm.local</b>, which all.llm announces on the network (mDNS) and which stays the same even if the router
+    gives it another address: it works on Windows 10 and 11, macOS and Linux with Avahi (desktop distributions have it) and the
+    certificate already includes it. If two PCs on the network run all.llm, the second one to start uses <code>allm-</code> followed by four
+    digits (its bottom bar shows it): for that one use the IP address.</p>
   <p>You need four things, once per PC: an account on all.llm, the certificate of all.llm's certificate authority, the right key for each
     program and the program's configuration.</p>
 </section>
@@ -189,7 +193,7 @@
     <tr><td>the first answer arrives after 10-30 seconds</td><td>model to load or long instructions to process</td><td>normal; the following messages are faster</td></tr>
   </table>
   <p>If all.llm's IP address changes, all.llm issues itself a new certificate from the same authority: on the PCs you only need to replace the address
-    in the variables and in <code>opencode.json</code>.</p>
+    in the variables and in <code>opencode.json</code>. With <code>allm.local</code> instead of the address there is nothing to change.</p>
 </section>
 
 <section id="rif">

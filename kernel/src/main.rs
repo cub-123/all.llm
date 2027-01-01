@@ -902,6 +902,10 @@ extern "sysv64" fn after_exit_boot_services() -> ! {
             }
             if let Some(ip) = net::ipv4() {
                 right = format!("{}.{}.{}.{} | {}", ip[0], ip[1], ip[2], ip[3], right);
+                // Nome nella rete (mDNS), se c'è.
+                if let Some(n) = net::mdns::NAME.try_lock().filter(|n| !n.is_empty()) {
+                    right = format!("{} | {}", n, right);
+                }
             }
             if let Some(code) = accessi::status_text() {
                 right = format!("{} | {}", code, right);

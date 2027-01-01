@@ -62,6 +62,7 @@ const STATUS_SPEED_2500: u32 = 1 << 22;
 const EECD_AUTO_RD: u32 = 1 << 9;
 const RAH_AV: u32 = 1 << 31;
 const RCTL_EN: u32 = 1 << 1;
+const RCTL_MPE: u32 = 1 << 4;
 const RCTL_BAM: u32 = 1 << 15;
 const RCTL_SECRC: u32 = 1 << 26;
 const TCTL_EN: u32 = 1 << 1;
@@ -365,7 +366,8 @@ impl Igc {
         r.w32(RDT, (NRX - 1) as u32);
         self.rx_cur = 0;
         // Broadcast, CRC tolto; il filtro tiene il proprio MAC (RAL0) e i broadcast.
-        r.w32(RCTL, RCTL_EN | RCTL_BAM | RCTL_SECRC);
+        // Anche tutto il multicast (mDNS: 224.0.0.251).
+        r.w32(RCTL, RCTL_EN | RCTL_BAM | RCTL_MPE | RCTL_SECRC);
     }
 
     /// Restituisce il descrittore `i` alla scheda (indirizzo del buffer, stato azzerato).

@@ -46,7 +46,11 @@
     <tr><td>curl, librerie OpenAI</td><td>richieste dirette alle API</td><td>solo quello che scrivi tu nel programma</td></tr>
   </table>
   <p><b>IP-RETE-LOCALE</b>, nei comandi e negli indirizzi di questo manuale, è l'indirizzo di all.llm nella tua rete locale: lo trovi
-    sullo schermo del PC di all.llm (barra in basso) o nella barra degli indirizzi del browser con cui hai aperto questa pagina.</p>
+    sullo schermo del PC di all.llm (barra in basso) o nella barra degli indirizzi del browser con cui hai aperto questa pagina.
+    Meglio ancora il nome <b>allm.local</b>, che all.llm annuncia nella rete (mDNS) e resta lo stesso anche se il router gli dà un altro
+    indirizzo: funziona su Windows 10 e 11, macOS e Linux con Avahi (c'è nelle distribuzioni con il desktop) e il certificato lo comprende già.
+    Se nella rete ci sono due PC con all.llm, il secondo acceso usa <code>allm-</code> seguito da quattro cifre (lo mostra la sua barra
+    in basso): per quello usa l'indirizzo IP.</p>
   <p>Servono quattro cose, una volta per PC: un account su all.llm, il certificato dell'autorità di all.llm, la chiave giusta per ogni
     programma e la configurazione del programma.</p>
 </section>
@@ -189,7 +193,7 @@
     <tr><td>la prima risposta arriva dopo 10-30 secondi</td><td>modello da caricare o istruzioni lunghe da elaborare</td><td>normale; i messaggi successivi sono più rapidi</td></tr>
   </table>
   <p>Se l'indirizzo IP di all.llm cambia, all.llm rilascia da sé un certificato nuovo con la stessa autorità: sui PC basta sostituire l'indirizzo
-    nelle variabili e in <code>opencode.json</code>.</p>
+    nelle variabili e in <code>opencode.json</code>. Con <code>allm.local</code> al posto dell'indirizzo non c'è niente da cambiare.</p>
 </section>
 
 <section id="rif">
