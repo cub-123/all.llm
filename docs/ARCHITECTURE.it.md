@@ -230,7 +230,9 @@ niente driver Linux o CUDA, non niente firmware.
   V si lanciano uno accanto all'altro, così K e V arrivano dalla L2 per tutti tranne il
   primo.
 - Contesti lunghi: cache KV a 8 bit (int8 con una scala f32 ogni 32 valori), anelli per gli
-  strati a finestra, risultati parziali dell'attenzione in un numero fisso di posti per testa,
+  strati a finestra (la finestra più 2048 posizioni di scorta, così una richiesta riparte
+  dalla cache anche se il client ha riscritto gli ultimi ~2000 token di quella precedente,
+  come fanno i client agenti dopo una chiamata a uno strumento), risultati parziali dell'attenzione in un numero fisso di posti per testa,
   così la loro dimensione non cresce con il contesto: Muse-Glimmer gira a 1 048 576 token in
   24 GB. Quando si genera in profondità in un contesto lungo, gli strati senza finestra
   passano (da 4096 posizioni) a un programma dell'attenzione con un gruppo per testa KV: le

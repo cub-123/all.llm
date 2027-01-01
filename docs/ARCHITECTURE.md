@@ -220,7 +220,9 @@ CUDA drivers, not no firmware.
   values, like K) and the query groups that read the same K and V positions are launched
   next to each other, so K and V come from L2 for all but the first.
 - Long contexts: 8-bit KV cache (int8 with one f32 scale every 32 values), ring buffers for
-  sliding-window layers, partial attention results in a fixed number of slots per head so
+  sliding-window layers (the window plus 2048 spare positions, so a request can resume from
+  the cache even if the client rewrote the last ~2000 tokens of the previous one, as agent
+  clients do after a tool call), partial attention results in a fixed number of slots per head so
   that their size does not grow with the context: Muse-Glimmer runs at 1 048 576 tokens on
   24 GB. When generating deep into a long context, layers without a window switch (from
   4096 positions) to an attention program with one workgroup per KV head: the 16 query
