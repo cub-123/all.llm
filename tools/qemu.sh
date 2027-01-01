@@ -271,6 +271,30 @@ except Exception as e:
     else
         https_note=" (HTTPS non provato: Internet non raggiungibile)"
     fi
+    # Rinnovo del certificato del server: l'orologio avanti di 370 giorni (scadenza a meno di 30
+    # giorni) e poi indietro (prima dell'inizio della validità); ogni volta un certificato nuovo.
+    local fine0 fine1 fine2 nome
+    cert_end() { openssl s_client -connect "127.0.0.1:$https_port" -servername allm.local </dev/null 2>/dev/null | openssl x509 -noout -enddate 2>/dev/null | cut -d= -f2; }
+    fine0=$(cert_end)
+    [ -n "$fine0" ] || { net_result="rinnovo del certificato: certificato del server non letto"; return; }
+    # Nome nella rete (mDNS): allm.local, o allm-xxxx.local se allm.local è già di un altro all.llm
+    # della rete locale del PC di sviluppo (la rete utente della QEMU fa uscire le domande e
+    # tornare le risposte dirette).
+    nome=$(curl -sf --max-time 5 "$api/api/stato" | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["nome_rete"])') || nome=""
+    [[ "$nome" == allm.local || ( "$nome" =~ ^allm-[0-9a-f]{4}\.local$ && $(grep -c "allm.local è già usato" "$log") -ge 1 ) ]] \
+        || { net_result="mDNS: nome nella rete inatteso: '$nome'"; return; }
+    curl -sf --max-time 5 -X POST -d "{\"secondi\":$((370 * 86400))}" "$api/api/prova/orologio" >/dev/null || { net_result="POST /api/prova/orologio rifiutata"; return; }
+    for _ in $(seq 1 20); do sleep 0.5; fine1=$(cert_end); [ -n "$fine1" ] && [ "$fine1" != "$fine0" ] && break; done
+    [ -n "$fine1" ] || { net_result="rinnovo del certificato: certificato non letto dopo lo spostamento dell'orologio"; return; }
+    local d1=$(( ($(date -d "$fine1" +%s) - $(date -d "$fine0" +%s)) / 86400 ))
+    [ "$d1" -ge 369 ] && [ "$d1" -le 371 ] || { net_result="rinnovo del certificato vicino alla scadenza: fine $fine0 -> ${fine1:-?}"; return; }
+    curl -sf --max-time 5 -X POST -d "{\"secondi\":$((-370 * 86400))}" "$api/api/prova/orologio" >/dev/null || { net_result="POST /api/prova/orologio rifiutata"; return; }
+    for _ in $(seq 1 20); do sleep 0.5; fine2=$(cert_end); [ -n "$fine2" ] && [ "$fine2" != "$fine1" ] && break; done
+    [ -n "$fine2" ] || { net_result="rinnovo del certificato: certificato non letto dopo lo spostamento dell'orologio"; return; }
+    local d2=$(( ($(date -d "$fine2" +%s) - $(date -d "$fine0" +%s)) / 86400 ))
+    [ "$d2" -ge -1 ] && [ "$d2" -le 1 ] || { net_result="rinnovo del certificato con l'orologio indietro: fine $fine1 -> ${fine2:-?}"; return; }
+    curl -sf --max-time 10 "${tls[@]}" "https://$ip/api/version" >/dev/null || { net_result="HTTPS dopo il rinnovo del certificato non riuscito"; return; }
+    renew_note="certificato rinnovato vicino alla scadenza e con l'orologio indietro; nome nella rete $nome"
     # Accesso sicuro (per ultimo: da qui la macchina chiede l'accesso).
     rm -rf "$build/accesso"
     access_note=$(python3 "$(dirname "$0")/prova-accesso.py" --log "$log" --ip "$ip" --http "127.0.0.1:$http_port" \
@@ -398,6 +422,7 @@ test)
     [ "$net_result" = ok ] || { echo "PROVA FALLITA (rete): $net_result" >&2; exit 1; }
     echo "OK rete: DHCP, pagina web, API (anche delle app e dei programmi WebAssembly) e download di 64 MiB con SHA-256 corretto${https_note:-}"
     echo "OK ${https_all:-}"
+    echo "OK ${renew_note:-}"
     echo "${access_note:-}"
     echo "OK prova della memoria con la rete attiva: ${memtest_note:-}"
     echo "OK sorveglianza della rete: ${deaf_note:-}"

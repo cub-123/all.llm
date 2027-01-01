@@ -3,7 +3,9 @@
 //! L'orologio del firmware può essere molto sbagliato (batteria della CMOS
 //! scarica, PC mai configurato): senza l'ora giusta i certificati HTTPS
 //! risultano scaduti o "non ancora validi". Dopo il DHCP all.llm chiede l'ora
-//! a un server NTP e corregge l'orologio di sistema.
+//! a un server NTP e corregge l'orologio di sistema. Poi ogni 24 ore (il TSC deriva un po'),
+//! e ogni 10 minuti se non ha ancora risposto: senza Internet all'avvio l'ora giusta arriva
+//! appena la rete esce, e con lei il certificato HTTPS giusto (`certificati::tick`).
 
 use alloc::format;
 use alloc::string::String;
@@ -16,6 +18,9 @@ use smoltcp::time::Instant;
 use smoltcp::wire::{DnsQueryType, IpAddress, Ipv4Address};
 
 const SERVERS: [&str; 3] = ["time.cloudflare.com", "time.google.com", "pool.ntp.org"];
+/// Tempo fra due sincronizzazioni riuscite, e dopo un giro senza risposta.
+const RESYNC_MS: u64 = 24 * 3600 * 1000;
+const RETRY_MS: u64 = 10 * 60 * 1000;
 const LOCAL_PORT: u16 = 12300;
 /// Secondi fra il 1/1/1900 (epoca NTP) e il 1/1/1970 (epoca Unix).
 const NTP_UNIX: u64 = 2_208_988_800;
@@ -36,6 +41,11 @@ pub struct Ntp {
     sent: Option<(Instant, [u8; 8])>,
     tries: u32,
     started: Option<Instant>,
+    /// Giro in corso; altrimenti momento del prossimo.
+    active: bool,
+    next: Option<Instant>,
+    /// L'ultimo giro non ha avuto risposta.
+    failed: bool,
 }
 
 impl Ntp {
@@ -45,7 +55,24 @@ impl Ntp {
             udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 4], vec![0u8; 1024]),
         );
         let _ = s.bind(LOCAL_PORT);
-        Ntp { udp: sockets.add(s), server: 0, query: None, ip: None, sent: None, tries: 0, started: None }
+        Ntp {
+            udp: sockets.add(s),
+            server: 0,
+            query: None,
+            ip: None,
+            sent: None,
+            tries: 0,
+            started: None,
+            active: true,
+            next: None,
+            failed: false,
+        }
+    }
+
+    /// Fine di un giro: il prossimo fra `ms` millisecondi.
+    fn finish(&mut self, now: Instant, ms: u64) {
+        self.active = false;
+        self.next = Some(now + smoltcp::time::Duration::from_millis(ms));
     }
 
     fn next_server(&mut self) {
@@ -55,16 +82,21 @@ impl Ntp {
         self.sent = None;
     }
 
-    fn give_up(&mut self, events: &mut Vec<String>, why: &str) {
-        STATE.store(2, Ordering::Relaxed);
-        events.push(format!(
-            "  \x1b[93m[ !! ]\x1b[0m Ora dalla rete (NTP) non ottenuta ({}): resta quella del firmware, {}",
-            why,
-            crate::sysinfo::rfc3339(crate::sysinfo::unix_now())
-        ));
+    fn give_up(&mut self, now: Instant, events: &mut Vec<String>, why: &str) {
+        // Solo il primo giro senza risposta va nel registro (poi si riprova ogni 10 minuti).
+        if pending() {
+            STATE.store(2, Ordering::Relaxed);
+            events.push(format!(
+                "  \x1b[93m[ !! ]\x1b[0m Ora dalla rete (NTP) non ottenuta ({}): resta quella del firmware, {} (riprovo ogni 10 minuti)",
+                why,
+                crate::sysinfo::rfc3339(crate::sysinfo::unix_now())
+            ));
+        }
+        self.failed = true;
+        self.finish(now, RETRY_MS);
     }
 
-    /// Da chiamare a rete configurata, finché `pending()`.
+    /// Da chiamare a rete configurata, a ogni giro.
     pub fn poll(
         &mut self,
         iface: &mut Interface,
@@ -73,15 +105,28 @@ impl Ntp {
         now: Instant,
         events: &mut Vec<String>,
     ) {
-        if !pending() {
-            return;
+        if !self.active {
+            if self.next.is_none_or(|t| now < t) {
+                return;
+            }
+            // Giro nuovo, dal primo server (una domanda DNS rimasta in sospeso si annulla: il suo
+            // posto nel socket DNS altrimenti resterebbe occupato per sempre).
+            self.active = true;
+            self.server = 0;
+            if let Some(q) = self.query.take() {
+                sockets.get_mut::<dns::Socket>(dns_socket).cancel_query(q);
+            }
+            self.ip = None;
+            self.sent = None;
+            self.tries = 0;
+            self.started = None;
         }
         let started = *self.started.get_or_insert(now);
         if (now - started).total_millis() > 15_000 {
-            return self.give_up(events, "nessuna risposta in 15 s");
+            return self.give_up(now, events, "nessuna risposta in 15 s");
         }
         if self.server >= SERVERS.len() {
-            return self.give_up(events, "nessun server raggiungibile");
+            return self.give_up(now, events, "nessun server raggiungibile");
         }
         // 1) indirizzo del server
         if self.ip.is_none() {
@@ -132,8 +177,25 @@ impl Ntp {
             let unix = secs - NTP_UNIX + half_rtt;
             let before = crate::sysinfo::unix_now();
             crate::sysinfo::set_unix_now(unix);
+            let first = pending();
+            let was_failed = self.failed;
             STATE.store(1, Ordering::Relaxed);
+            self.failed = false;
+            self.finish(now, RESYNC_MS);
             let diff = unix as i64 - before as i64;
+            if !first {
+                // Sincronizzazioni successive: nel registro solo dopo un giro senza risposta o
+                // se l'orologio si era spostato di almeno due secondi.
+                if was_failed || diff.unsigned_abs() >= 2 {
+                    events.push(format!(
+                        "         Ora dalla rete (NTP, {}): {} - orologio spostato di {} s",
+                        SERVERS[self.server],
+                        crate::sysinfo::rfc3339(unix),
+                        diff
+                    ));
+                }
+                return;
+            }
             let note = if diff.unsigned_abs() < 120 {
                 String::from("orologio del firmware corretto")
             } else {

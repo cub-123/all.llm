@@ -3,9 +3,10 @@
 //! all.llm è un'autorità di certificazione per sé stesso: al primo avvio crea una chiave
 //! ECDSA P-256 e un certificato radice ("all.llm <id>", valido fino al 2049), salvati
 //! nell'archivio dell'SSD. I PC che usano all.llm installano una volta sola questo
-//! certificato radice (`GET /ca.crt` o `/ca.pem`); a ogni avvio, e quando cambia
-//! l'indirizzo IP, all.llm rilascia con la sua chiave il certificato del server (indirizzo
-//! IP e nomi nel Subject Alternative Name, 395 giorni come chiedono i sistemi Apple).
+//! certificato radice (`GET /ca.crt` o `/ca.pem`); a ogni avvio, quando cambia l'indirizzo
+//! IP, 30 giorni prima della scadenza e quando l'orologio si sposta fuori dalla validità,
+//! all.llm rilascia con la sua chiave il certificato del server (indirizzo IP e nomi nel
+//! Subject Alternative Name, 395 giorni come chiedono i sistemi Apple).
 //! Senza SSD (chiavetta, prove) l'autorità si rifà a ogni avvio.
 //!
 //! I certificati sono scritti a mano in DER (X.509 v3): poche strutture fisse.
@@ -35,6 +36,11 @@ static SERVER: Mutex<Option<(Arc<ServerConfig>, [u8; 4])>> = Mutex::new(None);
 static IP_SEEN: AtomicU64 = AtomicU64::new(0);
 /// Indirizzo per cui la preparazione è fallita (non si riprova a ogni secondo).
 static FAILED_IP: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+/// Validità del certificato del server in uso (secondi Unix).
+static NOT_BEFORE: AtomicU64 = AtomicU64::new(0);
+static NOT_AFTER: AtomicU64 = AtomicU64::new(0);
+/// Il certificato del server si rinnova quando mancano meno di 30 giorni alla scadenza.
+const RENEW_BEFORE: u64 = 30 * 86_400;
 
 const ARCHIVE_NAME: &str = "impostazioni/tls-autorita";
 /// Nuova autorità chiesta dall'amministratore (`POST /api/accesso/autorita`): la crea `tick`.
@@ -218,8 +224,9 @@ fn new_ca() -> Ca {
     Ca { key, der, kid, name }
 }
 
-/// Certificato del server per `ip` (con l'autorità `ca`): (DER, chiave SEC1 DER).
-fn server_cert(ca: &Ca, ip: [u8; 4]) -> (Vec<u8>, Vec<u8>) {
+/// Certificato del server per `ip` (con l'autorità `ca`): (DER, chiave SEC1 DER, inizio e fine
+/// della validità).
+fn server_cert(ca: &Ca, ip: [u8; 4]) -> (Vec<u8>, Vec<u8>, u64, u64) {
     let key = new_key();
     let pk = public_key(&key);
     let now = crate::sysinfo::unix_now();
@@ -234,9 +241,10 @@ fn server_cert(ca: &Ca, ip: [u8; 4]) -> (Vec<u8>, Vec<u8>) {
         ext(OID_AKI, false, &seq(&[&tlv(0x80, &ca.kid)])),
     ];
     // Due giorni prima di adesso (orologi dei client un po' indietro), 395 giorni in tutto.
-    let der = certificate(&ip_s, &ca.name, &pk, now.saturating_sub(2 * 86_400), now + 393 * 86_400, &exts, &ca.key);
+    let (from, to) = (now.saturating_sub(2 * 86_400), now + 393 * 86_400);
+    let der = certificate(&ip_s, &ca.name, &pk, from, to, &exts, &ca.key);
     let sec1 = seq(&[&uint(&[1]), &octets(key.to_bytes().as_slice())]);
-    (der, sec1)
+    (der, sec1, from, to)
 }
 
 fn hex(b: &[u8]) -> String {
@@ -347,8 +355,22 @@ pub fn tick() {
         FAILED_IP.store(0, Ordering::Relaxed);
     }
     let Some(ip) = super::ipv4() else { return };
-    if SERVER.lock().as_ref().is_some_and(|(_, a)| *a == ip) || FAILED_IP.load(Ordering::Relaxed) == u32::from_be_bytes(ip) {
+    if FAILED_IP.load(Ordering::Relaxed) == u32::from_be_bytes(ip) {
         return;
+    }
+    if SERVER.lock().as_ref().is_some_and(|(_, a)| *a == ip) {
+        // Stesso indirizzo: si rifà solo se la scadenza è vicina o se l'orologio è uscito dalla
+        // validità (ora corretta dall'NTP dopo un certificato fatto con l'ora del firmware).
+        let now = crate::sysinfo::unix_now();
+        let (from, to) = (NOT_BEFORE.load(Ordering::Relaxed), NOT_AFTER.load(Ordering::Relaxed));
+        if now >= from && now + RENEW_BEFORE < to {
+            return;
+        }
+        if now < from {
+            crate::info!("HTTPS: l'orologio è prima dell'inizio della validità del certificato del server ({}): lo rinnovo", crate::sysinfo::rfc3339(from));
+        } else {
+            crate::info!("HTTPS: il certificato del server scade il {}: lo rinnovo", crate::sysinfo::rfc3339(to));
+        }
     }
     let up = crate::sysinfo::uptime_s();
     let seen = IP_SEEN.load(Ordering::Relaxed);
@@ -371,7 +393,7 @@ pub fn tick() {
         }
     };
     let t0 = crate::arch::cpu::rdtsc();
-    let (der, key) = server_cert(&ca, ip);
+    let (der, key, from, to) = server_cert(&ca, ip);
     let cfg = ServerConfig::builder_with_details(Arc::new(rustls_rustcrypto::provider()), Arc::new(Clock))
         .with_safe_default_protocol_versions()
         .map_err(|e| format!("{:?}", e))
@@ -386,14 +408,17 @@ pub fn tick() {
     match cfg {
         Ok(cfg) => {
             *SERVER.lock() = Some((Arc::new(cfg), ip));
+            NOT_BEFORE.store(from, Ordering::Relaxed);
+            NOT_AFTER.store(to, Ordering::Relaxed);
             crate::ok!(
-                "HTTPS attivo: https://{}.{}.{}.{}/ (certificato del server rilasciato da {} in {} ms{})",
+                "HTTPS attivo: https://{}.{}.{}.{}/ (certificato del server rilasciato da {} in {} ms, valido fino al {}{})",
                 ip[0],
                 ip[1],
                 ip[2],
                 ip[3],
                 ca.name,
                 crate::arch::cpu::elapsed_us(t0) / 1000,
+                &crate::sysinfo::rfc3339(to)[..10],
                 if crate::sysinfo::TIME_FROM_NET.load(Ordering::Relaxed) { "" } else { ", ora del firmware: NTP non ha risposto" }
             );
             if let Some(f) = fingerprint() {

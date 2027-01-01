@@ -106,11 +106,14 @@ impl Mdns {
                     self.send(sockets, self.response(0, None, true), None);
                     self.phase = Phase::Announcing { sent: 1, next: now + Duration::from_millis(1000) };
                     *NAME.lock() = self.fqdn();
-                    events.push(format!(
-                        "  \x1b[92m[ ok ]\x1b[0m Nome nella rete (mDNS): {} - interfaccia web: https://{}/",
-                        self.fqdn(),
-                        self.fqdn()
-                    ));
+                    // Il certificato del server vale per allm.local, non per il nome di riserva
+                    // (le autorità lo permettono solo dentro allm.local): lì HTTPS con l'IP.
+                    let web = if self.name == "allm" {
+                        format!("interfaccia web: https://{}/", self.fqdn())
+                    } else {
+                        String::from("in HTTPS usare l'indirizzo IP: il certificato vale per allm.local")
+                    };
+                    events.push(format!("  \x1b[92m[ ok ]\x1b[0m Nome nella rete (mDNS): {} - {}", self.fqdn(), web));
                 }
             }
             Phase::Announcing { sent, next } if now >= next => {

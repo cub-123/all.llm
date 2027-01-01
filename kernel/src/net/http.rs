@@ -756,6 +756,16 @@ fn handle(
             actions.push(Action::HangTest);
             json_response("202 Accepted", "{\"ok\":true}")
         }
+        // Prova del rinnovo del certificato HTTPS (amministratore): sposta l'orologio di
+        // {"secondi": N} (anche negativi); l'NTP lo rimette a posto entro 24 ore.
+        ("POST", "/api/prova/orologio") => {
+            let j = core::str::from_utf8(body).ok().and_then(|s| crate::json::parse(s).ok());
+            let d = j.as_ref().and_then(|j| j.get("secondi")).and_then(|v| v.as_f64()).unwrap_or(0.0) as i64;
+            let now = crate::sysinfo::unix_now() as i64;
+            let t = (now + d).max(0) as u64;
+            crate::sysinfo::set_unix_now(t);
+            json_response("200 OK", &alloc::format!("{{\"ok\":true,\"ora\":\"{}\"}}", crate::sysinfo::rfc3339(t)))
+        }
         // Accesso e account.
         ("GET", "/api/accesso") => out(crate::accessi::status(ctx.who.as_ref(), ctx.secure)),
         ("POST", "/api/accesso") => out(crate::accessi::login(body)),
