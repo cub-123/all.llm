@@ -139,6 +139,17 @@ up to 32 commands in flight.
   intact one with the highest sequence number wins, every change writes the other), files
   from 1 MiB on, contiguous and 1 MiB aligned, entered in the table only when complete and
   verified. Downloads of `.gguf` files go straight to the SSD through 4 MiB DMA buffers.
+  Their space enters the table at once under a hidden placeholder name (hidden for older
+  kernels too), followed by two alternating copies of a resume point rewritten every
+  256 MiB once the data is flushed: address, name, expected SHA-256, size, bytes written,
+  the SHA-256 state at that point and the remaining parts of a split model
+  (`net/ripresa.rs`). After a reboot the download continues from there with an HTTP `Range`
+  request; when it completes the real file replaces the placeholder. A download cut by the
+  network (connection closed, silent server, 5xx) retries from the original address (Hugging
+  Face's signed redirects expire) with `Range` from the byte it reached, with waits growing
+  from 5 to 60 s, up to ten attempts in a row without progress; a server that answers 200
+  instead of 206 is read from the start and the bytes already received are skipped.
+  `POST /api/scarica/annulla` (the page's Cancel button) stops it and frees the space.
   Loading reads the file into RAM in 64 MiB pieces while the network keeps running. Qwen4's
   n-gram embedding table (13 GiB) stays on the SSD: the 16 rows a token needs are read with
   one NVMe command each, all in flight together.

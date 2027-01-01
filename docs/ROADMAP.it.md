@@ -100,7 +100,8 @@ Legenda: ✅ fatto · 🔨 in corso · ⏳ da fare
   modello caricato si ricarica da solo all'avvio.
 - ✅ Installazione sull'SSD con due posti per il kernel, aggiornamenti firmati dalla rete e
   ritorno automatico al kernel buono.
-- ⏳ Ripresa dei download interrotti; chiavette USB dopo l'avvio.
+- ✅ Ripresa dei download interrotti (dopo un guasto della rete e dopo un riavvio).
+- ⏳ Chiavette USB dopo l'avvio.
 
 ## Fase 5 — GPU NVIDIA ✅
 

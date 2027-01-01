@@ -97,7 +97,8 @@ Legend: ✅ done · 🔨 in progress · ⏳ to do
   reloads by itself at boot.
 - ✅ SSD installation with two kernel slots, signed updates over the network and automatic
   fallback to the good kernel.
-- ⏳ Resuming interrupted downloads; USB mass storage after boot.
+- ✅ Resuming interrupted downloads (after a network failure and after a reboot).
+- ⏳ USB mass storage after boot.
 
 ## Phase 5 — NVIDIA GPUs ✅
 

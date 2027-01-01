@@ -146,7 +146,18 @@ driver NVMe lavora a interrogazione con fino a 32 comandi in volo.
   (vale quella integra con la sequenza più alta, ogni modifica scrive l'altra), file da 1 MiB
   in poi, contigui e allineati a 1 MiB, registrati nella tabella solo quando completi e
   verificati. I download dei file `.gguf` vanno direttamente sull'SSD attraverso buffer DMA
-  da 4 MiB. Il caricamento legge il file nella RAM a pezzi da 64 MiB mentre la rete continua
+  da 4 MiB. Il loro spazio entra subito nella tabella con un nome segnaposto nascosto
+  (nascosto anche per i kernel più vecchi), seguito da due copie alternate di un punto di
+  ripresa riscritto ogni 256 MiB dopo aver atteso che i dati siano sull'SSD: indirizzo, nome,
+  SHA-256 atteso, dimensione, byte scritti, stato dello SHA-256 a quel punto e pezzi
+  successivi di un modello diviso (`net/ripresa.rs`). Dopo un riavvio il download continua da
+  lì con una richiesta HTTP `Range`; a download finito il file vero prende il posto del
+  segnaposto. Un download interrotto dalla rete (connessione chiusa, server muto, 5xx) riprova
+  dall'indirizzo di partenza (i redirect firmati di Hugging Face scadono) con `Range` dal byte
+  raggiunto, con attese che crescono da 5 a 60 s, fino a dieci tentativi di fila senza
+  progressi; se il server risponde 200 invece di 206 si legge da capo scartando i byte già
+  ricevuti. `POST /api/scarica/annulla` (il pulsante Annulla della pagina) lo ferma e libera
+  lo spazio. Il caricamento legge il file nella RAM a pezzi da 64 MiB mentre la rete continua
   a funzionare. La tabella degli embedding a n-grammi di Qwen4 (13 GiB) resta sull'SSD: le 16
   righe che servono a un token si leggono con un comando NVMe ciascuna, tutti in volo insieme.
 
