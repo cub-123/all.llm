@@ -248,6 +248,12 @@ fn worker(index: usize) -> ! {
     }
 }
 
+/// Lavoro breve per la CPU principale a ogni passo parallelo, appena finita la sua parte
+/// (0 = nessuno): la staffetta delle schede AMD nei modelli divisi con la CPU, che avvia la
+/// scheda seguente appena la precedente ha finito (`amdgpu::llm`). Deve costare poco: le
+/// altre CPU intanto finiscono la loro parte, poi aspettano.
+pub static IDLE_HOOK: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
 /// Esegue `f(indice_cpu)` su tutte le CPU attive (la principale è la 0) e
 /// attende che tutte abbiano finito. Va chiamata solo dalla CPU principale.
 pub fn run_on_all<F: Fn(usize) + Sync>(f: &F) {
@@ -260,6 +266,11 @@ pub fn run_on_all<F: Fn(usize) + Sync>(f: &F) {
         JOB_GEN.fetch_add(1, Ordering::AcqRel);
     }
     f(0);
+    let hook = IDLE_HOOK.load(Ordering::Acquire);
+    if hook != 0 {
+        let hook: fn() = unsafe { core::mem::transmute(hook) };
+        hook();
+    }
     while JOB_DONE.load(Ordering::Acquire) < aps {
         core::hint::spin_loop();
     }

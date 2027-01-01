@@ -115,8 +115,62 @@ pub struct GpuModel {
     /// modello non la permette: il motivo è in `batch_note`).
     sys_xb: u64,
     pub batch_note: String,
-    /// Blocco avviato con `batch_x_start` sulla prima scheda e non ancora aspettato.
-    pending: spin::Mutex<Option<RingStarted>>,
+}
+
+/// Blocco della domanda avviato e non ancora aspettato: le parti (scheda, indirect buffer,
+/// parole), la parte in corso (scheda, coda) e la prossima da avviare. Globale perché lo usa
+/// anche il gancio della CPU principale (`relay_hook`); c'è un solo modello AMD alla volta.
+struct Relay {
+    parts: Vec<(usize, u64, u32)>,
+    running: Option<(usize, RingStarted)>,
+    next: usize,
+    /// Errore del gancio (la parte in corso resta da aspettare in `batch_x_finish`).
+    failed: Option<String>,
+}
+
+static RELAY: spin::Mutex<Option<Relay>> = spin::Mutex::new(None);
+
+/// Staffetta (passi `staffetta-0/1`): nei modelli divisi con la CPU, mentre la CPU calcola il
+/// blocco dopo, la CPU principale fra un passo parallelo e l'altro avvia ogni scheda appena la
+/// precedente ha finito, così anche le schede dopo la prima lavorano insieme alla CPU. Gli
+/// anelli delle schede restano quelli di sempre. (Provata e scartata il 01/01/2027 la catena
+/// sulla GPU, con la scheda dopo che aspetta con WAIT_REG_MEM un segnale nella RAM: con la
+/// memoria NC l'attesa legge la parola una volta nella L2 e non vede più le scritture, in UC
+/// con l'apertura APE1 funziona, ma dopo decine di blocchi la scheda prima si è fermata a
+/// metà dei suoi ultimi comandi e una volta il PC si è bloccato del tutto.)
+pub static RELAY_ON: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
+/// Gancio della CPU principale (`smp::IDLE_HOOK`): se la parte in corso ha finito avvia la
+/// seguente. Una lettura della VRAM quando non c'è niente da fare.
+fn relay_hook() {
+    let Some(mut g) = RELAY.try_lock() else { return };
+    let Some(r) = g.as_mut() else { return };
+    while r.failed.is_none() && r.next < r.parts.len() {
+        let Some((card, _)) = r.running.as_ref() else { return };
+        match target_of(*card) {
+            Ok(t) if ring_poll(&t) => r.running = None,
+            Ok(_) => return,
+            Err(e) => {
+                r.failed = Some(e);
+                return;
+            }
+        }
+        let (card, ib, len) = r.parts[r.next];
+        r.next += 1;
+        let saved = *SH_MEM.lock();
+        *SH_MEM.lock() = ((1 << 5) | (1 << 8) | (3 << 3), saved.1);
+        let s = target_of(card).and_then(|t| ring_start(&t, &ib_body(ib, len)));
+        *SH_MEM.lock() = saved;
+        match s {
+            Ok(s) => r.running = Some((card, s)),
+            Err(e) => r.failed = Some(e),
+        }
+    }
+}
+
+/// Anello con un solo indirect buffer.
+fn ib_body(ib: u64, len: u32) -> [u32; 4] {
+    [pkt3(PKT3_INDIRECT_BUFFER, 2), ib as u32 & !3, (ib >> 32) as u32 & 0xffff, (1 << 23) | len]
 }
 
 /// VRAM occupata dal modello caricato su ogni scheda (pesi, cache KV, buffer).
@@ -124,6 +178,10 @@ pub static MODEL_VRAM: [core::sync::atomic::AtomicU64; MAX_CARDS] = [const { cor
 
 impl Drop for GpuModel {
     fn drop(&mut self) {
+        // Un blocco lasciato a metà (errore prima di `batch_x_finish`) non deve bloccare il
+        // modello dopo: le code le ripulisce il prossimo `ring_start`.
+        crate::arch::smp::IDLE_HOOK.store(0, core::sync::atomic::Ordering::Release);
+        *RELAY.lock() = None;
         for v in &MODEL_VRAM {
             v.store(0, core::sync::atomic::Ordering::Relaxed);
         }
@@ -755,7 +813,6 @@ fn load_plan(m: &Model, p: Plan, logits_out: bool, t0: u64, block: Result<(), St
         dispatches: 0,
         sys_xb,
         batch_note,
-        pending: spin::Mutex::new(None),
     };
     let last = p.parts.len() - 1;
     for (pi, &(card, first, end)) in p.parts.iter().enumerate() {
@@ -1294,17 +1351,31 @@ impl GpuModel {
         self.start_batch(n, &[], pos0, logits)
     }
 
-    /// Fine del blocco di `batch_x_start`: aspetta la prima scheda, poi esegue le seguenti;
-    /// i logit dell'ultimo token se chiesti (come in `batch_x_start`).
+    /// Fine del blocco di `batch_x_start`: aspetta la parte in corso e fa quelle che la
+    /// staffetta non ha ancora avviato, una dopo l'altra; i logit dell'ultimo token se chiesti
+    /// (come in `batch_x_start`).
     pub fn batch_x_finish(&self, logits: bool) -> Result<Option<&[f32]>, String> {
-        let s = self.pending.lock().take().ok_or("nessun blocco in corso sulla GPU")?;
+        crate::arch::smp::IDLE_HOOK.store(0, core::sync::atomic::Ordering::Release);
+        let mut r = RELAY.lock().take().ok_or("nessun blocco in corso sulla GPU")?;
         let saved = *SH_MEM.lock();
         *SH_MEM.lock() = ((1 << 5) | (1 << 8) | (3 << 3), saved.1);
-        let last = self.parts.len() - 1;
         let res = (|| {
-            let t = target_of(self.parts[0].card)?;
-            ring_wait(&t, &s, t.fb_base + CTL_PROG)?;
-            self.parts.iter().enumerate().skip(1).try_for_each(|(i, p)| self.run_part(i == last, p, logits))
+            loop {
+                if let Some((card, s)) = r.running.take() {
+                    let t = target_of(card)?;
+                    ring_wait(&t, &s, t.fb_base + CTL_PROG)?;
+                }
+                if let Some(e) = r.failed.take() {
+                    return Err(e);
+                }
+                if r.next >= r.parts.len() {
+                    return Ok(());
+                }
+                let (card, ib, len) = r.parts[r.next];
+                r.next += 1;
+                let t = target_of(card)?;
+                r.running = Some((card, ring_start(&t, &ib_body(ib, len))?));
+            }
         })();
         *SH_MEM.lock() = saved;
         res?;
@@ -1321,14 +1392,8 @@ impl GpuModel {
         if last && !logits { p.ib_b_nolog } else { p.ib_b }
     }
 
-    fn run_part(&self, last: bool, p: &Part, logits: bool) -> Result<(), String> {
-        let t = target_of(p.card)?;
-        let ib = t.fb_base + CTL_IB_B;
-        let body = [pkt3(PKT3_INDIRECT_BUFFER, 2), ib as u32 & !3, (ib >> 32) as u32 & 0xffff, (1 << 23) | self.ib_len(last, p, logits)];
-        run_ring(&t, &body, t.fb_base + CTL_PROG).map(|_| ())
-    }
-
-    /// Parametri del blocco in tutte le schede e avvio della prima (senza aspettarla).
+    /// Parametri del blocco in tutte le schede e avvio della prima (senza aspettarla); con la
+    /// staffetta le seguenti le avvia il gancio della CPU principale.
     fn start_batch(&self, n: usize, tokens: &[u32], pos0: usize, logits: bool) -> Result<(), String> {
         if self.sys_xb == 0 {
             return Err(format!("domanda a blocchi non disponibile: {}", self.batch_note));
@@ -1339,7 +1404,7 @@ impl GpuModel {
         if pos0 + n > self.ctx {
             return Err(String::from("contesto pieno"));
         }
-        if self.pending.lock().is_some() {
+        if RELAY.lock().is_some() {
             return Err(String::from("un blocco è ancora in corso sulla GPU"));
         }
         let mut prm = alloc::vec![0u32; 4 + NB];
@@ -1349,18 +1414,23 @@ impl GpuModel {
         prm[4..4 + tokens.len()].copy_from_slice(tokens);
         let bytes: Vec<u8> = prm.iter().flat_map(|w| w.to_le_bytes()).collect();
         self.tick();
-        for p in &self.parts {
-            vram_write(&target_of(p.card)?, CTL_PARAMS_B, &bytes);
+        let last = self.parts.len() - 1;
+        let mut parts = Vec::with_capacity(self.parts.len());
+        for (i, p) in self.parts.iter().enumerate() {
+            let t = target_of(p.card)?;
+            vram_write(&t, CTL_PARAMS_B, &bytes);
+            parts.push((p.card, t.fb_base + CTL_IB_B, self.ib_len(i == last, p, logits)));
         }
-        let p = &self.parts[0];
-        let t = target_of(p.card)?;
-        let ib = t.fb_base + CTL_IB_B;
-        let body = [pkt3(PKT3_INDIRECT_BUFFER, 2), ib as u32 & !3, (ib >> 32) as u32 & 0xffff, (1 << 23) | self.ib_len(self.parts.len() == 1, p, logits)];
+        let (card, ib, len) = parts[0];
         let saved = *SH_MEM.lock();
         *SH_MEM.lock() = ((1 << 5) | (1 << 8) | (3 << 3), saved.1);
-        let s = ring_start(&t, &body);
+        let s = target_of(card).and_then(|t| ring_start(&t, &ib_body(ib, len)));
         *SH_MEM.lock() = saved;
-        *self.pending.lock() = Some(s?);
+        let relay = parts.len() > 1 && RELAY_ON.load(core::sync::atomic::Ordering::Relaxed);
+        *RELAY.lock() = Some(Relay { parts, running: Some((card, s?)), next: 1, failed: None });
+        if relay {
+            crate::arch::smp::IDLE_HOOK.store(relay_hook as fn() as usize, core::sync::atomic::Ordering::Release);
+        }
         Ok(())
     }
 

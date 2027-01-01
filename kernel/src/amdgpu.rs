@@ -1299,6 +1299,14 @@ pub fn step(name: &str) -> bool {
             }
             Err(_) => Err(String::from("uso: gqa-posti-N (0 = predefinito)")),
         },
+        "staffetta-0" | "staffetta-1" => {
+            llm::RELAY_ON.store(name == "staffetta-1", core::sync::atomic::Ordering::Relaxed);
+            Ok(String::from(if name == "staffetta-1" {
+                "modelli divisi con la CPU: la CPU avvia ogni scheda AMD appena la precedente ha finito, fra un passo e l'altro dei suoi calcoli (predefinito)"
+            } else {
+                "modelli divisi con la CPU: solo la prima scheda AMD lavora insieme alla CPU, le altre dopo"
+            }))
+        }
         "sovrapponi-0" | "sovrapponi-1" => {
             crate::ai::OVERLAP.store(name == "sovrapponi-1", core::sync::atomic::Ordering::Relaxed);
             Ok(String::from(if name == "sovrapponi-1" {
@@ -2153,6 +2161,19 @@ fn ring_start(t: &Target, body: &[u32]) -> Result<RingStarted, String> {
     r.w(CP_HQD_ACTIVE, 1);
     srbm_select(r, 0, 0, 0, 0);
     Ok(RingStarted { t0, wptr, was_clean, rlc_before })
+}
+
+/// Come `ring_wait` senza aspettare: se il fence della coda avviata è arrivato la toglie e
+/// dice vero (poi non va più aspettata).
+fn ring_poll(t: &Target) -> bool {
+    if vram_r32(t, VRAM_QUEUE + Q_FENCE + 8) != 0x5678 {
+        return false;
+    }
+    let r = &t.regs;
+    srbm_select(r, 1, 0, 0, 0);
+    deactivate_hqd(r);
+    srbm_select(r, 0, 0, 0, 0);
+    true
 }
 
 /// Seconda metà di `run_ring`: aspetta il fence della coda avviata e la toglie.

@@ -88,7 +88,7 @@ firmware)
     done
     echo "Firmware in all.llm: $got"
     ;;
-smc|carica|calcolo|tabelle|misura|clock|clock-memoria|ventola|carico|sistema|flat|matvec|matvec-k|matmul-b|attn-b|attenzione|riduci|modello|modello-bias|salva|dimentica|vram|sporca|vram-campioni|orologi|scratch-cp|registri|grafica|kiq|strati-*|schede-*|scheda-*|gqa-0|gqa-1|gqa-posti-*|sovrapponi-0|sovrapponi-1|attiva|post|golden|hdp|mc|vm|cg-leggi|cg-voto|cg)
+smc|carica|calcolo|tabelle|misura|clock|clock-memoria|ventola|carico|sistema|flat|matvec|matvec-k|matmul-b|attn-b|attenzione|riduci|modello|modello-bias|salva|dimentica|vram|sporca|vram-campioni|orologi|scratch-cp|registri|grafica|kiq|strati-*|schede-*|scheda-*|gqa-0|gqa-1|gqa-posti-*|sovrapponi-0|sovrapponi-1|staffetta-0|staffetta-1|attiva|post|golden|hdp|mc|vm|cg-leggi|cg-voto|cg)
     before=$(rapporto | grep -c "^passo " || true)
     f=$(firma "gpu-passo|$cmd|$(nonce)")
     # La risposta arriva quando il ciclo principale riparte, cioè anche a passo finito.
