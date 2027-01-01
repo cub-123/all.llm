@@ -174,9 +174,15 @@ up to 32 commands in flight.
   AVX-512 products are checked against the scalar ones; if they differ, AVX2 is used. In
   models split with a GPU the CPU layers run in blocks and the GPU layers continue in blocks
   from the residual states (`forward_batch_x`); the GPU works on block b while the CPU
-  computes block b + 1 (`ai::split_prompt`; on AMD the first card overlaps, the next ones
-  follow): qwen3:32b on two RX 580 with 21 layers on an i9-9900K, 1913 tokens in 104 s
-  instead of 120.
+  computes block b + 1 (`ai::split_prompt`). With several AMD cards the main CPU, at the end
+  of its share of every parallel step of its own computation, checks the card at work (one
+  VRAM read) and starts the next one as soon as it has finished (`smp::IDLE_HOOK`, the
+  "relay"): the card rings stay the usual ones. qwen3:32b on two RX 580 with 21 layers on an
+  i9-9900K: 1913 tokens in 85 s, 104 with only the first card overlapping, 120 without
+  overlap. A GPU-side chain (the next card waiting with WAIT_REG_MEM on a signal in system
+  RAM) was tried and dropped: with NC memory the wait reads the word once into the L2 and
+  never sees the other card's write, and in UC the first card later stopped halfway through
+  its last commands.
 - `kernel/src/ai.rs` connects the engine to the APIs: it chooses where the model runs
   (NVIDIA GPU, then AMD GPU, otherwise CPU; layers split with the CPU or between vendors
   when the model does not fit), plans the context size against the free VRAM, and keeps

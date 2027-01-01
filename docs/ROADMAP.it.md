@@ -141,9 +141,11 @@ Legenda: ✅ fatto · 🔨 in corso · ⏳ da fare
   token/s a 38 758 token di profondità (prima 4,7).
 - ✅ Modelli divisi con la CPU: CPU e GPU lavorano su blocchi diversi della domanda nello
   stesso momento (qwen3:32b su due RX 580, 1913 token in 104 s invece di 120).
-- ⏳ Generazioni AMD più recenti (Vega, RDNA), meno barriere e prodotti fusi, sovrapposizione
-  anche della seconda scheda AMD (attesa della prima dalla GPU), gestione dell'energia
-  dinamica con lo SMC.
+- ✅ Nei modelli divisi con la CPU ogni scheda AMD lavora mentre la CPU calcola il blocco dopo
+  (la CPU avvia ogni scheda appena la precedente ha finito): qwen3:32b su due RX 580, 1913
+  token in 85 s.
+- ⏳ Generazioni AMD più recenti (Vega, RDNA), meno barriere e prodotti fusi, gestione
+  dell'energia dinamica con lo SMC.
 
 ## Fase 7 — Più GPU 🔨
 

@@ -136,9 +136,11 @@ Legend: ✅ done · 🔨 in progress · ⏳ to do
   38 758 tokens deep (4.7 before).
 - ✅ Models split with the CPU: CPU and GPU work on different prompt blocks at the same time
   (qwen3:32b on two RX 580, 1913 tokens in 104 s instead of 120).
-- ⏳ Newer AMD generations (Vega, RDNA), fewer barriers and fused products, the second AMD
-  card overlapping too (GPU-side wait on the first one), dynamic power management with the
-  SMC.
+- ✅ In models split with the CPU every AMD card works while the CPU computes the next block
+  (the CPU starts each card as soon as the previous one finishes): qwen3:32b on two RX 580,
+  1913 tokens in 85 s.
+- ⏳ Newer AMD generations (Vega, RDNA), fewer barriers and fused products, dynamic power
+  management with the SMC.
 
 ## Phase 7 — Several GPUs 🔨
 
