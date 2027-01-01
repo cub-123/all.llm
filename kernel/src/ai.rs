@@ -364,6 +364,21 @@ impl Gpu {
             Gpu::Mixed { .. } => Err(String::from("domanda a blocchi non disponibile")),
         }
     }
+    /// Come `forward_batch_x` senza aspettare la fine (va chiuso con `batch_x_finish`).
+    fn batch_x_start(&self, v: &[f32], pos: usize, logits: bool) -> Result<(), String> {
+        match self {
+            Gpu::Nvidia(g) => g.batch_x_start(v, pos, logits),
+            Gpu::Amd(g) => g.batch_x_start(v, pos, logits),
+            Gpu::Mixed { .. } => Err(String::from("domanda a blocchi non disponibile")),
+        }
+    }
+    fn batch_x_finish(&self, logits: bool) -> Result<Option<&[f32]>, String> {
+        match self {
+            Gpu::Nvidia(g) => g.batch_x_finish(logits),
+            Gpu::Amd(g) => g.batch_x_finish(logits),
+            Gpu::Mixed { .. } => Err(String::from("domanda a blocchi non disponibile")),
+        }
+    }
     /// Blocco con i vettori d'ingresso già pronti (n × n_embd).
     fn forward_batch_x(&self, v: &[f32], pos: usize, logits: bool) -> Result<Option<&[f32]>, String> {
         match self {
@@ -421,6 +436,74 @@ fn gpu_prompt(g: &Gpu, ids: &[u32], pos0: usize, logits: &mut [f32]) -> Result<(
         net::poll();
     }
     Ok(())
+}
+
+/// CPU e GPU insieme nella domanda dei modelli divisi (`split_prompt`); spento per i confronti
+/// (passi "sovrapponi-0/1" delle GPU).
+pub static OVERLAP: AtomicBool = AtomicBool::new(true);
+
+/// Domanda di un modello diviso con la domanda a blocchi sulla GPU: la CPU fa embedding e
+/// primi strati a blocchi di `CPU_BATCH` token, la GPU il resto dagli stati residui. Con
+/// `overlap` la GPU lavora sul blocco b mentre la CPU calcola il blocco b + 1 (prima si
+/// aspettava la GPU a ogni blocco). Logit dell'ultimo token in `e.state.logits`. Errore:
+/// (della GPU?, testo).
+fn split_prompt<'a>(e: &mut Engine, ids: &[u32], start: usize, img_of: &dyn Fn(usize) -> Option<&'a [f32]>, overlap: bool) -> Result<(), (bool, String)> {
+    let par = SmpPar;
+    let simd = simd();
+    let n_layers = e.gpu.as_ref().map_or(e.model.layers.len(), |g| g.first_layer());
+    let nb = e.gpu.as_ref().map_or(0, |g| g.batch());
+    if nb == 0 {
+        return Err((false, String::from("domanda a blocchi non disponibile")));
+    }
+    let n_embd = e.model.cfg.n_embd;
+    // Blocco mandato alla GPU e non ancora aspettato (con i logit?).
+    let mut pending: Option<bool> = None;
+    let finish = |e: &mut Engine, p: &mut Option<bool>| -> Result<(), (bool, String)> {
+        if let Some(lg) = p.take() {
+            let Some(g) = e.gpu.as_ref() else { return Ok(()) };
+            match g.batch_x_finish(lg) {
+                Ok(Some(l)) => e.state.logits.copy_from_slice(l),
+                Ok(None) => {}
+                Err(x) => return Err((true, x)),
+            }
+        }
+        Ok(())
+    };
+    let mut i = start;
+    while i < ids.len() {
+        let j = (i + CPU_BATCH).min(ids.len());
+        let inputs: Vec<allm_llm::model::Input> =
+            (i..j).map(|k| img_of(k).map_or(allm_llm::model::Input::Token(ids[k]), allm_llm::model::Input::Embd)).collect();
+        e.state.pos = i;
+        // Intanto la GPU finisce il blocco prima.
+        if let Err(x) = e.model.forward_batch(&mut e.state, &inputs, n_layers, j == ids.len(), &par, simd) {
+            let _ = finish(e, &mut pending);
+            return Err((false, x));
+        }
+        finish(e, &mut pending)?;
+        let mut k = i;
+        while k < j {
+            let kend = (k + nb).min(j);
+            let last = kend == ids.len();
+            let vecs = e.state.batch_hidden_all(k - i, kend - i, n_embd);
+            let Some(g) = e.gpu.as_ref() else { return Err((true, String::from("GPU non più disponibile"))) };
+            if overlap && kend == j {
+                g.batch_x_start(vecs, k, last).map_err(|x| (true, x))?;
+                pending = Some(last);
+            } else {
+                match g.forward_batch_x(vecs, k, last) {
+                    Ok(Some(l)) => e.state.logits.copy_from_slice(l),
+                    Ok(None) => {}
+                    Err(x) => return Err((true, x)),
+                }
+            }
+            k = kend;
+        }
+        e.state.pos = j;
+        net::poll();
+        i = j;
+    }
+    finish(e, &mut pending)
 }
 
 /// Carica il modello sulla GPU pronta, se c'è: prima la NVIDIA (RTX 40/50, molto più veloce
@@ -1069,42 +1152,36 @@ fn gpu_test_inner(e: &mut Engine) -> Result<String, String> {
         ));
     } else if g.batch() > 0 {
         // Modello diviso: primi strati sulla CPU a blocchi, poi gli strati della GPU a blocchi
-        // dagli stati residui (come nella chat).
-        let mut lb = alloc::vec![0f32; e.state.logits.len()];
-        let n_embd = e.model.cfg.n_embd;
-        let t0 = cpu::rdtsc();
-        e.state.pos = 0;
-        let mut i = 0;
-        while i < ids.len() {
-            let j = (i + CPU_BATCH).min(ids.len());
-            let inputs: Vec<allm_llm::model::Input> = ids[i..j].iter().map(|&t| allm_llm::model::Input::Token(t)).collect();
-            e.model.forward_batch(&mut e.state, &inputs, g.first_layer(), false, &par, simd)?;
-            let mut k = i;
-            while k < j {
-                let kend = (k + g.batch()).min(j);
-                if let Some(lg) = g.forward_batch_x(e.state.batch_hidden_all(k - i, kend - i, n_embd), k, kend == ids.len())? {
-                    lb.copy_from_slice(lg);
-                }
-                k = kend;
-            }
-            i = j;
-        }
-        let us = cpu::elapsed_us(t0);
+        // dagli stati residui (come nella chat), prima aspettando la GPU a ogni blocco, poi con
+        // CPU e GPU sovrapposte: stessi conti, logit uguali.
         let diff = |x: &[f32], y: &[f32]| x.iter().zip(y).map(|(a, b)| (a - b).abs()).fold(0f32, |m, d| if d.is_nan() { f32::INFINITY } else { m.max(d) });
+        let first = g.first_layer();
+        let nb = g.batch();
+        let mut runs = Vec::new();
+        for overlap in [false, true] {
+            let t0 = cpu::rdtsc();
+            e.state.pos = 0;
+            split_prompt(e, &ids, 0, &|_| None, overlap).map_err(|(_, x)| x)?;
+            runs.push((cpu::elapsed_us(t0), e.state.logits.clone()));
+        }
+        let lb = &runs[0].1;
         notes.push(format!(
-            "domanda a blocchi del modello diviso ({} strati sulla CPU, {} token per blocco): {:.1} ms (uno alla volta {:.1} ms); differenza massima dei logit dell'ultimo token rispetto ai token uno alla volta {:.4}, rispetto alla CPU {:.4} (uno alla volta {:.4}); stesso token più probabile: {}",
-            g.first_layer(),
-            g.batch(),
-            us as f64 / 1e3,
+            "domanda a blocchi del modello diviso ({} strati sulla CPU, {} token per blocco): {:.1} ms (uno alla volta {:.1} ms), con CPU e GPU sovrapposte {:.1} ms (differenza dei logit {:.4}); differenza massima dei logit dell'ultimo token rispetto ai token uno alla volta {:.4}, rispetto alla CPU {:.4} (uno alla volta {:.4}); stesso token più probabile: {}",
+            first,
+            nb,
+            runs[0].0 as f64 / 1e3,
             gpu_us as f64 / 1e3,
-            diff(&lb, &gpu_last),
-            diff(&lb, &cs.logits),
+            runs[1].0 as f64 / 1e3,
+            diff(&runs[1].1, lb),
+            diff(lb, &gpu_last),
+            diff(lb, &cs.logits),
             diff(&gpu_last, &cs.logits),
-            if argmax(&lb) == argmax(&gpu_last) { "sì" } else { "no" }
+            if argmax(lb) == argmax(&gpu_last) { "sì" } else { "no" }
         ));
     } else {
         notes.push(format!("domanda un token alla volta: {}", g.batch_note()));
     }
+    let g = e.gpu.as_ref().ok_or("GPU non più disponibile")?;
     // Generazione greedy: prima la CPU, poi la GPU (dalla stessa cache della domanda).
     fase("generazione greedy");
     let n = 32;
@@ -1506,6 +1583,12 @@ pub fn chat(
         // Sulla CPU (modello tutto sulla CPU, o i suoi primi strati se il resto sta sulla GPU) a
         // blocchi di `CPU_BATCH` token: pesi letti una volta per blocco, logit solo alla fine.
         // Gli strati sulla GPU continuano un token alla volta dallo stato residuo di ognuno.
+        // Modello diviso con la domanda a blocchi sulla GPU: CPU e GPU insieme.
+        Some(g) if g.cpu_embed() && g.batch() > 0 => match split_prompt(e, &ids, start, &img_of, OVERLAP.load(Ordering::Relaxed)) {
+            Ok(()) => e.state.pos = ids.len(),
+            Err((true, x)) => return Err(gpu_fail(e, x)),
+            Err((false, x)) => return Err(x),
+        },
         None | Some(_) if e.gpu.as_ref().is_none_or(|g| g.cpu_embed()) => {
             let n_layers = e.gpu.as_ref().map_or(e.model.layers.len(), |g| g.first_layer());
             let n_embd = e.model.cfg.n_embd;
@@ -1516,21 +1599,8 @@ pub fn chat(
                     (i..j).map(|k| img_of(k).map_or(allm_llm::model::Input::Token(ids[k]), allm_llm::model::Input::Embd)).collect();
                 e.state.pos = i;
                 e.model.forward_batch(&mut e.state, &inputs, n_layers, j == ids.len(), &par, simd)?;
-                if let Some(g) = e.gpu.as_ref().filter(|g| g.batch() > 0) {
-                    // Gli strati della GPU a blocchi, dagli stati residui di tutti i token.
-                    let mut k = i;
-                    while k < j {
-                        let kend = (k + g.batch()).min(j);
-                        let vecs = e.state.batch_hidden_all(k - i, kend - i, n_embd);
-                        match g.forward_batch_x(vecs, k, kend == ids.len()) {
-                            Ok(Some(lg)) => e.state.logits.copy_from_slice(lg),
-                            Ok(None) => {}
-                            Err(x) => return Err(gpu_fail(e, x)),
-                        }
-                        k = kend;
-                    }
-                    e.state.pos = j;
-                } else if let Some(g) = &e.gpu {
+                // (Con la domanda a blocchi sulla GPU: `split_prompt`, più sopra.)
+                if let Some(g) = &e.gpu {
                     let mut err = None;
                     for k in i..j {
                         match g.forward_x(e.state.batch_hidden(k - i, n_embd), k) {

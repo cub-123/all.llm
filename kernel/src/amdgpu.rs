@@ -1299,6 +1299,14 @@ pub fn step(name: &str) -> bool {
             }
             Err(_) => Err(String::from("uso: gqa-posti-N (0 = predefinito)")),
         },
+        "sovrapponi-0" | "sovrapponi-1" => {
+            crate::ai::OVERLAP.store(name == "sovrapponi-1", core::sync::atomic::Ordering::Relaxed);
+            Ok(String::from(if name == "sovrapponi-1" {
+                "modelli divisi: CPU e GPU sovrapposte nella domanda a blocchi (vale subito)"
+            } else {
+                "modelli divisi: la CPU aspetta la GPU a ogni blocco della domanda (vale subito)"
+            }))
+        }
         "gqa-0" | "gqa-1" => {
             llm::GQA.store(name == "gqa-1", core::sync::atomic::Ordering::Relaxed);
             Ok(String::from(if name == "gqa-1" {
@@ -2040,6 +2048,21 @@ fn dispatch(t: &Target, d: &Dispatch) -> Result<(u64, String), String> {
 /// Esegue un anello di comandi PM4 (preceduto dall'invalidazione delle cache e
 /// seguito dal fence) sulla coda ME1/pipe 0/coda 0 programmata direttamente.
 fn run_ring(t: &Target, body: &[u32], pgm_base: u64) -> Result<(u64, String), String> {
+    let s = ring_start(t, body)?;
+    ring_wait(t, &s, pgm_base)
+}
+
+/// Coda avviata da `ring_start` (per `ring_wait`).
+struct RingStarted {
+    t0: u64,
+    wptr: u32,
+    was_clean: bool,
+    rlc_before: (u32, u32),
+}
+
+/// Prima metà di `run_ring`: programma la coda e la avvia senza aspettare (la CPU intanto
+/// può fare altro, purché non usi questa scheda fino a `ring_wait`).
+fn ring_start(t: &Target, body: &[u32]) -> Result<RingStarted, String> {
     let r = &t.regs;
     if r.r(CP_MEC_CNTL) & (1 << 30) != 0 {
         return Err(String::from("motore di calcolo (MEC1) fermo: prima i passi smc e carica"));
@@ -2128,8 +2151,18 @@ fn run_ring(t: &Target, body: &[u32], pgm_base: u64) -> Result<(u64, String), St
     let rlc_before = (r.r(RLC_GPM_INT_DISABLE_TH0), r.r(0xec21));
     let t0 = crate::arch::cpu::rdtsc();
     r.w(CP_HQD_ACTIVE, 1);
+    srbm_select(r, 0, 0, 0, 0);
+    Ok(RingStarted { t0, wptr, was_clean, rlc_before })
+}
+
+/// Seconda metà di `run_ring`: aspetta il fence della coda avviata e la toglie.
+fn ring_wait(t: &Target, s: &RingStarted, pgm_base: u64) -> Result<(u64, String), String> {
+    let r = &t.regs;
+    let at = |off: u64| VRAM_QUEUE + off;
+    let (t0, wptr, was_clean, rlc_before) = (s.t0, s.wptr, s.was_clean, s.rlc_before);
     let done = crate::drivers::mmio::wait_until(5_000_000, || vram_r32(t, at(Q_FENCE + 8)) == 0x5678);
     let us = crate::arch::cpu::elapsed_us(t0);
+    srbm_select(r, 1, 0, 0, 0);
     let state = format!(
         "coda {}, {} comandi, rptr {}/{}, errore {:#x}, GRBM_STATUS {:#010x}",
         if was_clean { "pulita" } else { "non disattivata" },

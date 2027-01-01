@@ -115,6 +115,8 @@ pub struct GpuModel {
     /// modello non la permette: il motivo è in `batch_note`).
     sys_xb: u64,
     pub batch_note: String,
+    /// Blocco avviato con `batch_x_start` sulla prima scheda e non ancora aspettato.
+    pending: spin::Mutex<Option<RingStarted>>,
 }
 
 /// VRAM occupata dal modello caricato su ogni scheda (pesi, cache KV, buffer).
@@ -753,6 +755,7 @@ fn load_plan(m: &Model, p: Plan, logits_out: bool, t0: u64, block: Result<(), St
         dispatches: 0,
         sys_xb,
         batch_note,
+        pending: spin::Mutex::new(None),
     };
     let last = p.parts.len() - 1;
     for (pi, &(card, first, end)) in p.parts.iter().enumerate() {
@@ -1266,6 +1269,13 @@ impl GpuModel {
     /// Come `forward_batch`, a partire dagli stati residui dei token calcolati dalla CPU
     /// (n × n_embd): solo per i modelli divisi con la CPU.
     pub fn forward_batch_x(&self, vecs: &[f32], pos0: usize, logits: bool) -> Result<Option<&[f32]>, String> {
+        self.batch_x_start(vecs, pos0, logits)?;
+        self.batch_x_finish(logits)
+    }
+
+    /// Come `forward_batch_x` senza aspettare: la prima scheda lavora mentre la CPU calcola i
+    /// suoi strati del blocco dopo; `batch_x_finish` la aspetta e fa le schede seguenti.
+    pub fn batch_x_start(&self, vecs: &[f32], pos0: usize, logits: bool) -> Result<(), String> {
         if !self.cpu_embed {
             return Err(String::from("embedding sulla GPU AMD: vettori d'ingresso non gestiti"));
         }
@@ -1281,10 +1291,45 @@ impl GpuModel {
             }
         }
         crate::arch::cpu::clflush_range(self.sys_xb, (NB * self.n_embd * 4) as u64);
-        self.run_batch(n, &[], pos0, logits)
+        self.start_batch(n, &[], pos0, logits)
     }
 
-    fn run_batch(&self, n: usize, tokens: &[u32], pos0: usize, logits: bool) -> Result<Option<&[f32]>, String> {
+    /// Fine del blocco di `batch_x_start`: aspetta la prima scheda, poi esegue le seguenti;
+    /// i logit dell'ultimo token se chiesti (come in `batch_x_start`).
+    pub fn batch_x_finish(&self, logits: bool) -> Result<Option<&[f32]>, String> {
+        let s = self.pending.lock().take().ok_or("nessun blocco in corso sulla GPU")?;
+        let saved = *SH_MEM.lock();
+        *SH_MEM.lock() = ((1 << 5) | (1 << 8) | (3 << 3), saved.1);
+        let last = self.parts.len() - 1;
+        let res = (|| {
+            let t = target_of(self.parts[0].card)?;
+            ring_wait(&t, &s, t.fb_base + CTL_PROG)?;
+            self.parts.iter().enumerate().skip(1).try_for_each(|(i, p)| self.run_part(i == last, p, logits))
+        })();
+        *SH_MEM.lock() = saved;
+        res?;
+        if !logits {
+            return Ok(None);
+        }
+        crate::arch::cpu::clflush_range(self.logits, self.n_vocab as u64 * 4);
+        Ok(Some(unsafe { core::slice::from_raw_parts(self.logits as *const f32, self.n_vocab) }))
+    }
+
+    /// Lunghezza dell'indirect buffer a blocchi di una parte: senza l'uscita se è l'ultima e
+    /// i logit non servono.
+    fn ib_len(&self, last: bool, p: &Part, logits: bool) -> u32 {
+        if last && !logits { p.ib_b_nolog } else { p.ib_b }
+    }
+
+    fn run_part(&self, last: bool, p: &Part, logits: bool) -> Result<(), String> {
+        let t = target_of(p.card)?;
+        let ib = t.fb_base + CTL_IB_B;
+        let body = [pkt3(PKT3_INDIRECT_BUFFER, 2), ib as u32 & !3, (ib >> 32) as u32 & 0xffff, (1 << 23) | self.ib_len(last, p, logits)];
+        run_ring(&t, &body, t.fb_base + CTL_PROG).map(|_| ())
+    }
+
+    /// Parametri del blocco in tutte le schede e avvio della prima (senza aspettarla).
+    fn start_batch(&self, n: usize, tokens: &[u32], pos0: usize, logits: bool) -> Result<(), String> {
         if self.sys_xb == 0 {
             return Err(format!("domanda a blocchi non disponibile: {}", self.batch_note));
         }
@@ -1294,6 +1339,9 @@ impl GpuModel {
         if pos0 + n > self.ctx {
             return Err(String::from("contesto pieno"));
         }
+        if self.pending.lock().is_some() {
+            return Err(String::from("un blocco è ancora in corso sulla GPU"));
+        }
         let mut prm = alloc::vec![0u32; 4 + NB];
         prm[0] = pos0 as u32;
         prm[1] = n as u32;
@@ -1301,24 +1349,24 @@ impl GpuModel {
         prm[4..4 + tokens.len()].copy_from_slice(tokens);
         let bytes: Vec<u8> = prm.iter().flat_map(|w| w.to_le_bytes()).collect();
         self.tick();
+        for p in &self.parts {
+            vram_write(&target_of(p.card)?, CTL_PARAMS_B, &bytes);
+        }
+        let p = &self.parts[0];
+        let t = target_of(p.card)?;
+        let ib = t.fb_base + CTL_IB_B;
+        let body = [pkt3(PKT3_INDIRECT_BUFFER, 2), ib as u32 & !3, (ib >> 32) as u32 & 0xffff, (1 << 23) | self.ib_len(self.parts.len() == 1, p, logits)];
         let saved = *SH_MEM.lock();
         *SH_MEM.lock() = ((1 << 5) | (1 << 8) | (3 << 3), saved.1);
-        let last = self.parts.len() - 1;
-        let res = self.parts.iter().enumerate().try_for_each(|(i, p)| {
-            let t = target_of(p.card)?;
-            vram_write(&t, CTL_PARAMS_B, &bytes);
-            let len = if i == last && !logits { p.ib_b_nolog } else { p.ib_b };
-            let ib = t.fb_base + CTL_IB_B;
-            let body = [pkt3(PKT3_INDIRECT_BUFFER, 2), ib as u32 & !3, (ib >> 32) as u32 & 0xffff, (1 << 23) | len];
-            run_ring(&t, &body, t.fb_base + CTL_PROG).map(|_| ())
-        });
+        let s = ring_start(&t, &body);
         *SH_MEM.lock() = saved;
-        res?;
-        if !logits {
-            return Ok(None);
-        }
-        crate::arch::cpu::clflush_range(self.logits, self.n_vocab as u64 * 4);
-        Ok(Some(unsafe { core::slice::from_raw_parts(self.logits as *const f32, self.n_vocab) }))
+        *self.pending.lock() = Some(s?);
+        Ok(())
+    }
+
+    fn run_batch(&self, n: usize, tokens: &[u32], pos0: usize, logits: bool) -> Result<Option<&[f32]>, String> {
+        self.start_batch(n, tokens, pos0, logits)?;
+        self.batch_x_finish(logits)
     }
 
     /// Durante una generazione lunga il ciclo principale è fermo: ventola e protezione

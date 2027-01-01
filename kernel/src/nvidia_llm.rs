@@ -1231,6 +1231,8 @@ pub struct NvModel {
     /// Domanda a blocchi (None: un token alla volta, il motivo in `batch_note`).
     batch: Option<Batch>,
     pub batch_note: String,
+    /// Blocco mandato con `batch_x_start` e non ancora aspettato (numero del lavoro + 1).
+    pending: core::sync::atomic::AtomicU64,
     /// Cache KV a 8 bit (contesti lunghi).
     pub kv8: bool,
     /// Copia degli anelli degli strati a finestra (None se non ci sono anelli).
@@ -1530,6 +1532,7 @@ pub fn load(m: &Model, ctx: usize, exact: bool) -> Result<NvModel, String> {
             },
             batch: b.batch.take(),
             batch_note: core::mem::take(&mut b.batch_note),
+            pending: core::sync::atomic::AtomicU64::new(0),
             ring_snap: b.ring_snap.take(),
             side: b.side.take(),
             kv_parts: core::mem::take(&mut b.kv_parts),
@@ -3307,27 +3310,42 @@ impl NvModel {
     /// `x_off`: vettori d'ingresso già nella RAM (byte dall'inizio del blocco): si copiano
     /// nella VRAM e si salta il lancio dell'embedding.
     fn run_batch(&self, b: &Batch, logits: bool, x_off: Option<u64>) -> Result<Option<&[f32]>, String> {
+        let seq = self.submit_batch(b, logits, x_off)?;
+        self.wait_batch(seq, logits)
+    }
+
+    /// Manda il blocco alla GPU (dopo aver copiato nella VRAM i vettori d'ingresso, se ci
+    /// sono): restituisce il numero del lavoro da aspettare.
+    fn submit_batch(&self, b: &Batch, logits: bool, x_off: Option<u64>) -> Result<u32, String> {
+        let mut g = RPC.lock();
+        let rpc = g.as_mut().ok_or("GSP-RM non avviato")?;
+        let mut gl = GPU.lock();
+        let gpu = gl.as_mut().ok_or("canale di calcolo non pronto")?;
+        if let Some(off) = x_off {
+            let len = (NB * self.n_embd * 4) as u64 - off;
+            gpu.copy(rpc, VA_SYS + b.xin.pa + off, b.x_vram + off, len)?;
+        }
+        let bw = barrier_words(BARRIER.load(core::sync::atomic::Ordering::Relaxed));
+        let end = if logits { b.cmds.len() } else { b.logits_from };
+        let skip = if x_off.is_some() && b.embed { 1 } else { 0 };
+        let mut cmds: Vec<u32> = Vec::with_capacity(end * 8);
+        let list = b.launches();
+        for (l, wait, _, _) in &list[skip..end] {
+            cmds.extend_from_slice(l);
+            if *wait {
+                cmds.extend_from_slice(&bw);
+            }
+        }
+        gpu.submit(rpc, &cmds)
+    }
+
+    /// Aspetta il lavoro `seq` di un blocco; con `logits` li copia nella RAM.
+    fn wait_batch(&self, seq: u32, logits: bool) -> Result<Option<&[f32]>, String> {
         {
             let mut g = RPC.lock();
             let rpc = g.as_mut().ok_or("GSP-RM non avviato")?;
             let mut gl = GPU.lock();
             let gpu = gl.as_mut().ok_or("canale di calcolo non pronto")?;
-            if let Some(off) = x_off {
-                let len = (NB * self.n_embd * 4) as u64 - off;
-                gpu.copy(rpc, VA_SYS + b.xin.pa + off, b.x_vram + off, len)?;
-            }
-            let bw = barrier_words(BARRIER.load(core::sync::atomic::Ordering::Relaxed));
-            let end = if logits { b.cmds.len() } else { b.logits_from };
-            let skip = if x_off.is_some() && b.embed { 1 } else { 0 };
-            let mut cmds: Vec<u32> = Vec::with_capacity(end * 8);
-            let list = b.launches();
-            for (l, wait, _, _) in &list[skip..end] {
-                cmds.extend_from_slice(l);
-                if *wait {
-                    cmds.extend_from_slice(&bw);
-                }
-            }
-            let seq = gpu.submit(rpc, &cmds)?;
             gpu.wait(rpc, seq, 10_000_000)?;
             if !logits {
                 return Ok(None);
@@ -3335,6 +3353,37 @@ impl NvModel {
             gpu.copy(rpc, self.logits_vram, VA_SYS + self.logits.pa, (self.n_vocab as u64 * 4).next_multiple_of(4))?;
         }
         Ok(Some(unsafe { core::slice::from_raw_parts(self.logits.pa as *const f32, self.n_vocab) }))
+    }
+
+    /// Come `forward_batch_x`, senza aspettare la fine: intanto la CPU calcola i suoi strati
+    /// del blocco dopo (modello diviso). Va chiuso con `batch_x_finish` (stesso `logits`)
+    /// prima di qualunque altro lavoro sulla GPU.
+    pub fn batch_x_start(&self, vecs: &[f32], pos0: usize, logits: bool) -> Result<(), String> {
+        let b = self.batch.as_ref().ok_or("domanda a blocchi non disponibile")?;
+        let n = vecs.len() / self.n_embd;
+        if n == 0 || n > NB || vecs.len() != n * self.n_embd {
+            return Err(String::from("vettori del blocco non validi"));
+        }
+        if self.pending.load(core::sync::atomic::Ordering::Relaxed) != 0 {
+            return Err(String::from("un blocco è ancora in corso sulla GPU"));
+        }
+        self.set_batch(b, &alloc::vec![0u32; n], pos0)?;
+        let off = (NB - n) * self.n_embd;
+        let dst = unsafe { core::slice::from_raw_parts_mut(b.xin.pa as *mut f32, NB * self.n_embd) };
+        dst[off..].copy_from_slice(vecs);
+        crate::arch::cpu::clflush_range(b.xin.pa, (NB * self.n_embd * 4) as u64);
+        let seq = self.submit_batch(b, logits, Some((off * 4) as u64))?;
+        self.pending.store(seq as u64 + 1, core::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Fine del blocco di `batch_x_start`: i logit dell'ultimo token se chiesti.
+    pub fn batch_x_finish(&self, logits: bool) -> Result<Option<&[f32]>, String> {
+        let p = self.pending.swap(0, core::sync::atomic::Ordering::Relaxed);
+        if p == 0 {
+            return Err(String::from("nessun blocco in corso sulla GPU"));
+        }
+        self.wait_batch((p - 1) as u32, logits)
     }
 
     pub fn forward(&self, token: u32, pos: usize) -> Result<&[f32], String> {

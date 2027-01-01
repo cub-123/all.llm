@@ -109,7 +109,7 @@ pub fn set_pci(pci: Pci) {
 }
 
 /// Passi del driver che si possono chiedere dalla rete (POST /api/nvidia/passo).
-pub const STEP_NAMES: &[&str] = &["firmware", "avvio-stato", "fwsec", "frts", "gsp", "info", "copia", "copia-vram", "calcolo", "memoria", "matvec", "formati", "visione", "barriere", "pstato", "potenza", "modello", "modello-profilo", "modello-energia", "modello-lungo", "misto-0", "misto-1", "flash-0", "flash-1", "salva", "dimentica", "prova-riavvio-gpu", "riavvia-gsp", "barriera-0", "barriera-1", "barriera-2", "barriera-3", "barriera-4"];
+pub const STEP_NAMES: &[&str] = &["firmware", "avvio-stato", "fwsec", "frts", "gsp", "info", "copia", "copia-vram", "calcolo", "memoria", "matvec", "formati", "visione", "barriere", "pstato", "potenza", "modello", "modello-profilo", "modello-energia", "modello-lungo", "misto-0", "misto-1", "sovrapponi-0", "sovrapponi-1", "flash-0", "flash-1", "salva", "dimentica", "prova-riavvio-gpu", "riavvia-gsp", "barriera-0", "barriera-1", "barriera-2", "barriera-3", "barriera-4"];
 
 /// Passo che si può chiedere dalla rete: quelli di `STEP_NAMES`, "strati-N" e "flash-N".
 /// Consumo, stato P, frequenze e temperatura della GPU NVIDIA in breve (per le prove).
@@ -169,6 +169,14 @@ pub fn step(name: &str) -> bool {
         "prova-riavvio-gpu" => crate::disco::archive_store(RECOVERY_TEST, b"1")
             .map(|()| String::from("al prossimo avvio la GPU farà la prova del recupero (GSP-RM scaricato e riavviato; se non basta, riavvio del PC)")),
         "dimentica" => forget_firmware(),
+        "sovrapponi-0" | "sovrapponi-1" => {
+            crate::ai::OVERLAP.store(name == "sovrapponi-1", core::sync::atomic::Ordering::Relaxed);
+            Ok(String::from(if name == "sovrapponi-1" {
+                "modelli divisi: CPU e GPU sovrapposte nella domanda a blocchi (vale subito)"
+            } else {
+                "modelli divisi: la CPU aspetta la GPU a ogni blocco della domanda (vale subito)"
+            }))
+        }
         "misto-0" | "misto-1" => {
             crate::ai::NO_MIX.store(name == "misto-0", core::sync::atomic::Ordering::Relaxed);
             Ok(String::from(if name == "misto-0" {
