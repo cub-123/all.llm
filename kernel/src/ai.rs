@@ -1415,6 +1415,17 @@ pub fn chat(
             start = s;
             restore = true;
         } else {
+            if start >= 2048 {
+                // Molto in comune ma fuori dall'anello: da capo (si vede nel registro).
+                conv_notes.push(format!(
+                    "riuso impossibile: primo punto diverso a {} token, {} prima della fine della conversazione in cache ({}), oltre l'anello degli strati a finestra ({} posizioni, finestra {})",
+                    start,
+                    prev.len() - start,
+                    prev.len(),
+                    ring,
+                    win
+                ));
+            }
             start = 0;
         }
     }

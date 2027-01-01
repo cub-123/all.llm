@@ -1376,12 +1376,20 @@ fn layer_bytes(l: &allm_llm::model::Layer) -> Option<u64> {
 /// con il contesto più grande che entra, fino a quello voluto; altrimenti la GPU prende
 /// gli ultimi strati che ci stanno e l'uscita, la CPU l'embedding e i primi strati, con al
 /// massimo 8192 posizioni (più strati sulla GPU) salvo un contesto chiesto (`exact`).
+/// Posizioni in più nell'anello oltre la finestra e il blocco: una richiesta nuova si può
+/// riprendere (dall'anello vivo, dalla sua copia o dall'SSD) solo se diverge al massimo
+/// `anello − finestra` posizioni prima della fine della conversazione in cache. Con 256 di
+/// margine (finestra + NB arrotondati) una risposta di OpenCode di 915 token con una chiamata
+/// a uno strumento faceva rielaborare da capo 480 722 token (01/01/2027): il client riscrive
+/// l'ultimo turno in modo diverso da come era nella domanda.
+const RING_MARGIN: usize = 2048;
+
 /// Posizioni dell'anello della cache degli strati a finestra (0 = niente anello): la finestra
 /// più un blocco della domanda a blocchi (i suoi NB token scrivono K e V prima
-/// dell'attenzione e non devono coprire le posizioni più vecchie della finestra dei primi),
-/// arrotondata a 256.
+/// dell'attenzione e non devono coprire le posizioni più vecchie della finestra dei primi)
+/// più `RING_MARGIN`, arrotondata a 256.
 fn ring_len(c: &allm_llm::model::Config) -> usize {
-    if c.swa > 0 { (c.swa + NB).next_multiple_of(256) } else { 0 }
+    if c.swa > 0 { (c.swa + NB + RING_MARGIN).next_multiple_of(256) } else { 0 }
 }
 
 /// Il modello ha la domanda a blocchi sulla GPU NVIDIA (tutti i formati hanno programmi a
