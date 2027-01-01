@@ -291,6 +291,9 @@ mcopy -o -i "$build/ssd.img@@1M" "$build/ssd-eccezione.tmp" ::/allm/test-eccezio
 rm -f "$build/ssd-eccezione.tmp"
 boot eccezione
 wait_log "ECCEZIONE CPU" 60
+# Segno "vivo": l'avvio prima (chiuso con quit dal monitor, come una corrente tolta) è finito
+# all'improvviso.
+grep -q "Avvio precedente finito all'improvviso" "$log" || fail "avvio precedente chiuso di colpo non riconosciuto"
 # Il resto del messaggio (registri, poi il riavvio previsto) può arrivare un po' dopo sulla
 # seriale: su una macchina lenta (CI) controllarlo subito falliva a caso.
 for _ in $(seq 1 60); do
@@ -305,8 +308,11 @@ echo "OK eccezione su PC installato: riavvio automatico"
 for n in 2 3; do
     boot "eccezione$n"
     wait_log "ECCEZIONE CPU" 60
+    # Il motivo dell'ultimo riavvio (l'eccezione) è sull'SSD.
+    grep -q "Avvio precedente: eccezione" "$log" || fail "motivo del riavvio dopo l'eccezione non ritrovato"
     wait_exit 60
 done
+echo "OK segno \"vivo\": fine improvvisa e riavvio dopo un'eccezione riconosciuti all'avvio dopo"
 mdel -i "$build/ssd.img@@1M" ::/allm/test-eccezione
 boot ripiego
 wait_log "Rete configurata via DHCP" 60
@@ -413,9 +419,12 @@ wait_exit 60
 boot dopo-blocco
 wait_log "Rete configurata via DHCP" 60
 grep -q "Blocco precedente del sistema" "$log" || fail "rapporto del blocco non ritrovato all'avvio"
+grep -q "Avvio precedente: sorveglianza" "$log" || fail "motivo del riavvio della sorveglianza non ritrovato"
 st=$(curl -sf --max-time 5 "$api/api/sistema") || fail "API /api/sistema"
 rapporto=$(python3 -c 'import json, sys; print(json.load(sys.stdin)["ultimo_blocco"])' <<<"$st")
 grep -q "prova della sorveglianza" <<<"$rapporto" || fail "ultimo_blocco in /api/sistema: $rapporto"
+prec=$(python3 -c 'import json, sys; p = json.load(sys.stdin)["avvio_precedente"]; print(p["inatteso"], p["fine"])' <<<"$st")
+[[ "$prec" == "False sorveglianza"* ]] || fail "avvio_precedente in /api/sistema: $prec"
 # Con llvm-symbolizer il punto del blocco si traduce nel sorgente: deve essere la prova.
 if command -v llvm-symbolizer-20 >/dev/null || command -v llvm-symbolizer >/dev/null; then
     dove=$("$here/simboli.py" rapporto - <<<"$rapporto" 2>&1 | head -12)

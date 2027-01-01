@@ -245,6 +245,7 @@ pub fn watchdog() {
     let us = WATCHDOG_US.load(Ordering::Relaxed);
     if us != 0 && elapsed_us(WATCHDOG_START.load(Ordering::Relaxed)) > us {
         WATCHDOG_US.store(0, Ordering::Relaxed);
+        crate::vivo::set_reason(format_args!("riavvio di sicurezza del kernel di prova"));
         crate::power::reboot();
     }
 }

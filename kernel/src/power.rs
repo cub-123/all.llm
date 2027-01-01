@@ -50,6 +50,7 @@ pub fn can_shutdown() -> bool {
 /// Spegne il PC (ACPI S5). Se non riesce si ferma con un messaggio.
 pub fn shutdown() -> ! {
     use crate::arch::port::{inw, outw};
+    crate::vivo::end("spegnimento");
     unsafe {
         core::arch::asm!("cli", options(nomem, nostack));
         if let Some(s) = ACPI_SLEEP.get() {
@@ -78,6 +79,7 @@ pub fn shutdown() -> ! {
 }
 
 pub fn reboot() -> ! {
+    crate::vivo::end("riavvio");
     unsafe {
         core::arch::asm!("cli", options(nomem, nostack));
 

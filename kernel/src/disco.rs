@@ -593,6 +593,7 @@ pub fn install() {
             crate::ok!("{}", msg);
             crate::kprintln!("\n\x1b[1;92mInstallazione completata.\x1b[0m Togli la chiavetta: riavvio tra 15 secondi (o premi un tasto).");
             wait_key_or(15);
+            crate::vivo::set_reason(format_args!("installazione completata"));
             crate::power::reboot();
         }
         Err(e) => {
@@ -1726,7 +1727,7 @@ pub fn status_json() -> String {
         None => String::from("[]"),
     };
     format!(
-        "{{\"installato\":{},\"disco\":\"{}\",\"avviato_da\":\"{}\",\"posti\":{},\"aggiornamenti\":{},\"nonce\":\"{}\",\"stato\":\"{}\",\"secure_boot\":\"{}\",\"firme\":{},\"sorveglianza\":\"{}\",\"ultimo_blocco\":\"{}\"}}",
+        "{{\"installato\":{},\"disco\":\"{}\",\"avviato_da\":\"{}\",\"posti\":{},\"aggiornamenti\":{},\"nonce\":\"{}\",\"stato\":\"{}\",\"secure_boot\":\"{}\",\"firme\":{},\"sorveglianza\":\"{}\",\"ultimo_blocco\":\"{}\",\"avvio_precedente\":{}}}",
         g.is_some(),
         g.as_ref().map(|sd| crate::net::http::json_escape(&sd.nvme.model)).unwrap_or_default(),
         match bi.slot {
@@ -1742,8 +1743,19 @@ pub fn status_json() -> String {
         crate::secureboot::state().0,
         Some(SIGNATURES.lock().clone()).filter(|s| !s.is_empty()).unwrap_or_else(|| String::from("null")),
         crate::net::http::json_escape(&crate::sorveglianza::summary()),
-        crate::net::http::json_escape(&crate::sorveglianza::previous())
+        crate::net::http::json_escape(&crate::sorveglianza::previous()),
+        crate::vivo::previous_json()
     )
+}
+
+/// Kernel avviato (posto e versione), per il segno "vivo".
+pub fn booted_text() -> String {
+    let bi = boot_info();
+    let g = SYSTEM.lock();
+    match (bi.slot, g.as_ref()) {
+        (Some(s), Some(sd)) => format!("{} {}", ["A", "B"][s.min(1)], sd.header.slots.get(s).map_or("", |x| x.version.as_str())),
+        _ => String::from("base"),
+    }
 }
 
 /// Lavori del ciclo principale: scrittura di un kernel, riavvio.
@@ -1756,6 +1768,7 @@ pub fn run_job(job: crate::net::http::Action) {
                 Ok(()) => {
                     crate::ok!("Aggiornamento: kernel {} scritto e verificato come kernel di base: riavvio", version);
                     set_update_status("scritto nel kernel di base: riavvio");
+                    crate::vivo::set_reason(format_args!("kernel {} scritto come kernel di base", version));
                     reboot_soon();
                 }
                 Err(e) => {
@@ -1772,6 +1785,7 @@ pub fn run_job(job: crate::net::http::Action) {
                     update_signatures();
                     crate::ok!("Aggiornamento: kernel {} scritto e verificato nel posto {}: riavvio", version, name);
                     set_update_status(&format!("scritto nel posto {}: riavvio", name));
+                    crate::vivo::set_reason(format_args!("kernel {} scritto nel posto {}", version, name));
                     reboot_soon();
                 }
                 Err(e) => {
@@ -1793,6 +1807,7 @@ pub fn run_job(job: crate::net::http::Action) {
         Action::Shutdown => {
             crate::section!("Spegnimento");
             crate::ok!("Spegnimento richiesto dalla pagina web");
+            crate::vivo::set_reason(format_args!("spegnimento chiesto dalla rete"));
             let t0 = crate::arch::cpu::rdtsc();
             while crate::arch::cpu::elapsed_us(t0) < 1_000_000 {
                 crate::net::poll();
@@ -1803,6 +1818,7 @@ pub fn run_job(job: crate::net::http::Action) {
         }
         Action::Reboot => {
             crate::ok!("Riavvio richiesto dalla rete");
+            crate::vivo::set_reason(format_args!("riavvio chiesto dalla rete"));
             reboot_soon();
         }
         _ => {}

@@ -88,6 +88,16 @@ fn activity() -> &'static str {
     if p.is_null() { "ciclo principale" } else { unsafe { *p } }
 }
 
+/// Lavoro in corso nel ciclo principale (testo; "ciclo principale" se nessuno).
+pub fn activity_text() -> &'static str {
+    activity()
+}
+
+/// Identità del lavoro in corso (0 = nessuno): cambia quando comincia o finisce un lavoro.
+pub fn activity_id() -> usize {
+    ACTIVITY.load(Ordering::Relaxed) as usize
+}
+
 /// Lavoro in corso nel ciclo principale e limite senza battiti più lungo (lavori che non
 /// servono la rete per minuti: passi di prova delle GPU, caricamento dei modelli). Il limite
 /// e l'attività di prima tornano quando la guardia esce di scena.
@@ -351,6 +361,7 @@ fn trigger(index: usize, gap_us: u64) -> ! {
         saved,
         crate::disco::EXCEPTION_REBOOT_S
     ));
+    crate::vivo::set_reason(format_args!("sorveglianza: ciclo principale fermo da {} s durante {}", gap_us / 1_000_000, activity()));
     cpu::delay_us(crate::disco::EXCEPTION_REBOOT_S * 1_000_000);
     crate::power::reboot()
 }

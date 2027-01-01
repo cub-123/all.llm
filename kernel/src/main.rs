@@ -38,6 +38,7 @@ mod prova_memoria;
 mod sha256;
 mod smbios;
 mod sorveglianza;
+mod vivo;
 mod simd;
 mod sysinfo;
 
@@ -762,6 +763,8 @@ extern "sysv64" fn after_exit_boot_services() -> ! {
         disco::init_disks(&pci::Pci::new(&boot.ecam), &boot.nvme_devs);
         // Rapporto di un blocco del sistema prima di questo avvio (riavvio della sorveglianza).
         sorveglianza::report_previous();
+        // Come è finito l'avvio precedente, e il segno di questo.
+        vivo::start(&disco::booted_text());
     }
     // IOMMU: dopo i dischi, perché il modo scelto sta nell'archivio dell'SSD.
     if boot.ivrs.is_some() || boot.dmar.is_some() {
@@ -874,6 +877,7 @@ extern "sysv64" fn after_exit_boot_services() -> ! {
                 disco::confirm_boot();
             }
             sorveglianza::tick();
+            vivo::tick();
             amdgpu::tick();
             nvidia::tick();
             net::certificati::tick();
@@ -887,6 +891,10 @@ extern "sysv64" fn after_exit_boot_services() -> ! {
             if let Some(at) = reboot_at {
                 if s >= at || PROVA_FINITA.load(core::sync::atomic::Ordering::Relaxed) {
                     kprintln!("Riavvio in corso (modalità prova)...");
+                    vivo::set_reason(format_args!(
+                        "{}",
+                        if s >= at { "tempo del kernel di prova scaduto" } else { "fine della prova" }
+                    ));
                     console::with_net(|n| n.drain(300_000));
                     power::reboot();
                 }
@@ -1084,6 +1092,7 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     // Come dopo un'eccezione: un PC installato (o in modalità prova) si riavvia da solo,
     // così un kernel di prova difettoso lascia il posto a quello buono.
     if disco::installed() || PROVA_ATTIVA.load(core::sync::atomic::Ordering::Relaxed) {
+        vivo::set_reason(format_args!("errore fatale: {}", info));
         console::emergency(format_args!("\x1b[93mRiavvio automatico tra {} s.\x1b[0m\n", disco::EXCEPTION_REBOOT_S));
         cpu::delay_us(disco::EXCEPTION_REBOOT_S * 1_000_000);
         power::reboot();

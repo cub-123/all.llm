@@ -678,6 +678,7 @@ fn reboot_once() {
         return;
     }
     crate::warn!("GPU NVIDIA non pronta: riavvio del PC per riprovare (una volta sola)");
+    crate::vivo::set_reason(format_args!("GPU NVIDIA non pronta: riavvio per riprovare"));
     crate::console::with_net(|n| n.drain(300_000));
     crate::power::reboot();
 }

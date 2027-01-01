@@ -278,6 +278,7 @@ extern "sysv64" fn exception_handler(f: &ExceptionFrame) -> ! {
     // Installato su un disco interno (PC senza nessuno davanti): dopo un po' si
     // riavvia da solo; un kernel di prova difettoso lascia così il posto a quello buono.
     if crate::disco::installed() {
+        crate::vivo::set_reason(format_args!("eccezione {} (vettore {}) a RIP {:#x}", name, f.vector, f.rip));
         crate::console::emergency(format_args!(
             "\x1b[93mPC installato: riavvio automatico tra {} s.\x1b[0m\n",
             crate::disco::EXCEPTION_REBOOT_S
