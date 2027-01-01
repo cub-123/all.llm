@@ -67,6 +67,14 @@ leads to an automatic reboot after 30 s, and slot A has a boot-attempt counter.
   `build/simboli/<GUID>/`). Between checks the core sleeps with MWAITX (AMD) or TPAUSE
   (Intel). Pauses over 20 s are logged; `POST /api/prova/blocco` stops the main loop on
   purpose.
+- Boot mark (`vivo.rs`): a 4 KiB block in the SSD archive (two alternating copies with a
+  sequence number and CRC) holds the boot time, the kernel, the last moment seen alive and the
+  main-loop job, rewritten every 30 s and whenever the job changes (also from the network
+  poll during a long chat). Every ordered reboot or shutdown (update, network request,
+  exception, watchdog, test kernel timeout) writes its reason first. At the next boot a mark
+  without a reason means the previous boot ended abruptly (CPU reset such as a triple fault,
+  power, power button): the log says so with the last job, and `GET /api/sistema` has it
+  in `avvio_precedente`.
 
 ## Network
 

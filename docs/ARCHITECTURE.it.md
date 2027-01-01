@@ -72,6 +72,14 @@ tentativi di avvio.
   il kernel e il suo PDB, con le righe, in `build/simboli/<GUID>/`). Fra un controllo e l'altro
   il core dorme con MWAITX (AMD) o TPAUSE (Intel). Le pause oltre 20 s finiscono nel registro;
   `POST /api/prova/blocco` ferma il ciclo principale di proposito.
+- Segno "vivo" (`vivo.rs`): un blocco da 4 KiB nell'archivio dell'SSD (due copie alternate con
+  sequenza e CRC) con l'ora dell'avvio, il kernel, l'ultimo momento in cui il sistema era vivo
+  e il lavoro del ciclo principale, riscritto ogni 30 s e quando cambia il lavoro (anche dal
+  giro della rete durante una chat lunga). Ogni riavvio o spegnimento ordinato (aggiornamento,
+  richiesta dalla rete, eccezione, sorveglianza, fine del kernel di prova) scrive prima il suo
+  motivo. All'avvio dopo, un segno senza motivo vuol dire che l'avvio precedente è finito
+  all'improvviso (reset della CPU come un triple fault, corrente, tasto di accensione): il
+  registro lo dice con l'ultimo lavoro, e `GET /api/sistema` lo riporta in `avvio_precedente`.
 
 ## Rete
 
