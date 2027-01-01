@@ -135,9 +135,12 @@ Legenda: ✅ fatto · 🔨 in corso · ⏳ da fare
 - ✅ Motore di inferenza con programmi OpenCL C compilati da LLVM: Q4_K, Q6_K, Q8_0, F16,
   modelli divisi fra GPU e CPU, più schede insieme. RX 580: Qwen3-8B a 28,5 token/s.
 - ✅ Domanda a blocchi di 32 token (pesi letti una volta per blocco, attenzione per testa KV,
-  cache KV per testa): Qwen3-8B su due RX 580 173 token/s su 512 token invece di 27.
-- ⏳ Generazioni AMD più recenti (Vega, RDNA), meno barriere e prodotti fusi, attenzione della
-  generazione per testa KV, gestione dell'energia dinamica con lo SMC.
+  cache KV per testa): Qwen3-8B su due RX 580 177 token/s su 512 token invece di 27.
+- ✅ Attenzione della generazione per testa KV e righe dei pesi allungate: Qwen3-8B 13,7
+  token/s a 38 758 token di profondità (prima 4,7).
+- ⏳ Generazioni AMD più recenti (Vega, RDNA), meno barriere e prodotti fusi, CPU e GPU al
+  lavoro su blocchi diversi nello stesso momento per i modelli divisi, gestione dell'energia
+  dinamica con lo SMC.
 
 ## Fase 7 — Più GPU 🔨
 

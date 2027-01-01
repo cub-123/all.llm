@@ -61,7 +61,7 @@ hardware:
 | RTX 5080 Laptop (Blackwell) | Qwen3-8B Q4_K_M | 105 tokens/s | 993 tokens/s |
 | RTX 5080 Laptop | qwen3:14b | 57.4 tokens/s | |
 | Radeon RX 580 (Polaris) | Qwen3-8B Q4_K_M | 28.5 tokens/s | |
-| Two RX 580 + Core i9-9900K | Qwen3-8B Q4_K_M, 40 960-token context | 27.6 tokens/s; 13.8 at 10 429 tokens deep | 173 tokens/s (512 tokens), 155 (1621); 38 758 tokens in about 10 minutes |
+| Two RX 580 + Core i9-9900K | Qwen3-8B Q4_K_M, 40 960-token context | 28 tokens/s; 21.6 at 10 429 tokens deep, 13.7 at 38 758 | 177 tokens/s (512 tokens), 155 (1621); 38 758 tokens in about 11 minutes |
 | Two RX 580 + Core i9-9900K | qwen3:32b Q4_K_M, 43 of 64 layers on the GPUs | 3.2 tokens/s | 16 tokens/s (1621 tokens) |
 | Core Ultra 9 275HX, CPU only (24 threads) | Qwen3-8B Q4_K_M | 13.5 tokens/s | |
 | Ryzen 9 7950X3D, CPU only (AVX-512, DDR5 at 3600) | Qwen3-8B Q4_K_M | 8.8 tokens/s | 100 tokens/s (117 tokens), 97 (632), 92 (1293) |

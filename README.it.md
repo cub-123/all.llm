@@ -60,7 +60,7 @@ dal resto del sistema, così da supportare molto hardware diverso:
 | RTX 5080 Laptop (Blackwell) | Qwen3-8B Q4_K_M | 105 token/s | 993 token/s |
 | RTX 5080 Laptop | qwen3:14b | 57,4 token/s | |
 | Radeon RX 580 (Polaris) | Qwen3-8B Q4_K_M | 28,5 token/s | |
-| Due RX 580 + Core i9-9900K | Qwen3-8B Q4_K_M, contesto di 40 960 token | 27,6 token/s; 13,8 a 10 429 token di profondità | 173 token/s (512 token), 155 (1621); 38 758 token in circa 10 minuti |
+| Due RX 580 + Core i9-9900K | Qwen3-8B Q4_K_M, contesto di 40 960 token | 28 token/s; 21,6 a 10 429 token di profondità, 13,7 a 38 758 | 177 token/s (512 token), 155 (1621); 38 758 token in circa 11 minuti |
 | Due RX 580 + Core i9-9900K | qwen3:32b Q4_K_M, 43 strati su 64 sulle GPU | 3,2 token/s | 16 token/s (1621 token) |
 | Core Ultra 9 275HX, solo CPU (24 thread) | Qwen3-8B Q4_K_M | 13,5 token/s | |
 | Ryzen 9 7950X3D, solo CPU (AVX-512, DDR5 a 3600) | Qwen3-8B Q4_K_M | 8,8 token/s | 100 token/s (117 token), 97 (632), 92 (1293) |

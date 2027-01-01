@@ -130,9 +130,12 @@ Legend: ✅ done · 🔨 in progress · ⏳ to do
 - ✅ Inference engine with OpenCL C programs compiled by LLVM: Q4_K, Q6_K, Q8_0, F16, models
   split between GPU and CPU, several cards together. RX 580: Qwen3-8B 28.5 tokens/s.
 - ✅ Prompt in blocks of 32 tokens (weights read once per block, attention per KV head, KV
-  cache stored per head): Qwen3-8B on two RX 580 173 tokens/s on 512 tokens instead of 27.
-- ⏳ Newer AMD generations (Vega, RDNA), fewer barriers and fused products, generation
-  attention per KV head, dynamic power management with the SMC.
+  cache stored per head): Qwen3-8B on two RX 580 177 tokens/s on 512 tokens instead of 27.
+- ✅ Generation attention per KV head and padded weight rows: Qwen3-8B 13.7 tokens/s at
+  38 758 tokens deep (4.7 before).
+- ⏳ Newer AMD generations (Vega, RDNA), fewer barriers and fused products, CPU and GPU
+  working on different blocks at the same time for split models, dynamic power management
+  with the SMC.
 
 ## Phase 7 — Several GPUs 🔨
 

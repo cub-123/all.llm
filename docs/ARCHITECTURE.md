@@ -272,6 +272,13 @@ online softmax. The KV cache is stored per KV head (position-major within a head
 attention deep in the context was about four times slower (step `attn-b`). A model split
 with the CPU gets its residual states from the CPU's own block pass.
 
+Generation uses the same attention code per KV head (`attn_gqa_gN`): K and V are read once
+for all the query heads of a KV head, and each KV head has 32 groups that take every 32nd
+256-position chunk with an online softmax; `attn_combine_s` merges them. For the same reason
+as the KV cache, weight rows whose length is a power of two (or close to one) are padded when
+they are uploaded: 64 bytes for Q8_0 and Q6_K, 16 for F16 (block products: F16 1.16 → 2.52
+TFLOPS, Q6_K 1.78 → 2.22, Q8_0 1.88 → 2.08; the row stride is a kernel argument).
+
 ## Security
 
 - Secure Boot (`secureboot.rs`): each user signs `allm.efi` (Authenticode, with `sbsign`) with

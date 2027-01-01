@@ -284,6 +284,14 @@ online. La cache KV sta per testa KV (posizioni consecutive dentro una testa): c
 memoria e l'attenzione in profondità era circa quattro volte più lenta (passo `attn-b`). Un
 modello diviso con la CPU riceve gli stati residui dal passaggio a blocchi della CPU.
 
+La generazione usa lo stesso codice dell'attenzione per testa KV (`attn_gqa_gN`): K e V si
+leggono una volta per tutte le teste di Q della testa KV, e ogni testa KV ha 32 gruppi che
+prendono un pezzo da 256 posizioni ogni 32 con il softmax online; `attn_combine_s` li unisce.
+Per lo stesso motivo della cache KV, le righe dei pesi lunghe una potenza di due (o quasi) si
+allungano al caricamento: 64 byte per Q8_0 e Q6_K, 16 per F16 (prodotti a blocchi: F16 1,16 →
+2,52 TFLOPS, Q6_K 1,78 → 2,22, Q8_0 1,88 → 2,08; il passo delle righe è un argomento dei
+programmi).
+
 ## Sicurezza
 
 - Secure Boot (`secureboot.rs`): ogni utente firma `allm.efi` (Authenticode, con `sbsign`) con
