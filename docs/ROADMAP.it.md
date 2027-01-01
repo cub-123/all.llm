@@ -81,7 +81,7 @@ Legenda: ✅ fatto · 🔨 in corso · ⏳ da fare
 - ✅ Cache KV riusata fra le richieste (anche quando gli agenti riscrivono i turni precedenti
   o fanno domande di passaggio) e più conversazioni insieme, con quelle ferme nella RAM di
   sistema; la conversazione lunga si salva anche sull'SSD e si rilegge dopo un riavvio.
-- ⏳ Nome `allm.local` (mDNS).
+- ✅ Nome `allm.local` (mDNS), con `allm-xxxx.local` per un secondo all.llm nella stessa rete.
 - ✅ Intel I225/I226 (2,5 GbE, alla velocità della linea nella rete locale); il traffico passa
   dalla prima scheda collegata, le altre restano accese per le prove (`/api/rete`).
 - ⏳ Altri driver di rete (Intel I210/I211, Realtek r8169, virtio-net).

@@ -83,6 +83,13 @@ tentativi di avvio.
 
 ## Rete
 
+- Nome nella rete locale (`net/mdns.rs`, RFC 6762): all.llm risponde alle domande mDNS per
+  `allm.local` con il suo indirizzo IPv4, così i client non dipendono dall'indirizzo dato dal
+  router; il certificato HTTPS contiene già il nome. Prima di usarlo, tre domande a 250 ms
+  controllano che nessun altro lo abbia; se uno risponde (un secondo all.llm nella stessa rete)
+  il PC prende `allm-xxxx.local` con le ultime cifre del suo MAC. Poi due annunci, e gli stessi
+  passi a ogni cambio di indirizzo. Alle domande da una porta diversa da 5353 (client semplici)
+  si risponde direttamente, ripetendo la domanda.
 - Driver propri a interrogazione per Realtek RTL8125/8126/8127, Intel I225/I226 (descrittori
   avanzati, reset del PHY interno e nuova negoziazione) e Intel e1000/e1000e. Con più schede
   il traffico passa dalla prima collegata entro 6 s; le altre restano accese e si controllano

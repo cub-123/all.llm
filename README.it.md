@@ -38,7 +38,7 @@ dal resto del sistema, così da supportare molto hardware diverso:
 | **Modelli** | File GGUF. Architetture: Llama 3.x, Qwen2/Qwen2.5, Qwen3, Qwen4-35B-A3B (MoE con Gated DeltaNet e attenzione sparsa), Muse-Glimmer 1.5. Immagini per Qwen4 e Muse-Glimmer con i loro moduli visivi (mmproj). Chiamate agli strumenti e ragionamento nel formato proprio di ogni modello. |
 | **Formati** | CPU: Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_XS, IQ4_NL, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, F16, BF16, F32. GPU NVIDIA: Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_XS, Q8_0, F16. GPU AMD: Q4_K, Q6_K, Q8_0, F16. |
 | **Contesti lunghi** | Cache KV a 8 bit e anelli per gli strati a finestra: Muse-Glimmer gira con tutto il suo contesto nativo di 1 048 576 token su una RTX 4090. |
-| **Rete** | Driver propri per Realtek RTL8125/8126/8127 (2,5/5 GbE), Intel I225/I226 (2,5 GbE) e Intel e1000/e1000e (82540/82545/82574); con più schede il traffico passa dalla prima collegata; TCP/IP con [smoltcp](https://github.com/smoltcp-rs/smoltcp), DHCP, DNS, NTP; client HTTP e HTTPS (TLS 1.2/1.3 con [rustls](https://github.com/rustls/rustls)) per scaricare i modelli. |
+| **Rete** | Driver propri per Realtek RTL8125/8126/8127 (2,5/5 GbE), Intel I225/I226 (2,5 GbE) e Intel e1000/e1000e (82540/82545/82574); con più schede il traffico passa dalla prima collegata; TCP/IP con [smoltcp](https://github.com/smoltcp-rs/smoltcp), DHCP, DNS, NTP, il nome `allm.local` nella rete locale (mDNS); client HTTP e HTTPS (TLS 1.2/1.3 con [rustls](https://github.com/rustls/rustls)) per scaricare i modelli. |
 | **API** | OpenAI: `/v1/models`, `/v1/chat/completions`, `/v1/responses` (a flusso, strumenti, immagini, ragionamento, token usati). Ollama sulla porta 11434: `/api/chat`, `/api/generate`, `/api/tags`, `/api/show`, `/api/ps`, `/api/version`. |
 | **Interfaccia web** | In inglese o in italiano (scelta nella pagina, o la lingua del browser). Chat con le risposte che compaiono man mano e le immagini, catalogo dei modelli da Hugging Face e dal registro Ollama con la compatibilità e la velocità stimata per questa macchina, download sull'SSD, caricamento dei modelli con il contesto scelto, stato del sistema (CPU, RAM, GPU con VRAM, temperatura, consumo, frequenze), account e chiavi API, app. |
 | **Archivio dei modelli** | I modelli scaricati restano sull'SSD interno (verificati con SHA-256) e l'ultimo modello caricato si ricarica da solo all'avvio. La tabella a n-grammi di Qwen4 (13 GiB) resta sull'SSD e si legge riga per riga con l'NVMe. |
@@ -84,6 +84,8 @@ misurate tramite le API su un testo vario (codice sorgente e documentazione).
 ## Usarlo dagli altri computer
 
 L'API OpenAI è a `http(s)://<indirizzo>/v1`, quella Ollama a `http(s)://<indirizzo>:11434`.
+Come `<indirizzo>` va bene `allm.local`, il nome che all.llm annuncia nella rete locale (mDNS):
+resta lo stesso anche se il router gli dà un altro indirizzo IP.
 Client provati, anche con le chiamate agli strumenti:
 
 - **OpenCode 2** (2.6.7): fornitore `openai-compatible` con una chiave API di all.llm;

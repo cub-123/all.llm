@@ -78,6 +78,13 @@ leads to an automatic reboot after 30 s, and slot A has a boot-attempt counter.
 
 ## Network
 
+- Local name (`net/mdns.rs`, RFC 6762): all.llm answers mDNS queries for `allm.local` with its
+  IPv4 address, so clients do not depend on the address the router hands out; the HTTPS
+  certificate already contains the name. Before using it, three probes 250 ms apart check
+  that no other host has it; if one answers (a second all.llm on the same network) the PC
+  takes `allm-xxxx.local` from the last digits of its MAC. Then two announcements, and the
+  same steps again whenever the address changes. Legacy queries from a port other than 5353
+  get a direct answer with the question echoed.
 - Own polling drivers for Realtek RTL8125/8126/8127, Intel I225/I226 (advanced descriptors,
   internal PHY reset and autonegotiation restart) and Intel e1000/e1000e. With several cards
   the first one with a link within 6 s carries the traffic; the others stay on and can be
