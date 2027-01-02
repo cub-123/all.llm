@@ -245,15 +245,81 @@ enum Gpu {
     /// attraverso la RAM di sistema; la NVIDIA fa gli ultimi strati e l'uscita.
     Mixed { amd: crate::amdgpu::llm::GpuModel, nv: crate::nvidia::NvModel },
     /// Modello diviso fra i PC del cluster: gli strati dal confine in poi e l'uscita li
-    /// calcola un altro PC (`ai::parte` là); prima, eventuali schede AMD di questo PC.
+    /// calcola un altro PC (`ai::parte` là); prima, la GPU di questo PC, se c'è.
     Remote(alloc::boxed::Box<Remote>),
+}
+
+/// GPU di questo PC per gli strati subito prima del confine di un modello diviso fra i PC
+/// (tappa in mezzo: niente uscita, restituisce lo stato residuo).
+enum Mid {
+    Amd(crate::amdgpu::llm::GpuModel),
+    Nv(crate::nvidia::NvModel),
+}
+
+impl Mid {
+    fn first_layer(&self) -> usize {
+        match self {
+            Mid::Amd(a) => a.first_layer,
+            Mid::Nv(n) => n.first_layer,
+        }
+    }
+    fn cpu_embed(&self) -> bool {
+        match self {
+            Mid::Amd(a) => a.cpu_embed,
+            Mid::Nv(n) => n.cpu_embed,
+        }
+    }
+    fn vram_bytes(&self) -> u64 {
+        match self {
+            Mid::Amd(a) => a.vram_bytes,
+            Mid::Nv(n) => n.vram_bytes,
+        }
+    }
+    fn upload_ms(&self) -> u64 {
+        match self {
+            Mid::Amd(a) => a.upload_ms,
+            Mid::Nv(n) => n.upload_ms,
+        }
+    }
+    fn dispatches(&self) -> usize {
+        match self {
+            Mid::Amd(a) => a.dispatches,
+            Mid::Nv(n) => n.dispatches,
+        }
+    }
+    fn batch_note(&self) -> String {
+        match self {
+            Mid::Amd(a) => a.batch_note.clone(),
+            Mid::Nv(n) => n.batch_note.clone(),
+        }
+    }
+    fn batch_size(&self) -> usize {
+        match self {
+            Mid::Amd(a) => a.batch_size(),
+            Mid::Nv(n) => n.batch_size(),
+        }
+    }
+    /// Nome per il registro e la pagina.
+    fn name(&self) -> String {
+        match self {
+            Mid::Amd(a) if a.cards() > 1 => format!("AMD ({} schede)", a.cards()),
+            Mid::Amd(_) => String::from("AMD"),
+            Mid::Nv(_) => String::from("NVIDIA"),
+        }
+    }
+    /// Strati sulla GPU (per il registro).
+    fn split_text(&self) -> String {
+        match self {
+            Mid::Amd(a) => format!("AMD dallo strato {} ({})", a.first_layer, a.split_text()),
+            Mid::Nv(n) => format!("NVIDIA strati {}-{} ({} MiB)", n.first_layer, n.end_layer - 1, n.vram_bytes >> 20),
+        }
+    }
 }
 
 /// Resto del modello su un altro PC del cluster.
 pub(crate) struct Remote {
-    /// Schede AMD di questo PC per gli strati subito prima del confine (tappa in mezzo: lo
-    /// stato residuo resta nella RAM di sistema), se ci sono.
-    amd: Option<crate::amdgpu::llm::GpuModel>,
+    /// GPU di questo PC per gli strati subito prima del confine, se c'è.
+    mid: Option<Mid>,
     peer: String,
     /// Primo strato dell'altro PC.
     first: usize,
@@ -297,26 +363,28 @@ impl Remote {
         Err(format!("{}: {}", self.peer, why))
     }
 
-    /// Stato residuo al confine per un token: dalle schede AMD di questo PC, se ci sono.
+    /// Stato residuo al confine per un token: dalla GPU di questo PC, se c'è.
     fn to_border(&self, t: u32, x: Option<&[f32]>, pos: usize) -> Result<Vec<f32>, String> {
-        match &self.amd {
-            Some(a) => a.forward_state(t, x, pos).map(|s| s.to_vec()),
+        match &self.mid {
+            Some(Mid::Amd(a)) => a.forward_state(t, x, pos).map(|s| s.to_vec()),
+            Some(Mid::Nv(n)) => n.forward_state(t, x, pos).map(|s| s.to_vec()),
             None => x.map(|x| x.to_vec()).ok_or_else(|| String::from("stato residuo mancante")),
         }
     }
 
-    /// Stati residui al confine per un blocco (dai vettori della CPU, o dai token se le schede
-    /// AMD partono dall'embedding).
+    /// Stati residui al confine per un blocco (dai vettori della CPU, o dai token se la GPU
+    /// di questo PC parte dall'embedding).
     fn block_to_border(&self, tokens: &[u32], vecs: Option<&[f32]>, pos: usize) -> Result<Vec<f32>, String> {
-        match (&self.amd, vecs) {
-            (Some(a), Some(v)) => {
+        match (&self.mid, vecs) {
+            (Some(Mid::Amd(a)), Some(v)) => {
                 a.forward_batch_x(v, pos, false)?;
                 Ok(a.batch_states(v.len() / self.n_embd))
             }
-            (Some(a), None) => {
+            (Some(Mid::Amd(a)), None) => {
                 a.forward_batch(tokens, pos, false)?;
                 Ok(a.batch_states(tokens.len()))
             }
+            (Some(Mid::Nv(n)), v) => n.batch_states(tokens, v, pos),
             (None, Some(v)) => Ok(v.to_vec()),
             (None, None) => Err(String::from("stati residui mancanti")),
         }
@@ -331,9 +399,8 @@ impl Gpu {
             Gpu::Nvidia(_) => String::from("NVIDIA"),
             Gpu::Mixed { amd, .. } if amd.cards() > 1 => format!("AMD ({} schede) e NVIDIA", amd.cards()),
             Gpu::Mixed { .. } => String::from("AMD e NVIDIA"),
-            Gpu::Remote(r) => match &r.amd {
-                Some(a) if a.cards() > 1 => format!("AMD ({} schede) e il PC {}", a.cards(), r.peer),
-                Some(_) => format!("AMD e il PC {}", r.peer),
+            Gpu::Remote(r) => match &r.mid {
+                Some(m) => format!("{} e il PC {}", m.name(), r.peer),
                 None => format!("il PC {}", r.peer),
             },
         }
@@ -352,7 +419,7 @@ impl Gpu {
             Gpu::Remote(r) => format!(
                 " (questo PC strati 0-{}{}; il PC {}: strati {}-{} e uscita)",
                 r.first - 1,
-                r.amd.as_ref().map_or(String::new(), |a| format!(", AMD dallo strato {} ({})", a.first_layer, a.split_text())),
+                r.mid.as_ref().map_or(String::new(), |m| format!(", {}", m.split_text())),
                 r.peer,
                 r.first,
                 r.n_layer - 1
@@ -415,7 +482,7 @@ impl Gpu {
             Gpu::Amd(g) => g.first_layer,
             Gpu::Nvidia(g) => g.first_layer,
             Gpu::Mixed { amd, .. } => amd.first_layer,
-            Gpu::Remote(r) => r.amd.as_ref().map_or(r.first, |a| a.first_layer),
+            Gpu::Remote(r) => r.mid.as_ref().map_or(r.first, |m| m.first_layer()),
         }
     }
     fn n_layer(&self) -> usize {
@@ -431,7 +498,7 @@ impl Gpu {
             Gpu::Amd(g) => g.cpu_embed,
             Gpu::Nvidia(g) => g.cpu_embed,
             Gpu::Mixed { amd, .. } => amd.cpu_embed,
-            Gpu::Remote(r) => r.amd.as_ref().is_none_or(|a| a.cpu_embed),
+            Gpu::Remote(r) => r.mid.as_ref().is_none_or(|m| m.cpu_embed()),
         }
     }
     fn vram_bytes(&self) -> u64 {
@@ -439,7 +506,7 @@ impl Gpu {
             Gpu::Amd(g) => g.vram_bytes,
             Gpu::Nvidia(g) => g.vram_bytes,
             Gpu::Mixed { amd, nv } => amd.vram_bytes + nv.vram_bytes,
-            Gpu::Remote(r) => r.amd.as_ref().map_or(0, |a| a.vram_bytes),
+            Gpu::Remote(r) => r.mid.as_ref().map_or(0, |m| m.vram_bytes()),
         }
     }
     fn upload_ms(&self) -> u64 {
@@ -447,7 +514,7 @@ impl Gpu {
             Gpu::Amd(g) => g.upload_ms,
             Gpu::Nvidia(g) => g.upload_ms,
             Gpu::Mixed { amd, nv } => amd.upload_ms + nv.upload_ms,
-            Gpu::Remote(r) => r.amd.as_ref().map_or(0, |a| a.upload_ms),
+            Gpu::Remote(r) => r.mid.as_ref().map_or(0, |m| m.upload_ms()),
         }
     }
     fn dispatches(&self) -> usize {
@@ -455,7 +522,7 @@ impl Gpu {
             Gpu::Amd(g) => g.dispatches,
             Gpu::Nvidia(g) => g.dispatches,
             Gpu::Mixed { amd, nv } => amd.dispatches + nv.dispatches,
-            Gpu::Remote(r) => r.amd.as_ref().map_or(0, |a| a.dispatches),
+            Gpu::Remote(r) => r.mid.as_ref().map_or(0, |m| m.dispatches()),
         }
     }
     fn forward(&self, t: u32, pos: usize) -> Result<&[f32], String> {
@@ -486,7 +553,7 @@ impl Gpu {
             Gpu::Amd(g) => g.batch_note.clone(),
             Gpu::Nvidia(g) => g.batch_note.clone(),
             Gpu::Mixed { .. } => String::from("solo con il modello tutto sulla GPU NVIDIA"),
-            Gpu::Remote(r) => r.amd.as_ref().map_or(String::new(), |a| a.batch_note.clone()),
+            Gpu::Remote(r) => r.mid.as_ref().map_or(String::new(), |m| m.batch_note()),
         }
     }
     /// Token per blocco della domanda a blocchi (0: un token alla volta).
@@ -496,7 +563,7 @@ impl Gpu {
             Gpu::Amd(g) => g.batch_size(),
             Gpu::Mixed { .. } => 0,
             // L'altro PC accetta blocchi fino a CPU_BATCH token.
-            Gpu::Remote(r) => r.amd.as_ref().map_or(CPU_BATCH, |a| a.batch_size().min(CPU_BATCH)),
+            Gpu::Remote(r) => r.mid.as_ref().map_or(CPU_BATCH, |m| m.batch_size().min(CPU_BATCH)),
         }
     }
     fn forward_batch(&self, t: &[u32], pos: usize, logits: bool) -> Result<Option<&[f32]>, String> {
@@ -688,15 +755,28 @@ fn load_gpu(m: &Model, ctx: usize, exact: bool) -> Option<Result<Gpu, String>> {
 }
 
 /// Modello diviso con il PC `peer` del cluster: lui carica gli strati dal confine in poi (lo
-/// sceglie lui, dove comincia la sua GPU, salvo `first`), questo PC quelli prima, con le
-/// schede AMD per gli ultimi che entrano (la NVIDIA di questo PC non fa ancora da tappa in
-/// mezzo). Serve lo stesso file (nome e SHA-256) anche sull'altro PC.
+/// sceglie lui, dove comincia la sua GPU, salvo `first`), questo PC quelli prima, con la
+/// GPU (NVIDIA, altrimenti le schede AMD) per gli ultimi che entrano e la CPU per gli altri.
+/// Serve lo stesso file (nome e SHA-256) anche sull'altro PC.
 fn load_split(m: &Model, file_name: &str, sha: &str, peer: &str, first: Option<usize>, ctx: usize, cpu_only: bool) -> Result<Gpu, String> {
     let same = net::cluster::PEERS.lock().iter().find(|p| p.name == peer).map(|p| p.models.iter().any(|(n, _, s)| n == file_name && s.eq_ignore_ascii_case(sha)));
     match same {
         None => return Err(format!("il PC {} non è abbinato", peer)),
         Some(false) => return Err(format!("il PC {} non ha lo stesso file {} (stesso nome e SHA-256)", peer, file_name)),
         Some(true) => {}
+    }
+    // Con una NVIDIA pronta qui, il confine lo mette lei: prende dal primo strato quanti più
+    // strati entrano (la GPU più veloce fa la parte più grande; senza, la prende l'altro PC,
+    // che sceglie dove comincia la sua GPU). Stesso contesto che sceglierà l'altro PC.
+    let mut first = first;
+    if first.is_none() && !cpu_only && crate::nvidia::llm_ready() {
+        let native = m.cfg.ctx_train.clamp(512, CTX_MAX);
+        let want = if ctx > 0 { ctx.clamp(512, native) } else { native.min(8192) } / 256 * 256;
+        let k = crate::nvidia::llm_mid_layers(m, want);
+        if k > 0 {
+            crate::info!("Cluster: la GPU NVIDIA di questo PC può prendere gli strati 0-{}", k - 1);
+            first = Some(k);
+        }
     }
     let body = format!(
         "{{\"file\":\"{}\",\"contesto\":{},\"primo\":{},\"da\":\"{}\"}}",
@@ -721,19 +801,27 @@ fn load_split(m: &Model, file_name: &str, sha: &str, peer: &str, first: Option<u
         n - 1,
         j.get("calcolo").and_then(Json::as_str).unwrap_or("")
     );
-    let amd = if !cpu_only && crate::amdgpu::ready() {
-        match crate::amdgpu::llm::load_layers(m, ctx, first, true) {
-            Ok(a) => Some(a),
-            Err(e) => {
-                crate::warn!("Cluster: schede AMD di questo PC non usate: {}", e);
-                None
+    let mut mid = None;
+    if !cpu_only && crate::nvidia::llm_ready() {
+        match crate::nvidia::llm_load_range(m, ctx, first) {
+            Ok(n) => {
+                match mid_check(m, &n, first) {
+                    Ok(s) => crate::info!("Cluster: tappa NVIDIA di questo PC (strati {}-{}) {}", n.first_layer, first - 1, s),
+                    Err(e) => crate::warn!("Cluster: controllo della tappa NVIDIA non riuscito: {}", e),
+                }
+                mid = Some(Mid::Nv(n));
             }
+            Err(e) => crate::warn!("Cluster: GPU NVIDIA di questo PC non usata: {}", e),
         }
-    } else {
-        None
-    };
+    }
+    if mid.is_none() && !cpu_only && crate::amdgpu::ready() {
+        match crate::amdgpu::llm::load_layers(m, ctx, first, true) {
+            Ok(a) => mid = Some(Mid::Amd(a)),
+            Err(e) => crate::warn!("Cluster: schede AMD di questo PC non usate: {}", e),
+        }
+    }
     Ok(Gpu::Remote(alloc::boxed::Box::new(Remote {
-        amd,
+        mid,
         peer: String::from(peer),
         first,
         n_layer: n,
@@ -743,6 +831,45 @@ fn load_split(m: &Model, file_name: &str, sha: &str, peer: &str, first: Option<u
         out: core::cell::UnsafeCell::new(alloc::vec![0.0; m.cfg.n_vocab]),
         calls: core::cell::Cell::new((0, 0)),
     })))
+}
+
+/// Controllo della tappa NVIDIA al caricamento: stato residuo al confine di un token alla
+/// posizione 0, calcolato dalla GPU e dalla CPU (cache della CPU di una posizione per gli
+/// strati fino al confine). La posizione 0 della cache della GPU si riscrive alla prima
+/// domanda (la conversazione in cache è vuota dopo un caricamento).
+fn mid_check(m: &Model, nv: &crate::nvidia::NvModel, end: usize) -> Result<String, String> {
+    let (par, simd) = (SmpPar, simd());
+    // Un token qualunque del vocabolario.
+    let token = (1000.min(m.cfg.n_vocab - 1)) as u32;
+    let mut st = State::with_range(&m.cfg, 1, smp::online(), 0, end);
+    let g0 = nv.first_layer;
+    let t0 = cpu::rdtsc();
+    let gpu = if g0 == 0 {
+        m.forward_layers_in(&mut st, allm_llm::model::Input::Token(token), 0, end, &par, simd)?;
+        nv.forward_state(token, None, 0)?.to_vec()
+    } else {
+        m.forward_layers_in(&mut st, allm_llm::model::Input::Token(token), 0, g0, &par, simd)?;
+        let x = st.hidden().to_vec();
+        st.pos = 0;
+        let g = nv.forward_state(0, Some(&x), 0)?.to_vec();
+        m.forward_layers_in(&mut st, allm_llm::model::Input::Embd(&x), g0, end, &par, simd)?;
+        g
+    };
+    let (mut d2, mut n2) = (0f64, 0f64);
+    for (a, b) in gpu.iter().zip(st.hidden()) {
+        d2 += ((a - b) as f64) * ((a - b) as f64);
+        n2 += (*b as f64) * (*b as f64);
+    }
+    let q = if n2 > 0.0 { d2 / n2 } else { 0.0 };
+    // Radice senza libm (no_std).
+    let rel = unsafe {
+        use core::arch::x86_64::*;
+        _mm_cvtsd_f64(_mm_sqrt_sd(_mm_setzero_pd(), _mm_set_sd(q)))
+    };
+    if !rel.is_finite() || rel > 0.05 {
+        return Err(format!("stato al confine diverso dalla CPU (differenza relativa {:.4})", rel));
+    }
+    Ok(format!("come la CPU al confine (differenza relativa {:.5}, {} ms)", rel, cpu::elapsed_us(t0) / 1000))
 }
 
 /// Prove: niente divisione fra marche diverse (passo NVIDIA "misto-0"; "misto-1" la riattiva).

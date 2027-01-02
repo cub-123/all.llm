@@ -1244,6 +1244,12 @@ pub struct NvModel {
     /// V e le loro scale) indirizzo virtuale della posizione 0 e byte per posizione (vuoto se
     /// il modello non sta tutto sulla GPU).
     kv_parts: Vec<(u64, u64)>,
+    /// Strati da `first_layer` a `end_layer - 1` (`n_layer` con l'uscita).
+    pub end_layer: usize,
+    /// Tappa in mezzo di un modello diviso fra i PC del cluster (`end_layer` < `n_layer`):
+    /// niente uscita, lo stato residuo dopo l'ultimo strato si copia qui (RAM di sistema) dalla
+    /// VRAM (indirizzo virtuale).
+    mid: Option<(Buf, u64)>,
 }
 
 /// Posizioni della cache KV degli strati senza anello salvate nella RAM di sistema prima
@@ -1295,6 +1301,9 @@ impl Drop for NvModel {
         if let Some(b) = &self.xin {
             sys.push(b);
         }
+        if let Some((b, _)) = &self.mid {
+            sys.push(b);
+        }
         if let Some(r) = &self.ring_snap {
             sys.push(&r.buf);
         }
@@ -1306,6 +1315,9 @@ impl Drop for NvModel {
         }
         if let Some(b) = &self.batch {
             sys.extend([&b.ctl, &b.arena.params, &b.arena.qmds, &b.xin]);
+            if let Some((o, _)) = &b.xout {
+                sys.push(o);
+            }
         }
         if let Some(gpu) = GPU.lock().as_mut() {
             for b in &sys {
@@ -1415,7 +1427,7 @@ struct NvPlan {
     kv8: bool,
 }
 
-fn plan(m: &Model, ctx: usize, exact: bool, free: u64) -> Result<NvPlan, String> {
+fn plan(m: &Model, ctx: usize, exact: bool, free: u64, end: usize) -> Result<NvPlan, String> {
     let c = &m.cfg;
     let n = c.n_layer;
     // Margine per programmi, buffer di lavoro, tabelle e frammentazione.
@@ -1449,6 +1461,33 @@ fn plan(m: &Model, ctx: usize, exact: bool, free: u64) -> Result<NvPlan, String>
     // Strati a finestra: anello di posizioni fisso; gli altri crescono con il contesto.
     let ring = ring_len(c) as u64;
     let n_ring = (0..n).filter(|&l| c.is_swa(l)).count() as u64;
+    // Tappa in mezzo di un modello diviso fra i PC (strati prima di `end`, niente uscita): il
+    // contesto è quello già scelto con l'altro PC; la GPU prende gli ultimi strati prima del
+    // confine che entrano, con l'embedding se entra tutto. La domanda a blocchi ha i parziali
+    // dell'attenzione dei NB token (al massimo BATCH_SLOTS pezzi da 256 posizioni).
+    if end < n {
+        let pieces = (want / 256).clamp(1, BATCH_SLOTS);
+        let bparts = if batch { (NB * pieces * (c.n_head * c.head_dim * 4 + c.n_head * 8)) as u64 } else { 0 };
+        let mut used = want as u64 * pos_fixed + bparts;
+        let mut first = end;
+        for l in (0..end).rev() {
+            let Some(w) = layers[l] else { break };
+            let slots = if c.is_swa(l) && ring > 0 { (want as u64).min(ring) } else { want as u64 };
+            let mut need = w + slots * kv_pos;
+            if l == 0 {
+                need += embd_bytes + (64 << 10);
+            }
+            if end - l > max_layers || used + need > avail {
+                break;
+            }
+            used += need;
+            first = l;
+        }
+        if first == end {
+            return Err(format!("nessuno strato prima del confine entra nella VRAM ({} MiB liberi)", free >> 20));
+        }
+        return Ok(NvPlan { first, ctx: want, kv8: false });
+    }
     if let (Some(ew), true, true) = (embd_w, layers.iter().all(|l| l.is_some()), max_layers == n) {
         let w = ew + out_w + layers.iter().map(|l| l.unwrap()).sum::<u64>() + batch_parts;
         let fit = |kvp: u64| {
@@ -1486,11 +1525,55 @@ fn plan(m: &Model, ctx: usize, exact: bool, free: u64) -> Result<NvPlan, String>
     Ok(NvPlan { first, ctx: want, kv8: false })
 }
 
+/// Strati che entrano nella VRAM libera dal primo (con l'embedding, senza l'uscita), al
+/// massimo n_layer − 1: dove mettere il confine di un modello diviso fra i PC del cluster
+/// quando questa GPU fa la tappa in mezzo (stessi conti di `plan`).
+pub fn mid_layers(m: &Model, ctx: usize) -> usize {
+    let c = &m.cfg;
+    let n = c.n_layer;
+    let free = mem::VRAM.lock().as_ref().map_or(0, |v| v.free_total()).saturating_sub(VRAM_RESERVE.load(core::sync::atomic::Ordering::Relaxed));
+    let avail = free.saturating_sub(256 << 20);
+    let q8 = matches!(m.tok_embd.ty, GgmlType::Q2K | GgmlType::Q3K | GgmlType::IQ4XS | GgmlType::Q5K);
+    let n_embd_vals = (m.tok_embd.rows * m.tok_embd.cols) as u64;
+    let embd_bytes = if q8 { n_embd_vals + n_embd_vals / 8 } else { mat_bytes(&m.tok_embd) };
+    let kv_pos = (c.n_head_kv * c.head_dim) as u64 * 2 * 2;
+    let pos_fixed = (c.head_dim * 4 + (c.n_head * c.head_dim * 4 + c.n_head * 8) / 256 + 16) as u64;
+    let want = (ctx / 256 * 256).max(256);
+    let pieces = (want / 256).clamp(1, BATCH_SLOTS);
+    let bparts = if batch_capable(m) { (NB * pieces * (c.n_head * c.head_dim * 4 + c.n_head * 8)) as u64 } else { 0 };
+    let ring = ring_len(c) as u64;
+    let max_layers = match MAX_LAYERS.load(core::sync::atomic::Ordering::Relaxed) {
+        0 => n,
+        k => k.min(n),
+    };
+    let mut used = want as u64 * pos_fixed + bparts + embd_bytes + (64 << 10);
+    let mut k = 0;
+    for l in 0..n - 1 {
+        let Some(w) = layer_bytes(&m.layers[l]) else { break };
+        let slots = if c.is_swa(l) && ring > 0 { (want as u64).min(ring) } else { want as u64 };
+        let need = w + slots * kv_pos;
+        if l + 1 > max_layers || used + need > avail {
+            break;
+        }
+        used += need;
+        k = l + 1;
+    }
+    k
+}
+
 /// Carica i pesi nella VRAM e prepara la lista dei lanci di un token. Se il modello non
 /// ci sta tutto, la GPU prende gli ultimi strati e l'uscita (`first_layer`, `cpu_embed`).
 pub fn load(m: &Model, ctx: usize, exact: bool) -> Result<NvModel, String> {
+    load_range(m, ctx, exact, m.cfg.n_layer)
+}
+
+/// Come `load`, solo con gli strati prima di `end` (tappa in mezzo di un modello diviso fra
+/// i PC del cluster, se `end` < n_layer: niente uscita, restituisce lo stato residuo con
+/// `forward_state` e `batch_states`).
+pub fn load_range(m: &Model, ctx: usize, exact: bool, end: usize) -> Result<NvModel, String> {
     let t0 = crate::arch::cpu::rdtsc();
     let c = &m.cfg;
+    let end = end.clamp(1, c.n_layer);
     if c.head_dim > 128
         || c.head_dim % 8 != 0
         || c.n_embd % 256 != 0
@@ -1512,11 +1595,11 @@ pub fn load(m: &Model, ctx: usize, exact: bool) -> Result<NvModel, String> {
     // Contesto: multiplo di 256 (blocchi dell'attenzione), secondo la VRAM libera.
     // Senza la VRAM riservata al modulo visivo (se il modello ne ha uno).
     let free = mem::VRAM.lock().as_ref().map_or(0, |v| v.free_total()).saturating_sub(VRAM_RESERVE.load(core::sync::atomic::Ordering::Relaxed));
-    let NvPlan { first, ctx, kv8 } = plan(m, ctx, exact, free)?;
+    let NvPlan { first, ctx, kv8 } = plan(m, ctx, exact, free, end)?;
     let mut vram = VramSet(Vec::new());
     let mut codes: Vec<Code> = Vec::new();
     let mut bufs: Vec<Buf> = Vec::new();
-    let res = build(m, ctx, first, kv8, gpu, rpc, &mut vram, &mut codes, &mut bufs);
+    let res = build(m, ctx, first, end, kv8, gpu, rpc, &mut vram, &mut codes, &mut bufs);
     match res {
         Ok(mut b) => Ok(NvModel {
             logits_vram: b.logits_vram,
@@ -1541,6 +1624,8 @@ pub fn load(m: &Model, ctx: usize, exact: bool) -> Result<NvModel, String> {
             ring_snap: b.ring_snap.take(),
             side: b.side.take(),
             kv_parts: core::mem::take(&mut b.kv_parts),
+            end_layer: end,
+            mid: b.mid.take(),
             kv8,
             vram,
             n_vocab: m.output.rows,
@@ -1626,6 +1711,9 @@ struct Batch {
     /// al posto del lancio dell'embedding (il primo della lista).
     xin: Buf,
     x_vram: u64,
+    /// Tappa in mezzo: stati residui finali dei NB posti (RAM di sistema) e dove stanno nella
+    /// VRAM (indirizzo virtuale).
+    xout: Option<(Buf, u64)>,
 }
 
 struct Built {
@@ -1646,6 +1734,8 @@ struct Built {
     ring_snap: Option<RingSnap>,
     side: Option<SideSave>,
     kv_parts: Vec<(u64, u64)>,
+    /// Tappa in mezzo: stato residuo finale (vedi `NvModel::mid`).
+    mid: Option<(Buf, u64)>,
 }
 
 /// Un lancio della lista di un token: comandi, barriera dopo, programma, gruppi.
@@ -1656,6 +1746,7 @@ fn build(
     m: &Model,
     ctx: usize,
     first: usize,
+    end: usize,
     kv8: bool,
     gpu: &mut Gpu,
     rpc: &mut Rpc,
@@ -1675,7 +1766,7 @@ fn build(
     // Appoggio per le copie (liberato alla fine).
     let (stage_buf, stage_va) = sys_buf(gpu, STAGE)?;
     let mut st = Stager { buf: stage_buf, va: stage_va, bytes: 0 };
-    let res = build_inner(m, ctx, first, kv8, gpu, rpc, vram, codes, bufs, &mut st);
+    let res = build_inner(m, ctx, first, end, kv8, gpu, rpc, vram, codes, bufs, &mut st);
     gpu.vmm.unmap_4k(st.va, st.buf.len);
     crate::phys::free(st.buf.pa, st.buf.len);
     res
@@ -1686,6 +1777,7 @@ fn build_inner(
     m: &Model,
     ctx: usize,
     first: usize,
+    end: usize,
     kv8: bool,
     gpu: &mut Gpu,
     rpc: &mut Rpc,
@@ -1697,6 +1789,8 @@ fn build_inner(
     let c = &m.cfg;
     let prog = |name: &str| &codes[PROGRAMMI.iter().position(|p| p.0 == name).unwrap()];
     let a = |pa: u64| VA_VRAM + pa;
+    // Tappa in mezzo (niente uscita).
+    let mid = end < c.n_layer;
 
     // RAM di sistema: controllo (posizione e token), logit, parametri e QMD dei lanci.
     let mut sys = |gpu: &mut Gpu, len: u64| -> Result<(Buf, u64), String> {
@@ -1745,11 +1839,11 @@ fn build_inner(
     let ring_of = |l: usize| if c.is_swa(l) && ring > 0 && ctx > ring { ring } else { 0 };
     let bpv = if kv8 { 1u64 } else { 2 };
     // Prima gli strati con l'anello (una zona sola da copiare per il riuso), poi gli altri.
-    let mut kv_off: Vec<(u64, u64)> = alloc::vec![(0, 0); c.n_layer - first];
+    let mut kv_off: Vec<(u64, u64)> = alloc::vec![(0, 0); end - first];
     let (mut kv_tot, mut sc_tot) = (0u64, 0u64);
     let (mut ring_kv, mut ring_sc) = (0u64, 0u64);
     for with_ring in [true, false] {
-        for l in first..c.n_layer {
+        for l in first..end {
             if (ring_of(l) > 0) != with_ring {
                 continue;
             }
@@ -1785,7 +1879,7 @@ fn build_inner(
     let mut kv_parts: Vec<(u64, u64)> = Vec::new();
     let side = {
         let mut parts: Vec<(u64, u64, u64)> = Vec::new();
-        for l in first..c.n_layer {
+        for l in first..end {
             if ring_of(l) > 0 {
                 continue;
             }
@@ -1800,10 +1894,10 @@ fn build_inner(
             }
         }
         let per_pos: u64 = parts.iter().map(|p| p.1).sum();
-        if first == 0 {
+        if first == 0 && !mid {
             kv_parts = parts.iter().map(|p| (p.0, p.1)).collect();
         }
-        let cap = if first > 0 || per_pos == 0 { 0 } else { ((SIDE_BYTES / per_pos) as usize).min(SIDE_MAX).min(ctx) / 256 * 256 };
+        let cap = if first > 0 || mid || per_pos == 0 { 0 } else { ((SIDE_BYTES / per_pos) as usize).min(SIDE_MAX).min(ctx) / 256 * 256 };
         if cap >= 1024 {
             let mut off = 0;
             for p in parts.iter_mut() {
@@ -1839,12 +1933,14 @@ fn build_inner(
         }
         _ => Tensor { ty: m.tok_embd.ty, rows: m.tok_embd.rows, cols: m.tok_embd.cols, data: m.tok_embd.data },
     };
-    let tok = if !cpu_embed || tied { Some(upload_mat(gpu, rpc, st, vram, &tok_t)?) } else { None };
+    let tok = if !cpu_embed || (tied && !mid) { Some(upload_mat(gpu, rpc, st, vram, &tok_t)?) } else { None };
+    // Uscita e norma finale (non nella tappa in mezzo).
     let output = match tok {
-        Some(t) if tied => t,
-        _ => upload_mat(gpu, rpc, st, vram, &m.output)?,
+        _ if mid => None,
+        Some(t) if tied => Some(t),
+        _ => Some(upload_mat(gpu, rpc, st, vram, &m.output)?),
     };
-    let out_norm = floats(gpu, rpc, st, vram, &m.out_norm)?;
+    let out_norm = if mid { 0 } else { floats(gpu, rpc, st, vram, &m.out_norm)? };
 
     // Lanci di un token; il secondo valore dice se dopo serve la barriera (il lancio
     // successivo legge i suoi risultati). Q, K, V e gate, up sono indipendenti.
@@ -1925,7 +2021,7 @@ fn build_inner(
             .u(quant as u32)
     };
     let mut layers_g: Vec<LayerG> = Vec::new();
-    for (l, layer) in m.layers.iter().enumerate().skip(first) {
+    for (l, layer) in m.layers.iter().enumerate().take(end).skip(first) {
         let wq = upload_mat(gpu, rpc, st, vram, &layer.wq)?;
         let wk = upload_mat(gpu, rpc, st, vram, &layer.wk)?;
         let wv = upload_mat(gpu, rpc, st, vram, &layer.wv)?;
@@ -2142,15 +2238,26 @@ fn build_inner(
             call(&mut cmds, &mut arena, "rms_scale", Args::new().ptr(a(xb2)).ptr(a(pn)).u(c.n_embd as u32).f(c.post_norm_eps), 1)?;
         }
     }
-    call(&mut cmds, &mut arena, "add_rmsnorm_q8k", add_rms(out_norm, true, kq(&[&output])), (c.n_embd / 256) as u32)?;
-    // Logit nella VRAM: alla fine del token il copy engine li porta nella RAM di sistema in
-    // un colpo (scritti uno per uno nella RAM, attraverso il PCIe, costavano 5 ms).
-    let (n, args, gr) = matvec(&output, xb, a(logits_vram));
-    call(&mut cmds, &mut arena, n, args, gr)?;
-    if c.logit_scale != 1.0 || c.softcap > 0.0 {
-        let args = Args::new().ptr(a(logits_vram)).u(m.output.rows as u32).f(c.logit_scale).f(c.softcap);
-        call(&mut cmds, &mut arena, "logit_cap", args, g256(m.output.rows))?;
-    }
+    let mid_out = match &output {
+        Some(output) => {
+            call(&mut cmds, &mut arena, "add_rmsnorm_q8k", add_rms(out_norm, true, kq(&[output])), (c.n_embd / 256) as u32)?;
+            // Logit nella VRAM: alla fine del token il copy engine li porta nella RAM di sistema
+            // in un colpo (scritti uno per uno nella RAM, attraverso il PCIe, costavano 5 ms).
+            let (n, args, gr) = matvec(output, xb, a(logits_vram));
+            call(&mut cmds, &mut arena, n, args, gr)?;
+            if c.logit_scale != 1.0 || c.softcap > 0.0 {
+                let args = Args::new().ptr(a(logits_vram)).u(m.output.rows as u32).f(c.logit_scale).f(c.softcap);
+                call(&mut cmds, &mut arena, "logit_cap", args, g256(m.output.rows))?;
+            }
+            None
+        }
+        None => {
+            // Tappa in mezzo: la somma residua dell'ultimo strato (x += xb2, come fa
+            // add_rmsnorm_q8k prima della norma finale), poi la copia nella RAM di sistema.
+            call(&mut cmds, &mut arena, "add", Args::new().ptr(a(cur)).ptr(a(xb2)).u(c.n_embd as u32), g256(c.n_embd))?;
+            Some((sys(gpu, (c.n_embd as u64 * 4).next_multiple_of(PAGE))?.0, a(cur)))
+        }
+    };
     let dispatches = cmds.len();
     // Domanda a blocchi: solo con il modello tutto sulla GPU (embedding compreso), e non
     // ancora per i modelli con finestra, gate, norme dopo i blocchi o softcap (Muse-Glimmer).
@@ -2158,7 +2265,7 @@ fn build_inner(
         || m.layers.iter().any(|l| l.attn_gate.is_some() || l.attn_post_norm.is_some() || l.ffn_post_norm.is_some());
     // Q2_K, Q3_K, IQ4_XS: niente programmi a piastrelle.
     // (anche il gate dell'attenzione di Muse-Glimmer, che non sta in `w`)
-    let single = output.kind.single_only()
+    let single = output.as_ref().is_some_and(|o| o.kind.single_only())
         || layers_g.iter().any(|l| l.w.iter().any(|w| w.kind.single_only()) || l.gate.as_ref().is_some_and(|w| w.kind.single_only()));
     let _ = special;
     let (batch, batch_note) = match (cpu_embed, tok) {
@@ -2197,6 +2304,7 @@ fn build_inner(
         side,
         kv_parts,
         alt,
+        mid: mid_out,
     })
 }
 
@@ -2208,7 +2316,8 @@ struct BatchCtx<'a> {
     layers: &'a [LayerG],
     /// Embedding sulla GPU (None nei modelli divisi: il blocco parte dai vettori).
     tok: Option<Mat>,
-    output: Mat,
+    /// Uscita (None nella tappa in mezzo: il blocco finisce con gli stati residui).
+    output: Option<Mat>,
     out_norm: u64,
     rope: u64,
     logits_vram: u64,
@@ -2594,11 +2703,32 @@ fn build_batch_inner(b: &BatchCtx, gpu: &mut Gpu, vram: &mut VramSet, sysl: &mut
             call(&mut cmds, &mut arena, "rms_scale_b", args, [1, nbu, 1], true)?;
         }
     }
+    // Tappa in mezzo: somma residua dell'ultimo strato per tutti i posti, poi gli stati si
+    // copiano nella RAM di sistema (`xout`); niente logit.
+    let Some(out) = b.output else {
+        call(&mut cmds, &mut arena, "add", Args::new().ptr(a(cur)).ptr(a(xb2)).u((NB * c.n_embd) as u32), [g256(NB * c.n_embd), 1, 1], true)?;
+        let (xo, _) = sys(gpu, (nb * c.n_embd as u64 * 4).next_multiple_of(PAGE))?;
+        return Ok(Batch {
+            embed: b.tok.is_some(),
+            zero,
+            xin: bxin,
+            alt,
+            last: core::sync::atomic::AtomicUsize::new(0),
+            pslots: nch,
+            x_vram: a(x),
+            logits_from: cmds.len(),
+            cmds,
+            arena,
+            ctl,
+            attn_slots,
+            vram: core::mem::replace(vram, VramSet(Vec::new())),
+            xout: Some((xo, a(cur))),
+        });
+    };
     // Ultimo posto: somma residua, norma finale e logit, con i programmi di un token.
     let logits_from = cmds.len();
     let last = (NB as u64 - 1) * c.n_embd as u64 * 4;
     let other = if cur == x { x2 } else { x };
-    let out = b.output;
     call(
         &mut cmds,
         &mut arena,
@@ -2650,6 +2780,7 @@ fn build_batch_inner(b: &BatchCtx, gpu: &mut Gpu, vram: &mut VramSet, sysl: &mut
         alt,
         last: core::sync::atomic::AtomicUsize::new(0),
         pslots: nch,
+        xout: None,
         x_vram: a(x), cmds, logits_from, arena, ctl, attn_slots, vram: core::mem::replace(vram, VramSet(Vec::new())) })
 }
 
@@ -3395,7 +3526,77 @@ impl NvModel {
         if self.cpu_embed {
             return Err(String::from("modello diviso: serve lo stato della CPU (forward_x)"));
         }
+        if self.mid.is_some() {
+            return Err(String::from("tappa in mezzo: niente logit (forward_state)"));
+        }
         self.run(token, pos, false)
+    }
+
+    /// Tappa in mezzo di un modello diviso fra i PC: strati `first_layer..end_layer` di un
+    /// token (dall'embedding, o da `x` se la CPU ha fatto gli strati prima) e stato residuo
+    /// dopo l'ultimo.
+    pub fn forward_state(&self, token: u32, x: Option<&[f32]>, pos: usize) -> Result<&[f32], String> {
+        let (out, _) = self.mid.as_ref().ok_or("non è una tappa in mezzo")?;
+        match x {
+            Some(x) => {
+                let xin = self.xin.as_ref().ok_or("ingresso dalla CPU non preparato")?;
+                if x.len() < self.n_embd {
+                    return Err(String::from("stato residuo troppo corto"));
+                }
+                let dst = unsafe { core::slice::from_raw_parts_mut(xin.pa as *mut f32, self.n_embd) };
+                dst.copy_from_slice(&x[..self.n_embd]);
+                crate::arch::cpu::clflush_range(xin.pa, self.n_embd as u64 * 4);
+                self.run(0, pos, true)?;
+            }
+            None if self.cpu_embed => return Err(String::from("modello diviso: serve lo stato della CPU")),
+            None => {
+                self.run(token, pos, false)?;
+            }
+        }
+        Ok(unsafe { core::slice::from_raw_parts(out.pa as *const f32, self.n_embd) })
+    }
+
+    /// Tappa in mezzo, domanda a blocchi: stati residui dopo l'ultimo strato dei token del
+    /// blocco (dai vettori della CPU `vecs`, n × n_embd, o dai `tokens` se la GPU parte
+    /// dall'embedding), un token dopo l'altro.
+    pub fn batch_states(&self, tokens: &[u32], vecs: Option<&[f32]>, pos0: usize) -> Result<Vec<f32>, String> {
+        let b = self.batch.as_ref().ok_or("domanda a blocchi non disponibile")?;
+        let (out, src) = b.xout.as_ref().ok_or("non è una tappa in mezzo")?;
+        let e = self.n_embd;
+        let (n, x_off) = match vecs {
+            Some(v) => {
+                let n = v.len() / e;
+                if n == 0 || n > NB || v.len() != n * e {
+                    return Err(String::from("vettori del blocco non validi"));
+                }
+                self.set_batch(b, &alloc::vec![0u32; n], pos0)?;
+                let off = (NB - n) * e;
+                let dst = unsafe { core::slice::from_raw_parts_mut(b.xin.pa as *mut f32, NB * e) };
+                dst[off..].copy_from_slice(v);
+                crate::arch::cpu::clflush_range(b.xin.pa, (NB * e * 4) as u64);
+                (n, Some((off * 4) as u64))
+            }
+            None if !b.embed => return Err(String::from("modello diviso: servono gli stati residui della CPU")),
+            None => {
+                self.set_batch(b, tokens, pos0)?;
+                (tokens.len(), None)
+            }
+        };
+        let seq = self.submit_batch(b, true, x_off)?;
+        // I token stanno negli ultimi n posti.
+        let off = ((NB - n) * e * 4) as u64;
+        let len = (n * e * 4) as u64;
+        {
+            let mut g = RPC.lock();
+            let rpc = g.as_mut().ok_or("GSP-RM non avviato")?;
+            let mut gl = GPU.lock();
+            let gpu = gl.as_mut().ok_or("canale di calcolo non pronto")?;
+            gpu.wait(rpc, seq, 10_000_000)?;
+            gpu.copy(rpc, src + off, VA_SYS + out.pa + off, len)?;
+        }
+        // Copia del copy engine: coerente con le cache della CPU (vedi `run`).
+        let s = unsafe { core::slice::from_raw_parts((out.pa + off) as *const f32, n * e) };
+        Ok(s.to_vec())
     }
 
     /// Strati della GPU e uscita a partire da `x` nella RAM: lo stato residuo calcolato
@@ -3403,6 +3604,9 @@ impl NvModel {
     /// sulla GPU, il vettore che prende il posto della riga di embedding (immagini).
     /// Restituisce i logit.
     pub fn forward_x(&self, x: &[f32], pos: usize) -> Result<&[f32], String> {
+        if self.mid.is_some() {
+            return Err(String::from("tappa in mezzo: niente logit (forward_state)"));
+        }
         let xin = self.xin.as_ref().ok_or("ingresso dalla CPU non preparato")?;
         if x.len() < self.n_embd {
             return Err(String::from("stato residuo troppo corto"));
@@ -3445,7 +3649,11 @@ impl NvModel {
             let t2 = crate::arch::cpu::rdtsc();
             gpu.wait(rpc, seq, 3_000_000)?;
             let t3 = crate::arch::cpu::rdtsc();
-            gpu.copy(rpc, self.logits_vram, VA_SYS + self.logits.pa, (self.n_vocab as u64 * 4).next_multiple_of(4))?;
+            match &self.mid {
+                // Tappa in mezzo: lo stato residuo al posto dei logit.
+                Some((out, src)) => gpu.copy(rpc, *src, VA_SYS + out.pa, self.n_embd as u64 * 4)?,
+                None => gpu.copy(rpc, self.logits_vram, VA_SYS + self.logits.pa, (self.n_vocab as u64 * 4).next_multiple_of(4))?,
+            };
             let t4 = crate::arch::cpu::rdtsc();
             for (i, (a, b)) in [(t0, t1), (t1, t2), (t2, t3), (t3, t4)].iter().enumerate() {
                 RUN_TSC[i].fetch_add(b - a, core::sync::atomic::Ordering::Relaxed);

@@ -77,6 +77,18 @@ pub fn llm_load(m: &allm_llm::model::Model, ctx: usize, exact: bool) -> Result<N
     gsp::llm::load(m, ctx, exact)
 }
 
+/// Solo gli strati prima di `end`, senza uscita: tappa in mezzo di un modello diviso fra i PC
+/// del cluster (contesto già scelto con l'altro PC).
+pub fn llm_load_range(m: &allm_llm::model::Model, ctx: usize, end: usize) -> Result<NvModel, String> {
+    gsp::llm::load_range(m, ctx, true, end)
+}
+
+/// Strati dal primo che entrano nella VRAM libera senza l'uscita (confine di un modello diviso
+/// fra i PC quando questa GPU fa la tappa in mezzo).
+pub fn llm_mid_layers(m: &allm_llm::model::Model, ctx: usize) -> usize {
+    gsp::llm::mid_layers(m, ctx)
+}
+
 pub use gsp::llm::qwen4::{NvQwen4, NB4};
 pub use gsp::llm::visione::NvVision;
 
