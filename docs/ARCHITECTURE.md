@@ -380,8 +380,9 @@ jobs by default, chosen on the page and saved on the SSD) engine and memory of e
 to the lowest PowerPlay level (300 MHz, 750 mV on the RX 580: memory first, because at
 2000 MHz it needs a higher voltage), and the first job (`ring_start`) brings them back in about
 6 ms for two cards; the model stays in the VRAM (20 rest/wake cycles, same greedy answer as a
-fresh load). At rest the two RX 580 of the test PC went from 65 and 49 °C to 43 and 28 °C. The
-SMC does not report the power without its power management (`consumo` step: 0 W).
+fresh load). At rest the two RX 580 of the test PC went from 65 and 49 °C to 43 and 28 °C, and the whole
+PC (i9-9900K, two RX 580) from 260 W to 88-90 W at the wall, CPU rest included. The SMC does
+not report the power without its power management (`consumo` step: 0 W).
 
 The inference programs are written in OpenCL C (`kernel/src/gpu/inferenza.cl`) and compiled
 with LLVM's AMDGPU backend; GPU addresses map to physical RAM through the memory

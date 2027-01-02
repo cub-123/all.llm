@@ -80,7 +80,9 @@ due RX 580 a 300 MHz (motore e memoria) invece di 1366 e 2000 MHz, e da 65 e 49 
 principale si ferma 1 ms alla volta invece di interrogare la rete senza sosta (una richiesta
 aspetta al più 1 ms in più), e i core abbassano la preferenza di prestazioni fino al lavoro
 successivo. Pacchetto della CPU a riposo: Ryzen 9 7950X3D 23 W invece di 39, Core i9-9900K
-15 W invece di 23,8.
+15 W invece di 23,8. Alla presa il PC di prova con l'i9-9900K e due RX 580 consuma a riposo
+88-90 W invece di 260 W (con il riposo spento nello stesso avvio; quasi tutta la differenza
+sono le due schede).
 
 ## Hardware supportato
 

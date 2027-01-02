@@ -81,6 +81,8 @@ at 300 MHz (engine and memory) instead of 1366 and 2000 MHz, and from 65 and 49 
 stops for 1 ms at a time instead of polling the network without pause (a request waits at
 most 1 ms more), and the cores drop their performance preference until the next job. CPU
 package at rest: Ryzen 9 7950X3D 23 W instead of 39, Core i9-9900K 15 W instead of 23.8.
+At the wall, the test PC with the i9-9900K and two RX 580 draws 88-90 W at rest instead of
+260 W (with the rest turned off on the same boot; most of the difference is the two cards).
 
 ## Supported hardware
 

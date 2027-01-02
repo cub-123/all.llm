@@ -392,7 +392,8 @@ memoria di ogni scheda scendono al livello più basso della tabella PowerPlay (3
 sulle RX 580: prima la memoria, che a 2000 MHz vuole una tensione più alta), e il primo lavoro
 (`ring_start`) li riporta su in circa 6 ms per due schede; il modello resta nella VRAM (20
 cicli riposo/risveglio, stessa risposta greedy di un caricamento nuovo). A riposo le due RX 580
-del PC di prova sono passate da 65 e 49 °C a 43 e 28 °C. Lo SMC non dà il consumo senza la sua
+del PC di prova sono passate da 65 e 49 °C a 43 e 28 °C, e tutto il PC (i9-9900K, due RX 580)
+da 260 W a 88-90 W alla presa, riposo della CPU compreso. Lo SMC non dà il consumo senza la sua
 gestione dell'energia (passo `consumo`: 0 W).
 
 I programmi per l'inferenza sono scritti in OpenCL C (`kernel/src/gpu/inferenza.cl`) e
