@@ -169,10 +169,46 @@ else
 fi
 grep -qa "Cluster:.*non risponde" "$dir/vm1.log" && fail "la macchina 1 ha fatto da sola una richiesta da inoltrare"
 
+# Modello diviso fra le due macchine (solo con il modello vero): la 1 fa gli strati 0-13, la 2
+# gli altri e l'uscita. Stessi conti del modello intero: stessa risposta della 2 da sola.
+divisa=""
+if [ "$vero" = 1 ]; then
+    domanda='{"model":"'"$modello"'","messages":[{"role":"user","content":"Scrivi una frase sul mare."}],"max_tokens":40,"temperature":0}'
+    testo() { python3 -I -c 'import json,sys; print(json.load(sys.stdin)["choices"][0]["message"]["content"])'; }
+    rif=$(k2 -s --max-time 300 -X POST -H 'Content-Type: application/json' -d "$domanda" "$s2/v1/chat/completions" | testo) || fail "risposta di riferimento della macchina 2"
+    # Anche una domanda di più blocchi (i blocchi prima dell'ultimo tornano senza logit).
+    lunga=$(python3 -I -c 'import json,sys; t=" ".join(f"Frase {i}: il gatto {i} dorme sul divano {i % 5}." for i in range(12)); print(json.dumps({"model":sys.argv[1],"messages":[{"role":"user","content":t+" Quanti gatti ci sono?"}],"max_tokens":24,"temperature":0}))' "$modello")
+    rif2=$(k2 -s --max-time 300 -X POST -H 'Content-Type: application/json' -d "$lunga" "$s2/v1/chat/completions" | testo) || fail "risposta di riferimento lunga della macchina 2"
+    k1 -sf --max-time 5 -X POST --data "http://10.0.2.2:38000/$modello.gguf" "$s1/api/scarica" >/dev/null || fail "download del modello sulla macchina 1 rifiutato"
+    attendi "$dir/vm1.log" "Scaricato $modello.gguf|Download fallito" 300 || fail "modello non scaricato sulla macchina 1"
+    k1 -sf --max-time 5 -X POST -d "{\"file\":\"$modello.gguf\",\"cluster\":\"$nome2\",\"primo\":14}" "$s1/api/carica" >/dev/null || fail "caricamento diviso rifiutato"
+    attendi "$dir/vm1.log" "Prova di generazione|Modello non caricato" 300 || fail "modello diviso non caricato sulla macchina 1"
+    grep -qa "Modello non caricato" "$dir/vm1.log" && fail "modello diviso non caricato: $(grep -a 'Modello non caricato' "$dir/vm1.log" | tail -1)"
+    grep -qa "Parte di $modello.gguf per $nome1" "$dir/vm2.log" || fail "la macchina 2 non ha caricato la sua parte"
+    div=$(k1 -s --max-time 300 -X POST -H 'Content-Type: application/json' -d "$domanda" "$s1/v1/chat/completions" | testo) || fail "risposta del modello diviso"
+    [ "$div" = "$rif" ] || fail "modello diviso: '$div' invece di '$rif'"
+    div2=$(k1 -s --max-time 300 -X POST -H 'Content-Type: application/json' -d "$lunga" "$s1/v1/chat/completions" | testo) || fail "risposta lunga del modello diviso"
+    [ "$div2" = "$rif2" ] || fail "modello diviso, domanda di più blocchi: '$div2' invece di '$rif2'"
+    # Una richiesta alla 2 la smista il cluster alla 1 (ha il modello); una già inoltrata la
+    # 2 la rifiuta, perché sta calcolando la parte.
+    r=$(k2 -s --max-time 300 -X POST -H 'Content-Type: application/json' -d "$domanda" "$s2/v1/chat/completions" | testo) || fail "richiesta alla macchina 2 non smistata"
+    [ "$r" = "$rif" ] || fail "richiesta alla macchina 2 smistata alla 1: '$r' invece di '$rif'"
+    r=$(k2 -s --max-time 30 -X POST -H 'X-Allm-Inoltro: prova' -H 'Content-Type: application/json' -d "$domanda" "$s2/v1/chat/completions")
+    grep -q "sta calcolando una parte" <<<"$r" || fail "la macchina 2 con la parte ha accettato una richiesta: $r"
+    # Tolto il modello dalla 1, la 2 libera la sua parte.
+    k1 -sf --max-time 30 -X POST --data "$modello.gguf" "$s1/api/elimina" >/dev/null || fail "eliminazione del modello sulla macchina 1 rifiutata"
+    attendi "$dir/vm2.log" "Parte di $modello.gguf per $nome1 tolta" 30 || fail "la macchina 2 non ha tolto la sua parte"
+    divisa=", modello diviso fra le due (strati 0-13 sulla 1, 14-27 sulla 2) con le stesse risposte della 2 da sola (anche una domanda di più blocchi), parte liberata"
+fi
+
 # Richiesta già inoltrata: non si inoltra di nuovo (la 1 non ha il modello: risponde lei).
 r=$(k1 -s --max-time 30 -X POST -H 'X-Allm-Inoltro: prova' -d "$chat" "$s1/v1/chat/completions")
 grep -q '"error"' <<<"$r" || fail "richiesta già inoltrata inoltrata di nuovo: $r"
 
+# La 2 sparisce: la richiesta la fa la 1 (e lo annota). Prima la 1 deve aver visto di nuovo il
+# la 2 libera (stato ogni 5 s; con la parte caricata lo smistamento la salta).
+libera() { k1 -sf --max-time 5 "$s1/api/cluster" | python3 -I -c 'import json,sys; n=json.load(sys.stdin)["nodi"]; print(int(bool(n) and n[0]["raggiungibile"] and n[0]["parte"] is None))'; }
+for _ in $(seq 1 30); do [ "$(libera)" = 1 ] && break; sleep 0.5; done
 # La 2 sparisce: la richiesta la fa la 1 (e lo annota).
 kill "${pids[1]}"
 wait "${pids[1]}" 2>/dev/null || true
@@ -202,4 +238,4 @@ for _ in $(seq 1 20); do st2=$(stato 2); [ -z "$st2" ] && break; sleep 0.5; done
 [ -z "$(stato 1)" ] || fail "la macchina 1 ha ancora la 2"
 [ -z "$st2" ] || fail "la macchina 2 non ha tolto la 1 ('$st2')"
 
-echo "OK cluster: accesso configurato su tutte e due, abbinamento con codice e impronta (codice sbagliato rifiutato), stato reciproco, chiave sconosciuta rifiutata, elenco unito dei modelli, $nota, nessun doppio inoltro, ripiego con l'altra macchina spenta, rimozione da tutte e due le parti"
+echo "OK cluster: accesso configurato su tutte e due, abbinamento con codice e impronta (codice sbagliato rifiutato), stato reciproco, chiave sconosciuta rifiutata, elenco unito dei modelli, $nota, nessun doppio inoltro, ripiego con l'altra macchina spenta, rimozione da tutte e due le parti$divisa"

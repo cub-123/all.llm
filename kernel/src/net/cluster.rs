@@ -59,6 +59,9 @@ pub struct Peer {
     pub loaded: Option<String>,
     /// Modelli nel suo archivio: nome, byte, SHA-256.
     pub models: Vec<(String, u64, String)>,
+    /// Sta calcolando una parte di un modello di un PC del cluster: file e PC (lo smistamento
+    /// lo salta).
+    pub part: Option<(String, String)>,
     pub cfg: Option<Arc<rustls::ClientConfig>>,
     pub polling: bool,
 }
@@ -166,6 +169,7 @@ fn peer(name: String, addr: String, ca: Vec<u8>, token: String, their: [u8; 32])
         error: String::new(),
         loaded: None,
         models: Vec::new(),
+        part: None,
         cfg,
         polling: false,
     }
@@ -235,7 +239,10 @@ pub fn node_of(key: &str) -> Result<Option<String>, ()> {
 
 /// Stato di questo PC per gli altri (`GET /api/cluster/nodo`).
 pub fn node_json() -> String {
-    let loaded = http::MODEL_FILE.try_lock().and_then(|m| m.clone());
+    // Mentre calcola una parte di un modello di un altro PC, questo PC non serve altri modelli
+    // (lo smistamento lo salta); l'elenco dei modelli serve comunque (stesso file per dividere).
+    let part = crate::ai::part_info();
+    let loaded = if part.is_some() { None } else { http::MODEL_FILE.try_lock().and_then(|m| m.clone()) };
     let models: Vec<String> = http::FILES
         .lock()
         .iter()
@@ -243,10 +250,11 @@ pub fn node_json() -> String {
         .map(|f| format!("{{\"nome\":\"{}\",\"byte\":{},\"sha256\":\"{}\"}}", json_escape(&f.name), f.len, f.sha256))
         .collect();
     format!(
-        "{{\"nome\":\"{}\",\"modello\":{},\"modelli\":[{}]}}",
+        "{{\"nome\":\"{}\",\"modello\":{},\"modelli\":[{}],\"parte\":{}}}",
         json_escape(&my_name()),
         loaded.map_or(String::from("null"), |m| format!("\"{}\"", json_escape(&m))),
-        models.join(",")
+        models.join(","),
+        part.map_or(String::from("null"), |(f, pc)| format!("{{\"file\":\"{}\",\"per\":\"{}\"}}", json_escape(&f), json_escape(&pc)))
     )
 }
 
@@ -262,6 +270,10 @@ pub fn update(name: &str, body: Result<&[u8], String>) {
             p.seen_s = crate::sysinfo::uptime_s().max(1);
             p.error.clear();
             p.loaded = j.get("modello").and_then(Json::as_str).map(String::from);
+            p.part = j.get("parte").filter(|v| !matches!(v, Json::Null)).map(|v| {
+                let s = |k: &str| String::from(v.get(k).and_then(Json::as_str).unwrap_or(""));
+                (s("file"), s("per"))
+            });
             p.models = j
                 .get("modelli")
                 .and_then(Json::as_arr)
@@ -290,7 +302,7 @@ pub fn status_json() -> String {
             ps.iter()
                 .map(|p| {
                     format!(
-                        "{{\"nome\":\"{}\",\"indirizzo\":\"{}\",\"raggiungibile\":{},\"visto_s\":{},\"errore\":\"{}\",\"errore_en\":\"{}\",\"modello\":{},\"modelli\":{},\"impronta\":\"{}\"}}",
+                        "{{\"nome\":\"{}\",\"indirizzo\":\"{}\",\"raggiungibile\":{},\"visto_s\":{},\"errore\":\"{}\",\"errore_en\":\"{}\",\"modello\":{},\"modelli\":{},\"impronta\":\"{}\",\"parte\":{}}}",
                         json_escape(&p.name),
                         json_escape(&p.addr),
                         p.reachable,
@@ -299,7 +311,8 @@ pub fn status_json() -> String {
                         json_escape(&crate::lingua::en(&p.error).unwrap_or_else(|| p.error.clone())),
                         p.loaded.as_ref().map_or(String::from("null"), |m| format!("\"{}\"", json_escape(m))),
                         p.models.len(),
-                        fingerprint(&p.ca)
+                        fingerprint(&p.ca),
+                        p.part.as_ref().map_or(String::from("null"), |(f, pc)| format!("{{\"file\":\"{}\",\"per\":\"{}\"}}", json_escape(f), json_escape(pc)))
                     )
                 })
                 .collect()
@@ -320,7 +333,7 @@ pub fn remote_models() -> Vec<(String, u64, String, String)> {
     let local: Vec<String> = http::FILES.lock().iter().map(|f| f.name.to_ascii_lowercase()).collect();
     let mut out: Vec<(String, u64, String, String)> = Vec::new();
     if let Some(peers) = PEERS.try_lock() {
-        for p in peers.iter().filter(|p| p.reachable) {
+        for p in peers.iter().filter(|p| p.reachable && p.part.is_none()) {
             for (n, b, s) in &p.models {
                 let l = n.to_ascii_lowercase();
                 if !local.contains(&l) && !out.iter().any(|o| o.0.eq_ignore_ascii_case(n)) {
@@ -353,13 +366,13 @@ pub fn route(model: &str) -> Option<String> {
         return None;
     }
     let peers = PEERS.try_lock()?;
-    if let Some(p) = peers.iter().find(|p| p.reachable && p.loaded.as_deref().is_some_and(|f| matches(f, model))) {
+    if let Some(p) = peers.iter().find(|p| p.reachable && p.part.is_none() && p.loaded.as_deref().is_some_and(|f| matches(f, model))) {
         return Some(p.name.clone());
     }
     if http::FILES.lock().iter().any(|f| http::is_model_file(&f.name) && matches(&f.name, model)) {
         return None;
     }
-    peers.iter().find(|p| p.reachable && p.models.iter().any(|m| matches(&m.0, model))).map(|p| p.name.clone())
+    peers.iter().find(|p| p.reachable && p.part.is_none() && p.models.iter().any(|m| matches(&m.0, model))).map(|p| p.name.clone())
 }
 
 /// Dati per inoltrare a `name`: indirizzo, chiave, configurazione TLS.
@@ -480,6 +493,45 @@ pub fn remove(name: &str) -> Option<(String, String, Option<Arc<rustls::ClientCo
     let p = peers.remove(i);
     DIRTY.store(true, Ordering::Release);
     Some((p.addr, p.token, p.cfg))
+}
+
+// --- Chiamate dal ciclo principale (modello diviso fra i PC) ---
+
+/// Richiesta a un altro PC del cluster dal ciclo principale: la fa partire `Stack`
+/// (`take_calls`), il risultato torna in `CALLS_DONE`.
+pub struct CallReq {
+    pub id: u64,
+    pub peer: String,
+    pub path: String,
+    pub body: Vec<u8>,
+    pub quiet_ms: i64,
+}
+
+static CALLS_NEW: Mutex<Vec<CallReq>> = Mutex::new(Vec::new());
+static CALLS_DONE: Mutex<Vec<(u64, Result<Vec<u8>, String>)>> = Mutex::new(Vec::new());
+static NEXT_CALL: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+
+pub fn take_calls() -> Vec<CallReq> {
+    CALLS_NEW.try_lock().map(|mut c| core::mem::take(&mut *c)).unwrap_or_default()
+}
+
+pub fn call_done(id: u64, r: Result<Vec<u8>, String>) {
+    CALLS_DONE.lock().push((id, r));
+}
+
+/// Dal ciclo principale (mai da `net::poll`): `POST` a un altro PC del cluster con la sua
+/// chiave, facendo girare la rete finché arriva la risposta (al massimo `wait_s` secondi
+/// di silenzio). Gli altri PC rispondono sempre 200: gli errori sono nel corpo.
+pub fn call(peer: &str, path: &str, body: Vec<u8>, wait_s: u64) -> Result<Vec<u8>, String> {
+    let id = NEXT_CALL.fetch_add(1, Ordering::Relaxed);
+    CALLS_NEW.lock().push(CallReq { id, peer: String::from(peer), path: String::from(path), body, quiet_ms: (wait_s * 1000) as i64 });
+    loop {
+        super::poll();
+        let mut done = CALLS_DONE.lock();
+        if let Some(i) = done.iter().position(|(d, _)| *d == id) {
+            return done.remove(i).1;
+        }
+    }
 }
 
 /// Messaggi per il registro dal gestore HTTP (che non può stampare: ha la rete in mano);

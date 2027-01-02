@@ -139,6 +139,8 @@ pub struct Stack {
     tasks: Vec<(Fetch, Purpose)>,
     /// Cluster: richieste inoltrate agli altri PC e ultimo giro delle richieste di stato.
     relays: Vec<Relay>,
+    /// Cluster: richieste del ciclo principale agli altri PC (modello diviso) in corso.
+    calls: Vec<(u64, Fetch)>,
     cluster_at: Instant,
     /// Ora dalla rete.
     ntp: Ntp,
@@ -220,6 +222,7 @@ impl Stack {
             resume_checked: false,
             tasks: Vec::new(),
             relays: Vec::new(),
+            calls: Vec::new(),
             cluster_at: Instant::from_millis(0),
             ntp,
             mdns,
@@ -593,6 +596,40 @@ impl Stack {
             }
         }
         let dns = self.dns;
+        // Richieste del ciclo principale (modello diviso fra i PC): partono qui, la risposta
+        // torna a chi aspetta in `cluster::call`.
+        for c in super::cluster::take_calls() {
+            let f = super::cluster::target(&c.peer).ok_or_else(|| format!("il PC {} non è abbinato", c.peer)).and_then(|(addr, token, cfg)| {
+                let headers = format!("Authorization: Bearer {}\r\nContent-Type: application/octet-stream\r\n", token);
+                let mut f = Fetch::request(
+                    "POST",
+                    &format!("https://{}{}", addr, c.path),
+                    &headers,
+                    c.body,
+                    Target::Memory { max: 64 << 20 },
+                    Some((cfg, String::from(super::cluster::TLS_NAME))),
+                    t,
+                )?;
+                f.quiet_ms = c.quiet_ms;
+                Ok(f)
+            });
+            match f {
+                Ok(f) => self.calls.push((c.id, f)),
+                Err(e) => super::cluster::call_done(c.id, Err(e)),
+            }
+        }
+        let mut i = 0;
+        while i < self.calls.len() {
+            let (_, f) = &mut self.calls[i];
+            f.poll(&mut self.iface, &mut self.sockets, dns, &mut self.next_port, t, events);
+            if f.active() {
+                i += 1;
+                continue;
+            }
+            let (id, f) = self.calls.remove(i);
+            let r = if f.state == super::fetch::State::Done { Ok(f.body) } else { Err(f.error) };
+            super::cluster::call_done(id, r);
+        }
         let mut i = 0;
         while i < self.relays.len() {
             let r = &mut self.relays[i];

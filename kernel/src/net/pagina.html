@@ -199,7 +199,8 @@
       <option value="1048576" data-en="1048576 tokens">1048576 token</option>
     </select></label>
     <label style="margin-left:14px" title="Senza il modulo visivo il modello non legge le immagini, ma la sua memoria sulla GPU va al contesto (Muse-Glimmer sulla RTX 4090: 1048576 token, con il modulo visivo 817408)" data-en-title="Without the vision module the model cannot read images, but its GPU memory goes to the context (Muse-Glimmer on the RTX 4090: 1048576 tokens, 817408 with the vision module)">
-      <input type="checkbox" id="vis" style="flex:none" checked> <span data-en="read images (vision module)">leggi le immagini (modulo visivo)</span></label></p>
+      <input type="checkbox" id="vis" style="flex:none" checked> <span data-en="read images (vision module)">leggi le immagini (modulo visivo)</span></label>
+    <label id="splitl" style="margin-left:14px" hidden title="Il modello diviso a strati con un altro PC del cluster, che deve avere lo stesso file: lui prende gli ultimi strati che entrano nella sua GPU" data-en-title="The model split by layers with another PC of the cluster, which must have the same file: it takes the last layers that fit in its GPU"><span data-en="split with:">dividi con:</span> <select id="split"><option value="" data-en="no one">nessuno</option></select></label></p>
     <table id="files"><tr><td class="dim" data-en="no files">nessun file</td></tr></table>
     <p><small data-en-html="Compatibility: format and architecture supported by the engine, free memory, and speed estimated from the memory bandwidth (on the GPU when it is ready, otherwise on the CPU).&lt;br&gt;API for other programs: OpenAI &lt;code id=&quot;ep1&quot;&gt;http://…/v1&lt;/code&gt; &amp;middot; Ollama &lt;code id=&quot;ep2&quot;&gt;http://…:11434&lt;/code&gt;">Compatibilità: formato e architettura supportati dal motore, memoria libera e velocità stimata dalla banda della memoria (sulla GPU se pronta, altrimenti sulla CPU).<br>
     API per altri programmi: OpenAI <code id="ep1">http://…/v1</code> &middot; Ollama <code id="ep2">http://…:11434</code></small></p>
@@ -376,7 +377,9 @@ $('vis').onchange = () => visToccata = true;
 async function carica(nome) {
   if (!nome) return;
   caricando = nome; caricandoDa = Date.now(); visToccata = false;
-  await fetch('/api/carica', {method:'POST', body: JSON.stringify({file: nome, contesto: +$('ctx').value, immagini: $('vis').checked})});
+  const req = {file: nome, contesto: +$('ctx').value, immagini: $('vis').checked};
+  if ($('split').value) req.cluster = $('split').value;
+  await fetch('/api/carica', {method:'POST', body: JSON.stringify(req)});
   $('mod').textContent = T('caricamento di ', 'loading ') + nome + '…';
   mselKey = '';
 }
@@ -972,11 +975,16 @@ async function cluster() {
   if (!isAdmin()) return;
   let j; try { const r = await fetch('/api/cluster'); if (!r.ok) return; j = await r.json(); } catch (e) { return; }
   $('clustato').textContent = T('questo PC: ', 'this PC: ') + j.nome;
+  // Scelta "dividi con" al caricamento: i PC raggiungibili e liberi.
+  const liberi = j.nodi.filter(n => n.raggiungibile && !n.parte).map(n => n.nome), sel = $('split'), prima = sel.value;
+  sel.innerHTML = '<option value="">' + T('nessuno', 'no one') + '</option>' + liberi.map(n => '<option' + (n == prima ? ' selected' : '') + '>' + esc(n) + '</option>').join('');
+  $('splitl').hidden = !liberi.length;
   $('clun').innerHTML = j.nodi.length ? j.nodi.map(n => {
     const stato = n.raggiungibile ? '<span class="ok">' + T('raggiungibile', 'reachable') + '</span>' :
       '<span class="warn">' + (n.visto_s < 0 ? T('mai raggiunto', 'never reached') : T('non risponde da ', 'not answering for ') + durata(n.visto_s)) + '</span>' +
       (n.errore ? ' <small class="dim">(' + esc(K(n, 'errore')) + ')</small>' : '');
-    const mod = n.modello ? T('modello caricato: ', 'loaded model: ') + '<b>' + esc(n.modello.replace(/\.gguf$/, '')) + '</b>' : T('nessun modello caricato', 'no model loaded');
+    const mod = n.parte ? T('calcola una parte di ', 'computes a part of ') + '<b>' + esc(n.parte.file.replace(/\.gguf$/, '')) + '</b>' + T(' per ', ' for ') + esc(n.parte.per) :
+      n.modello ? T('modello caricato: ', 'loaded model: ') + '<b>' + esc(n.modello.replace(/\.gguf$/, '')) + '</b>' : T('nessun modello caricato', 'no model loaded');
     return '<tr><td><b>' + esc(n.nome) + '</b> <small class="dim">' + esc(n.indirizzo) + '</small><br><small>' + stato + ' &middot; ' + mod + ' &middot; ' +
       n.modelli + T(' modelli nell\'archivio', ' models in the archive') + '</small></td><td class="r"><button class="sec" onclick="cluTogli(' + esc(JSON.stringify(n.nome)) + ')">' +
       T('Togli', 'Remove') + '</button></td></tr>';

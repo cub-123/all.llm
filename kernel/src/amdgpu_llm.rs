@@ -502,6 +502,9 @@ impl Alloc {
 
 /// Limite di strati sulla GPU per le prove (0 = automatico), dal passo "strati-N".
 pub static MAX_LAYERS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+/// Primo strato che le schede possono prendere (0 = nessun limite): la parte di un modello
+/// diviso fra i PC del cluster comincia al confine scelto (`ai::parte`).
+pub static MIN_FIRST: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 /// Byte nella VRAM di uno strato (matrici e vettori), `None` se un formato non è supportato.
 fn layer_size(l: &allm_llm::model::Layer) -> Option<u64> {
@@ -654,6 +657,8 @@ fn plan(m: &Model, ctx: usize, exact: bool, cards: &[(usize, u64)]) -> Result<Pl
         0 => n,
         k => k.min(n),
     };
+    // Parte di un modello diviso fra i PC del cluster: niente strati prima del confine.
+    let max_layers = max_layers.min(n - MIN_FIRST.load(core::sync::atomic::Ordering::Relaxed).min(n - 1));
     let want_ctx = (ctx / 256 * 256).max(256);
     // 1) Tutto sulla GPU, con il minor numero di schede: prima con il contesto chiesto,
     //    poi con meno posizioni (fino a 4096).
@@ -706,7 +711,7 @@ pub fn load(m: &Model, ctx: usize, exact: bool) -> Result<GpuModel, String> {
 /// nelle schede AMD pronte, gli ultimi possibili. Alla fine lo stato residuo resta nella RAM
 /// di sistema (`forward_state`). Embedding sulla prima scheda se entrano tutti gli strati da
 /// 0, altrimenti la CPU fa embedding e primi strati.
-pub fn load_layers(m: &Model, ctx: usize, end: usize) -> Result<GpuModel, String> {
+pub fn load_layers(m: &Model, ctx: usize, end: usize, batch: bool) -> Result<GpuModel, String> {
     let t0 = crate::arch::cpu::rdtsc();
     check_dims(m)?;
     let cards = cards_ready()?;
@@ -729,8 +734,9 @@ pub fn load_layers(m: &Model, ctx: usize, end: usize) -> Result<GpuModel, String
     if p.parts.is_empty() {
         return Err(String::from("nessuno strato entra nelle schede AMD"));
     }
-    // Con la NVIDIA dopo, la domanda va un token alla volta (niente blocchi qui).
-    load_plan(m, p, false, t0, Err(String::from("modello diviso con la GPU NVIDIA")))
+    // Con la NVIDIA dopo, la domanda va un token alla volta (niente blocchi qui); con un altro
+    // PC del cluster dopo, a blocchi (gli stati del blocco restano in `sys_xb`: `batch_states`).
+    load_plan(m, p, false, t0, if batch { Ok(()) } else { Err(String::from("modello diviso con la GPU NVIDIA")) })
 }
 
 fn check_dims(m: &Model) -> Result<(), String> {
@@ -1306,6 +1312,26 @@ impl GpuModel {
         self.run(token, pos)?;
         crate::arch::cpu::clflush_range(self.sys_x, self.n_embd as u64 * 4);
         Ok(unsafe { core::slice::from_raw_parts(self.sys_x as *const f32, self.n_embd) })
+    }
+
+    /// Stati residui dei primi `n` token dell'ultimo blocco calcolato con `forward_batch_x` o
+    /// `forward_batch` senza logit (modello senza uscita: tappa in mezzo di un modello diviso
+    /// fra i PC del cluster), un token dopo l'altro.
+    pub fn batch_states(&self, n: usize) -> Vec<f32> {
+        let e = self.n_embd;
+        let mut out = alloc::vec![0.0f32; n * e];
+        if self.sys_xb == 0 {
+            return out;
+        }
+        // La GPU non avvisa le cache della CPU: prima di leggere si tolgono le righe vecchie.
+        crate::arch::cpu::clflush_range(self.sys_xb, (NB * e * 4) as u64);
+        let src = unsafe { core::slice::from_raw_parts(self.sys_xb as *const f32, NB * e) };
+        for t in 0..n.min(NB) {
+            for i in 0..e {
+                out[t * e + i] = src[i * NB + t];
+            }
+        }
+        out
     }
 
     /// Token per blocco della domanda a blocchi (0 se non c'è).

@@ -113,6 +113,15 @@ pub enum CatalogKind {
     OllamaSearch { name: String, tag: String },
 }
 
+/// Lavoro della parte di un modello diviso fra i PC del cluster (`ai::parte`).
+pub enum PartKind {
+    /// Carica la parte: JSON {file, contesto, primo, da}.
+    Load(Vec<u8>),
+    /// Strati della parte per `n` token dalla posizione `pos` (stati residui in binario).
+    Step { pos: usize, n: usize, logits: bool, body: Vec<u8> },
+    Unload,
+}
+
 pub enum Action {
     /// Scarica un file nella memoria per i modelli.
     Download { url: String, name: String, sha256: Option<String> },
@@ -123,6 +132,8 @@ pub enum Action {
     /// Annulla lo scaricamento in corso (anche in attesa di un nuovo tentativo) e i pezzi
     /// successivi; lo spazio sull'SSD torna libero.
     CancelDownload,
+    /// Cluster: lavoro della parte di un modello diviso chiesto dal PC del modello.
+    Part { conn: usize, epoch: u64, kind: PartKind },
     /// Cluster: richiesta di un modello da inoltrare al PC `peer`; se non risponde la fa
     /// questo PC (`api`, per /api/show un errore).
     Forward { conn: usize, epoch: u64, peer: String, path: String, body: Vec<u8>, api: Option<Api> },
@@ -567,6 +578,7 @@ fn need(method: &str, path: &str) -> Need {
         ("POST", "/api/cluster/codice") | ("POST", "/api/cluster/abbina") => Need::Public,
         // Richieste degli altri PC del cluster (con la loro chiave).
         ("GET", "/api/cluster/nodo") | ("POST", "/api/cluster/dimentica") => Need::User,
+        (_, p) if p.starts_with("/api/cluster/parte/") => Need::User,
         ("GET", "/api/stato")
         | ("GET", "/api/tags")
         | ("GET", "/api/ps")
@@ -892,6 +904,11 @@ fn handle(
             }
             // "gpu": false = solo sulla CPU (per le misure e i confronti), solo questo caricamento.
             crate::ai::set_cpu_only(j.as_ref().and_then(|j| j.get("gpu")).and_then(|v| v.as_bool()) == Some(false));
+            // "cluster": nome di un altro PC = modello diviso con lui (gli strati dopo il
+            // confine li calcola lui); "primo": confine chiesto (prove), altrimenti lo sceglie lui.
+            let peer = j.as_ref().and_then(|j| j.get("cluster")).and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(String::from);
+            let first = j.as_ref().and_then(|j| j.get("primo")).and_then(|v| v.as_f64()).filter(|v| *v > 0.0).map(|v| v as usize);
+            crate::ai::set_cluster_split(peer.map(|p| (p, first)));
             if FILES.lock().iter().any(|f| f.name == name) {
                 actions.push(Action::Load(name, ctx));
                 json_response("202 Accepted", "{\"ok\":true}")
@@ -946,6 +963,30 @@ fn handle(
                     json_response("200 OK", "{\"ok\":true}")
                 }
                 None => json_response("404 Not Found", "{\"ok\":false,\"errore\":\"PC non abbinato\"}"),
+            }
+        }
+        // Parte di un modello diviso fra i PC: solo da un altro PC del cluster (o ad accesso aperto).
+        ("POST", p) if p.starts_with("/api/cluster/parte/") => {
+            let node = ctx.who.as_ref().is_some_and(|w| matches!(w.how, crate::accessi::How::Node | crate::accessi::How::Open));
+            let kind = match p {
+                "/api/cluster/parte/carica" => Some(PartKind::Load(body.to_vec())),
+                "/api/cluster/parte/togli" => Some(PartKind::Unload),
+                "/api/cluster/parte/passo" => {
+                    let q = |k: &str| query_param(query, k).parse::<usize>().ok();
+                    match (q("pos"), q("n")) {
+                        (Some(pos), Some(n)) => Some(PartKind::Step { pos, n, logits: q("logits") == Some(1), body: body.to_vec() }),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            match (node, kind) {
+                (false, _) => json_response("403 Forbidden", "{\"ok\":false,\"errore\":\"richiesta riservata agli altri PC del cluster\"}"),
+                (true, None) => json_response("400 Bad Request", "{\"ok\":false,\"errore\":\"richiesta non valida\"}"),
+                (true, Some(kind)) => {
+                    actions.push(Action::Part { conn: conn.0, epoch: conn.1, kind });
+                    return Reply::Later;
+                }
             }
         }
         ("POST", "/api/cluster/dimentica") => {

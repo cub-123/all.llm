@@ -872,6 +872,7 @@ extern "sysv64" fn after_exit_boot_services() -> ! {
         let s = cpu::elapsed_us(boot.boot_tsc) / 1_000_000;
         if s != last {
             last = s;
+            ai::part_tick();
             // Kernel del posto A in funzione da un minuto con la rete attiva: avvio riuscito.
             if !boot_confirmed && s >= 60 && net::ipv4().is_some() {
                 boot_confirmed = true;
@@ -926,6 +927,8 @@ fn job_kind(job: &net::http::Action) -> (&'static &'static str, u64) {
     match job {
         A::Chat { .. } => (&"chat", 0),
         A::Load(..) => (&"caricamento del modello", 15 * 60),
+        A::Part { kind: net::http::PartKind::Load(_), .. } => (&"caricamento della parte di un modello del cluster", 15 * 60),
+        A::Part { .. } => (&"parte di un modello del cluster", 10 * 60),
         A::GpuStep(_) | A::GpuFirmware { .. } => (&"passo della GPU AMD", 30 * 60),
         A::NvidiaStep(_) => (&"passo della GPU NVIDIA", 30 * 60),
         A::MemTest { secs, .. } => (&"prova della memoria", secs + 15 * 60),

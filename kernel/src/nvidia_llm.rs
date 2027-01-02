@@ -1353,6 +1353,9 @@ pub fn conv_buf_free(pa: u64, len: u64) {
 
 /// Limite di strati sulla GPU per le prove (0 = automatico), dal passo "strati-N".
 pub(super) static MAX_LAYERS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+/// Primo strato che la GPU può prendere (0 = nessun limite): la parte di un modello diviso
+/// fra i PC del cluster comincia al confine scelto (`ai::parte`).
+pub static MIN_FIRST: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 /// Byte nella VRAM di uno strato senza la cache KV (`None` se un formato non è gestito).
 fn layer_bytes(l: &allm_llm::model::Layer) -> Option<u64> {
@@ -1440,6 +1443,8 @@ fn plan(m: &Model, ctx: usize, exact: bool, free: u64) -> Result<NvPlan, String>
         0 => n,
         k => k.min(n),
     };
+    // Parte di un modello diviso fra i PC del cluster: niente strati prima del confine.
+    let max_layers = max_layers.min(n - MIN_FIRST.load(core::sync::atomic::Ordering::Relaxed).min(n - 1));
     let want = (ctx / 256 * 256).max(256);
     // Strati a finestra: anello di posizioni fisso; gli altri crescono con il contesto.
     let ring = ring_len(c) as u64;

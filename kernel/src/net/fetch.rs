@@ -126,6 +126,8 @@ pub struct Fetch {
     tls_cfg: Option<(alloc::sync::Arc<rustls::ClientConfig>, String)>,
     /// `Target::Relay`: byte ricevuti e non ancora passati al client.
     pub relay: Vec<u8>,
+    /// Silenzio massimo del server prima di rinunciare (ms; 0 = 30 s, un inoltro 4 ore).
+    pub quiet_ms: i64,
     target: Target,
     pub state: State,
     dns_query: Option<dns::QueryHandle>,
@@ -190,6 +192,7 @@ impl Fetch {
             req_body: Vec::new(),
             tls_cfg: None,
             relay: Vec::new(),
+            quiet_ms: 0,
             target,
             state: State::Resolving,
             dns_query: None,
@@ -644,6 +647,11 @@ impl Fetch {
                 self.dest = dest;
             }
             self.state = State::Body;
+            // Risposta senza corpo (Content-Length: 0): già finita. Prima si aspettava un byte
+            // che non arrivava mai e la chiusura dell'altra parte diventava un errore.
+            if self.total == Some(0) && !self.chunked {
+                return Ok(true);
+            }
             return self.plain(sockets, &rest);
         }
         if self.state != State::Body || data.is_empty() {
@@ -763,8 +771,14 @@ impl Fetch {
         }
         // Un inoltro aspetta anche a lungo: l'altro PC risponde solo a domanda elaborata (una
         // domanda da centinaia di migliaia di token richiede minuti).
-        let quiet_ms = if self.is_relay() { 4 * 3600 * 1000 } else { 30_000 };
-        if (now - self.last_activity).total_millis() > quiet_ms {
+        let quiet_ms = if self.quiet_ms > 0 {
+            self.quiet_ms
+        } else if self.is_relay() {
+            4 * 3600 * 1000
+        } else {
+            30_000
+        };
+        if (now - self.last_activity).total_millis() as i64 > quiet_ms {
             self.net_error(sockets, now, String::from("nessuna risposta dal server per 30 secondi"));
             return;
         }
