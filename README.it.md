@@ -76,7 +76,11 @@ nella pagina, «GPU a riposo dopo», oppure con `POST /api/riposo {"secondi": N}
 modello resta caricato e la prima richiesta le riporta su in pochi millisecondi. RTX 4090 a
 riposo 4,1 W invece di 47 W (P8 invece di P0), RTX 5080 del portatile 6,8 W invece di 17,5; le
 due RX 580 a 300 MHz (motore e memoria) invece di 1366 e 2000 MHz, e da 65 e 49 °C a 43 e
-28 °C (il loro consumo non si misura).
+28 °C (il loro consumo non si misura). Riposa anche la CPU: senza niente da fare il core
+principale si ferma 1 ms alla volta invece di interrogare la rete senza sosta (una richiesta
+aspetta al più 1 ms in più), e i core abbassano la preferenza di prestazioni fino al lavoro
+successivo. Pacchetto della CPU a riposo: Ryzen 9 7950X3D 23 W invece di 39, Core i9-9900K
+15 W invece di 23,8.
 
 ## Hardware supportato
 

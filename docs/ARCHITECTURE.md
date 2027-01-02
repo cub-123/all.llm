@@ -35,8 +35,9 @@ The inference engine (`llm/`) is a separate `no_std` crate that also builds on L
    NVIDIA and AMD drivers when their firmware is on the SSD), model archive, the last model
    is reloaded.
 5. The main loop polls everything: network, GPU fan and power management, background jobs
-   (downloads, app writing, account saving). There are no device interrupts yet; the other
-   cores sleep with MWAIT and wake up for parallel work.
+   (downloads, app writing, account saving). There are no device interrupts yet; after 50 ms
+   without network frames or jobs the main core stops with `hlt` for 1 ms at a time, woken
+   by its local APIC timer; the other cores sleep with MWAIT and wake up for parallel work.
 
 After `ExitBootServices` the UEFI runtime services are never used to reboot (on some AMI
 firmware they fault because they use memory already reclaimed): all.llm uses the ACPI reset
@@ -55,7 +56,20 @@ leads to an automatic reboot after 30 s, and slot A has a boot-attempt counter.
   one its GDT, TSS and stack; parallel work runs the same function on every core, each on its
   own share.
   `arch/perf.rs` asks every core for maximum performance (HWP with EPP 0, the highest ratio,
-  or P0 on AMD), because firmware sometimes leaves CPUs almost idle.
+  or P0 on AMD), because firmware sometimes leaves CPUs almost idle; at rest (no job for the
+  GPU rest delay, `crate::riposo`) it lowers the preference (EPP 0x80, or the lowest P-state
+  on AMD) and puts it back before the next job.
+- CPU at rest (`riposo.rs`, `arch/apic.rs`): interrupts stay off in the whole kernel and are
+  turned on only between `sti` and `hlt` in `apic::sleep_us`; the local APIC timer
+  (TSC-deadline, or one-shot calibrated on the TSC) is the only source expected, other LVT
+  sources are masked, spurious interrupts are ignored and any other vector gets its EOI and is
+  counted (with more than 500 in a second the rest is turned off). The main loop waits 1 ms at
+  a time after 50 ms without network frames or jobs, so a transfer never waits and a new
+  request waits at most 1 ms. The package energy comes from RAPL (Intel from Sandy Bridge,
+  AMD Zen), in `/api/stato` → `cpu_energia` and on the page. Measured: Ryzen 9 7950X3D
+  39 W → 23 W (31 W with the main core at rest, 23 W adding the lowest P-state), Core
+  i9-9900K 23.8 W → 15 W; HTTP latency +0.06 and +0.8 ms, LAN downloads at the same speed
+  (297 and 263 MB/s), same tokens per second.
 - System watchdog (`sorveglianza.rs`): with at least 4 CPUs the last one leaves the parallel
   pool and watches the main loop, which beats at every network poll. After 120 s without a
   beat (longer while a model loads or a GPU test step runs) it sends an NMI to the main CPU,
@@ -64,8 +78,9 @@ leads to an automatic reboot after 30 s, and slot A has a boot-attempt counter.
   disk, to the SSD archive, then reboots after 30 s. The next boot shows the report in the
   log and in `GET /api/sistema` (`ultimo_blocco`); `tools/simboli.py rapporto` turns it into
   functions and source lines (every `make` keeps the kernel and its PDB, with line tables, in
-  `build/simboli/<GUID>/`). Between checks the core sleeps with MWAITX (AMD) or TPAUSE
-  (Intel). Pauses over 20 s are logged; `POST /api/prova/blocco` stops the main loop on
+  `build/simboli/<GUID>/`). Between checks the core sleeps with MWAITX (AMD), TPAUSE (Intel)
+  or, without both (Intel up to Comet Lake, virtual machines), `hlt` with its local APIC
+  timer. Pauses over 20 s are logged; `POST /api/prova/blocco` stops the main loop on
   purpose.
 - Boot mark (`vivo.rs`): a 4 KiB block in the SSD archive (two alternating copies with a
   sequence number and CRC) holds the boot time, the kernel, the last moment seen alive and the

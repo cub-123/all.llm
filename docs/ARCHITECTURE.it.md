@@ -39,8 +39,9 @@ nulla.
    dell'ultimo modello.
 5. Il ciclo principale interroga tutto: rete, ventola ed energia delle GPU, lavori in
    sottofondo (download, scrittura delle app, salvataggio degli account). Non ci sono ancora
-   interrupt dei dispositivi; gli altri core dormono con MWAIT e si svegliano per il lavoro in
-   parallelo.
+   interrupt dei dispositivi; dopo 50 ms senza trame di rete né lavori il core principale si
+   ferma con `hlt` per 1 ms alla volta, svegliato dal timer del suo APIC locale; gli altri core
+   dormono con MWAIT e si svegliano per il lavoro in parallelo.
 
 Dopo `ExitBootServices` non si usano mai i servizi runtime di UEFI per riavviare (su alcuni
 firmware AMI vanno in errore perché usano memoria già recuperata): all.llm usa il registro di
@@ -60,7 +61,20 @@ tentativi di avvio.
   TSS e pila; il lavoro in parallelo esegue la stessa funzione su ogni core, ognuno sulla sua
   parte. `arch/perf.rs`
   chiede a ogni core le prestazioni massime (HWP con EPP 0, il rapporto più alto, o P0 sulle
-  AMD), perché il firmware a volte lascia le CPU quasi al minimo.
+  AMD), perché il firmware a volte lascia le CPU quasi al minimo; a riposo (nessun lavoro per
+  il tempo di riposo delle GPU, `crate::riposo`) abbassa la preferenza (EPP 0x80, o lo stato P
+  più basso sulle AMD) e la rimette prima del lavoro successivo.
+- CPU a riposo (`riposo.rs`, `arch/apic.rs`): gli interrupt restano spenti in tutto il kernel e
+  si accendono solo fra `sti` e `hlt` in `apic::sleep_us`; l'unica sorgente attesa è il timer
+  dell'APIC locale (TSC-deadline, o a un colpo tarato sul TSC), le altre sorgenti locali sono
+  mascherate, gli interrupt spuri si ignorano e ogni altro vettore riceve l'EOI e si conta
+  (con più di 500 in un secondo il riposo si spegne). Il ciclo principale aspetta 1 ms alla
+  volta dopo 50 ms senza trame di rete né lavori: un trasferimento non aspetta mai e una
+  richiesta nuova al più 1 ms. L'energia del pacchetto viene da RAPL (Intel da Sandy Bridge,
+  AMD Zen), in `/api/stato` → `cpu_energia` e nella pagina. Misure: Ryzen 9 7950X3D 39 W →
+  23 W (31 W con il core principale a riposo, 23 W aggiungendo lo stato P più basso), Core
+  i9-9900K 23,8 W → 15 W; latenza HTTP +0,06 e +0,8 ms, download in LAN alla stessa velocità
+  (297 e 263 MB/s), stessi token al secondo.
 - Sorveglianza del sistema (`sorveglianza.rs`): con almeno 4 CPU l'ultima esce dal lavoro in
   parallelo e controlla il ciclo principale, che batte a ogni giro della rete. Dopo 120 s
   senza battiti (di più mentre si carica un modello o gira un passo di prova delle GPU) manda
@@ -70,7 +84,8 @@ tentativi di avvio.
   successivo il rapporto compare nel registro e in `GET /api/sistema` (`ultimo_blocco`);
   `tools/simboli.py rapporto` lo traduce in funzioni e righe del sorgente (ogni `make` conserva
   il kernel e il suo PDB, con le righe, in `build/simboli/<GUID>/`). Fra un controllo e l'altro
-  il core dorme con MWAITX (AMD) o TPAUSE (Intel). Le pause oltre 20 s finiscono nel registro;
+  il core dorme con MWAITX (AMD), TPAUSE (Intel) o, senza tutti e due (Intel fino a Comet
+  Lake, macchine virtuali), `hlt` con il timer del suo APIC locale. Le pause oltre 20 s finiscono nel registro;
   `POST /api/prova/blocco` ferma il ciclo principale di proposito.
 - Segno "vivo" (`vivo.rs`): un blocco da 4 KiB nell'archivio dell'SSD (due copie alternate con
   sequenza e CRC) con l'ora dell'avvio, il kernel, l'ultimo momento in cui il sistema era vivo

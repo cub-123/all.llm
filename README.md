@@ -77,7 +77,10 @@ page, "GPUs at rest after", or with `POST /api/riposo {"secondi": N}`, 0 = never
 stays loaded and the first request brings them back in a few milliseconds. RTX 4090 at rest
 4.1 W instead of 47 W (P8 instead of P0), laptop RTX 5080 6.8 W instead of 17.5; the two RX 580
 at 300 MHz (engine and memory) instead of 1366 and 2000 MHz, and from 65 and 49 °C to 43 and
-28 °C (their power is not measured).
+28 °C (their power is not measured). The CPU rests too: with nothing to do the main core
+stops for 1 ms at a time instead of polling the network without pause (a request waits at
+most 1 ms more), and the cores drop their performance preference until the next job. CPU
+package at rest: Ryzen 9 7950X3D 23 W instead of 39, Core i9-9900K 15 W instead of 23.8.
 
 ## Supported hardware
 
