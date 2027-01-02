@@ -204,6 +204,16 @@
     <p><small data-en-html="Compatibility: format and architecture supported by the engine, free memory, and speed estimated from the memory bandwidth (on the GPU when it is ready, otherwise on the CPU).&lt;br&gt;API for other programs: OpenAI &lt;code id=&quot;ep1&quot;&gt;http://…/v1&lt;/code&gt; &amp;middot; Ollama &lt;code id=&quot;ep2&quot;&gt;http://…:11434&lt;/code&gt;">Compatibilità: formato e architettura supportati dal motore, memoria libera e velocità stimata dalla banda della memoria (sulla GPU se pronta, altrimenti sulla CPU).<br>
     API per altri programmi: OpenAI <code id="ep1">http://…/v1</code> &middot; Ollama <code id="ep2">http://…:11434</code></small></p>
   </section>
+  <section class="wide admin-only"><h2><span data-en="Cluster (other PCs with all.llm)">Cluster (altri PC con all.llm)</span><span id="clustato" class="dim" style="text-transform:none;letter-spacing:0"></span></h2>
+    <p><small data-en="Requests for a model go by themselves to the PC that has it (loaded, or else in its archive): from any PC of the cluster the programs see the models of all of them. A conversation always stays on the same PC, where its cache is.">Le richieste di un modello vanno da sole al PC che lo ha (caricato, altrimenti nel suo archivio): da qualsiasi PC del cluster i programmi vedono i modelli di tutti. Una conversazione resta sempre sullo stesso PC, dove c'è la sua cache.</small></p>
+    <table id="clun" class="list"></table>
+    <form id="cluf"><input id="clua" placeholder="Indirizzo IP dell'altro PC con all.llm (per esempio 10.0.0.5)" data-en-ph="IP address of the other PC with all.llm (for example 10.0.0.5)" required><button data-en="Add PC">Aggiungi PC</button></form>
+    <div id="clup" hidden style="margin-top:10px">
+      <p id="clupt"></p>
+      <form id="cluc"><input id="cluk" placeholder="Codice sullo schermo dell'altro PC" data-en-ph="Code on the other PC's screen" required><button data-en="Pair">Abbina</button><button type="button" class="sec" id="clux" data-en="Cancel">Annulla</button></form>
+    </div>
+    <p id="clue" class="warn"></p>
+  </section>
   <section><h2><span data-en="Processor">Processore</span></h2><dl>
     <dt>CPU</dt><dd id="cpu">-</dd>
     <dt data-en="Cores">Core</dt><dd id="core">-</dd>
@@ -957,9 +967,51 @@ $('progform').onsubmit = async e => {
   $('progdesc').value = ''; programmi();
 };
 
+// --- Cluster ---
+async function cluster() {
+  if (!isAdmin()) return;
+  let j; try { const r = await fetch('/api/cluster'); if (!r.ok) return; j = await r.json(); } catch (e) { return; }
+  $('clustato').textContent = T('questo PC: ', 'this PC: ') + j.nome;
+  $('clun').innerHTML = j.nodi.length ? j.nodi.map(n => {
+    const stato = n.raggiungibile ? '<span class="ok">' + T('raggiungibile', 'reachable') + '</span>' :
+      '<span class="warn">' + (n.visto_s < 0 ? T('mai raggiunto', 'never reached') : T('non risponde da ', 'not answering for ') + durata(n.visto_s)) + '</span>' +
+      (n.errore ? ' <small class="dim">(' + esc(K(n, 'errore')) + ')</small>' : '');
+    const mod = n.modello ? T('modello caricato: ', 'loaded model: ') + '<b>' + esc(n.modello.replace(/\.gguf$/, '')) + '</b>' : T('nessun modello caricato', 'no model loaded');
+    return '<tr><td><b>' + esc(n.nome) + '</b> <small class="dim">' + esc(n.indirizzo) + '</small><br><small>' + stato + ' &middot; ' + mod + ' &middot; ' +
+      n.modelli + T(' modelli nell\'archivio', ' models in the archive') + '</small></td><td class="r"><button class="sec" onclick="cluTogli(' + esc(JSON.stringify(n.nome)) + ')">' +
+      T('Togli', 'Remove') + '</button></td></tr>';
+  }).join('') : '<tr><td class="dim">' + T('nessun altro PC abbinato', 'no other PC paired') + '</td></tr>';
+}
+$('cluf').onsubmit = async e => {
+  e.preventDefault(); $('clue').textContent = ''; $('clup').hidden = true;
+  $('clue').textContent = T('collegamento all\'altro PC…', 'connecting to the other PC…');
+  const r = await post('/api/cluster/aggiungi', {indirizzo: $('clua').value.trim()}); const j = await r.json().catch(() => ({}));
+  if (!r.ok) { $('clue').textContent = errOf(j, r); return; }
+  $('clue').textContent = '';
+  // L'impronta va confrontata a occhio con quella sullo schermo dell'altro PC: così nessuno
+  // nella rete può mettersi in mezzo.
+  $('clupt').innerHTML = T('Sullo schermo del PC ', 'On the screen of the PC ') + '<b>' + esc(j.indirizzo) + '</b>' +
+    T(' è comparso un codice. Prima controlla che lì ci sia anche questa impronta:', ' a code has appeared. First check that this fingerprint is shown there too:') +
+    '<br><code style="word-break:break-all">' + esc(j.impronta) + '</code>';
+  $('clup').hidden = false; $('cluk').value = ''; $('cluk').focus();
+};
+$('cluc').onsubmit = async e => {
+  e.preventDefault();
+  const r = await post('/api/cluster/conferma', {codice: $('cluk').value.trim()}); const j = await r.json().catch(() => ({}));
+  if (!r.ok) { $('clue').textContent = errOf(j, r); return; }
+  $('clup').hidden = true; $('clua').value = ''; $('clue').textContent = ''; cluster();
+};
+$('clux').onclick = () => { $('clup').hidden = true; $('clue').textContent = ''; };
+async function cluTogli(nome) {
+  if (!confirm(T('Togliere ' + nome + ' dal cluster? Anche lui toglierà questo PC.', 'Remove ' + nome + ' from the cluster? It will remove this PC too.'))) return;
+  await post('/api/cluster/togli', {nome}); cluster();
+}
+
 const timer = setInterval(aggiorna, 1500);
+setInterval(cluster, 5000);
 accesso().then(() => {
   aggiorna(); if (isAdmin()) ollama();
+  cluster();
   apps();
   programmi();
   // #app=id: apre subito l'app.

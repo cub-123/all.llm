@@ -6,6 +6,7 @@ pub mod http;
 pub mod ntp;
 pub mod mdns;
 pub mod ripresa;
+pub mod cluster;
 pub mod catalogo;
 pub mod certificati;
 pub mod fetch;
@@ -292,6 +293,7 @@ pub fn poll() {
     // Account e chiavi cambiati da una richiesta: subito sull'SSD, anche se il ciclo principale
     // è dentro un lavoro lungo (la rete è già stata lasciata).
     crate::accessi::save_pending(true);
+    cluster::save_pending();
     // Segno "vivo" sull'SSD (ogni 30 s o quando cambia il lavoro).
     crate::vivo::tick();
 }

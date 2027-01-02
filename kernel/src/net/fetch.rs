@@ -73,6 +73,10 @@ pub enum Target {
     /// File registrato con `name` a fine download: i modelli (`.gguf`) vanno nell'archivio
     /// dell'SSD se c'è, gli altri file (e i modelli senza SSD) nella memoria per i modelli.
     File { name: String, expected_sha256: Option<String> },
+    /// Inoltro a un altro all.llm del cluster: i byte della risposta (intestazioni comprese)
+    /// vanno così come arrivano in `relay`, che `Stack` passa alla connessione del client;
+    /// finisce quando l'altro PC chiude (il server di all.llm chiude dopo ogni risposta).
+    Relay,
 }
 
 /// Scaricamento verso l'archivio dell'SSD: posizione del file nella partizione dati,
@@ -112,6 +116,13 @@ pub struct Fetch {
     pub url: String,
     u: Url,
     extra_headers: String,
+    /// Metodo e corpo della richiesta (GET senza corpo, salvo `request`).
+    method: &'static str,
+    req_body: Vec<u8>,
+    /// TLS con una configurazione propria (cluster) e nome da controllare nel certificato.
+    tls_cfg: Option<(alloc::sync::Arc<rustls::ClientConfig>, String)>,
+    /// `Target::Relay`: byte ricevuti e non ancora passati al client.
+    pub relay: Vec<u8>,
     target: Target,
     pub state: State,
     dns_query: Option<dns::QueryHandle>,
@@ -172,6 +183,10 @@ impl Fetch {
             url: String::from(url),
             u,
             extra_headers: String::from(extra_headers),
+            method: "GET",
+            req_body: Vec::new(),
+            tls_cfg: None,
+            relay: Vec::new(),
             target,
             state: State::Resolving,
             dns_query: None,
@@ -210,6 +225,28 @@ impl Fetch {
             log: Vec::new(),
             parts: Vec::new(),
         })
+    }
+
+    /// Richiesta con metodo, corpo e TLS scelti (cluster): `tls` = configurazione del client e
+    /// nome da controllare nel certificato.
+    pub fn request(
+        method: &'static str,
+        url: &str,
+        extra_headers: &str,
+        body: Vec<u8>,
+        target: Target,
+        tls: Option<(alloc::sync::Arc<rustls::ClientConfig>, String)>,
+        now: Instant,
+    ) -> Result<Fetch, String> {
+        let mut f = Fetch::new(url, extra_headers, target, now)?;
+        f.method = method;
+        f.req_body = body;
+        f.tls_cfg = tls;
+        Ok(f)
+    }
+
+    pub fn is_relay(&self) -> bool {
+        matches!(self.target, Target::Relay)
     }
 
     /// Scaricamento interrotto da un riavvio, dal punto di ripresa salvato sull'SSD: parte al
@@ -374,6 +411,10 @@ impl Fetch {
                 self.body.extend_from_slice(data);
                 self.received += data.len() as u64;
             }
+            Target::Relay => {
+                self.relay.extend_from_slice(data);
+                self.received += data.len() as u64;
+            }
             Target::File { name, expected_sha256 } => {
                 // Server che ha ricominciato da capo invece di riprendere: i byte già avuti.
                 let mut data = data;
@@ -477,6 +518,14 @@ impl Fetch {
 
     /// Dati in chiaro dalla connessione. Restituisce Ok(true) a risposta completa.
     fn plain(&mut self, sockets: &mut SocketSet<'static>, data: &[u8]) -> Result<bool, String> {
+        // Inoltro: niente da interpretare, i byte vanno al client così come sono.
+        if self.is_relay() {
+            if !data.is_empty() {
+                self.state = State::Body;
+                self.body_bytes(data)?;
+            }
+            return Ok(false);
+        }
         if self.state == State::Headers {
             self.header.extend_from_slice(data);
             let Some(end) = find(&self.header, b"\r\n\r\n") else {
@@ -704,7 +753,10 @@ impl Fetch {
                 self.rate_bytes = self.received;
             }
         }
-        if (now - self.last_activity).total_millis() > 30_000 {
+        // Un inoltro aspetta anche a lungo: l'altro PC risponde solo a domanda elaborata (una
+        // domanda da centinaia di migliaia di token richiede minuti).
+        let quiet_ms = if self.is_relay() { 4 * 3600 * 1000 } else { 30_000 };
+        if (now - self.last_activity).total_millis() > quiet_ms {
             self.net_error(sockets, now, String::from("nessuna risposta dal server per 30 secondi"));
             return;
         }
@@ -770,25 +822,34 @@ impl Fetch {
             }
             // Ripresa di un file: dal byte a cui era arrivato.
             let range = if self.is_file() && self.received > 0 { format!("Range: bytes={}-\r\n", self.received) } else { String::new() };
+            let length = if self.method != "GET" { format!("Content-Length: {}\r\n", self.req_body.len()) } else { String::new() };
             let req = format!(
-                "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: all.llm/{}\r\nAccept: */*\r\nConnection: close\r\n{}{}\r\n",
+                "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: all.llm/{}\r\nAccept: */*\r\nConnection: close\r\n{}{}{}\r\n",
+                self.method,
                 self.u.path,
                 self.u.host,
                 crate::VERSION,
                 range,
+                length,
                 self.extra_headers
             );
+            let mut out = req.into_bytes();
+            out.extend_from_slice(&self.req_body);
             if self.u.https {
-                match Tls::new(&self.u.host) {
+                let t = match &self.tls_cfg {
+                    Some((cfg, name)) => Tls::with_config(cfg.clone(), name),
+                    None => Tls::new(&self.u.host),
+                };
+                match t {
                     Ok(mut t) => {
-                        t.write(req.as_bytes());
+                        t.write(&out);
                         t.process();
                         self.tls = Some(t);
                     }
                     Err(e) => return self.fail(sockets, e),
                 }
             } else {
-                self.pending_out.extend_from_slice(req.as_bytes());
+                self.pending_out.extend_from_slice(&out);
             }
             self.state = State::Headers;
             self.last_activity = now;
@@ -847,7 +908,8 @@ impl Fetch {
         // Chiusura da parte del server.
         let peer_closed = !s.may_recv() || self.tls.as_ref().is_some_and(|t| t.closed);
         if peer_closed && self.state == State::Body {
-            let complete_by_close = matches!(self.target, Target::Memory { .. }) && self.total.is_none() && !self.chunked;
+            let complete_by_close =
+                (matches!(self.target, Target::Memory { .. }) && self.total.is_none() && !self.chunked) || self.is_relay();
             if complete_by_close {
                 return self.complete(sockets, now, events);
             }

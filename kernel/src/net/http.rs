@@ -123,6 +123,15 @@ pub enum Action {
     /// Annulla lo scaricamento in corso (anche in attesa di un nuovo tentativo) e i pezzi
     /// successivi; lo spazio sull'SSD torna libero.
     CancelDownload,
+    /// Cluster: richiesta di un modello da inoltrare al PC `peer`; se non risponde la fa
+    /// questo PC (`api`, per /api/show un errore).
+    Forward { conn: usize, epoch: u64, peer: String, path: String, body: Vec<u8>, api: Option<Api> },
+    /// Cluster: inizio dell'abbinamento a `addr` (autorità e codice sul suo schermo).
+    ClusterAdd { conn: usize, epoch: u64, addr: String, mine: String },
+    /// Cluster: codice dell'abbinamento in corso.
+    ClusterConfirm { conn: usize, epoch: u64, code: String },
+    /// Cluster: avvisa un PC tolto dall'elenco (se risponde, toglie anche lui questo PC).
+    ClusterNotify { addr: String, token: String, cfg: Option<alloc::sync::Arc<rustls::ClientConfig>> },
     Catalog { conn: usize, epoch: u64, kind: CatalogKind },
     /// Toglie un file dalla memoria (scaricando il modello se è in uso).
     Delete(String),
@@ -243,7 +252,7 @@ fn manual_page(english: bool) -> Vec<u8> {
 /// Intestazioni comuni: CORS aperto (le API sono pensate per la rete locale).
 const COMMON: &str = "Connection: close\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\n";
 
-fn response(code: &str, ctype: &str, body: &[u8]) -> Vec<u8> {
+pub fn response(code: &str, ctype: &str, body: &[u8]) -> Vec<u8> {
     response_h(code, ctype, "", body)
 }
 
@@ -451,6 +460,9 @@ struct Req {
     origin: String,
     /// Intestazione Accept-Language (lingua del manuale se non scelta nella pagina).
     accept_lang: String,
+    /// Richiesta inoltrata da un altro PC del cluster (`cluster::HOP_HEADER`): non si
+    /// inoltra di nuovo.
+    forwarded: bool,
 }
 
 /// Intestazioni al massimo (oltre: 431) e corpo al massimo (oltre: 413; anche immagini in
@@ -485,6 +497,7 @@ fn parse(req: &[u8]) -> Parsed {
     let (path, query) = (String::from(path), String::from(query));
     let mut len = 0usize;
     let (mut auth, mut cookie, mut host, mut origin, mut accept_lang) = (String::new(), String::new(), String::new(), String::new(), String::new());
+    let mut forwarded = false;
     for l in lines {
         if let Some((k, v)) = l.split_once(':') {
             let k = k.trim();
@@ -504,6 +517,8 @@ fn parse(req: &[u8]) -> Parsed {
                 origin = String::from(v.trim());
             } else if k.eq_ignore_ascii_case("accept-language") {
                 accept_lang = String::from(v.trim());
+            } else if k.eq_ignore_ascii_case(super::cluster::HOP_HEADER) {
+                forwarded = true;
             }
         }
     }
@@ -511,7 +526,7 @@ fn parse(req: &[u8]) -> Parsed {
     if req.len() < body_start + len {
         return Parsed::Incomplete; // corpo non ancora arrivato tutto
     }
-    Parsed::Done(Req { method, path, query, body: req[body_start..body_start + len].to_vec(), auth, cookie, host, origin, accept_lang })
+    Parsed::Done(Req { method, path, query, body: req[body_start..body_start + len].to_vec(), auth, cookie, host, origin, accept_lang, forwarded })
 }
 
 /// Chi può fare una richiesta.
@@ -545,6 +560,10 @@ fn need(method: &str, path: &str) -> Need {
         ("GET", "/") | ("GET", "/index.html") | ("GET", "/api/accesso") | ("POST", "/api/accesso") | ("POST", "/api/accesso/configura") | ("POST", "/api/esci") => {
             Need::Public
         }
+        // Abbinamento al cluster chiesto da un altro PC: il codice sullo schermo fa da credenziale.
+        ("POST", "/api/cluster/codice") | ("POST", "/api/cluster/abbina") => Need::Public,
+        // Richieste degli altri PC del cluster (con la loro chiave).
+        ("GET", "/api/cluster/nodo") | ("POST", "/api/cluster/dimentica") => Need::User,
         ("GET", "/api/stato")
         | ("GET", "/api/tags")
         | ("GET", "/api/ps")
@@ -641,9 +660,14 @@ fn serve(r: &Req, path: &str, secure: bool, status: &str, conn: (usize, u64), ac
         (Need::Admin, Some(w)) if !w.admin => {
             return Reply::Now(auth_error("403 Forbidden", path, "serve un account da amministratore"));
         }
+        // Un altro PC del cluster usa solo le API dei modelli e quelle del cluster.
+        (_, Some(w)) if w.how == accessi::How::Node && !model_api(path) && !path.starts_with("/api/cluster/") => {
+            return Reply::Now(auth_error("403 Forbidden", path, "richiesta non permessa a un altro PC del cluster"));
+        }
         _ => {}
     }
-    handle(m, path, &r.query, &r.body, status, conn, actions, &Ctx { who, secure, cookie: &r.cookie, accept_lang: &r.accept_lang })
+    let ctx = Ctx { who, secure, cookie: &r.cookie, accept_lang: &r.accept_lang, forwarded: r.forwarded, auth: &r.auth };
+    handle(m, path, &r.query, &r.body, status, conn, actions, &ctx)
 }
 
 /// Contesto della richiesta per il gestore.
@@ -652,6 +676,10 @@ struct Ctx<'a> {
     secure: bool,
     cookie: &'a str,
     accept_lang: &'a str,
+    forwarded: bool,
+    /// Intestazione Authorization (la chiave di un altro PC del cluster, anche con l'accesso
+    /// non configurato).
+    auth: &'a str,
 }
 
 /// Manuale in inglese? `?lang=en|it`, poi la scelta fatta nella pagina (cookie allm_lingua),
@@ -697,21 +725,20 @@ pub fn model_id(file: &str) -> &str {
 
 /// Elenco dei modelli scaricati nel formato di Ollama (/api/tags).
 fn ollama_tags() -> String {
-    let files = FILES.lock();
     let now = crate::sysinfo::rfc3339(crate::sysinfo::unix_now());
-    let items: Vec<String> = files
-        .iter()
-        .filter(|f| is_model_file(&f.name))
-        .map(|f| {
-            let id = json_escape(model_id(&f.name));
-            format!(
-                "{{\"name\":\"{id}\",\"model\":\"{id}\",\"modified_at\":\"{now}\",\"size\":{},\"digest\":\"{}\",\
-                 \"details\":{{\"format\":\"gguf\",\"family\":\"\",\"parameter_size\":\"\",\"quantization_level\":\"\"}}}}",
-                f.len,
-                f.sha256
-            )
-        })
-        .collect();
+    let item = |name: &str, len: u64, sha: &str| {
+        let id = json_escape(model_id(name));
+        format!(
+            "{{\"name\":\"{id}\",\"model\":\"{id}\",\"modified_at\":\"{now}\",\"size\":{},\"digest\":\"{}\",\
+             \"details\":{{\"format\":\"gguf\",\"family\":\"\",\"parameter_size\":\"\",\"quantization_level\":\"\"}}}}",
+            len, sha
+        )
+    };
+    let mut items: Vec<String> = FILES.lock().iter().filter(|f| is_model_file(&f.name)).map(|f| item(&f.name, f.len, &f.sha256)).collect();
+    // Anche i modelli degli altri PC del cluster (che questo PC non ha).
+    for (n, len, sha, _) in super::cluster::remote_models().iter().filter(|m| is_model_file(&m.0)) {
+        items.push(item(n, *len, sha));
+    }
     format!("{{\"models\":[{}]}}", items.join(","))
 }
 
@@ -726,7 +753,22 @@ fn handle(
     actions: &mut Vec<Action>,
     ctx: &Ctx,
 ) -> Reply {
+    // Cluster: una richiesta per un modello che ha un altro PC va a lui (mai di nuovo una
+    // richiesta già inoltrata).
+    let forward_to = |body: &[u8]| -> Option<String> {
+        if ctx.forwarded || super::cluster::PEERS.try_lock().is_none_or(|p| p.is_empty()) {
+            return None;
+        }
+        let j = crate::json::parse(core::str::from_utf8(body).ok()?).ok()?;
+        let m = j.get("model").and_then(crate::json::Json::as_str).filter(|s| !s.is_empty());
+        let m = m.or_else(|| j.get("name").and_then(crate::json::Json::as_str))?;
+        super::cluster::route(m)
+    };
     let later = |actions: &mut Vec<Action>, api: Api| {
+        if let Some(peer) = forward_to(body) {
+            actions.push(Action::Forward { conn: conn.0, epoch: conn.1, peer, path: String::from(path), body: body.to_vec(), api: Some(api) });
+            return Reply::Later;
+        }
         actions.push(Action::Chat { conn: conn.0, epoch: conn.1, body: body.to_vec(), api });
         Reply::Later
     };
@@ -852,6 +894,68 @@ fn handle(
                 json_response("202 Accepted", "{\"ok\":true}")
             } else {
                 json_response("404 Not Found", "{\"ok\":false,\"errore\":\"file non trovato: scaricalo prima\"}")
+            }
+        }
+        // --- Cluster ---
+        ("GET", "/api/cluster") => json_response("200 OK", &super::cluster::status_json()),
+        ("GET", "/api/cluster/nodo") => json_response("200 OK", &super::cluster::node_json()),
+        // Le risposte agli altri PC sono sempre 200: l'errore è nel corpo (`ok`, `errore`).
+        ("POST", "/api/cluster/codice") => match super::cluster::new_code() {
+            Ok(()) => json_response("200 OK", "{\"ok\":true}"),
+            Err(e) => json_response("200 OK", &format!("{{\"ok\":false,\"errore\":\"{}\"}}", e)),
+        },
+        ("POST", "/api/cluster/abbina") => match super::cluster::accept(body) {
+            Ok(j) => json_response("200 OK", &j),
+            Err(e) => json_response("200 OK", &format!("{{\"ok\":false,\"errore\":\"{}\"}}", json_escape(e))),
+        },
+        ("POST", "/api/cluster/aggiungi") => {
+            // {"indirizzo":"ip[:porta]","mio":"ip[:porta]"}: il secondo è l'indirizzo con cui
+            // l'altro PC raggiunge questo (di solito il suo IP; diverso nelle prove in QEMU).
+            let j = crate::json::parse(core::str::from_utf8(body).unwrap_or("")).ok();
+            let s = |k: &str| String::from(j.as_ref().and_then(|j| j.get(k)).and_then(crate::json::Json::as_str).unwrap_or("").trim());
+            let (addr, mine) = (s("indirizzo"), s("mio"));
+            let mine = if mine.is_empty() {
+                super::ipv4().map(|ip| format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3])).unwrap_or_default()
+            } else {
+                mine
+            };
+            if !super::cluster::valid_addr(&addr) || !super::cluster::valid_addr(&mine) {
+                json_response("400 Bad Request", "{\"ok\":false,\"errore\":\"indirizzo non valido: serve un indirizzo IPv4, anche con la porta (10.0.0.5 o 10.0.0.5:443)\"}")
+            } else {
+                actions.push(Action::ClusterAdd { conn: conn.0, epoch: conn.1, addr, mine });
+                return Reply::Later;
+            }
+        }
+        ("POST", "/api/cluster/conferma") => {
+            let code = body_text_or_field(body, "codice");
+            if super::cluster::PENDING.try_lock().is_none_or(|p| p.is_none()) {
+                json_response("409 Conflict", "{\"ok\":false,\"errore\":\"nessun abbinamento in corso: aggiungi prima il PC\"}")
+            } else {
+                actions.push(Action::ClusterConfirm { conn: conn.0, epoch: conn.1, code });
+                return Reply::Later;
+            }
+        }
+        ("POST", "/api/cluster/togli") => {
+            let name = body_text_or_field(body, "nome");
+            match super::cluster::remove(&name) {
+                Some(n) => {
+                    actions.push(Action::ClusterNotify { addr: n.0, token: n.1, cfg: n.2 });
+                    json_response("200 OK", "{\"ok\":true}")
+                }
+                None => json_response("404 Not Found", "{\"ok\":false,\"errore\":\"PC non abbinato\"}"),
+            }
+        }
+        ("POST", "/api/cluster/dimentica") => {
+            // L'altro PC ci ha tolto dal suo elenco: lo togliamo dal nostro. Si riconosce dalla
+            // sua chiave (con l'accesso non configurato chiunque passa: serve comunque lei).
+            let key = ctx.auth.strip_prefix("Bearer ").unwrap_or("").trim();
+            match super::cluster::node_of(key) {
+                Ok(Some(name)) => {
+                    let _ = super::cluster::remove(&name);
+                    super::cluster::note(format!("Cluster: {} ha tolto questo PC dal suo elenco: tolto anche qui", name));
+                    json_response("200 OK", "{\"ok\":true}")
+                }
+                _ => json_response("403 Forbidden", "{\"ok\":false,\"errore\":\"chiave del cluster sconosciuta: abbina di nuovo i PC\"}"),
             }
         }
         // Annulla lo scaricamento in corso (amministratore, come gli scaricamenti).
@@ -1046,12 +1150,20 @@ fn handle(
         }
         // --- OpenAI ---
         ("GET", "/v1/models") => {
-            let data: Vec<String> = FILES
+            let mut data: Vec<String> = FILES
                 .lock()
                 .iter()
                 .filter(|f| is_model_file(&f.name))
                 .map(|f| format!("{{\"id\":\"{}\",\"object\":\"model\",\"owned_by\":\"all.llm\"}}", json_escape(model_id(&f.name))))
                 .collect();
+            // Anche i modelli degli altri PC del cluster (che questo PC non ha).
+            for (n, _, _, pc) in super::cluster::remote_models().iter().filter(|m| is_model_file(&m.0)) {
+                data.push(format!(
+                    "{{\"id\":\"{}\",\"object\":\"model\",\"owned_by\":\"all.llm ({})\"}}",
+                    json_escape(model_id(n)),
+                    json_escape(pc)
+                ));
+            }
             json_response("200 OK", &format!("{{\"object\":\"list\",\"data\":[{}]}}", data.join(",")))
         }
         ("POST", "/v1/chat/completions") => return later(actions, Api::OpenAiChat),
@@ -1082,6 +1194,11 @@ fn handle(
                 None => String::new(),
             };
             json_response("200 OK", &format!("{{\"models\":[{}]}}", items))
+        }
+        ("POST", "/api/show") if forward_to(body).is_some() => {
+            let peer = forward_to(body).unwrap_or_default();
+            actions.push(Action::Forward { conn: conn.0, epoch: conn.1, peer, path: String::from(path), body: body.to_vec(), api: None });
+            return Reply::Later;
         }
         ("POST", "/api/show") => {
             // Capacità del modello chiesto (strumenti, ragionamento, immagini), per i client

@@ -100,6 +100,8 @@ pub enum How {
     Session,
     ApiKey,
     Ollama,
+    /// Un altro PC del cluster (solo le API dei modelli e del cluster).
+    Node,
 }
 
 pub fn configured() -> bool {
@@ -403,6 +405,14 @@ pub fn identify(method: &str, path: &str, query: &str, auth: &str, cookies: &str
     let t = now();
     let auth = auth.trim();
     if let Some(key) = auth.strip_prefix("Bearer ").or_else(|| auth.strip_prefix("bearer ")).map(str::trim) {
+        if key.starts_with(crate::net::cluster::TOKEN_PREFIX) {
+            drop(users);
+            return match crate::net::cluster::node_of(key) {
+                Ok(Some(name)) => Ident::Who(Who { name: format!("nodo {}", name), admin: false, how: How::Node }),
+                Ok(None) => Ident::Bad("chiave del cluster sconosciuta: abbina di nuovo i PC"),
+                Err(()) => Ident::Busy,
+            };
+        }
         if !key.starts_with("allm-") {
             return Ident::Bad("chiave API non valida (le chiavi di all.llm cominciano con allm-)");
         }

@@ -23,7 +23,7 @@ BUILD   := build
 EFI_OUT := kernel/target/x86_64-allm-uefi/release/allm.efi
 IMG     := $(BUILD)/allm.img
 
-.PHONY: all kernel image run test test-llm test-modello test-ssd usb usb-installa prova-ssd aggiorna-ssd prova-remota sessione clean
+.PHONY: all kernel image run test test-llm test-modello test-ssd test-cluster usb usb-installa prova-ssd aggiorna-ssd prova-remota sessione clean
 
 all: kernel
 
@@ -54,6 +54,9 @@ test-llm:
 # Installazione sull'SSD e aggiornamenti dalla rete, in QEMU.
 test-ssd: kernel
 	tools/prova-ssd-qemu.sh
+
+test-cluster: image
+	tools/prova-cluster.sh $(IMG)
 
 usb: image
 	tools/scrivi-usb.sh $(IMG) $(DEV)

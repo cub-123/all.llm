@@ -109,6 +109,78 @@ fn config() -> Result<Arc<ClientConfig>, String> {
         .clone())
 }
 
+/// Client TLS verso un altro all.llm del cluster (`net::cluster`): si fida solo della sua
+/// autorità, fissata all'abbinamento, e il nome da controllare è "allm", che c'è nel
+/// certificato del server di ogni all.llm (così non conta l'indirizzo con cui lo si raggiunge).
+pub fn pinned_config(ca_der: &[u8]) -> Result<Arc<ClientConfig>, String> {
+    if !random_available() {
+        return Err(String::from("la CPU non ha un generatore casuale hardware (RDRAND): HTTPS non disponibile"));
+    }
+    let mut roots = RootCertStore::empty();
+    roots
+        .add(rustls::pki_types::CertificateDer::from(ca_der.to_vec()))
+        .map_err(|e| format!("certificato dell'autorità dell'altro PC non valido: {:?}", e))?;
+    let cfg = ClientConfig::builder_with_details(Arc::new(rustls_rustcrypto::provider()), Arc::new(Clock))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("TLS: {:?}", e))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(Arc::new(cfg))
+}
+
+/// Verifica che accetta qualsiasi certificato (le firme dell'handshake sì): solo per leggere
+/// l'autorità di un altro all.llm prima dell'abbinamento, che l'amministratore conferma
+/// confrontando l'impronta con quella sullo schermo dell'altro PC.
+#[derive(Debug)]
+struct AnyCert(rustls::crypto::WebPkiSupportedAlgorithms);
+
+impl rustls::client::danger::ServerCertVerifier for AnyCert {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp: &[u8],
+        _now: UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.0)
+    }
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.0)
+    }
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.0.supported_schemes()
+    }
+}
+
+pub fn unverified_config() -> Result<Arc<ClientConfig>, String> {
+    if !random_available() {
+        return Err(String::from("la CPU non ha un generatore casuale hardware (RDRAND): HTTPS non disponibile"));
+    }
+    let provider = Arc::new(rustls_rustcrypto::provider());
+    let algs = provider.signature_verification_algorithms;
+    let cfg = ClientConfig::builder_with_details(provider, Arc::new(Clock))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("TLS: {:?}", e))?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AnyCert(algs)))
+        .with_no_client_auth();
+    Ok(Arc::new(cfg))
+}
+
 // --- Sessione (client o server) ---
 
 /// Lato della connessione: i due tipi di rustls hanno la stessa macchina a stati.
@@ -283,8 +355,13 @@ impl<C: Side> Session<C> {
 
 impl Tls {
     pub fn new(host: &str) -> Result<Tls, String> {
+        Self::with_config(config()?, host)
+    }
+
+    /// Con una configurazione propria (cluster: autorità fissata, o nessuna verifica).
+    pub fn with_config(cfg: Arc<ClientConfig>, host: &str) -> Result<Tls, String> {
         let name = ServerName::try_from(String::from(host)).map_err(|_| format!("nome di server non valido: {}", host))?;
-        let conn = UnbufferedClientConnection::new(config()?, name).map_err(|e| format!("TLS: {:?}", e))?;
+        let conn = UnbufferedClientConnection::new(cfg, name).map_err(|e| format!("TLS: {:?}", e))?;
         Ok(Session::with(conn))
     }
 }

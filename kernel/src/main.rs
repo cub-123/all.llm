@@ -789,6 +789,7 @@ extern "sysv64" fn after_exit_boot_services() -> ! {
     }
     // Account e chiavi (dall'SSD); senza amministratore, codice di configurazione sullo schermo.
     accessi::init();
+    net::cluster::init();
     // App create dall'AI (dall'SSD).
     app::init();
     // Programmi che girano nel sistema (dall'SSD).
@@ -882,6 +883,7 @@ extern "sysv64" fn after_exit_boot_services() -> ! {
             nvidia::tick();
             net::certificati::tick();
             accessi::tick();
+            net::cluster::save_pending();
             app::tick();
             programmi::tick();
             iommu::tick();

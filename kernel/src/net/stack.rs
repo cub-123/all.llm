@@ -100,6 +100,27 @@ enum Purpose {
     GpuFirmware { name: String, sha256: String },
     /// Kernel per la partizione sistema dell'SSD.
     SystemUpdate { sha256: String, slot: usize, prova: Option<u32>, version: String },
+    /// Cluster: stato di un altro PC.
+    ClusterStatus { name: String },
+    /// Cluster, abbinamento: autorità dell'altro PC, poi il suo codice, poi l'abbinamento.
+    ClusterCa { conn: usize, epoch: u64, addr: String, mine: String },
+    ClusterCode { conn: usize, epoch: u64 },
+    ClusterPair { conn: usize, epoch: u64, key: String },
+    /// Cluster: avviso a un PC tolto dall'elenco (risposta ignorata).
+    ClusterNotify,
+}
+
+/// Richiesta inoltrata a un altro PC del cluster: connessione del client, risposta già
+/// cominciata, PC, e i dati per farla qui se l'altro PC non risponde.
+struct Relay {
+    f: Fetch,
+    conn: usize,
+    epoch: u64,
+    begun: bool,
+    peer: String,
+    path: String,
+    body: Vec<u8>,
+    api: Option<http::Api>,
 }
 
 pub struct Stack {
@@ -116,6 +137,9 @@ pub struct Stack {
     resume_checked: bool,
     /// Richieste brevi (catalogo, manifest).
     tasks: Vec<(Fetch, Purpose)>,
+    /// Cluster: richieste inoltrate agli altri PC e ultimo giro delle richieste di stato.
+    relays: Vec<Relay>,
+    cluster_at: Instant,
     /// Ora dalla rete.
     ntp: Ntp,
     /// Nome nella rete locale (`allm.local`).
@@ -181,6 +205,7 @@ impl Stack {
         let dns = sockets.add(dns::Socket::new(&[], Vec::new()));
         let ntp = Ntp::new(&mut sockets);
         let mdns = super::mdns::Mdns::new(&mut sockets, mac);
+        super::cluster::MAC_TAIL.store(((mac[4] as u32) << 8) | mac[5] as u32, Ordering::Relaxed);
         // Porta 80: pagina web e API OpenAI; 443: le stesse in HTTPS; 11434: la porta abituale
         // di Ollama (HTTP o HTTPS, riconosciuto dal primo byte).
         let http = http::Server::new(&mut sockets, &[(80, 8), (443, 8), (11434, 4)]);
@@ -194,6 +219,8 @@ impl Stack {
             parts: Vec::new(),
             resume_checked: false,
             tasks: Vec::new(),
+            relays: Vec::new(),
+            cluster_at: Instant::from_millis(0),
             ntp,
             mdns,
             link_checked: Instant::from_millis(0),
@@ -359,6 +386,54 @@ impl Stack {
         for a in actions {
             match a {
                 Action::Download { url, name, sha256 } => self.start_download(&url, &name, sha256, "", t, events),
+                Action::Forward { conn, epoch, peer, path, body, api } => self.forward(conn, epoch, peer, path, body, api, t, events),
+                Action::ClusterAdd { conn, epoch, addr, mine } => {
+                    *super::cluster::PENDING.lock() = None;
+                    let f = super::tls::unverified_config().and_then(|cfg| {
+                        Fetch::request("GET", &format!("https://{}/ca.pem", addr), "", Vec::new(), Target::Memory { max: 64 << 10 }, Some((cfg, String::from(super::cluster::TLS_NAME))), t)
+                    });
+                    match f {
+                        Ok(f) => self.tasks.push((f, Purpose::ClusterCa { conn, epoch, addr, mine })),
+                        Err(e) => self.http.respond(conn, epoch, http::json_response("502 Bad Gateway", &error_json(&e))),
+                    }
+                }
+                Action::ClusterConfirm { conn, epoch, code } => {
+                    let pending = super::cluster::PENDING.lock().as_ref().map(|p| (p.addr.clone(), p.mine.clone(), p.ca.clone()));
+                    let started = pending.ok_or_else(|| String::from("nessun abbinamento in corso: aggiungi prima il PC")).and_then(|(addr, mine, ca)| {
+                        let (body, key) = super::cluster::pair_body(&code, &mine)?;
+                        let cfg = super::tls::pinned_config(&ca)?;
+                        let f = Fetch::request(
+                            "POST",
+                            &format!("https://{}/api/cluster/abbina", addr),
+                            "Content-Type: application/json\r\n",
+                            body.into_bytes(),
+                            Target::Memory { max: 64 << 10 },
+                            Some((cfg, String::from(super::cluster::TLS_NAME))),
+                            t,
+                        )?;
+                        Ok((f, key))
+                    });
+                    match started {
+                        Ok((f, key)) => self.tasks.push((f, Purpose::ClusterPair { conn, epoch, key })),
+                        Err(e) => self.http.respond(conn, epoch, http::json_response("400 Bad Request", &error_json(&e))),
+                    }
+                }
+                Action::ClusterNotify { addr, token, cfg } => {
+                    if let Some(cfg) = cfg {
+                        let headers = format!("Authorization: Bearer {}\r\nContent-Type: application/json\r\n", token);
+                        if let Ok(f) = Fetch::request(
+                            "POST",
+                            &format!("https://{}/api/cluster/dimentica", addr),
+                            &headers,
+                            Vec::from(&b"{}"[..]),
+                            Target::Memory { max: 4096 },
+                            Some((cfg, String::from(super::cluster::TLS_NAME))),
+                            t,
+                        ) {
+                            self.tasks.push((f, Purpose::ClusterNotify));
+                        }
+                    }
+                }
                 Action::CancelDownload => {
                     let parts = core::mem::take(&mut self.parts);
                     if let Some(d) = self.download.as_mut().filter(|d| d.active()) {
@@ -475,6 +550,109 @@ impl Stack {
             let (f, purpose) = self.tasks.remove(i);
             self.finish_task(f, purpose, t, events);
         }
+        if self.config.is_some() {
+            self.cluster_poll(t, events);
+        }
+    }
+
+    /// Cluster: richieste di stato agli altri PC (ogni `POLL_MS`) e inoltri in corso.
+    fn cluster_poll(&mut self, t: Instant, events: &mut Vec<String>) {
+        if (t - self.cluster_at).total_millis() as i64 >= super::cluster::POLL_MS {
+            self.cluster_at = t;
+            let asks: Vec<(String, String, String, alloc::sync::Arc<rustls::ClientConfig>)> = match super::cluster::PEERS.try_lock() {
+                Some(mut peers) => peers
+                    .iter_mut()
+                    .filter(|p| !p.polling && p.cfg.is_some())
+                    .map(|p| {
+                        p.polling = true;
+                        (p.name.clone(), p.addr.clone(), p.token.clone(), p.cfg.clone().unwrap())
+                    })
+                    .collect(),
+                None => Vec::new(),
+            };
+            for (name, addr, token, cfg) in asks {
+                let headers = format!("Authorization: Bearer {}\r\n", token);
+                match Fetch::request(
+                    "GET",
+                    &format!("https://{}/api/cluster/nodo", addr),
+                    &headers,
+                    Vec::new(),
+                    Target::Memory { max: 1 << 20 },
+                    Some((cfg, String::from(super::cluster::TLS_NAME))),
+                    t,
+                ) {
+                    Ok(f) => self.tasks.push((f, Purpose::ClusterStatus { name })),
+                    Err(e) => super::cluster::update(&name, Err(e)),
+                }
+            }
+        }
+        let dns = self.dns;
+        let mut i = 0;
+        while i < self.relays.len() {
+            let r = &mut self.relays[i];
+            r.f.poll(&mut self.iface, &mut self.sockets, dns, &mut self.next_port, t, events);
+            if !r.f.relay.is_empty() {
+                let data = core::mem::take(&mut r.f.relay);
+                let alive = if r.begun {
+                    self.http.stream_push(r.conn, r.epoch, &data)
+                } else {
+                    r.begun = true;
+                    self.http.stream_begin(r.conn, r.epoch, data)
+                };
+                // Il client se n'è andato: si chiude anche la richiesta all'altro PC (che così
+                // smette di generare).
+                if !alive {
+                    r.f.cancel(&mut self.sockets);
+                }
+            }
+            if r.f.active() {
+                i += 1;
+                continue;
+            }
+            let r = self.relays.remove(i);
+            if r.begun {
+                self.http.stream_end(r.conn, r.epoch);
+                continue;
+            }
+            // L'altro PC non ha risposto: la richiesta la fa questo PC (come senza cluster).
+            super::cluster::mark_down(&r.peer, &r.f.error);
+            events.push(format!(
+                "  \x1b[93m[ !! ]\x1b[0m Cluster: {} non risponde ({}): la richiesta {} la fa questo PC",
+                r.peer, r.f.error, r.path
+            ));
+            match r.api {
+                Some(api) => self.jobs.push(Action::Chat { conn: r.conn, epoch: r.epoch, body: r.body, api }),
+                None => self.http.respond(
+                    r.conn,
+                    r.epoch,
+                    super::cluster::api_error(&r.path, "502 Bad Gateway", &format!("il PC {} del cluster non risponde", r.peer)),
+                ),
+            }
+        }
+    }
+
+    /// Cluster: inoltra una richiesta di un modello al PC `peer`.
+    #[allow(clippy::too_many_arguments)]
+    fn forward(&mut self, conn: usize, epoch: u64, peer: String, path: String, body: Vec<u8>, api: Option<http::Api>, t: Instant, events: &mut Vec<String>) {
+        let f = super::cluster::target(&peer).ok_or_else(|| String::from("PC non abbinato")).and_then(|(addr, token, cfg)| {
+            let headers = format!(
+                "Authorization: Bearer {}\r\n{}: {}\r\nContent-Type: application/json\r\n",
+                token,
+                super::cluster::HOP_HEADER,
+                super::cluster::my_name()
+            );
+            Fetch::request("POST", &format!("https://{}{}", addr, path), &headers, body.clone(), Target::Relay, Some((cfg, String::from(super::cluster::TLS_NAME))), t)
+        });
+        match f {
+            Ok(f) => self.relays.push(Relay { f, conn, epoch, begun: false, peer, path, body, api }),
+            Err(e) => {
+                events.push(format!("  \x1b[93m[ !! ]\x1b[0m Cluster: inoltro a {} non avviato ({}): la richiesta la fa questo PC", peer, e));
+                match api {
+                    Some(api) => self.jobs.push(Action::Chat { conn, epoch, body, api }),
+                    None => self.http.respond(conn, epoch, super::cluster::api_error(&path, "502 Bad Gateway", &e)),
+                }
+            }
+        }
     }
 
     fn status_json(&self) -> String {
@@ -551,6 +729,24 @@ fn error_json(e: &str) -> String {
     format!("{{\"errore\":\"{}\"}}", http::json_escape(e))
 }
 
+/// Risposta `{"ok":true}` o l'errore che contiene (risposte degli altri PC del cluster).
+fn ok_or_error(body: &[u8]) -> Result<(), String> {
+    let j = core::str::from_utf8(body).ok().and_then(|s| crate::json::parse(s).ok()).ok_or("risposta non valida")?;
+    if j.get("ok").and_then(crate::json::Json::as_bool) == Some(true) {
+        return Ok(());
+    }
+    Err(String::from(j.get("errore").and_then(crate::json::Json::as_str).unwrap_or("rifiutato")))
+}
+
+/// Certificato PEM (il primo) in DER.
+fn pem_to_der(pem: &[u8]) -> Result<Vec<u8>, String> {
+    let text = core::str::from_utf8(pem).map_err(|_| String::from("certificato non valido"))?;
+    let start = text.find("-----BEGIN CERTIFICATE-----").ok_or("certificato non valido")? + 27;
+    let end = text[start..].find("-----END CERTIFICATE-----").ok_or("certificato non valido")? + start;
+    let b64: String = text[start..end].chars().filter(|c| !c.is_whitespace()).collect();
+    allm_llm::immagine::base64(&b64).map_err(|_| String::from("certificato non valido"))
+}
+
 impl Stack {
     fn start_download(&mut self, url: &str, name: &str, sha256: Option<String>, headers: &str, t: Instant, events: &mut Vec<String>) {
         if self.download.as_ref().is_some_and(|d| d.active()) {
@@ -611,6 +807,78 @@ impl Stack {
     fn finish_task(&mut self, f: Fetch, purpose: Purpose, t: Instant, events: &mut Vec<String>) {
         let ok = f.state == super::fetch::State::Done;
         match purpose {
+            Purpose::ClusterStatus { name } => {
+                super::cluster::update(&name, if ok { Ok(&f.body) } else { Err(f.error.clone()) });
+            }
+            Purpose::ClusterNotify => {
+                if !ok {
+                    events.push(format!("  \x1b[93m[ !! ]\x1b[0m Cluster: avviso al PC tolto non riuscito ({})", f.error));
+                }
+            }
+            Purpose::ClusterCa { conn, epoch, addr, mine } => {
+                let ca = if ok { pem_to_der(&f.body) } else { Err(f.error.clone()) };
+                let next = ca.and_then(|ca| {
+                    let cfg = super::tls::pinned_config(&ca)?;
+                    let f = Fetch::request(
+                        "POST",
+                        &format!("https://{}/api/cluster/codice", addr),
+                        "Content-Type: application/json\r\n",
+                        Vec::from(&b"{}"[..]),
+                        Target::Memory { max: 4096 },
+                        Some((cfg, String::from(super::cluster::TLS_NAME))),
+                        t,
+                    )?;
+                    *super::cluster::PENDING.lock() = Some(super::cluster::Pending { addr: addr.clone(), mine, ca });
+                    Ok(f)
+                });
+                match next {
+                    Ok(f) => self.tasks.push((f, Purpose::ClusterCode { conn, epoch })),
+                    Err(e) => self.http.respond(conn, epoch, http::json_response("502 Bad Gateway", &error_json(&format!("{}: {}", addr, e)))),
+                }
+            }
+            Purpose::ClusterCode { conn, epoch } => {
+                let answer = if ok { ok_or_error(&f.body) } else { Err(f.error.clone()) };
+                let resp = match answer {
+                    Ok(()) => {
+                        let p = super::cluster::PENDING.lock();
+                        let (addr, fp) = p.as_ref().map(|p| (p.addr.clone(), super::cluster::fingerprint(&p.ca))).unwrap_or_default();
+                        http::json_response(
+                            "200 OK",
+                            &format!("{{\"ok\":true,\"indirizzo\":\"{}\",\"impronta\":\"{}\"}}", http::json_escape(&addr), fp),
+                        )
+                    }
+                    Err(e) => {
+                        *super::cluster::PENDING.lock() = None;
+                        http::json_response("502 Bad Gateway", &error_json(&e))
+                    }
+                };
+                self.http.respond(conn, epoch, resp);
+            }
+            Purpose::ClusterPair { conn, epoch, key } => {
+                // L'abbinamento in corso resta finché non riesce (un codice sbagliato si riprova).
+                let pending = super::cluster::PENDING.lock().as_ref().map(|p| super::cluster::Pending { addr: p.addr.clone(), mine: p.mine.clone(), ca: p.ca.clone() });
+                let res = if ok {
+                    match pending {
+                        Some(p) => super::cluster::paired(p, &key, &f.body),
+                        None => Err(String::from("nessun abbinamento in corso: aggiungi prima il PC")),
+                    }
+                } else {
+                    Err(f.error.clone())
+                };
+                if res.is_ok() {
+                    *super::cluster::PENDING.lock() = None;
+                }
+                let resp = match res {
+                    Ok(name) => {
+                        events.push(format!("  \x1b[92m[ ok ]\x1b[0m Cluster: abbinato a {}", name));
+                        // Stato subito, senza aspettare il prossimo giro.
+                        self.cluster_at = Instant::from_millis(0);
+                        http::json_response("200 OK", &format!("{{\"ok\":true,\"nome\":\"{}\"}}", http::json_escape(&name)))
+                    }
+                    Err(e) => http::json_response("403 Forbidden", &error_json(&e)),
+                };
+                self.http.respond(conn, epoch, resp);
+            }
             Purpose::Reply { conn, epoch, kind } => {
                 let result = if !ok {
                     Err(f.error.clone())

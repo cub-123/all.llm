@@ -49,6 +49,9 @@ jobs:
       - name: SSD installation, network updates and Secure Boot (make test-ssd)
         run: make test-ssd
 
+      - name: Cluster of two machines (make test-cluster)
+        run: make test-cluster
+
       - name: Upload image and results
         if: always()
         uses: actions/upload-artifact@v7

@@ -111,6 +111,24 @@ pub fn en(it: &str) -> Option<String> {
         "nome del server mancante" => "missing server name",
         "codifica chunked non valida (riga troppo lunga)" => "invalid chunked encoding (line too long)",
         "download annullato" => "download cancelled",
+        // Cluster.
+        "richiesta non permessa a un altro PC del cluster" => "request not allowed to another PC of the cluster",
+        "chiave del cluster sconosciuta: abbina di nuovo i PC" => "unknown cluster key: pair the PCs again",
+        "nessun abbinamento in corso su questo PC" => "no pairing in progress on this PC",
+        "codice di abbinamento scaduto: chiedine uno nuovo" => "pairing code expired: ask for a new one",
+        "codice sbagliato per 5 volte: ricomincia l'abbinamento" => "wrong code 5 times: start the pairing again",
+        "codice di abbinamento sbagliato: è quello sullo schermo dell'altro PC" => "wrong pairing code: use the one on the other PC's screen",
+        "autorità dell'altro PC mancante" => "the other PC's authority is missing",
+        "nessun abbinamento in corso: aggiungi prima il PC" => "no pairing in progress: add the PC first",
+        "PC non abbinato" => "PC not paired",
+        "indirizzo non valido: serve un indirizzo IPv4, anche con la porta (10.0.0.5 o 10.0.0.5:443)" => {
+            "invalid address: an IPv4 address is needed, optionally with the port (10.0.0.5 or 10.0.0.5:443)"
+        }
+        "autorità di questo PC non ancora pronta" => "this PC's authority is not ready yet",
+        "abbinamento rifiutato" => "pairing refused",
+        "certificato non valido" => "invalid certificate",
+        "risposta non valida" => "invalid response",
+        "richiesta non valida" => "invalid request",
         "punto di ripresa non valido" => "invalid resume point",
         // Chat.
         "nessun modello caricato" => "no model loaded",
@@ -154,6 +172,9 @@ fn dynamic(it: &str) -> Option<String> {
         // Anche "… (10 tentativi senza progressi)".
         let rest = rest.replace(" byte su ", " bytes of ").replace(" tentativi senza progressi)", " attempts without progress)");
         return Some(format!("connection closed after {}", rest));
+    }
+    if let Some(pc) = it.strip_prefix("il PC ").and_then(|r| r.strip_suffix(" del cluster non risponde")) {
+        return Some(format!("the cluster PC {} does not answer", pc));
     }
     if let Some(rest) = it.strip_prefix("il server ha ripreso da un punto diverso (") {
         return Some(format!("the server resumed from a different point ({}", rest));
