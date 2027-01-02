@@ -989,6 +989,51 @@ fn domanda_a_blocchi_uguale_a_un_token_alla_volta() {
 }
 
 #[test]
+fn modello_diviso_fra_due_stati_uguale_al_modello_intero() {
+    // Come due PC del cluster: i primi strati in uno stato, gli altri in un secondo stato con
+    // la cache KV solo per i suoi strati, lo stato residuo passato dall'uno all'altro. Stessi
+    // logit al bit del modello intero, un token alla volta e a blocchi, per ogni punto di taglio.
+    use crate::model::Input;
+    let file = tiny_model();
+    let g = Gguf::parse(&file).unwrap();
+    let m = Model::load(&g).unwrap();
+    let (n, e) = (m.cfg.n_layer, m.cfg.n_embd);
+    assert!(n >= 2, "il modello di prova deve avere almeno due strati");
+    let tokens: Vec<u32> = (0..45u32).map(|i| (i * 7 + 3) % 50).collect();
+    for par in [&Serial as &dyn crate::Parallel, &StdThreads(4)] {
+        let th = par.threads();
+        let mut a = State::new(&m.cfg, 64, th);
+        for &t in &tokens {
+            m.forward(&mut a, t, par, simd()).unwrap();
+        }
+        for cut in 1..n {
+            let mut head = State::with_range(&m.cfg, 64, th, 0, cut);
+            let mut tail = State::with_range(&m.cfg, 64, th, cut, n);
+            assert!(tail.kv_bytes() < a.kv_bytes(), "la seconda parte non deve avere la cache di tutti gli strati");
+            for &t in &tokens {
+                m.forward_layers_in(&mut head, Input::Token(t), 0, cut, par, simd()).unwrap();
+                let x = head.hidden().to_vec();
+                m.forward_layers_in(&mut tail, Input::Embd(&x), cut, n, par, simd()).unwrap();
+                m.output_logits(&mut tail, par, simd());
+            }
+            assert!(a.logits == tail.logits, "{} thread, taglio allo strato {}: logit diversi un token alla volta", th, cut);
+            let mut hb = State::with_range(&m.cfg, 64, th, 0, cut);
+            let mut tb = State::with_range(&m.cfg, 64, th, cut, n);
+            for chunk in [&tokens[..1], &tokens[1..33], &tokens[33..]] {
+                let inputs: Vec<Input> = chunk.iter().map(|&t| Input::Token(t)).collect();
+                m.forward_batch_range(&mut hb, &inputs, 0, cut, false, par, simd()).unwrap();
+                let states: Vec<Vec<f32>> = (0..chunk.len()).map(|i| hb.batch_hidden(i, e).to_vec()).collect();
+                let ins: Vec<Input> = states.iter().map(|s| Input::Embd(s)).collect();
+                m.forward_batch_range(&mut tb, &ins, cut, n, true, par, simd()).unwrap();
+            }
+            assert!(a.logits == tb.logits, "{} thread, taglio allo strato {}: logit diversi a blocchi", th, cut);
+            // Dopo il primo strato servono gli stati residui, non i token.
+            assert!(m.forward_layers_in(&mut State::with_range(&m.cfg, 64, th, cut, n), Input::Token(1), cut, n, par, simd()).is_err());
+        }
+    }
+}
+
+#[test]
 fn autoverifica_dei_prodotti_simd() {
     // Sul PC delle prove c'è almeno AVX2; AVX-512 solo se la CPU lo ha.
     assert_eq!(quant::self_test(Simd::Scalar), Ok(()));

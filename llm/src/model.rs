@@ -279,6 +279,9 @@ pub struct State {
     /// Strati con la cache KV sulla CPU (i primi): tutti, o quelli che la CPU calcola
     /// quando il resto del modello sta sulla GPU (0 se ci sta tutto).
     pub kv_layers: usize,
+    /// Primo strato con la cache KV (0, salvo lo stato di un PC del cluster che calcola gli
+    /// strati da `kv_first` in poi: `with_range`).
+    pub kv_first: usize,
     /// Cache KV in f16, come llama.cpp: metà memoria, stessi arrotondamenti.
     k_cache: Vec<u16>,
     v_cache: Vec<u16>,
@@ -329,7 +332,15 @@ impl State {
 
     /// Stato con la cache KV solo per i primi `kv_layers` strati.
     pub fn with_layers(cfg: &Config, ctx: usize, threads: usize, kv_layers: usize) -> Self {
-        let kv_layers = kv_layers.min(cfg.n_layer);
+        Self::with_range(cfg, ctx, threads, 0, kv_layers)
+    }
+
+    /// Stato con la cache KV per gli strati da `first` a `end` escluso (un PC del cluster che
+    /// calcola solo una parte del modello, `Model::forward_layers_in`).
+    pub fn with_range(cfg: &Config, ctx: usize, threads: usize, first: usize, end: usize) -> Self {
+        let kv_layers = end.min(cfg.n_layer);
+        let first = first.min(kv_layers);
+        let n_kv = kv_layers - first;
         let kv = cfg.n_head_kv * cfg.head_dim;
         let qd = cfg.n_head * cfg.head_dim;
         let max_cols = cfg.n_embd.max(cfg.n_ff).max(qd);
@@ -338,8 +349,9 @@ impl State {
             ctx,
             pos: 0,
             kv_layers,
-            k_cache: vec![0; kv_layers * ctx * kv],
-            v_cache: vec![0; kv_layers * ctx * kv],
+            kv_first: first,
+            k_cache: vec![0; n_kv * ctx * kv],
+            v_cache: vec![0; n_kv * ctx * kv],
             x: vec![0.0; cfg.n_embd],
             xb: vec![0.0; cfg.n_embd.max(qd)],
             q: vec![0.0; qd],
@@ -348,7 +360,7 @@ impl State {
             att_out: vec![0.0; qd],
             // Punteggi dell'attenzione: solo se la CPU ha strati (con tutto sulla GPU e
             // contesti lunghi sarebbero centinaia di MiB inutili).
-            att: vec![0.0; if kv_layers > 0 { cfg.n_head * ctx } else { 0 }],
+            att: vec![0.0; if n_kv > 0 { cfg.n_head * ctx } else { 0 }],
             hb: vec![0.0; cfg.n_ff],
             hb2: vec![0.0; cfg.n_ff],
             logits: vec![0.0; cfg.n_vocab],
@@ -709,10 +721,7 @@ impl Model<'_> {
     /// Come `forward`, con un ingresso qualunque (token o vettore).
     pub fn forward_in(&self, st: &mut State, input: Input, par: &dyn Parallel, simd: Simd) -> Result<(), String> {
         self.forward_head_in(st, input, self.layers.len(), par, simd)?;
-        let c = &self.cfg;
-        rmsnorm_inplace(&mut st.x, &self.out_norm, c.rms_eps);
-        quant::matvec(par, simd, &self.output, &st.x, &mut st.logits, &mut st.scratch);
-        finish_logits(c, &mut st.logits);
+        self.output_logits(st, par, simd);
         Ok(())
     }
 
@@ -725,12 +734,31 @@ impl Model<'_> {
 
     /// Come `forward_head`, con un ingresso qualunque (token o vettore).
     pub fn forward_head_in(&self, st: &mut State, input: Input, n: usize, par: &dyn Parallel, simd: Simd) -> Result<(), String> {
+        self.forward_layers_in(st, input, 0, n, par, simd)
+    }
+
+    /// Norma finale e logit dallo stato residuo in `st.x` (dopo tutti gli strati).
+    pub fn output_logits(&self, st: &mut State, par: &dyn Parallel, simd: Simd) {
+        let c = &self.cfg;
+        rmsnorm_inplace(&mut st.x, &self.out_norm, c.rms_eps);
+        quant::matvec(par, simd, &self.output, &st.x, &mut st.logits, &mut st.scratch);
+        finish_logits(c, &mut st.logits);
+    }
+
+    /// Strati da `from` a `to` escluso per il token alla posizione `st.pos` (che avanza): con
+    /// `from` = 0 l'ingresso è il token (o il vettore d'ingresso), altrimenti lo stato residuo
+    /// dopo lo strato `from - 1`, calcolato da un altro PC del cluster (`Input::Embd`). Lo
+    /// stato residuo resta in `st.x`; stessi conti di un passo intero.
+    pub fn forward_layers_in(&self, st: &mut State, input: Input, from: usize, n: usize, par: &dyn Parallel, simd: Simd) -> Result<(), String> {
         let c = &self.cfg;
         if st.pos >= st.ctx {
             return Err(String::from("contesto pieno"));
         }
-        if n > st.kv_layers {
-            return Err(format!("cache KV della CPU solo per {} strati su {}", st.kv_layers, n));
+        if n > st.kv_layers || (from < n && from < st.kv_first) {
+            return Err(format!("cache KV della CPU solo per gli strati {}-{}, non {}-{}", st.kv_first, st.kv_layers, from, n));
+        }
+        if from > 0 && !matches!(input, Input::Embd(_)) {
+            return Err(String::from("dopo il primo strato l'ingresso è lo stato residuo"));
         }
         let pos = st.pos;
         let kv_dim = c.n_head_kv * c.head_dim;
@@ -749,7 +777,7 @@ impl Model<'_> {
                 st.x.copy_from_slice(e);
             }
         }
-        if c.embd_norm {
+        if c.embd_norm && from == 0 {
             let ss = st.x.iter().map(|v| v * v).sum::<f32>() / c.n_embd as f32;
             let s = 1.0 / libm_sqrt(ss + c.rms_eps);
             for v in st.x.iter_mut() {
@@ -757,7 +785,7 @@ impl Model<'_> {
             }
         }
 
-        for (l, layer) in self.layers.iter().enumerate().take(n) {
+        for (l, layer) in self.layers.iter().enumerate().take(n).skip(from) {
             rmsnorm(&mut st.xb[..c.n_embd], &st.x, &layer.attn_norm, c.rms_eps);
             quant::matvec(par, simd, &layer.wq, &st.xb[..c.n_embd], &mut st.q, &mut st.scratch);
             quant::matvec(par, simd, &layer.wk, &st.xb[..c.n_embd], &mut st.k, &mut st.scratch);
@@ -784,7 +812,7 @@ impl Model<'_> {
                 rope(&mut st.k, c.n_head_kv, c.head_dim, pos, c.rope_theta, c.rope, &c.rope_factors);
             }
 
-            let base = l * st.ctx * kv_dim;
+            let base = (l - st.kv_first) * st.ctx * kv_dim;
             for i in 0..kv_dim {
                 st.k_cache[base + pos * kv_dim + i] = quant::f32_to_f16(st.k[i]);
                 st.v_cache[base + pos * kv_dim + i] = quant::f32_to_f16(st.v[i]);
@@ -854,6 +882,13 @@ impl Model<'_> {
     /// `st.x` (quelli di tutti in `State::batch_hidden`); con `logits` (e tutti gli strati)
     /// anche i logit dell'ultimo token, gli unici che servono alla fine della domanda.
     pub fn forward_batch(&self, st: &mut State, inputs: &[Input], n: usize, logits: bool, par: &dyn Parallel, simd: Simd) -> Result<(), String> {
+        self.forward_batch_range(st, inputs, 0, n, logits, par, simd)
+    }
+
+    /// Come `forward_batch` per gli strati da `from` a `n` escluso: con `from` > 0 gli ingressi
+    /// sono gli stati residui dopo lo strato `from - 1` (`Input::Embd`, un PC del cluster).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_batch_range(&self, st: &mut State, inputs: &[Input], from: usize, n: usize, logits: bool, par: &dyn Parallel, simd: Simd) -> Result<(), String> {
         let c = &self.cfg;
         let nb = inputs.len();
         if nb == 0 {
@@ -865,10 +900,14 @@ impl Model<'_> {
         if st.pos + nb > st.ctx {
             return Err(String::from("contesto pieno"));
         }
-        if n > st.kv_layers {
-            return Err(format!("cache KV della CPU solo per {} strati su {}", st.kv_layers, n));
+        if n > st.kv_layers || (from < n && from < st.kv_first) {
+            return Err(format!("cache KV della CPU solo per gli strati {}-{}, non {}-{}", st.kv_first, st.kv_layers, from, n));
+        }
+        if from > 0 && inputs.iter().any(|i| !matches!(i, Input::Embd(_))) {
+            return Err(String::from("dopo il primo strato gli ingressi sono gli stati residui"));
         }
         let (e, pos0) = (c.n_embd, st.pos);
+        let kv_first = st.kv_first;
         let kv_dim = c.n_head_kv * c.head_dim;
         let q_dim = c.n_head * c.head_dim;
         let ctx = st.ctx;
@@ -896,7 +935,7 @@ impl Model<'_> {
                         x.copy_from_slice(v);
                     }
                 }
-                if c.embd_norm {
+                if c.embd_norm && from == 0 {
                     let ss = x.iter().map(|v| v * v).sum::<f32>() / e as f32;
                     let s = 1.0 / libm_sqrt(ss + c.rms_eps);
                     for v in x.iter_mut() {
@@ -905,7 +944,7 @@ impl Model<'_> {
                 }
             }
             let mm = |w: &Tensor, x: &[f32], y: &mut [f32], s: &mut BatchScratch| quant::matmul_tokens(par, simd, w, x, nb, y, s);
-            for (l, layer) in self.layers.iter().enumerate().take(n) {
+            for (l, layer) in self.layers.iter().enumerate().take(n).skip(from) {
                 for t in 0..nb {
                     rmsnorm(&mut b.xb[t * e..(t + 1) * e], &b.x[t * e..(t + 1) * e], &layer.attn_norm, c.rms_eps);
                 }
@@ -936,7 +975,7 @@ impl Model<'_> {
                         rope(q, c.n_head, c.head_dim, pos, c.rope_theta, c.rope, &c.rope_factors);
                         rope(k, c.n_head_kv, c.head_dim, pos, c.rope_theta, c.rope, &c.rope_factors);
                     }
-                    let base = l * ctx * kv_dim + pos * kv_dim;
+                    let base = (l - kv_first) * ctx * kv_dim + pos * kv_dim;
                     for i in 0..kv_dim {
                         st.k_cache[base + i] = quant::f32_to_f16(k[i]);
                         st.v_cache[base + i] = quant::f32_to_f16(v[i]);
@@ -950,7 +989,7 @@ impl Model<'_> {
                 let scale = 1.0 / libm_sqrt(c.head_dim as f32);
                 let pairs = nb * c.n_head_kv;
                 let per = pairs.div_ceil(threads);
-                let base = l * ctx * kv_dim;
+                let base = (l - kv_first) * ctx * kv_dim;
                 let (q, kc, vc) = (&b.q, &st.k_cache, &st.v_cache);
                 let att = SyncPtr(b.att.as_mut_ptr());
                 let att_row = group * ctx;
@@ -1013,9 +1052,7 @@ impl Model<'_> {
         st.batch = Some(b);
         res?;
         if logits && n == self.layers.len() {
-            rmsnorm_inplace(&mut st.x, &self.out_norm, c.rms_eps);
-            quant::matvec(par, simd, &self.output, &st.x, &mut st.logits, &mut st.scratch);
-            finish_logits(c, &mut st.logits);
+            self.output_logits(st, par, simd);
         }
         Ok(())
     }
