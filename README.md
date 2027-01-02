@@ -189,6 +189,16 @@ same PC, where its cache is. If that PC does not answer, the receiving PC serves
 itself. So a client configured for one address (for example `allm.local`) reaches every
 model.
 
+A model can also be split by layers across two PCs of the cluster that have the same file
+("split with" next to the context when loading, or `"cluster": "<PC>"` in
+`POST /api/carica`): the other PC takes the last layers that fit in its GPU and the output,
+this PC the layers before, on its AMD cards if it has them, otherwise on the CPU. Only the
+residual state of each token travels between the two (20-30 KB). qwen3:32b split between the
+two RX 580 of one PC (layers 0-39) and the RTX 4090 of the other (40-63): 8.4 tokens/s
+instead of 3.2 on the RX 580 PC alone; with the RTX 4090 taking layers 1-63, 25 tokens/s and
+2174 prompt tokens in 7.9 s. The NVIDIA GPU of the first PC is not used yet as the middle
+stage, so the PC with an NVIDIA card should be the second one.
+
 ## Secure access
 
 Until an administrator exists, all.llm is open to the whole local network (the web page

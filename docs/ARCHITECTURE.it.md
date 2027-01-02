@@ -145,6 +145,22 @@ tentativi di avvio.
   fa questo PC. `/v1/models` e `/api/tags` aggiungono i modelli degli altri PC. Togliere un PC
   lo avvisa, e lui toglie questo. `make test-cluster` avvia due macchine QEMU con l'accesso
   configurato su tutte e due.
+- Un modello diviso a strati fra due PC (`Gpu::Remote`, `ai_parte.rs`). Il PC che lo carica
+  chiede all'altro di caricare la sua parte (`POST /api/cluster/parte/carica`): la GPU di
+  quel PC prende gli ultimi strati che entrano, mai prima del confine (`MIN_FIRST` dei
+  pianificatori NVIDIA e AMD), la sua CPU gli strati fra il confine e la GPU, con la cache KV
+  solo per quelli (`State::with_range`, `Model::forward_layers_in`, `forward_batch_range`:
+  gli stessi conti del modello intero, logit identici al bit, una prova automatica controlla
+  ogni confine). Il primo PC calcola gli strati prima del confine sulla CPU e sulle sue schede
+  AMD come tappa in mezzo (stato lasciato nella RAM di sistema, anche a blocchi:
+  `batch_states`), poi manda all'altro PC gli stati residui di ogni token o blocco
+  (`POST /api/cluster/parte/passo`, f32 in binario) e riceve i logit dell'ultimo token. Le
+  chiamate partono dal ciclo principale e fanno girare la rete finché arriva la risposta
+  (`cluster::call`). Finché tiene una parte l'altro PC rifiuta le altre richieste e lo
+  smistamento salta i suoi modelli; togliere o cambiare il modello sul primo PC lo libera (si
+  libera anche da solo dopo 30 minuti senza richieste) e lui ricarica il suo ultimo modello.
+  Con i modelli con strati a finestra il riuso della cache KV riparte solo da un punto nelle
+  ultime 2048 posizioni (l'altro PC tiene sulla GPU solo un anello di quegli strati).
 
 ## Dischi: installazione, aggiornamenti, archivio dei modelli
 

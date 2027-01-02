@@ -189,6 +189,16 @@ PC, dove c'è la sua cache. Se quel PC non risponde, la richiesta la fa il PC ch
 ricevuta. Così un client configurato con un solo indirizzo (per esempio `allm.local`)
 raggiunge tutti i modelli.
 
+Un modello si può anche dividere a strati fra due PC del cluster che hanno lo stesso file
+(«dividi con» accanto al contesto al caricamento, oppure `"cluster": "<PC>"` in
+`POST /api/carica`): l'altro PC prende gli ultimi strati che entrano nella sua GPU e
+l'uscita, questo PC gli strati prima, sulle sue schede AMD se ci sono, altrimenti sulla CPU.
+Fra i due viaggia solo lo stato residuo di ogni token (20-30 KB). qwen3:32b diviso fra le due
+RX 580 di un PC (strati 0-39) e la RTX 4090 dell'altro (40-63): 8,4 token/s invece di 3,2 sul
+solo PC con le RX 580; con la RTX 4090 che prende gli strati 1-63, 25 token/s e 2174 token di
+domanda in 7,9 s. La GPU NVIDIA del primo PC non fa ancora da tappa in mezzo: il PC con la
+scheda NVIDIA conviene che sia il secondo.
+
 ## Accesso sicuro
 
 Finché non c'è un amministratore, all.llm è aperto a tutta la rete locale (la pagina web lo

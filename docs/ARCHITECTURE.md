@@ -138,6 +138,22 @@ leads to an automatic reboot after 30 s, and slot A has a boot-attempt counter.
   locally. `/v1/models` and `/api/tags` add the other PCs' models. Removing a PC tells it to
   remove this one too. `make test-cluster` runs two QEMU machines with access configured on
   both.
+- One model split by layers across two PCs (`Gpu::Remote`, `ai_parte.rs`). The PC that loads
+  it asks the other to load its part (`POST /api/cluster/parte/carica`): that PC's GPU takes
+  the last layers that fit, never before the border (`MIN_FIRST` of the NVIDIA and AMD
+  planners), its CPU the layers between the border and the GPU, with a KV cache for those
+  only (`State::with_range`, `Model::forward_layers_in`, `forward_batch_range`: the same
+  operations as the whole model, identical logits bit for bit, a unit test checks every
+  border). The first PC computes the layers before the border on the CPU and on its AMD cards
+  as the middle stage (state left in system RAM, blocks included: `batch_states`), then sends
+  the residual states of each token or block to the other PC
+  (`POST /api/cluster/parte/passo`, f32 in binary) and gets the logits of the last token back.
+  The calls leave from the main loop and spin the network until the answer arrives
+  (`cluster::call`). While it holds a part, the other PC refuses other requests and its models
+  are skipped by the routing; removing or changing the model on the first PC frees it (it
+  also frees itself after 30 minutes without requests) and it reloads its own last model. For
+  models with sliding-window layers the KV reuse restarts only from a point within the last
+  2048 positions (the other PC keeps only a ring of those layers on its GPU).
 
 ## Storage: installation, updates, model archive
 

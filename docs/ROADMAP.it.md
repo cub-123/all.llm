@@ -155,8 +155,11 @@ Legenda: ✅ fatto · 🔨 in corso · ⏳ da fare
 - ⏳ Più GPU NVIDIA insieme; parallelismo tensoriale con trasferimenti PCIe peer-to-peer.
 - ✅ Cluster di PC, primo passo: abbinamento con un codice e il controllo dell'impronta, e
   smistamento delle richieste dei modelli al PC che ha il modello, da qualsiasi PC del cluster.
-- ⏳ Un modello diviso per strati fra i PC del cluster (stato residuo attraverso la rete), per i
-  modelli più grandi della memoria di un PC.
+- ✅ Un modello diviso per strati fra due PC del cluster (stato residuo attraverso la rete; il
+  primo PC su CPU e schede AMD, il secondo su GPU e CPU).
+- ⏳ La GPU NVIDIA del primo PC come tappa in mezzo, più di due PC per un modello, una
+  connessione fissa fra i PC (oggi circa 15 ms per token fra una connessione HTTPS nuova e i
+  logit), modelli divisi in più file e Qwen4.
 
 ## Fase 8 — App scritte dall'AI ✅
 
