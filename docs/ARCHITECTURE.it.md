@@ -122,6 +122,30 @@ tentativi di avvio.
   questa macchina (architettura, formato, blocco di memoria libera più grande, VRAM) e quanto
   andrà veloce (dalla banda di memoria misurata all'avvio).
 
+## Cluster
+
+- `net/cluster.rs`: PC con all.llm abbinati una volta sola (elenco nell'archivio,
+  `impostazioni/cluster`). Abbinamento: il PC A legge in HTTPS, senza verificarla, l'autorità
+  del PC B e gli chiede un codice, che B mostra solo sul suo schermo insieme all'impronta della
+  sua autorità; l'amministratore controlla che la pagina di A mostri la stessa impronta e
+  inserisce il codice. A lo manda a B fidandosi solo di quell'autorità (`tls::pinned_config`,
+  nome `allm`, che c'è nel certificato del server di ogni all.llm), insieme alla propria
+  autorità e alla chiave con cui B lo chiamerà; B risponde con la chiave con cui lo chiamerà
+  A. Le chiavi (`allmn-…`) chi le riceve le tiene solo come SHA-256; `accessi::identify` le
+  trasforma in un'identità di nodo che può usare solo le API dei modelli e quelle del cluster.
+  Cinque codici sbagliati lo annullano.
+- Ogni 5 s ogni PC chiede agli altri il modello caricato e l'archivio
+  (`GET /api/cluster/nodo`). `route` sceglie il PC per il modello chiesto: quello che lo ha
+  caricato (prima questo), poi uno che lo ha nell'archivio (prima questo), altrimenti questo PC
+  come senza cluster. La richiesta parte con la chiave del nodo e l'intestazione
+  `X-Allm-Inoltro` (una richiesta inoltrata non si inoltra mai di nuovo); dato che il server di
+  all.llm chiude la connessione dopo ogni risposta, i byte della risposta passano al client man
+  mano che arrivano (`fetch::Target::Relay`), anche a flusso; se il client se ne va si chiude
+  anche la richiesta inoltrata. Se l'altro PC non risponde prima del primo byte la richiesta la
+  fa questo PC. `/v1/models` e `/api/tags` aggiungono i modelli degli altri PC. Togliere un PC
+  lo avvisa, e lui toglie questo. `make test-cluster` avvia due macchine QEMU con l'accesso
+  configurato su tutte e due.
+
 ## Dischi: installazione, aggiornamenti, archivio dei modelli
 
 `disco.rs` gestisce un disco interno dedicato ad all.llm: GPT con una partizione EFI (kernel

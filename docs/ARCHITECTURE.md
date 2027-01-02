@@ -116,6 +116,29 @@ leads to an automatic reboot after 30 s, and slot A has a boot-attempt counter.
   model fits this machine (architecture, format, largest free memory block, VRAM) and how
   fast it will run (from the memory bandwidth measured at boot).
 
+## Cluster
+
+- `net/cluster.rs`: PCs with all.llm paired once (list in the archive, `impostazioni/cluster`).
+  Pairing: PC A reads the authority of PC B over HTTPS without verifying it and asks B for a
+  code, which B shows only on its own screen together with its authority's fingerprint; the
+  administrator checks that A's page shows the same fingerprint and enters the code. A sends
+  it to B trusting only that authority (`tls::pinned_config`, name `allm`, which every
+  all.llm server certificate contains), together with its own authority and the key B will
+  use to call it; B answers with the key A will use. Keys (`allmn-…`) are stored by the
+  receiving side only as SHA-256; `accessi::identify` turns them into a node identity that
+  may use only the model APIs and the cluster endpoints. Five wrong codes invalidate it.
+- Every 5 s each PC asks the others for their loaded model and archive
+  (`GET /api/cluster/nodo`). `route` picks the PC for a requested model: the one that has it
+  loaded (this one first), then one that has it in its archive (this one first), else this
+  PC as without a cluster. The request goes out with the node key and an `X-Allm-Inoltro`
+  header (a forwarded request is never forwarded again); since the all.llm server closes the
+  connection after every response, the answer bytes are passed to the client as they arrive
+  (`fetch::Target::Relay`), streaming included; a client that goes away closes the forwarded
+  request too. If the other PC does not answer before the first byte, the request is served
+  locally. `/v1/models` and `/api/tags` add the other PCs' models. Removing a PC tells it to
+  remove this one too. `make test-cluster` runs two QEMU machines with access configured on
+  both.
+
 ## Storage: installation, updates, model archive
 
 `disco.rs` manages an internal disk dedicated to all.llm: GPT with an EFI partition (base

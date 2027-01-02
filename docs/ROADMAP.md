@@ -148,6 +148,10 @@ Legend: ✅ done · 🔨 in progress · ⏳ to do
   the CPU (test with the RTX 4090 limited to 40 layers of qwen3:32b: 9.1 tokens/s with an
   RX 580 taking 22 layers, 2.1 with the CPU alone taking them).
 - ⏳ Several NVIDIA GPUs together; tensor parallelism with PCIe peer-to-peer transfers.
+- ✅ Cluster of PCs, first step: pairing with a code and a fingerprint check, and routing of
+  model requests to the PC that has the model, from any PC of the cluster.
+- ⏳ One model split by layers across the PCs of the cluster (residual state over the
+  network), for models larger than one PC's memory.
 
 ## Phase 8 — Apps written by the AI ✅
 

@@ -153,6 +153,10 @@ Legenda: ✅ fatto · 🔨 in corso · ⏳ da fare
   (prova con la RTX 4090 limitata a 40 strati di qwen3:32b: 9,1 token/s con una RX 580 che
   prende 22 strati, 2,1 con la sola CPU al suo posto).
 - ⏳ Più GPU NVIDIA insieme; parallelismo tensoriale con trasferimenti PCIe peer-to-peer.
+- ✅ Cluster di PC, primo passo: abbinamento con un codice e il controllo dell'impronta, e
+  smistamento delle richieste dei modelli al PC che ha il modello, da qualsiasi PC del cluster.
+- ⏳ Un modello diviso per strati fra i PC del cluster (stato residuo attraverso la rete), per i
+  modelli più grandi della memoria di un PC.
 
 ## Fase 8 — App scritte dall'AI ✅
 

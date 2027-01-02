@@ -43,6 +43,7 @@ dal resto del sistema, così da supportare molto hardware diverso:
 | **Interfaccia web** | In inglese o in italiano (scelta nella pagina, o la lingua del browser). Chat con le risposte che compaiono man mano e le immagini, catalogo dei modelli da Hugging Face e dal registro Ollama con la compatibilità e la velocità stimata per questa macchina, download sull'SSD, caricamento dei modelli con il contesto scelto, stato del sistema (CPU, RAM, GPU con VRAM, temperatura, consumo, frequenze), account e chiavi API, app. |
 | **Archivio dei modelli** | I modelli scaricati restano sull'SSD interno (verificati con SHA-256) e l'ultimo modello caricato si ricarica da solo all'avvio. Un download interrotto riprende da dove si era fermato, sia dopo un guasto della rete sia dopo un riavvio. La tabella a n-grammi di Qwen4 (13 GiB) resta sull'SSD e si legge riga per riga con l'NVMe. |
 | **Conversazioni** | La cache KV si riusa fra le richieste, quindi si elaborano solo i token nuovi, anche quando gli agenti riscrivono i turni precedenti o fanno domande di passaggio (titoli, messaggi di commit). Più conversazioni possono essere attive insieme: quelle ferme vanno nella RAM di sistema e tornano quando il loro client riprende. La conversazione lunga si salva anche sull'SSD dopo ogni risposta, così dopo un riavvio si rilegge in pochi secondi invece di essere elaborata di nuovo. |
+| **Cluster** | Più PC con all.llm lavorano come uno: dopo un abbinamento fatto una volta sola (un codice sullo schermo dell'altro PC, impronta controllata a occhio), ognuno elenca i modelli di tutti e manda ogni richiesta al PC che ha quel modello, anche a flusso. |
 | **Sicurezza** | HTTPS con un'autorità di certificazione propria, account (password con PBKDF2, cookie di sessione sicuri), chiavi API per utente, chiavi dei client Ollama (firme ed25519), aggiornamenti del kernel firmati. L'IOMMU (AMD-Vi o Intel VT-d) è attiva: i dispositivi senza driver non possono fare DMA e quelli che all.llm usa vedono la RAM attraverso tabelle delle pagine che lasciano il codice del kernel in sola lettura e le tabelle delle pagine fuori portata (`GET /api/iommu`, modo `protetto`/`passthrough`/`spento` con `POST /api/iommu`). |
 | **Sorveglianza** | Con almeno 4 CPU un core controlla il ciclo principale: se resta fermo per più di due minuti, annota dove si trova la CPU principale (NMI), salva il rapporto sull'SSD e riavvia il PC; all'avvio successivo il rapporto compare nel registro (`GET /api/sistema` → `ultimo_blocco`, `tools/simboli.py` lo traduce in righe del sorgente). Un segno sull'SSD, riscritto ogni 30 s, dice all'avvio dopo se il precedente è finito all'improvviso o perché è stato riavviato (`avvio_precedente`). Una scheda di rete che smette di ricevere o di trasmettere si reinizializza da sola (`GET /api/rete`). |
 | **App** | Si descrive un'app nell'interfaccia web («una lista della spesa che suggerisce ricette») e il modello caricato la scrive come pagina HTML. Gira isolata nel browser (niente rete, cookie o sessione) e parla con all.llm solo con `allm.chat` e `allm.storage` (dati salvati sull'SSD). |
@@ -170,6 +171,23 @@ ollama run <modello>
 ```
 
 </details>
+
+### Più PC (cluster)
+
+I PC con all.llm nella stessa rete si possono abbinare dalla pagina di uno qualsiasi
+(amministratore, sezione «Cluster»): si inserisce l'indirizzo IP dell'altro PC, che mostra
+sul suo schermo un codice e l'impronta della sua autorità di certificazione. Si controlla
+che la pagina mostri la stessa impronta, poi si inserisce il codice. Da lì i due PC si fidano
+solo dell'autorità l'uno dell'altro e si chiamano con una chiave loro, che permette solo le
+API dei modelli.
+
+Poi ogni PC risponde per tutto il cluster: `/v1/models` e `/api/tags` elencano i modelli di
+tutti e ogni richiesta va al PC che ha il modello caricato, altrimenti a uno che lo ha
+nell'archivio (prima quello che ha ricevuto la richiesta, poi gli altri). La risposta torna
+man mano che viene prodotta, anche a flusso, e una conversazione resta sempre sullo stesso
+PC, dove c'è la sua cache. Se quel PC non risponde, la richiesta la fa il PC che l'ha
+ricevuta. Così un client configurato con un solo indirizzo (per esempio `allm.local`)
+raggiunge tutti i modelli.
 
 ## Accesso sicuro
 
@@ -305,6 +323,7 @@ make run        # avvia in QEMU con una finestra
 make test       # prova automatica in QEMU: avvio, rete, API, HTTPS, account, eccezioni, riavvio, spegnimento
 make test-llm   # prove del motore di inferenza su Linux
 make test-ssd   # QEMU: installazione sull'SSD, aggiornamenti firmati, archivio dei modelli, Secure Boot, VT-d
+make test-cluster  # due macchine QEMU: abbinamento, smistamento delle richieste, ripiego, rimozione
 ```
 
 I programmi per la GPU (`kernel/src/gpu/`) sono già compilati nel repository. Per

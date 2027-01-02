@@ -44,6 +44,7 @@ hardware:
 | **Web interface** | In English or Italian (language selector, or the browser's language). Chat with streamed answers and images, model catalog from Hugging Face and the Ollama registry with a compatibility and speed estimate for this machine, downloads to the SSD, model loading with a chosen context size, system status (CPU, RAM, GPUs with VRAM, temperature, power, clocks), user accounts and API keys, apps. |
 | **Model archive** | Downloaded models are stored on the internal SSD (verified with SHA-256) and the last loaded model reloads by itself at boot. An interrupted download resumes where it stopped, both after a network failure and after a reboot. Qwen4's 13 GiB n-gram table stays on the SSD and is read row by row with NVMe. |
 | **Conversations** | The KV cache is reused between requests, so only new tokens are processed, also when agents rewrite earlier turns or ask side questions (titles, commit messages). Several conversations can be active together: the idle ones move to system RAM and come back when their client resumes. The long conversation is also saved on the SSD after every answer, so after a restart it is read back in seconds instead of being processed again. |
+| **Cluster** | Several PCs with all.llm work as one: after a one-time pairing (a code on the other PC's screen, fingerprint checked by eye), any of them lists the models of all and sends each request to the PC that has that model, streaming included. |
 | **Security** | HTTPS with its own certificate authority, user accounts (PBKDF2 passwords, secure session cookies), per-user API keys, Ollama client keys (ed25519 signatures), signed kernel updates. The IOMMU (AMD-Vi or Intel VT-d) is enabled: devices without a driver cannot do DMA, and the devices all.llm uses see RAM through page tables that keep kernel code read-only and the page tables out of reach (`GET /api/iommu`, mode `protetto`/`passthrough`/`spento` with `POST /api/iommu`). |
 | **Watchdogs** | With 4 or more CPUs one core watches the main loop: if it stops for more than two minutes, the core records where the main CPU is (NMI), saves the report on the SSD and reboots the PC; the next boot shows the report (`GET /api/sistema` → `ultimo_blocco`, `tools/simboli.py` turns it into source lines). A mark on the SSD, rewritten every 30 s, tells at the next boot whether the previous one ended abruptly or why it was rebooted (`avvio_precedente`). A network card that stops receiving or sending is reset by itself (`GET /api/rete`). |
 | **Apps** | Describe an app in the web interface ("a shopping list that suggests recipes") and the loaded model writes it as an HTML page. It runs sandboxed in the browser (no network, cookies or session) and talks to all.llm only through `allm.chat` and `allm.storage` (data saved on the SSD). |
@@ -170,6 +171,23 @@ ollama run <model>
 ```
 
 </details>
+
+### Several PCs (cluster)
+
+PCs with all.llm on the same network can be paired, in the web interface of any of them
+(administrator, "Cluster" section): enter the IP address of the other PC; it shows a code
+and the fingerprint of its certificate authority on its screen. Check that the page shows
+the same fingerprint, then enter the code. From then on the two PCs trust only each other's
+authority and call each other with a key of their own, which gives access to the model APIs
+only.
+
+Every PC then answers for the whole cluster: `/v1/models` and `/api/tags` list the models of
+all of them, and each request goes to the PC that has the model loaded, otherwise to one that
+has it in its archive (the PC that received the request first, then the others). The answer
+comes back as it is produced, streaming included, and a conversation always stays on the
+same PC, where its cache is. If that PC does not answer, the receiving PC serves the request
+itself. So a client configured for one address (for example `allm.local`) reaches every
+model.
 
 ## Secure access
 
@@ -305,6 +323,7 @@ make run        # runs it in QEMU with a window
 make test       # automatic QEMU test: boot, network, APIs, HTTPS, accounts, exceptions, reboot, power off
 make test-llm   # inference engine tests on Linux
 make test-ssd   # QEMU: SSD installation, signed updates, model archive, Secure Boot, VT-d
+make test-cluster  # two QEMU machines: pairing, request routing, fallback, removal
 ```
 
 The GPU programs (`kernel/src/gpu/`) are committed already compiled. Regenerating them
