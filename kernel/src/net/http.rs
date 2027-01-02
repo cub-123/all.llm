@@ -858,11 +858,23 @@ fn handle(
         // Riposo delle GPU: {"secondi": N} (0 = mai), vale subito e resta dopo un riavvio.
         ("POST", "/api/riposo") => {
             let j = crate::json::parse(core::str::from_utf8(body).unwrap_or("")).ok();
+            // "cpu": false/true = riposo della CPU principale spento/acceso (per le misure; non
+            // si salva).
+            let cpu = j.as_ref().and_then(|j| j.get("cpu")).and_then(crate::json::Json::as_bool);
+            if let Some(on) = cpu {
+                crate::riposo::set_cpu_rest(on);
+            }
+            let pref = j.as_ref().and_then(|j| j.get("cpu_pref")).and_then(crate::json::Json::as_bool);
+            if let Some(on) = pref {
+                crate::riposo::set_perf_rest(on);
+            }
+            let cpu = cpu.or(pref);
             match j.as_ref().and_then(|j| j.get("secondi")).and_then(crate::json::Json::as_f64) {
                 Some(s) if (0.0..=86_400.0).contains(&s) => {
                     crate::riposo::choose(s as u64);
                     json_response("200 OK", "{\"ok\":true}")
                 }
+                None if cpu.is_some() => json_response("200 OK", "{\"ok\":true}"),
                 _ => json_response("400 Bad Request", &crate::lingua::error_json("secondi non validi (da 0 a 86400)")),
             }
         }

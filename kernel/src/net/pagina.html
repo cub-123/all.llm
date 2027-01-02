@@ -220,6 +220,7 @@
     <dt data-en="Cores">Core</dt><dd id="core">-</dd>
     <dt data-en="Compute">Calcolo</dt><dd id="gf">-</dd>
     <dt data-en="Memory bandwidth">Banda memoria</dt><dd id="bw">-</dd>
+    <dt data-en="Power (package)">Consumo (pacchetto)</dt><dd id="cpuw">-</dd>
   </dl></section>
   <section><h2><span data-en="Memory">Memoria</span></h2><dl>
     <dt>RAM</dt><dd id="ram">-</dd>
@@ -280,6 +281,10 @@ async function aggiorna() {
     stato = s;
     $('ver').textContent = s.versione; $('up').textContent = dur(s.attivo_da_s);
     $('cpu').textContent = s.cpu;
+    // Energia del pacchetto della CPU (RAPL) e riposo della CPU principale.
+    const ce = s.cpu_energia;
+    if (ce) $('cpuw').textContent = (ce.consumo_w === null ? T('non misurabile', 'not measurable') : DEC(ce.consumo_w.toFixed(1)) + ' W') +
+      (ce.riposo ? T(', CPU principale a riposo il ', ', main CPU at rest ') + ce.riposo_pct + T('% del tempo', '% of the time') : '');
     $('core').textContent = s.cpu_logiche + T(' logiche', ' logical') + (s.core_p + s.core_e ? ' (' + s.core_p + ' P + ' + s.core_e + ' E)' : '') + ', ' + s.simd;
     $('gf').textContent = s.gflops + ' GFLOPS'; $('bw').textContent = s.banda_memoria_gbs + ' GB/s';
     $('ram').textContent = gib(s.ram_byte); $('free').textContent = gib(s.memoria_libera_byte);

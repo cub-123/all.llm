@@ -82,7 +82,25 @@ static mut IDT: [IdtEntry; 256] = [IdtEntry::EMPTY; 256];
 unsafe extern "C" {
     static allm_isr_table: [u64; 32];
     fn allm_isr_unexpected();
+    fn allm_isr_timer();
+    fn allm_isr_spurious();
+    fn allm_isr_external();
 }
+
+/// Vettore del timer dell'APIC locale (attesa a basso consumo, `apic::sleep_us`) e vettore
+/// degli interrupt spuri dell'APIC.
+pub const TIMER_VECTOR: u8 = 0xf0;
+pub const SPURIOUS_VECTOR: u8 = 0xff;
+
+/// Indirizzo del registro EOI dell'APIC locale in modo xAPIC (0 = x2APIC: EOI con l'MSR 0x80b),
+/// per gli stub degli interrupt.
+#[unsafe(no_mangle)]
+pub static mut allm_eoi_addr: u64 = 0;
+/// Interrupt esterni inattesi ricevuti (gli interrupt sono accesi solo durante l'attesa del
+/// timer: un dispositivo o una linea lasciati accesi dal firmware arrivano qui, ricevono l'EOI e
+/// si ignorano).
+#[unsafe(no_mangle)]
+pub static allm_irq_unexpected: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// Carica una GDT con il suo TSS e ricarica i registri di segmento.
 unsafe fn load_gdt_tss(gdt: *mut [u64; 5], tss: *mut Tss) {
@@ -158,8 +176,16 @@ pub unsafe fn init() {
             };
             (*idt)[v] = IdtEntry::new((*table)[v], ist);
         }
+        // Vettori esterni: arrivano solo con gli interrupt accesi, cioè durante l'attesa del
+        // timer (`apic::sleep_us`). Il timer sveglia, gli spuri si ignorano, gli altri si contano.
+        let _ = allm_isr_unexpected as *const ();
         for v in 32..256 {
-            (*idt)[v] = IdtEntry::new(allm_isr_unexpected as *const () as u64, 0);
+            let h = match v as u8 {
+                TIMER_VECTOR => allm_isr_timer as *const () as u64,
+                SPURIOUS_VECTOR => allm_isr_spurious as *const () as u64,
+                _ => allm_isr_external as *const () as u64,
+            };
+            (*idt)[v] = IdtEntry::new(h, 0);
         }
         load_idt();
     }
@@ -318,6 +344,43 @@ allm_isr_unexpected:
     push 0
     push 255
     jmp allm_isr_common
+
+// Timer dell'APIC locale: solo l'EOI (chi aspettava riprende dopo hlt).
+.global allm_isr_timer
+allm_isr_timer:
+    push rax
+    push rcx
+    push rdx
+3:
+    mov rax, [rip + allm_eoi_addr]
+    test rax, rax
+    jz 4f
+    mov dword ptr [rax], 0
+    jmp 5f
+4:
+    mov ecx, 0x80b
+    xor eax, eax
+    xor edx, edx
+    wrmsr
+5:
+    pop rdx
+    pop rcx
+    pop rax
+    iretq
+
+// Interrupt spurio dell'APIC: niente EOI.
+.global allm_isr_spurious
+allm_isr_spurious:
+    iretq
+
+// Altri vettori esterni: conteggio ed EOI.
+.global allm_isr_external
+allm_isr_external:
+    push rax
+    push rcx
+    push rdx
+    lock inc qword ptr [rip + allm_irq_unexpected]
+    jmp 3b
 
 allm_isr_common:
     push rax

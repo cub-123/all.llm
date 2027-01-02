@@ -115,3 +115,111 @@ pub fn request_max() -> &'static str {
     }
     "nessun controllo delle prestazioni disponibile"
 }
+
+// --- Energia del pacchetto (RAPL) ---
+//
+// Contatore dell'energia consumata dal pacchetto della CPU (core, cache, controller della
+// memoria): Intel MSR_PKG_ENERGY_STATUS (0x611, unità in MSR_RAPL_POWER_UNIT 0x606), AMD Zen
+// 0xc001029b (unità in 0xc0010299). Il contatore è a 32 bit e torna a zero: si legge ogni
+// secondo dal ciclo principale (`power_tick`) e si tiene la potenza media dell'ultimo
+// intervallo. Intel non ha un bit di CPUID per RAPL: solo i modelli Core da Sandy Bridge in poi
+// noti (leggere l'MSR su un modello che non lo ha darebbe un'eccezione); niente nelle VM.
+
+const MSR_RAPL_POWER_UNIT: u32 = 0x606;
+const MSR_PKG_ENERGY_STATUS: u32 = 0x611;
+const AMD_RAPL_PWR_UNIT: u32 = 0xc001_0299;
+const AMD_PKG_ENERGY_STAT: u32 = 0xc001_029b;
+
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+
+/// MSR dell'energia (0 = non disponibile) ed esponente dell'unità (1/2^esu joule).
+static ENERGY_MSR: AtomicU32 = AtomicU32::new(0);
+static ENERGY_ESU: AtomicU32 = AtomicU32::new(0);
+/// Ultima lettura: contatore e TSC.
+static LAST_RAW: AtomicU64 = AtomicU64::new(0);
+static LAST_TSC: AtomicU64 = AtomicU64::new(0);
+/// Potenza media dell'ultimo intervallo in mW (u32::MAX = non ancora misurata).
+static PKG_MW: AtomicU32 = AtomicU32::new(u32::MAX);
+
+/// Modelli Intel (famiglia 6) con RAPL del pacchetto: Core e Xeon da Sandy Bridge.
+const INTEL_RAPL_MODELS: &[u32] = &[
+    0x2a, 0x2d, 0x3a, 0x3c, 0x3e, 0x3f, 0x45, 0x46, 0x47, 0x4e, 0x4f, 0x55, 0x56, 0x5e, 0x66, 0x6a, 0x6c, 0x7d, 0x7e, 0x8c,
+    0x8d, 0x8e, 0x8f, 0x97, 0x9a, 0x9e, 0xa5, 0xa6, 0xa7, 0xaa, 0xac, 0xad, 0xae, 0xb7, 0xba, 0xbd, 0xbf, 0xc5, 0xc6, 0xcf,
+];
+
+/// All'avvio (sulla CPU principale): contatore dell'energia del pacchetto, se c'è.
+pub fn rapl_init() -> Option<&'static str> {
+    let r = __cpuid_count(1, 0);
+    if r.ecx & (1 << 31) != 0 {
+        return None;
+    }
+    let (unit, energy, what) = if vendor_intel() {
+        let family = (r.eax >> 8) & 0xf;
+        let model = ((r.eax >> 4) & 0xf) | (((r.eax >> 16) & 0xf) << 4);
+        if family != 6 || !INTEL_RAPL_MODELS.contains(&model) {
+            return None;
+        }
+        (MSR_RAPL_POWER_UNIT, MSR_PKG_ENERGY_STATUS, "RAPL Intel")
+    } else if vendor_amd() {
+        if __cpuid_count(0x8000_0000, 0).eax < 0x8000_0007 || __cpuid_count(0x8000_0007, 0).edx & (1 << 14) == 0 {
+            return None;
+        }
+        (AMD_RAPL_PWR_UNIT, AMD_PKG_ENERGY_STAT, "RAPL AMD")
+    } else {
+        return None;
+    };
+    ENERGY_ESU.store(((rdmsr(unit) >> 8) & 0x1f) as u32, Relaxed);
+    LAST_RAW.store(rdmsr(energy) & 0xffff_ffff, Relaxed);
+    LAST_TSC.store(rdtsc(), Relaxed);
+    ENERGY_MSR.store(energy, Relaxed);
+    Some(what)
+}
+
+/// Dal ciclo principale, una volta al secondo: potenza media dall'ultima lettura.
+pub fn power_tick() {
+    let msr = ENERGY_MSR.load(Relaxed);
+    if msr == 0 {
+        return;
+    }
+    let raw = rdmsr(msr) & 0xffff_ffff;
+    let now = rdtsc();
+    let (prev, t0) = (LAST_RAW.swap(raw, Relaxed), LAST_TSC.swap(now, Relaxed));
+    let delta = raw.wrapping_sub(prev) & 0xffff_ffff;
+    let secs = (now - t0) as f64 / tsc_hz().max(1) as f64;
+    if secs > 0.0 {
+        let joules = delta as f64 / (1u64 << ENERGY_ESU.load(Relaxed)) as f64;
+        PKG_MW.store((joules / secs * 1000.0) as u32, Relaxed);
+    }
+}
+
+/// Potenza del pacchetto della CPU in mW nell'ultimo secondo (None se non misurata).
+pub fn package_mw() -> Option<u32> {
+    Some(PKG_MW.load(Relaxed)).filter(|v| *v != u32::MAX)
+}
+
+// --- Preferenza di prestazioni a riposo ---
+
+const AMD_PSTATE_LIMIT: u32 = 0xc001_0061;
+
+/// Sulla CPU su cui gira: a riposo (`rest`) preferenza equilibrata (Intel HWP: EPP 0x80; AMD
+/// Zen: lo stato P più basso), altrimenti le prestazioni massime come `request_max`. Niente
+/// nelle VM e sulle CPU dove `request_max` non ha toccato niente.
+pub fn set_rest(rest: bool) {
+    if __cpuid_count(1, 0).ecx & (1 << 31) != 0 {
+        return;
+    }
+    if vendor_intel() {
+        if leaf6().0 & (1 << 7) == 0 || rdmsr(IA32_PM_ENABLE) & 1 == 0 {
+            return;
+        }
+        let req = rdmsr(IA32_HWP_REQUEST) & !(0xff << 24);
+        wrmsr(IA32_HWP_REQUEST, req | if rest { 0x80 << 24 } else { 0 });
+    } else if vendor_amd() {
+        let r = __cpuid_count(1, 0);
+        if ((r.eax >> 8) & 0xf) + ((r.eax >> 20) & 0xff) < 0x17 {
+            return;
+        }
+        let max = (rdmsr(AMD_PSTATE_LIMIT) >> 4) & 7;
+        wrmsr(AMD_PSTATE_CTL, if rest { max } else { 0 });
+    }
+}

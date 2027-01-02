@@ -160,7 +160,9 @@ fn wait_kind() -> (u8, &'static str) {
     if l7.ecx & (1 << 5) != 0 {
         return (2, "attesa TPAUSE");
     }
-    (0, "attesa attiva")
+    // Senza MWAITX né TPAUSE (Intel fino a Comet Lake, macchine virtuali): hlt con il timer
+    // dell'APIC locale di questa CPU.
+    (3, "attesa hlt con il timer dell'APIC")
 }
 
 static WAIT_LINE: AtomicU64 = AtomicU64::new(0);
@@ -187,6 +189,7 @@ fn nap(kind: u8, us: u64) {
             let deadline = cpu::rdtsc() + ticks;
             asm!("tpause {c:e}", c = in(reg) 0u32, in("eax") deadline as u32, in("edx") (deadline >> 32) as u32, options(nostack));
         },
+        3 => crate::arch::apic::sleep_us(us),
         _ => cpu::delay_us(us),
     }
 }
@@ -196,6 +199,9 @@ fn run(index: usize) -> ! {
     if kind == 2 {
         // Nessun limite al tempo di TPAUSE (IA32_UMWAIT_CONTROL), C0.2 permesso.
         cpu::wrmsr(0xe1, 0);
+    }
+    if kind == 3 {
+        crate::arch::apic::timer_init();
     }
     loop {
         nap(kind, 500_000);

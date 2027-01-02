@@ -863,9 +863,21 @@ extern "sysv64" fn after_exit_boot_services() -> ! {
     // Sorveglianza: un'altra CPU controlla che questo ciclo vada avanti.
     sorveglianza::start();
     info!("Sorveglianza del sistema: {}", sorveglianza::summary());
+    // Riposo della CPU principale fra un giro e l'altro (timer dell'APIC locale) ed energia del
+    // pacchetto della CPU.
+    let timer = arch::apic::timer_init();
+    let rapl = arch::perf::rapl_init();
+    info!(
+        "Riposo della CPU principale: attese di 1 ms con hlt dopo 50 ms senza rete né lavori ({}); energia del pacchetto: {}",
+        timer,
+        rapl.unwrap_or("non misurabile")
+    );
     loop {
         net::poll();
-        if let Some(job) = net::take_job() {
+        let job = net::take_job();
+        let worked = job.is_some();
+        if let Some(job) = job {
+            riposo::job_starts();
             let (what, limit) = job_kind(&job);
             let _g = sorveglianza::job(what, limit);
             ai::run_job(job);
@@ -893,6 +905,7 @@ extern "sysv64" fn after_exit_boot_services() -> ! {
             iommu::tick();
             iommu::save();
             riposo::save();
+            riposo::cpu_tick();
             accessi::show_pending_code();
             let mut right = format!("attivo da {:02}:{:02}:{:02}", s / 3600, (s / 60) % 60, s % 60);
             if let Some(at) = reboot_at {
@@ -919,6 +932,8 @@ extern "sysv64" fn after_exit_boot_services() -> ! {
             }
             console::with_fb(|fb| fb.set_status(&boot.status_left, &right));
         }
+        // Niente da fare da un po' (niente trame né lavori): la CPU principale riposa 1 ms.
+        riposo::cpu_step(worked);
         core::hint::spin_loop();
     }
 }
