@@ -151,8 +151,8 @@ Legend: ✅ done · 🔨 in progress · ⏳ to do
 - ✅ Cluster of PCs, first step: pairing with a code and a fingerprint check, and routing of
   model requests to the PC that has the model, from any PC of the cluster.
 - ✅ One model split by layers across two PCs of the cluster (residual state over the
-  network; the first PC on CPU and AMD cards, the second on GPU and CPU).
-- ⏳ The NVIDIA GPU of the first PC as the middle stage, more than two PCs for one model, a
+  network; the first PC on CPU and GPU, AMD or NVIDIA, the second on GPU and CPU).
+- ⏳ More than two PCs for one model, AMD and NVIDIA together on the first PC, a
   persistent connection between the PCs (today about 15 ms per token for a new HTTPS
   connection and the logits), split models in several files and Qwen4.
 

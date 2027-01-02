@@ -151,9 +151,15 @@ tentativi di avvio.
   pianificatori NVIDIA e AMD), la sua CPU gli strati fra il confine e la GPU, con la cache KV
   solo per quelli (`State::with_range`, `Model::forward_layers_in`, `forward_batch_range`:
   gli stessi conti del modello intero, logit identici al bit, una prova automatica controlla
-  ogni confine). Il primo PC calcola gli strati prima del confine sulla CPU e sulle sue schede
-  AMD come tappa in mezzo (stato lasciato nella RAM di sistema, anche a blocchi:
-  `batch_states`), poi manda all'altro PC gli stati residui di ogni token o blocco
+  ogni confine). Il primo PC calcola gli strati prima del confine sulla CPU e sulla sua GPU
+  come tappa in mezzo (`ai::Mid`): schede AMD con lo stato lasciato nella RAM di sistema (anche
+  a blocchi: `batch_states`), oppure la GPU NVIDIA con una lista di lanci senza l'uscita
+  (`nvidia_llm::load_range`: l'ultimo lancio somma il residuo dell'ultimo strato, il copy engine
+  porta lo stato di un token o del blocco nella RAM di sistema; `forward_state`,
+  `batch_states`). Con una GPU NVIDIA il confine lo sceglie il primo PC: quanti più strati
+  entrano dal primo (`mid_layers`, con il contesto che sceglierà l'altro PC). Al caricamento
+  controlla lo stato della NVIDIA al confine con la CPU per un token. Poi manda all'altro PC
+  gli stati residui di ogni token o blocco
   (`POST /api/cluster/parte/passo`, f32 in binario) e riceve i logit dell'ultimo token. Le
   chiamate partono dal ciclo principale e fanno girare la rete finché arriva la risposta
   (`cluster::call`). Finché tiene una parte l'altro PC rifiuta le altre richieste e lo

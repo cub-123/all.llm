@@ -144,8 +144,14 @@ leads to an automatic reboot after 30 s, and slot A has a boot-attempt counter.
   planners), its CPU the layers between the border and the GPU, with a KV cache for those
   only (`State::with_range`, `Model::forward_layers_in`, `forward_batch_range`: the same
   operations as the whole model, identical logits bit for bit, a unit test checks every
-  border). The first PC computes the layers before the border on the CPU and on its AMD cards
-  as the middle stage (state left in system RAM, blocks included: `batch_states`), then sends
+  border). The first PC computes the layers before the border on the CPU and on its GPU as the
+  middle stage (`ai::Mid`): AMD cards with the state left in system RAM (blocks included:
+  `batch_states`), or the NVIDIA GPU with a list of launches without the output
+  (`nvidia_llm::load_range`: the last launch adds the residual of the last layer, the copy
+  engine brings the state of one token or of the block into system RAM; `forward_state`,
+  `batch_states`). With an NVIDIA GPU the first PC sets the border itself: as many layers as
+  fit from the first one (`mid_layers`, with the context the other PC will choose). At load
+  time it checks the NVIDIA state at the border against the CPU for one token. Then it sends
   the residual states of each token or block to the other PC
   (`POST /api/cluster/parte/passo`, f32 in binary) and gets the logits of the last token back.
   The calls leave from the main loop and spin the network until the answer arrives

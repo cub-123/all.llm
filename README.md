@@ -191,13 +191,23 @@ model.
 
 A model can also be split by layers across two PCs of the cluster that have the same file
 ("split with" next to the context when loading, or `"cluster": "<PC>"` in
-`POST /api/carica`): the other PC takes the last layers that fit in its GPU and the output,
-this PC the layers before, on its AMD cards if it has them, otherwise on the CPU. Only the
-residual state of each token travels between the two (20-30 KB). qwen3:32b split between the
-two RX 580 of one PC (layers 0-39) and the RTX 4090 of the other (40-63): 8.4 tokens/s
-instead of 3.2 on the RX 580 PC alone; with the RTX 4090 taking layers 1-63, 25 tokens/s and
-2174 prompt tokens in 7.9 s. The NVIDIA GPU of the first PC is not used yet as the middle
-stage, so the PC with an NVIDIA card should be the second one.
+`POST /api/carica`, with `"primo": N` to choose the border): this PC computes the first
+layers, on its GPU and then on the CPU if they do not all fit, the other PC the rest and the
+output. If this PC has an NVIDIA GPU, it takes as many layers as fit from the first one;
+otherwise the other PC takes the last layers that fit in its GPU. Only the residual state of
+each token travels between the two (20-30 KB). qwen3:32b on the two test PCs (same answer,
+token for token, as the RTX 4090 alone):
+
+| Split | Generation | Prompt |
+|---|---|---|
+| RX 580 PC alone (layers 0-20 on the CPU) | 3.2 tokens/s | 1962 tokens in 102 s |
+| RX 580 layers 0-39, RTX 4090 40-63 | 8.4 tokens/s | 1962 tokens in 34 s |
+| RTX 4090 layers 0-39, RX 580 40-63 | 11.1 tokens/s | 1700 tokens in 20.3 s |
+| automatic from the RX 580 PC: RTX 4090 layers 1-63 | 25 tokens/s | 2174 tokens in 7.9 s |
+| automatic from the RTX 4090 PC: RTX 4090 layers 0-62 | 23.5 tokens/s | 1700 tokens in 6.3 s |
+
+The split is meant for models that do not fit in one PC: a model that fits in one GPU is
+faster there (qwen3:32b on the RTX 4090 alone: 39 tokens/s).
 
 ## Secure access
 

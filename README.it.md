@@ -191,13 +191,23 @@ raggiunge tutti i modelli.
 
 Un modello si può anche dividere a strati fra due PC del cluster che hanno lo stesso file
 («dividi con» accanto al contesto al caricamento, oppure `"cluster": "<PC>"` in
-`POST /api/carica`): l'altro PC prende gli ultimi strati che entrano nella sua GPU e
-l'uscita, questo PC gli strati prima, sulle sue schede AMD se ci sono, altrimenti sulla CPU.
-Fra i due viaggia solo lo stato residuo di ogni token (20-30 KB). qwen3:32b diviso fra le due
-RX 580 di un PC (strati 0-39) e la RTX 4090 dell'altro (40-63): 8,4 token/s invece di 3,2 sul
-solo PC con le RX 580; con la RTX 4090 che prende gli strati 1-63, 25 token/s e 2174 token di
-domanda in 7,9 s. La GPU NVIDIA del primo PC non fa ancora da tappa in mezzo: il PC con la
-scheda NVIDIA conviene che sia il secondo.
+`POST /api/carica`, con `"primo": N` per scegliere il confine): questo PC calcola i primi
+strati, sulla sua GPU e poi sulla CPU se non entrano tutti, l'altro PC il resto e l'uscita. Se
+questo PC ha una GPU NVIDIA, lei prende dal primo strato quanti più strati entrano;
+altrimenti l'altro PC prende gli ultimi strati che entrano nella sua GPU. Fra i due viaggia
+solo lo stato residuo di ogni token (20-30 KB). qwen3:32b sui due PC di prova (stessa
+risposta, token per token, della sola RTX 4090):
+
+| Divisione | Generazione | Domanda |
+|---|---|---|
+| solo PC con le RX 580 (strati 0-20 sulla CPU) | 3,2 token/s | 1962 token in 102 s |
+| RX 580 strati 0-39, RTX 4090 40-63 | 8,4 token/s | 1962 token in 34 s |
+| RTX 4090 strati 0-39, RX 580 40-63 | 11,1 token/s | 1700 token in 20,3 s |
+| automatica dal PC con le RX 580: RTX 4090 strati 1-63 | 25 token/s | 2174 token in 7,9 s |
+| automatica dal PC con la RTX 4090: RTX 4090 strati 0-62 | 23,5 token/s | 1700 token in 6,3 s |
+
+La divisione serve per i modelli che non entrano in un solo PC: un modello che entra in una
+GPU va più veloce lì (qwen3:32b sulla sola RTX 4090: 39 token/s).
 
 ## Accesso sicuro
 

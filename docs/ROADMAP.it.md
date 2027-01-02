@@ -156,8 +156,8 @@ Legenda: ✅ fatto · 🔨 in corso · ⏳ da fare
 - ✅ Cluster di PC, primo passo: abbinamento con un codice e il controllo dell'impronta, e
   smistamento delle richieste dei modelli al PC che ha il modello, da qualsiasi PC del cluster.
 - ✅ Un modello diviso per strati fra due PC del cluster (stato residuo attraverso la rete; il
-  primo PC su CPU e schede AMD, il secondo su GPU e CPU).
-- ⏳ La GPU NVIDIA del primo PC come tappa in mezzo, più di due PC per un modello, una
+  primo PC su CPU e GPU, AMD o NVIDIA, il secondo su GPU e CPU).
+- ⏳ Più di due PC per un modello, AMD e NVIDIA insieme sul primo PC, una
   connessione fissa fra i PC (oggi circa 15 ms per token fra una connessione HTTPS nuova e i
   logit), modelli divisi in più file e Qwen4.
 
