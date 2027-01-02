@@ -170,8 +170,11 @@ tentativi di avvio.
   che ha tutto il file; il primo PC e l'ultimo hanno almeno uno strato, i PC rimasti senza
   strati vengono liberati. Ogni altro PC carica poi `first..end`
   (`POST /api/cluster/parte/carica`): legge dall'SSD solo quegli strati
-  (`model::skip_ranges_for`, `ai_file::read_model_range`: una parte con 27 strati di un
-  modello da 70B legge 12,9 GiB su 39,6), le sue GPU prendono gli ultimi strati dell'intervallo
+  (`model::skip_ranges_keep`, `ai_file::read_model_range`: una parte con 27 strati di un
+  modello da 70B legge 12,9 GiB su 39,6; un modello diviso in più file si legge pezzo per
+  pezzo, con il numero di strati dal primo pezzo e l'uscita legata decisa dalle intestazioni di
+  tutti i pezzi, e l'altro PC deve avere ogni pezzo con lo stesso SHA-256, annunciato in
+  `pezzi` da `GET /api/cluster/nodo`), le sue GPU prendono gli ultimi strati dell'intervallo
   che entrano, mai prima di `first` (`MIN_FIRST` dei pianificatori), schede AMD prima della
   NVIDIA come nel modello misto, la sua CPU gli strati fra `first` e le GPU con la cache KV
   solo per quelli (`State::with_range`, `Model::forward_layers_in`, `forward_batch_range`: gli

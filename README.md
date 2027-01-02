@@ -365,7 +365,8 @@ make run        # runs it in QEMU with a window
 make test       # automatic QEMU test: boot, network, APIs, HTTPS, accounts, exceptions, reboot, power off
 make test-llm   # inference engine tests on Linux
 make test-ssd   # QEMU: SSD installation, signed updates, model archive, Secure Boot, VT-d
-make test-cluster  # two QEMU machines: pairing, request routing, fallback, removal
+make test-cluster  # QEMU machines: pairing, request routing, fallback, removal, a model split
+                   # across two and three machines (also in several files: tools/gguf-dividi.py)
 ```
 
 The GPU programs (`kernel/src/gpu/`) are committed already compiled. Regenerating them

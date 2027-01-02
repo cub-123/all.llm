@@ -366,7 +366,8 @@ make run        # avvia in QEMU con una finestra
 make test       # prova automatica in QEMU: avvio, rete, API, HTTPS, account, eccezioni, riavvio, spegnimento
 make test-llm   # prove del motore di inferenza su Linux
 make test-ssd   # QEMU: installazione sull'SSD, aggiornamenti firmati, archivio dei modelli, Secure Boot, VT-d
-make test-cluster  # due macchine QEMU: abbinamento, smistamento delle richieste, ripiego, rimozione
+make test-cluster  # macchine QEMU: abbinamento, smistamento delle richieste, ripiego, rimozione,
+                   # un modello diviso fra due e tre macchine (anche in più file: tools/gguf-dividi.py)
 ```
 
 I programmi per la GPU (`kernel/src/gpu/`) sono già compilati nel repository. Per

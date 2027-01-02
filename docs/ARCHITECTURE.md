@@ -163,8 +163,11 @@ leads to an automatic reboot after 30 s, and slot A has a boot-attempt counter.
   CPU of the first PC, which holds the whole file; the first PC and the last one get at least
   one layer, PCs left without layers are released. Each other PC then loads `first..end`
   (`POST /api/cluster/parte/carica`): it reads from the SSD only those layers
-  (`model::skip_ranges_for`, `ai_file::read_model_range`: a part with 27 layers of a 70B model
-  reads 12.9 GiB of 39.6), its GPUs take the last layers of the range that fit, never before
+  (`model::skip_ranges_keep`, `ai_file::read_model_range`: a part with 27 layers of a 70B model
+  reads 12.9 GiB of 39.6; a model split in several files is read piece by piece, with the
+  number of layers from the first piece and the tied output decided from the headers of all
+  pieces, and the other PC must have every piece with the same SHA-256, announced in `pezzi`
+  by `GET /api/cluster/nodo`), its GPUs take the last layers of the range that fit, never before
   `first` (`MIN_FIRST` of the planners), AMD cards before the NVIDIA as in the mixed model, its
   CPU the layers between `first` and the GPUs with a KV cache for those only
   (`State::with_range`, `Model::forward_layers_in`, `forward_batch_range`: the same operations

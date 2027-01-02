@@ -158,10 +158,11 @@ Legenda: ✅ fatto · 🔨 in corso · ⏳ da fare
 - ✅ Un modello diviso per strati fra più PC del cluster (stato residuo attraverso la rete):
   confini secondo le GPU di ogni PC (prima le NVIDIA, poi le AMD, il resto alla CPU del primo
   PC), ogni PC legge dal suo SSD solo i suoi strati, AMD e NVIDIA insieme nello stesso PC.
-  Llama 3.3 70B su tre PC (RTX 4090, RX 580, RTX 5080 del portatile): 8,6 token/s.
+  Anche i modelli divisi in più file (come Hugging Face tiene quelli oltre 50 GB). Llama 3.3
+  70B su tre PC (RTX 4090, RX 580, RTX 5080 del portatile): 8,6 token/s.
 - ⏳ Una connessione fissa fra i PC (oggi circa 15 ms per passaggio per una connessione HTTPS
   nuova), le parti degli altri PC caricate in parallelo, anche il primo PC che legge solo i
-  suoi strati, modelli divisi in più file e Qwen4. AMD e NVIDIA nello stesso PC non sono
+  suoi strati (oggi gli serve la RAM per tutto il file), e Qwen4. AMD e NVIDIA nello stesso PC non sono
   ancora provate sull'hardware (nessun PC di prova le ha insieme adesso).
 
 ## Fase 8 — App scritte dall'AI ✅

@@ -153,10 +153,11 @@ Legend: ✅ done · 🔨 in progress · ⏳ to do
 - ✅ One model split by layers across several PCs of the cluster (residual state over the
   network): borders from the GPU capacity of every PC (NVIDIA first, then AMD, the rest on the
   CPU of the first PC), each PC reads from its SSD only its layers, AMD and NVIDIA together
-  in the same PC. Llama 3.3 70B on three PCs (RTX 4090, RX 580, laptop RTX 5080): 8.6 tokens/s.
+  in the same PC, models split in several files (as Hugging Face stores those over 50 GB).
+  Llama 3.3 70B on three PCs (RTX 4090, RX 580, laptop RTX 5080): 8.6 tokens/s.
 - ⏳ A persistent connection between the PCs (today about 15 ms per hop for a new HTTPS
   connection), the parts of the other PCs loaded in parallel, the first PC reading only its
-  layers too, split models in several files and Qwen4. AMD and NVIDIA in the same PC are
+  layers too (today it needs RAM for the whole file), and Qwen4. AMD and NVIDIA in the same PC are
   not yet tested on hardware (no test PC has both right now).
 
 ## Phase 8 — Apps written by the AI ✅
