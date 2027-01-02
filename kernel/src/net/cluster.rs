@@ -400,11 +400,21 @@ pub fn new_code() -> Result<(), &'static str> {
     let r = u64::from_le_bytes(random::<8>()) % 100_000_000;
     let code = format!("{:04}-{:04}", r / 10_000, r % 10_000);
     let fp = super::certificati::fingerprint().ok_or("autorità di questo PC non ancora pronta")?;
-    crate::console::local_only(&format!(
+    let text = format!(
         "\n  \x1b[1;93mAbbinamento al cluster chiesto da un altro PC.\x1b[0m Codice \x1b[1;97m{}\x1b[0m (vale 10 minuti);\n  \
          nella pagina dell'altro PC l'impronta di questo PC deve essere {}\n\n",
         code, fp
-    ));
+    );
+    // Con l'accesso configurato il codice si vede solo sullo schermo di questo PC (lo legge
+    // chi lo amministra). Con l'accesso aperto chiunque nella rete può già fare tutto: va
+    // anche nel registro e nella console di rete (PC senza schermo a portata, come un PC di
+    // prova avviato dalla rete).
+    if crate::accessi::configured() {
+        crate::console::local_only(&text);
+    } else {
+        // Dal gestore HTTP niente stampe (ha la rete in mano): lo stampa `save_pending`.
+        note(String::from(text.trim()));
+    }
     *CODE.lock() = Some((code, 0, crate::sysinfo::uptime_s() + CODE_TTL_S));
     Ok(())
 }

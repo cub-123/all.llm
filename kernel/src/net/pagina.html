@@ -200,7 +200,7 @@
     </select></label>
     <label style="margin-left:14px" title="Senza il modulo visivo il modello non legge le immagini, ma la sua memoria sulla GPU va al contesto (Muse-Glimmer sulla RTX 4090: 1048576 token, con il modulo visivo 817408)" data-en-title="Without the vision module the model cannot read images, but its GPU memory goes to the context (Muse-Glimmer on the RTX 4090: 1048576 tokens, 817408 with the vision module)">
       <input type="checkbox" id="vis" style="flex:none" checked> <span data-en="read images (vision module)">leggi le immagini (modulo visivo)</span></label>
-    <label id="splitl" style="margin-left:14px" hidden title="Il modello diviso a strati con un altro PC del cluster, che deve avere lo stesso file: questo PC calcola i primi strati, l&#39;altro il resto e l&#39;uscita" data-en-title="The model split by layers with another PC of the cluster, which must have the same file: this PC computes the first layers, the other one the rest and the output"><span data-en="split with:">dividi con:</span> <select id="split"><option value="" data-en="no one">nessuno</option></select></label></p>
+    <span id="splitl" style="margin-left:14px" hidden title="Il modello diviso a strati con altri PC del cluster, che devono avere lo stesso file: questo PC calcola i primi strati, gli altri il resto nell&#39;ordine dell&#39;elenco, l&#39;ultimo anche l&#39;uscita" data-en-title="The model split by layers with other PCs of the cluster, which must have the same file: this PC computes the first layers, the others the rest in the order of the list, the last one also the output"><span data-en="split with:">dividi con:</span> <span id="split"></span></span></p>
     <table id="files"><tr><td class="dim" data-en="no files">nessun file</td></tr></table>
     <p><small data-en-html="Compatibility: format and architecture supported by the engine, free memory, and speed estimated from the memory bandwidth (on the GPU when it is ready, otherwise on the CPU).&lt;br&gt;API for other programs: OpenAI &lt;code id=&quot;ep1&quot;&gt;http://…/v1&lt;/code&gt; &amp;middot; Ollama &lt;code id=&quot;ep2&quot;&gt;http://…:11434&lt;/code&gt;">Compatibilità: formato e architettura supportati dal motore, memoria libera e velocità stimata dalla banda della memoria (sulla GPU se pronta, altrimenti sulla CPU).<br>
     API per altri programmi: OpenAI <code id="ep1">http://…/v1</code> &middot; Ollama <code id="ep2">http://…:11434</code></small></p>
@@ -378,7 +378,8 @@ async function carica(nome) {
   if (!nome) return;
   caricando = nome; caricandoDa = Date.now(); visToccata = false;
   const req = {file: nome, contesto: +$('ctx').value, immagini: $('vis').checked};
-  if ($('split').value) req.cluster = $('split').value;
+  const pcs = [...$('split').querySelectorAll('input:checked')].map(i => i.value);
+  if (pcs.length) req.cluster = pcs;
   await fetch('/api/carica', {method:'POST', body: JSON.stringify(req)});
   $('mod').textContent = T('caricamento di ', 'loading ') + nome + '…';
   mselKey = '';
@@ -976,8 +977,9 @@ async function cluster() {
   let j; try { const r = await fetch('/api/cluster'); if (!r.ok) return; j = await r.json(); } catch (e) { return; }
   $('clustato').textContent = T('questo PC: ', 'this PC: ') + j.nome;
   // Scelta "dividi con" al caricamento: i PC raggiungibili e liberi.
-  const liberi = j.nodi.filter(n => n.raggiungibile && !n.parte).map(n => n.nome), sel = $('split'), prima = sel.value;
-  sel.innerHTML = '<option value="">' + T('nessuno', 'no one') + '</option>' + liberi.map(n => '<option' + (n == prima ? ' selected' : '') + '>' + esc(n) + '</option>').join('');
+  const liberi = j.nodi.filter(n => n.raggiungibile && !n.parte).map(n => n.nome), box = $('split');
+  const prima = new Set([...box.querySelectorAll('input:checked')].map(i => i.value));
+  box.innerHTML = liberi.map(n => '<label style="margin-right:8px"><input type="checkbox" style="flex:none" value="' + esc(n) + '"' + (prima.has(n) ? ' checked' : '') + '> ' + esc(n) + '</label>').join('');
   $('splitl').hidden = !liberi.length;
   $('clun').innerHTML = j.nodi.length ? j.nodi.map(n => {
     const stato = n.raggiungibile ? '<span class="ok">' + T('raggiungibile', 'reachable') + '</span>' :

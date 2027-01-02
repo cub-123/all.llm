@@ -90,8 +90,20 @@ fn vram_size(t: &Tensor) -> u64 {
         GgmlType::Q4K => n / 256 * 144,
         GgmlType::Q6K => n / 256 * 224 + extra,
         GgmlType::F16 if t.cols % 8 == 0 => n * 2 + extra,
+        // Gli altri formati che la CPU conosce vanno nella VRAM come copia in Q8_0
+        // (`Uploader::matrix`).
+        ty if via_q8(ty) && t.cols % 32 == 0 => {
+            let (p, s) = row_pad(GgmlType::Q8_0);
+            n + n / 8 + t.rows as u64 * (p + s) as u64
+        }
         _ => 0,
     }
+}
+
+/// Formati senza programmi sulla GPU AMD che si caricano come copia in Q8_0 (Q5_K, che i file
+/// Q4_K_M usano per attn_v in metà degli strati, Q2_K, Q3_K, IQ4_XS, ...).
+fn via_q8(ty: GgmlType) -> bool {
+    !matches!(ty, GgmlType::Q8_0 | GgmlType::Q4K | GgmlType::Q6K | GgmlType::F16 | GgmlType::F32 | GgmlType::BF16) && allm_llm::quant::supported(ty)
 }
 
 pub struct GpuModel {
@@ -360,6 +372,10 @@ impl Uploader<'_> {
             GgmlType::Q4K => self.raw(alloc, t, Kind::Q4K),
             GgmlType::F16 if t.cols % 8 == 0 => self.f16(alloc, t),
             GgmlType::Q6K => self.q6k(alloc, t),
+            ty if via_q8(ty) && t.cols % 32 == 0 => {
+                let copy = t.to_q8_0();
+                self.q8(alloc, &Tensor { ty: GgmlType::Q8_0, rows: t.rows, cols: t.cols, data: &copy })
+            }
             other => Err(format!("formato {:?} non ancora supportato sulla GPU (Q8_0, Q4_K, Q6_K, F16)", other)),
         }
     }
@@ -645,7 +661,7 @@ fn plan(m: &Model, ctx: usize, exact: bool, cards: &[(usize, u64)]) -> Result<Pl
     let c = &m.cfg;
     let ws = block_ws(m);
     let n = c.n_layer;
-    let tied = m.output.data.as_ptr() == m.tok_embd.data.as_ptr();
+    let tied = m.tied;
     let out_w = vram_size(&m.output);
     if out_w == 0 {
         return Err(format!("formato {:?} dell'uscita non ancora supportato sulla GPU (Q8_0, Q4_K, Q6_K)", m.output.ty));
@@ -711,7 +727,7 @@ pub fn load(m: &Model, ctx: usize, exact: bool) -> Result<GpuModel, String> {
 /// nelle schede AMD pronte, gli ultimi possibili. Alla fine lo stato residuo resta nella RAM
 /// di sistema (`forward_state`). Embedding sulla prima scheda se entrano tutti gli strati da
 /// 0, altrimenti la CPU fa embedding e primi strati.
-pub fn load_layers(m: &Model, ctx: usize, end: usize, batch: bool) -> Result<GpuModel, String> {
+pub fn load_layers(m: &Model, ctx: usize, end: usize, batch: bool, min_first: usize) -> Result<GpuModel, String> {
     let t0 = crate::arch::cpu::rdtsc();
     check_dims(m)?;
     let cards = cards_ready()?;
@@ -720,10 +736,13 @@ pub fn load_layers(m: &Model, ctx: usize, end: usize, batch: bool) -> Result<Gpu
     let (kv_dim, hd) = ((c.n_head_kv * c.head_dim) as u64, c.head_dim as u64);
     let ctx = ctx / 256 * 256;
     let embd = vram_size(&m.tok_embd);
-    let with_embed = if embd > 0 { assign(&cards, &layers, ctx as u64, kv_dim, hd, 0, Some(embd), end, 0) } else { None };
+    // Buffer della domanda a blocchi solo se serve; al massimo gli strati da `min_first`.
+    let ws = if batch { block_ws(m) } else { 0 };
+    let span = end - min_first.min(end);
+    let with_embed = if embd > 0 && min_first == 0 { assign(&cards, &layers, ctx as u64, kv_dim, hd, 0, Some(embd), span, ws) } else { None };
     let mut p = match with_embed {
         Some((0, parts)) => Plan { ctx, cpu_embed: false, parts },
-        _ => match assign(&cards, &layers, ctx as u64, kv_dim, hd, 0, None, end, 0) {
+        _ => match assign(&cards, &layers, ctx as u64, kv_dim, hd, 0, None, span, ws) {
             Some((first, parts)) if first < end => Plan { ctx, cpu_embed: true, parts },
             _ => return Err(String::from("nessuno strato entra nelle schede AMD")),
         },
@@ -737,6 +756,38 @@ pub fn load_layers(m: &Model, ctx: usize, end: usize, batch: bool) -> Result<Gpu
     // Con la NVIDIA dopo, la domanda va un token alla volta (niente blocchi qui); con un altro
     // PC del cluster dopo, a blocchi (gli stati del blocco restano in `sys_xb`: `batch_states`).
     load_plan(m, p, false, t0, if batch { Ok(()) } else { Err(String::from("modello diviso con la GPU NVIDIA")) })
+}
+
+/// Strati che le schede AMD pronte prenderebbero finendo allo strato `end` escluso (con
+/// l'uscita se `end` = n_layer), non prima di `min_first` (con 0 anche l'embedding), con il
+/// contesto `ctx`: conti del piano senza caricare niente (divisione fra i PC del cluster).
+pub fn capacity(m: &Model, ctx: usize, end: usize, min_first: usize) -> usize {
+    if check_dims(m).is_err() {
+        return 0;
+    }
+    let Ok(cards) = cards_ready() else { return 0 };
+    let c = &m.cfg;
+    let n = c.n_layer;
+    let end = end.min(n);
+    let (kv_dim, hd) = ((c.n_head_kv * c.head_dim) as u64, c.head_dim as u64);
+    let ctx = (ctx / 256 * 256) as u64;
+    let ws = block_ws(m);
+    let span = end - min_first.min(end);
+    let layers: Vec<Option<u64>> = m.layers[..end].iter().map(layer_size).collect();
+    let out_w = if end == n { vram_size(&m.output) } else { 0 };
+    if end == n && out_w == 0 {
+        return 0;
+    }
+    let embd = vram_size(&m.tok_embd);
+    if min_first == 0 && embd > 0 {
+        if let Some((0, _)) = assign(&cards, &layers, ctx, kv_dim, hd, out_w, Some(embd), span, ws) {
+            return end;
+        }
+    }
+    match assign(&cards, &layers, ctx, kv_dim, hd, out_w, None, span, ws) {
+        Some((first, _)) => end - first.min(end),
+        None => 0,
+    }
 }
 
 fn check_dims(m: &Model) -> Result<(), String> {
@@ -953,7 +1004,7 @@ fn build(
     // Uscita solo sull'ultima scheda.
     let output = match (out, tok) {
         (Out::State(_), _) => None,
-        (Out::Logits(_), Some(tk)) if m.output.data.as_ptr() == m.tok_embd.data.as_ptr() => Some(tk),
+        (Out::Logits(_), Some(tk)) if m.tied => Some(tk),
         (Out::Logits(_), _) => Some(up.matrix(alloc, &m.output)?),
     };
     let out_norm = if output.is_some() { vec_f32(alloc, &mut up, &m.out_norm)? } else { 0 };
@@ -1317,6 +1368,11 @@ impl GpuModel {
     /// Stati residui dei primi `n` token dell'ultimo blocco calcolato con `forward_batch_x` o
     /// `forward_batch` senza logit (modello senza uscita: tappa in mezzo di un modello diviso
     /// fra i PC del cluster), un token dopo l'altro.
+    /// Valori dello stato residuo di un token.
+    pub fn n_embd(&self) -> usize {
+        self.n_embd
+    }
+
     pub fn batch_states(&self, n: usize) -> Vec<f32> {
         let e = self.n_embd;
         let mut out = alloc::vec![0.0f32; n * e];

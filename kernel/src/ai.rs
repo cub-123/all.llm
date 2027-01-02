@@ -40,11 +40,11 @@ pub fn set_cpu_only(on: bool) {
     CPU_ONLY.store(on, Ordering::Relaxed);
 }
 
-/// Prossimo caricamento diviso con un altro PC del cluster: nome del PC e confine chiesto
-/// (altrimenti lo sceglie lui: dove comincia la sua GPU).
-static CLUSTER_SPLIT: Mutex<Option<(String, Option<usize>)>> = Mutex::new(None);
+/// Prossimo caricamento diviso con altri PC del cluster: PC nell'ordine del calcolo e
+/// confini chiesti (altrimenti li sceglie questo PC secondo le GPU di tutti).
+static CLUSTER_SPLIT: Mutex<Option<SplitReq>> = Mutex::new(None);
 
-pub fn set_cluster_split(s: Option<(String, Option<usize>)>) {
+pub fn set_cluster_split(s: Option<SplitReq>) {
     *CLUSTER_SPLIT.lock() = s;
 }
 
@@ -58,17 +58,15 @@ pub fn part_tick() {
     parte::tick();
 }
 
-/// Modello diviso con un altro PC: lo avvisa che la sua parte non serve più (prima di
+/// Modello diviso con altri PC: li avvisa che la loro parte non serve più (prima di
 /// togliere o cambiare il modello).
 fn release_remote() {
-    let peer = ENGINE.lock().as_ref().and_then(|e| match &e.gpu {
-        Some(Gpu::Remote(r)) => Some(r.peer.clone()),
-        _ => None,
+    let peers: Vec<String> = ENGINE.lock().as_ref().map_or(Vec::new(), |e| match &e.gpu {
+        Some(Gpu::Remote(r)) => r.hops.iter().map(|h| h.peer.clone()).collect(),
+        _ => Vec::new(),
     });
-    if let Some(p) = peer {
-        if let Err(e) = net::cluster::call(&p, "/api/cluster/parte/togli", Vec::new(), 20) {
-            crate::warn!("Cluster: il PC {} non ha tolto la sua parte del modello: {}", p, e);
-        }
+    for p in peers {
+        peer_release(&p);
     }
 }
 pub use file::progress_json as load_progress_json;
@@ -250,79 +248,115 @@ enum Gpu {
 }
 
 /// GPU di questo PC per gli strati subito prima del confine di un modello diviso fra i PC
-/// (tappa in mezzo: niente uscita, restituisce lo stato residuo).
-enum Mid {
-    Amd(crate::amdgpu::llm::GpuModel),
-    Nv(crate::nvidia::NvModel),
+/// (tappa in mezzo: niente uscita, restituisce lo stato residuo): schede AMD, poi la NVIDIA
+/// (come `Gpu::Mixed`), una delle due o tutte e due.
+pub(crate) struct Mid {
+    amd: Option<crate::amdgpu::llm::GpuModel>,
+    nv: Option<crate::nvidia::NvModel>,
 }
 
 impl Mid {
     fn first_layer(&self) -> usize {
-        match self {
-            Mid::Amd(a) => a.first_layer,
-            Mid::Nv(n) => n.first_layer,
+        match (&self.amd, &self.nv) {
+            (Some(a), _) => a.first_layer,
+            (None, Some(n)) => n.first_layer,
+            (None, None) => 0,
         }
     }
     fn cpu_embed(&self) -> bool {
-        match self {
-            Mid::Amd(a) => a.cpu_embed,
-            Mid::Nv(n) => n.cpu_embed,
+        match (&self.amd, &self.nv) {
+            (Some(a), _) => a.cpu_embed,
+            (None, Some(n)) => n.cpu_embed,
+            (None, None) => true,
         }
     }
     fn vram_bytes(&self) -> u64 {
-        match self {
-            Mid::Amd(a) => a.vram_bytes,
-            Mid::Nv(n) => n.vram_bytes,
-        }
+        self.amd.as_ref().map_or(0, |a| a.vram_bytes) + self.nv.as_ref().map_or(0, |n| n.vram_bytes)
     }
     fn upload_ms(&self) -> u64 {
-        match self {
-            Mid::Amd(a) => a.upload_ms,
-            Mid::Nv(n) => n.upload_ms,
-        }
+        self.amd.as_ref().map_or(0, |a| a.upload_ms) + self.nv.as_ref().map_or(0, |n| n.upload_ms)
     }
     fn dispatches(&self) -> usize {
-        match self {
-            Mid::Amd(a) => a.dispatches,
-            Mid::Nv(n) => n.dispatches,
-        }
+        self.amd.as_ref().map_or(0, |a| a.dispatches) + self.nv.as_ref().map_or(0, |n| n.dispatches)
     }
     fn batch_note(&self) -> String {
-        match self {
-            Mid::Amd(a) => a.batch_note.clone(),
-            Mid::Nv(n) => n.batch_note.clone(),
-        }
+        let a = self.amd.as_ref().map_or(String::new(), |a| a.batch_note.clone());
+        if a.is_empty() { self.nv.as_ref().map_or(String::new(), |n| n.batch_note.clone()) } else { a }
     }
+    /// Token per blocco (0 se una delle GPU non ha la domanda a blocchi).
     fn batch_size(&self) -> usize {
-        match self {
-            Mid::Amd(a) => a.batch_size(),
-            Mid::Nv(n) => n.batch_size(),
-        }
+        let a = self.amd.as_ref().map_or(usize::MAX, |a| a.batch_size());
+        let n = self.nv.as_ref().map_or(usize::MAX, |n| n.batch_size());
+        let b = a.min(n);
+        if b == usize::MAX { 0 } else { b }
     }
     /// Nome per il registro e la pagina.
     fn name(&self) -> String {
-        match self {
-            Mid::Amd(a) if a.cards() > 1 => format!("AMD ({} schede)", a.cards()),
-            Mid::Amd(_) => String::from("AMD"),
-            Mid::Nv(_) => String::from("NVIDIA"),
+        let amd = self.amd.as_ref().map(|a| if a.cards() > 1 { format!("AMD ({} schede)", a.cards()) } else { String::from("AMD") });
+        match (amd, &self.nv) {
+            (Some(a), Some(_)) => format!("{} e NVIDIA", a),
+            (Some(a), None) => a,
+            (None, Some(_)) => String::from("NVIDIA"),
+            (None, None) => String::from("CPU"),
         }
     }
-    /// Strati sulla GPU (per il registro).
+    /// Strati sulle GPU (per il registro).
     fn split_text(&self) -> String {
-        match self {
-            Mid::Amd(a) => format!("AMD dallo strato {} ({})", a.first_layer, a.split_text()),
-            Mid::Nv(n) => format!("NVIDIA strati {}-{} ({} MiB)", n.first_layer, n.end_layer - 1, n.vram_bytes >> 20),
+        let mut v = Vec::new();
+        if let Some(a) = &self.amd {
+            v.push(format!("AMD dallo strato {} ({})", a.first_layer, a.split_text()));
         }
+        if let Some(n) = &self.nv {
+            v.push(format!("NVIDIA strati {}-{} ({} MiB)", n.first_layer, n.end_layer - 1, n.vram_bytes >> 20));
+        }
+        v.join(", ")
+    }
+    /// Stato residuo dopo l'ultimo strato per un token (dal token se la prima GPU parte
+    /// dall'embedding, altrimenti dallo stato `x` della CPU).
+    fn forward_state(&self, t: u32, x: Option<&[f32]>, pos: usize) -> Result<Vec<f32>, String> {
+        let mut cur: Option<Vec<f32>> = x.map(|x| x.to_vec());
+        if let Some(a) = &self.amd {
+            cur = Some(a.forward_state(t, cur.as_deref(), pos)?.to_vec());
+        }
+        if let Some(n) = &self.nv {
+            cur = Some(n.forward_state(t, cur.as_deref(), pos)?.to_vec());
+        }
+        cur.ok_or_else(|| String::from("stato residuo mancante"))
+    }
+    /// Stati residui dopo l'ultimo strato per un blocco (dai vettori della CPU, o dai token se
+    /// la prima GPU parte dall'embedding), un token dopo l'altro.
+    fn batch_states(&self, tokens: &[u32], vecs: Option<&[f32]>, pos: usize, n_embd: usize) -> Result<Vec<f32>, String> {
+        let n = vecs.map_or(tokens.len(), |v| v.len() / n_embd);
+        let mut cur: Option<Vec<f32>> = vecs.map(|v| v.to_vec());
+        if let Some(a) = &self.amd {
+            match &cur {
+                Some(v) => a.forward_batch_x(v, pos, false)?,
+                None => a.forward_batch(tokens, pos, false)?,
+            };
+            cur = Some(a.batch_states(n));
+        }
+        if let Some(nv) = &self.nv {
+            cur = Some(nv.batch_states(tokens, cur.as_deref(), pos)?);
+        }
+        cur.ok_or_else(|| String::from("stati residui mancanti"))
     }
 }
 
-/// Resto del modello su un altro PC del cluster.
-pub(crate) struct Remote {
-    /// GPU di questo PC per gli strati subito prima del confine, se c'è.
-    mid: Option<Mid>,
+/// Un altro PC del cluster con la sua parte del modello: strati `first..end` (l'ultimo PC
+/// anche l'uscita).
+pub(crate) struct Hop {
     peer: String,
-    /// Primo strato dell'altro PC.
     first: usize,
+    end: usize,
+}
+
+/// Resto del modello su altri PC del cluster, uno dopo l'altro: questo PC manda gli stati
+/// residui al primo, riceve i suoi e li manda al secondo, e così via; l'ultimo restituisce i
+/// logit.
+pub(crate) struct Remote {
+    /// GPU di questo PC per gli strati subito prima del primo confine, se c'è.
+    mid: Option<Mid>,
+    hops: Vec<Hop>,
     n_layer: usize,
     n_embd: usize,
     n_vocab: usize,
@@ -335,39 +369,65 @@ pub(crate) struct Remote {
 }
 
 impl Remote {
-    /// Manda all'altro PC gli stati residui di `n` token dalla posizione `pos` (dopo lo
-    /// strato `first - 1`) e, con `logits`, riceve i logit dell'ultimo.
+    /// Primo strato dei PC del cluster (prima: questo PC).
+    fn border(&self) -> usize {
+        self.hops.first().map_or(self.n_layer, |h| h.first)
+    }
+
+    /// Nomi dei PC, nell'ordine del calcolo.
+    fn peers(&self) -> String {
+        self.hops.iter().map(|h| h.peer.as_str()).collect::<Vec<_>>().join(", ")
+    }
+
+    /// Manda ai PC del cluster, uno dopo l'altro, gli stati residui di `n` token dalla
+    /// posizione `pos` (dopo lo strato `border() - 1`) e, con `logits`, riceve dall'ultimo i
+    /// logit dell'ultimo token.
     fn step(&self, pos: usize, n: usize, states: &[f32], logits: bool) -> Result<Option<&[f32]>, String> {
-        let body: Vec<u8> = states.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let path = format!("/api/cluster/parte/passo?pos={}&n={}&logits={}", pos, n, logits as u8);
+        let mut body: Vec<u8> = states.iter().flat_map(|v| v.to_le_bytes()).collect();
         let t0 = cpu::rdtsc();
-        let r = net::cluster::call(&self.peer, &path, body, 600)?;
-        let (k, us) = self.calls.get();
-        self.calls.set((k + 1, us + cpu::elapsed_us(t0)));
-        if logits && r.len() == self.n_vocab * 4 {
-            // Un solo utente alla volta (vedi `out`).
-            let out = unsafe { &mut *self.out.get() };
-            for (o, b) in out.iter_mut().zip(r.chunks_exact(4)) {
-                *o = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        let last = self.hops.len() - 1;
+        for (i, h) in self.hops.iter().enumerate() {
+            let path = format!("/api/cluster/parte/passo?pos={}&n={}&logits={}", pos, n, (logits && i == last) as u8);
+            let r = net::cluster::call(&h.peer, &path, core::mem::take(&mut body), 600)?;
+            if i < last {
+                // PC in mezzo: restituisce gli stati residui dopo il suo ultimo strato.
+                if r.len() != n * self.n_embd * 4 {
+                    return Err(Self::error(h, &r));
+                }
+                body = r;
+                continue;
             }
-            return Ok(Some(unsafe { &*self.out.get() }));
+            let (k, us) = self.calls.get();
+            self.calls.set((k + 1, us + cpu::elapsed_us(t0)));
+            if logits && r.len() == self.n_vocab * 4 {
+                // Un solo utente alla volta (vedi `out`).
+                let out = unsafe { &mut *self.out.get() };
+                for (o, b) in out.iter_mut().zip(r.chunks_exact(4)) {
+                    *o = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                }
+                return Ok(Some(unsafe { &*self.out.get() }));
+            }
+            if !logits && r.is_empty() {
+                return Ok(None);
+            }
+            return Err(Self::error(h, &r));
         }
-        if !logits && r.is_empty() {
-            return Ok(None);
-        }
-        let why = core::str::from_utf8(&r)
+        Err(String::from("nessun PC del cluster"))
+    }
+
+    fn error(h: &Hop, r: &[u8]) -> String {
+        let why = core::str::from_utf8(r)
             .ok()
             .and_then(|t| json::parse(t).ok())
             .and_then(|j| j.get("errore").and_then(Json::as_str).map(String::from))
             .unwrap_or_else(|| String::from("risposta non valida"));
-        Err(format!("{}: {}", self.peer, why))
+        format!("{}: {}", h.peer, why)
     }
 
     /// Stato residuo al confine per un token: dalla GPU di questo PC, se c'è.
     fn to_border(&self, t: u32, x: Option<&[f32]>, pos: usize) -> Result<Vec<f32>, String> {
         match &self.mid {
-            Some(Mid::Amd(a)) => a.forward_state(t, x, pos).map(|s| s.to_vec()),
-            Some(Mid::Nv(n)) => n.forward_state(t, x, pos).map(|s| s.to_vec()),
+            Some(m) => m.forward_state(t, x, pos),
             None => x.map(|x| x.to_vec()).ok_or_else(|| String::from("stato residuo mancante")),
         }
     }
@@ -376,15 +436,7 @@ impl Remote {
     /// di questo PC parte dall'embedding).
     fn block_to_border(&self, tokens: &[u32], vecs: Option<&[f32]>, pos: usize) -> Result<Vec<f32>, String> {
         match (&self.mid, vecs) {
-            (Some(Mid::Amd(a)), Some(v)) => {
-                a.forward_batch_x(v, pos, false)?;
-                Ok(a.batch_states(v.len() / self.n_embd))
-            }
-            (Some(Mid::Amd(a)), None) => {
-                a.forward_batch(tokens, pos, false)?;
-                Ok(a.batch_states(tokens.len()))
-            }
-            (Some(Mid::Nv(n)), v) => n.batch_states(tokens, v, pos),
+            (Some(m), v) => m.batch_states(tokens, v, pos, self.n_embd),
             (None, Some(v)) => Ok(v.to_vec()),
             (None, None) => Err(String::from("stati residui mancanti")),
         }
@@ -399,10 +451,13 @@ impl Gpu {
             Gpu::Nvidia(_) => String::from("NVIDIA"),
             Gpu::Mixed { amd, .. } if amd.cards() > 1 => format!("AMD ({} schede) e NVIDIA", amd.cards()),
             Gpu::Mixed { .. } => String::from("AMD e NVIDIA"),
-            Gpu::Remote(r) => match &r.mid {
-                Some(m) => format!("{} e il PC {}", m.name(), r.peer),
-                None => format!("il PC {}", r.peer),
-            },
+            Gpu::Remote(r) => {
+                let pcs = if r.hops.len() > 1 { format!("i PC {}", r.peers()) } else { format!("il PC {}", r.peers()) };
+                match &r.mid {
+                    Some(m) => format!("{} e {}", m.name(), pcs),
+                    None => pcs,
+                }
+            }
         }
     }
     /// Divisione fra più schede (vuoto con una scheda sola).
@@ -417,12 +472,14 @@ impl Gpu {
                 nv.vram_bytes >> 20
             ),
             Gpu::Remote(r) => format!(
-                " (questo PC strati 0-{}{}; il PC {}: strati {}-{} e uscita)",
-                r.first - 1,
+                " (questo PC strati 0-{}{}; {})",
+                r.border() - 1,
                 r.mid.as_ref().map_or(String::new(), |m| format!(", {}", m.split_text())),
-                r.peer,
-                r.first,
-                r.n_layer - 1
+                r.hops
+                    .iter()
+                    .map(|h| format!("il PC {}: strati {}-{}{}", h.peer, h.first, h.end - 1, if h.end == r.n_layer { " e uscita" } else { "" }))
+                    .collect::<Vec<_>>()
+                    .join("; ")
             ),
             _ => String::new(),
         }
@@ -482,7 +539,7 @@ impl Gpu {
             Gpu::Amd(g) => g.first_layer,
             Gpu::Nvidia(g) => g.first_layer,
             Gpu::Mixed { amd, .. } => amd.first_layer,
-            Gpu::Remote(r) => r.mid.as_ref().map_or(r.first, |m| m.first_layer()),
+            Gpu::Remote(r) => r.mid.as_ref().map_or(r.border(), |m| m.first_layer()),
         }
     }
     fn n_layer(&self) -> usize {
@@ -552,7 +609,13 @@ impl Gpu {
         match self {
             Gpu::Amd(g) => g.batch_note.clone(),
             Gpu::Nvidia(g) => g.batch_note.clone(),
-            Gpu::Mixed { .. } => String::from("solo con il modello tutto sulla GPU NVIDIA"),
+            Gpu::Mixed { amd, nv } => {
+                if amd.batch_size() == 0 {
+                    amd.batch_note.clone()
+                } else {
+                    nv.batch_note.clone()
+                }
+            }
             Gpu::Remote(r) => r.mid.as_ref().map_or(String::new(), |m| m.batch_note()),
         }
     }
@@ -561,7 +624,7 @@ impl Gpu {
         match self {
             Gpu::Nvidia(g) => g.batch_size(),
             Gpu::Amd(g) => g.batch_size(),
-            Gpu::Mixed { .. } => 0,
+            Gpu::Mixed { amd, nv } => amd.batch_size().min(nv.batch_size()),
             // L'altro PC accetta blocchi fino a CPU_BATCH token.
             Gpu::Remote(r) => r.mid.as_ref().map_or(CPU_BATCH, |m| m.batch_size().min(CPU_BATCH)),
         }
@@ -570,7 +633,14 @@ impl Gpu {
         match self {
             Gpu::Nvidia(g) => g.forward_batch(t, pos, logits),
             Gpu::Amd(g) => g.forward_batch(t, pos, logits),
-            Gpu::Mixed { .. } => Err(String::from("domanda a blocchi non disponibile")),
+            // Le schede AMD dall'embedding, poi la NVIDIA dagli stati del blocco.
+            Gpu::Mixed { amd, nv } => {
+                if amd.cpu_embed {
+                    return Err(String::from("modello diviso: servono gli stati residui della CPU"));
+                }
+                amd.forward_batch(t, pos, false)?;
+                nv.forward_batch_x(&amd.batch_states(t.len()), pos, logits)
+            }
             Gpu::Remote(r) => {
                 let s = r.block_to_border(t, None, pos)?;
                 r.step(pos, t.len(), &s, logits)
@@ -582,7 +652,11 @@ impl Gpu {
         match self {
             Gpu::Nvidia(g) => g.batch_x_start(v, pos, logits),
             Gpu::Amd(g) => g.batch_x_start(v, pos, logits),
-            Gpu::Mixed { .. } => Err(String::from("domanda a blocchi non disponibile")),
+            // Le schede AMD subito, la NVIDIA senza aspettare (intanto la CPU va avanti).
+            Gpu::Mixed { amd, nv } => {
+                amd.forward_batch_x(v, pos, false)?;
+                nv.batch_x_start(&amd.batch_states(v.len() / amd.n_embd()), pos, logits)
+            }
             // Tutto subito (l'altro PC lavora mentre questa CPU aspetta); i logit restano in
             // `out` per `batch_x_finish`.
             Gpu::Remote(r) => {
@@ -595,7 +669,7 @@ impl Gpu {
         match self {
             Gpu::Nvidia(g) => g.batch_x_finish(logits),
             Gpu::Amd(g) => g.batch_x_finish(logits),
-            Gpu::Mixed { .. } => Err(String::from("domanda a blocchi non disponibile")),
+            Gpu::Mixed { nv, .. } => nv.batch_x_finish(logits),
             Gpu::Remote(r) => Ok(logits.then(|| unsafe { &*r.out.get() }.as_slice())),
         }
     }
@@ -604,7 +678,10 @@ impl Gpu {
         match self {
             Gpu::Nvidia(g) => g.forward_batch_x(v, pos, logits),
             Gpu::Amd(g) => g.forward_batch_x(v, pos, logits),
-            Gpu::Mixed { .. } => Err(String::from("domanda a blocchi non disponibile")),
+            Gpu::Mixed { amd, nv } => {
+                amd.forward_batch_x(v, pos, false)?;
+                nv.forward_batch_x(&amd.batch_states(v.len() / amd.n_embd()), pos, logits)
+            }
             Gpu::Remote(r) => {
                 let s = r.block_to_border(&[], Some(v), pos)?;
                 r.step(pos, v.len() / r.n_embd, &s, logits)
@@ -737,10 +814,12 @@ fn split_prompt<'a>(e: &mut Engine, ids: &[u32], start: usize, img_of: &dyn Fn(u
 fn load_gpu(m: &Model, ctx: usize, exact: bool) -> Option<Result<Gpu, String>> {
     if crate::nvidia::llm_ready() {
         // Se il modello non entra tutto nella NVIDIA, le schede AMD pronte prendono gli
-        // strati subito prima dei suoi (più veloci della CPU anche se più lente della NVIDIA).
+        // strati subito prima dei suoi (più veloci della CPU anche se più lente della NVIDIA),
+        // anche a blocchi (gli stati del blocco passano dalla RAM di sistema).
         Some(crate::nvidia::llm_load(m, ctx, exact).map(|nv| {
             if nv.cpu_embed && crate::amdgpu::ready() && !NO_MIX.load(Ordering::Relaxed) {
-                match crate::amdgpu::llm::load_layers(m, nv.ctx, nv.first_layer, false) {
+                let min_first = crate::amdgpu::llm::MIN_FIRST.load(Ordering::Relaxed);
+                match crate::amdgpu::llm::load_layers(m, nv.ctx, nv.first_layer, true, min_first) {
                     Ok(amd) => return Gpu::Mixed { amd, nv },
                     Err(e) => crate::warn!("Schede AMD non usate insieme alla NVIDIA: {}", e),
                 }
@@ -754,76 +833,267 @@ fn load_gpu(m: &Model, ctx: usize, exact: bool) -> Option<Result<Gpu, String>> {
     }
 }
 
-/// Modello diviso con il PC `peer` del cluster: lui carica gli strati dal confine in poi (lo
-/// sceglie lui, dove comincia la sua GPU, salvo `first`), questo PC quelli prima, con la
-/// GPU (NVIDIA, altrimenti le schede AMD) per gli ultimi che entrano e la CPU per gli altri.
-/// Serve lo stesso file (nome e SHA-256) anche sull'altro PC.
-fn load_split(m: &Model, file_name: &str, sha: &str, peer: &str, first: Option<usize>, ctx: usize, cpu_only: bool) -> Result<Gpu, String> {
-    let same = net::cluster::PEERS.lock().iter().find(|p| p.name == peer).map(|p| p.models.iter().any(|(n, _, s)| n == file_name && s.eq_ignore_ascii_case(sha)));
-    match same {
-        None => return Err(format!("il PC {} non è abbinato", peer)),
-        Some(false) => return Err(format!("il PC {} non ha lo stesso file {} (stesso nome e SHA-256)", peer, file_name)),
-        Some(true) => {}
+/// Divisione chiesta con /api/carica: altri PC del cluster nell'ordine del calcolo e,
+/// facoltativi, i confini (primo strato di ciascuno di quei PC).
+#[derive(Clone)]
+pub struct SplitReq {
+    pub peers: Vec<String>,
+    pub borders: Option<Vec<usize>>,
+}
+
+/// Strati che entrano nelle GPU di un PC, come tappa in mezzo (senza uscita) e come ultimo
+/// PC (con l'uscita), per la NVIDIA e per le schede AMD.
+#[derive(Clone, Copy, Default, Debug)]
+pub(crate) struct Cap {
+    pub nv_mid: usize,
+    pub nv_tail: usize,
+    pub amd_mid: usize,
+    pub amd_tail: usize,
+}
+
+/// Strati per PC (NVIDIA, AMD, CPU): prima le GPU NVIDIA, poi le AMD, nell'ordine dei PC; il
+/// resto alla CPU di questo PC (`caps[0]`, che ha tutto il file). L'ultimo PC ha l'uscita.
+/// Questo PC e l'ultimo hanno almeno uno strato (preso dal PC che ne ha di più); gli altri
+/// possono restare a 0 (non servono).
+fn assign_layers(n: usize, caps: &[Cap]) -> Vec<(usize, usize, usize)> {
+    let k = caps.len();
+    let last = k - 1;
+    let mut a: Vec<(usize, usize, usize)> = alloc::vec![(0, 0, 0); k];
+    let mut rem = n;
+    for (i, c) in caps.iter().enumerate() {
+        let cap = if i == last && i > 0 { c.nv_tail } else { c.nv_mid };
+        a[i].0 = cap.min(rem);
+        rem -= a[i].0;
     }
-    // Con una NVIDIA pronta qui, il confine lo mette lei: prende dal primo strato quanti più
-    // strati entrano (la GPU più veloce fa la parte più grande; senza, la prende l'altro PC,
-    // che sceglie dove comincia la sua GPU). Stesso contesto che sceglierà l'altro PC.
-    let mut first = first;
-    if first.is_none() && !cpu_only && crate::nvidia::llm_ready() {
-        let native = m.cfg.ctx_train.clamp(512, CTX_MAX);
-        let want = if ctx > 0 { ctx.clamp(512, native) } else { native.min(8192) } / 256 * 256;
-        let k = crate::nvidia::llm_mid_layers(m, want);
-        if k > 0 {
-            crate::info!("Cluster: la GPU NVIDIA di questo PC può prendere gli strati 0-{}", k - 1);
-            first = Some(k);
+    for (i, c) in caps.iter().enumerate() {
+        // Nell'ultimo PC l'uscita va sulla NVIDIA se ha strati, altrimenti sulle AMD.
+        let cap = if i == last && i > 0 && a[i].0 == 0 { c.amd_tail } else { c.amd_mid };
+        a[i].1 = cap.min(rem);
+        rem -= a[i].1;
+    }
+    a[0].2 = rem;
+    let total = |x: &(usize, usize, usize)| x.0 + x.1 + x.2;
+    for need in [last, 0] {
+        if total(&a[need]) > 0 {
+            continue;
         }
+        let Some(j) = (0..k).filter(|&j| j != need).max_by_key(|&j| total(&a[j])) else { break };
+        let x = &mut a[j];
+        if x.2 > 0 {
+            x.2 -= 1;
+        } else if x.1 > 0 {
+            x.1 -= 1;
+        } else if x.0 > 0 {
+            x.0 -= 1;
+        } else {
+            continue;
+        }
+        a[need].2 = 1;
     }
+    a
+}
+
+/// Chiede a un PC del cluster quanti strati entrano nelle sue GPU con il contesto `ctx`
+/// (lui legge solo l'intestazione del file e toglie il suo modello).
+fn peer_capacity(peer: &str, file_name: &str, ctx: usize) -> Result<Cap, String> {
     let body = format!(
-        "{{\"file\":\"{}\",\"contesto\":{},\"primo\":{},\"da\":\"{}\"}}",
+        "{{\"file\":\"{}\",\"contesto\":{},\"da\":\"{}\"}}",
         http::json_escape(file_name),
         ctx,
-        first.unwrap_or(0),
         http::json_escape(&net::cluster::my_name())
     );
-    crate::info!("Cluster: il PC {} carica la sua parte di {} ...", peer, file_name);
-    let r = net::cluster::call(peer, "/api/cluster/parte/carica", body.into_bytes(), 900)?;
+    let r = net::cluster::call(peer, "/api/cluster/parte/prepara", body.into_bytes(), 120)?;
     let j = core::str::from_utf8(&r).ok().and_then(|t| json::parse(t).ok()).ok_or("risposta non valida")?;
     if j.get("ok").and_then(Json::as_bool) != Some(true) {
         return Err(String::from(j.get("errore").and_then(Json::as_str).unwrap_or("rifiutato")));
     }
+    let u = |k: &str| j.get(k).and_then(Json::as_f64).map_or(0, |v| v as usize);
+    Ok(Cap { nv_mid: u("nvidia_mezzo"), nv_tail: u("nvidia_coda"), amd_mid: u("amd_mezzo"), amd_tail: u("amd_coda") })
+}
+
+/// Contesto che entra nella RAM di questo PC per la cache KV di `layers` strati sulla CPU
+/// (al massimo `ctx`).
+fn lower_ctx(m: &Model, ctx: usize, layers: usize) -> Result<usize, String> {
+    let c = cpu_ctx(&m.cfg, ctx, layers);
+    if c < 512 {
+        return Err(format!("RAM insufficiente per la cache KV di {} strati sulla CPU", layers));
+    }
+    Ok(c)
+}
+
+/// Toglie la parte di un PC del cluster (caricata o solo preparata).
+fn peer_release(peer: &str) {
+    if let Err(e) = net::cluster::call(peer, "/api/cluster/parte/togli", Vec::new(), 20) {
+        crate::warn!("Cluster: il PC {} non ha tolto la sua parte del modello: {}", peer, e);
+    }
+}
+
+/// Modello diviso a strati con altri PC del cluster (`req.peers`, nell'ordine del calcolo):
+/// questo PC fa i primi strati (CPU, poi schede AMD, poi NVIDIA), ogni altro PC i suoi,
+/// l'ultimo anche l'uscita. Senza confini chiesti li sceglie questo PC secondo quanti strati
+/// entrano nelle GPU di ciascuno (`assign_layers`). Serve lo stesso file (nome e SHA-256) su
+/// tutti. `ctx` = contesto di tutti.
+fn load_split(m: &Model, file_name: &str, sha: &str, req: &SplitReq, ctx: usize, cpu_only: bool) -> Result<Gpu, String> {
     let n = m.cfg.n_layer;
-    let first = j.get("primo").and_then(Json::as_f64).map(|v| v as usize).filter(|v| *v >= 1 && *v < n).ok_or("confine non valido")?;
-    let ctx = j.get("contesto").and_then(Json::as_f64).map(|v| v as usize).filter(|v| *v >= 512).ok_or("contesto non valido")?;
-    crate::info!(
-        "Cluster: il PC {} calcola gli strati {}-{} e l'uscita ({})",
-        peer,
-        first,
-        n - 1,
-        j.get("calcolo").and_then(Json::as_str).unwrap_or("")
-    );
-    let mut mid = None;
-    if !cpu_only && crate::nvidia::llm_ready() {
-        match crate::nvidia::llm_load_range(m, ctx, first) {
-            Ok(n) => {
-                match mid_check(m, &n, first) {
-                    Ok(s) => crate::info!("Cluster: tappa NVIDIA di questo PC (strati {}-{}) {}", n.first_layer, first - 1, s),
+    let mut ctx = ctx;
+    if req.peers.is_empty() || req.peers.len() >= n {
+        return Err(String::from("numero di PC non valido per questo modello"));
+    }
+    for (i, p) in req.peers.iter().enumerate() {
+        if req.peers[..i].contains(p) || *p == net::cluster::my_name() {
+            return Err(format!("il PC {} compare due volte", p));
+        }
+        let same = net::cluster::PEERS.lock().iter().find(|x| x.name == *p).map(|x| x.models.iter().any(|(nm, _, s)| nm == file_name && s.eq_ignore_ascii_case(sha)));
+        match same {
+            None => return Err(format!("il PC {} non è abbinato", p)),
+            Some(false) => return Err(format!("il PC {} non ha lo stesso file {} (stesso nome e SHA-256)", p, file_name)),
+            Some(true) => {}
+        }
+    }
+    let nv_ok = !cpu_only && crate::nvidia::llm_ready();
+    let amd_ok = !cpu_only && crate::amdgpu::ready();
+    // Confini: chiesti, oppure dalle capacità delle GPU di tutti i PC.
+    let (borders, plan): (Vec<usize>, Option<Vec<(usize, usize, usize)>>) = match &req.borders {
+        Some(b) => {
+            if b.len() != req.peers.len() || b.windows(2).any(|w| w[0] >= w[1]) || b[0] < 1 || *b.last().unwrap() >= n {
+                return Err(String::from("confini non validi: uno per PC, crescenti, fra 1 e il numero di strati"));
+            }
+            // Senza GPU qui tutti gli strati prima del primo confine vanno alla CPU: il contesto
+            // (lo stesso per tutti i PC) deve entrare nella sua RAM.
+            if !nv_ok && !amd_ok {
+                ctx = lower_ctx(m, ctx, b[0])?;
+            }
+            (b.clone(), None)
+        }
+        None => {
+            let mut caps = alloc::vec![Cap {
+                nv_mid: if nv_ok { crate::nvidia::llm_mid_layers(m, ctx) } else { 0 },
+                amd_mid: if amd_ok { crate::amdgpu::llm::capacity(m, ctx, n - 1, 0) } else { 0 },
+                ..Cap::default()
+            }];
+            for p in &req.peers {
+                match peer_capacity(p, file_name, ctx) {
+                    Ok(c) => caps.push(c),
+                    Err(e) => {
+                        for q in &req.peers {
+                            peer_release(q);
+                        }
+                        return Err(format!("il PC {} non ha detto quanti strati può prendere: {}", p, e));
+                    }
+                }
+            }
+            let a = assign_layers(n, &caps);
+            // Strati della CPU di questo PC: il contesto di tutti deve entrare nella sua RAM.
+            let c2 = lower_ctx(m, ctx, a[0].2)?;
+            if c2 < ctx {
+                for p in &req.peers {
+                    peer_release(p);
+                }
+                crate::info!("Cluster: contesto {} invece di {} (RAM di questo PC per {} strati sulla CPU): si ricomincia", c2, ctx, a[0].2);
+                return load_split(m, file_name, sha, req, c2, cpu_only);
+            }
+            crate::info!(
+                "Cluster: strati che entrano nelle GPU (NVIDIA/AMD, in mezzo e come ultimo): {}",
+                caps.iter()
+                    .enumerate()
+                    .map(|(i, c)| format!("{} {}/{} {}/{}", if i == 0 { net::cluster::my_name() } else { req.peers[i - 1].clone() }, c.nv_mid, c.amd_mid, c.nv_tail, c.amd_tail))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            );
+            let mut b = Vec::new();
+            let mut at = a[0].0 + a[0].1 + a[0].2;
+            for x in &a[1..] {
+                b.push(at);
+                at += x.0 + x.1 + x.2;
+            }
+            (b, Some(a))
+        }
+    };
+    // PC senza strati (le GPU degli altri bastano): non servono.
+    let mut hops: Vec<Hop> = Vec::new();
+    for (i, p) in req.peers.iter().enumerate() {
+        let first = borders[i];
+        let end = borders.get(i + 1).copied().unwrap_or(n);
+        if first >= end {
+            peer_release(p);
+            continue;
+        }
+        hops.push(Hop { peer: p.clone(), first, end });
+    }
+    // Strati di questo PC e delle sue GPU.
+    let border = hops.first().map_or(n, |h| h.first);
+    let (want_nv, want_amd) = plan.as_ref().map_or((border, border), |a| (a[0].0, a[0].1));
+    // Ogni altro PC carica la sua parte, uno dopo l'altro.
+    let mut loaded: Vec<String> = Vec::new();
+    let fail = |loaded: &[String], e: String| -> Result<Gpu, String> {
+        for q in &req.peers {
+            if !loaded.contains(q) {
+                peer_release(q);
+            }
+        }
+        for q in loaded {
+            peer_release(q);
+        }
+        Err(e)
+    };
+    for h in &hops {
+        let body = format!(
+            "{{\"file\":\"{}\",\"contesto\":{},\"primo\":{},\"fine\":{},\"da\":\"{}\"}}",
+            http::json_escape(file_name),
+            ctx,
+            h.first,
+            h.end,
+            http::json_escape(&net::cluster::my_name())
+        );
+        crate::info!("Cluster: il PC {} carica gli strati {}-{}{} di {} ...", h.peer, h.first, h.end - 1, if h.end == n { " e l'uscita" } else { "" }, file_name);
+        let r = match net::cluster::call(&h.peer, "/api/cluster/parte/carica", body.into_bytes(), 900) {
+            Ok(r) => r,
+            Err(e) => return fail(&loaded, e),
+        };
+        let j = core::str::from_utf8(&r).ok().and_then(|t| json::parse(t).ok());
+        let Some(j) = j.filter(|j| j.get("ok").and_then(Json::as_bool) == Some(true)) else {
+            let why = core::str::from_utf8(&r).ok().and_then(|t| json::parse(t).ok()).and_then(|j| j.get("errore").and_then(Json::as_str).map(String::from));
+            return fail(&loaded, format!("il PC {}: {}", h.peer, why.unwrap_or_else(|| String::from("rifiutato"))));
+        };
+        let u = |k: &str| j.get(k).and_then(Json::as_f64).map(|v| v as usize);
+        if u("primo") != Some(h.first) || u("fine") != Some(h.end) || u("contesto") != Some(ctx) {
+            loaded.push(h.peer.clone());
+            return fail(&loaded, format!("il PC {} ha caricato una parte diversa da quella chiesta", h.peer));
+        }
+        crate::info!("Cluster: il PC {}: {}", h.peer, j.get("calcolo").and_then(Json::as_str).unwrap_or(""));
+        loaded.push(h.peer.clone());
+    }
+    // GPU di questo PC: la NVIDIA gli ultimi strati prima del confine, le schede AMD quelli
+    // subito prima, la CPU il resto.
+    let mut nv = None;
+    if nv_ok && want_nv > 0 {
+        crate::nvidia::NV_MIN_FIRST.store(border - want_nv.min(border), Ordering::Relaxed);
+        let r = crate::nvidia::llm_load_range(m, ctx, border);
+        crate::nvidia::NV_MIN_FIRST.store(0, Ordering::Relaxed);
+        match r {
+            Ok(g) => {
+                match mid_check(m, &g, border) {
+                    Ok(s) => crate::info!("Cluster: tappa NVIDIA di questo PC (strati {}-{}) {}", g.first_layer, border - 1, s),
                     Err(e) => crate::warn!("Cluster: controllo della tappa NVIDIA non riuscito: {}", e),
                 }
-                mid = Some(Mid::Nv(n));
+                nv = Some(g);
             }
             Err(e) => crate::warn!("Cluster: GPU NVIDIA di questo PC non usata: {}", e),
         }
     }
-    if mid.is_none() && !cpu_only && crate::amdgpu::ready() {
-        match crate::amdgpu::llm::load_layers(m, ctx, first, true) {
-            Ok(a) => mid = Some(Mid::Amd(a)),
+    let mut amd = None;
+    let amd_end = nv.as_ref().map_or(border, |g| g.first_layer);
+    if amd_ok && want_amd > 0 && amd_end > 0 {
+        let min_first = amd_end - want_amd.min(amd_end);
+        match crate::amdgpu::llm::load_layers(m, ctx, amd_end, true, min_first) {
+            Ok(a) => amd = Some(a),
             Err(e) => crate::warn!("Cluster: schede AMD di questo PC non usate: {}", e),
         }
     }
+    let mid = if amd.is_some() || nv.is_some() { Some(Mid { amd, nv }) } else { None };
     Ok(Gpu::Remote(alloc::boxed::Box::new(Remote {
         mid,
-        peer: String::from(peer),
-        first,
+        hops,
         n_layer: n,
         n_embd: m.cfg.n_embd,
         n_vocab: m.cfg.n_vocab,
@@ -1119,13 +1389,13 @@ fn load_inner(file_name: &str, ctx_req: usize) -> Result<String, String> {
     // che restano alla CPU.
     crate::nvidia::set_vram_reserve(vision::reserve_for(&model.cfg.arch));
     let gpu_res = match &split {
-        Some((peer, first)) => Some(load_split(&model, file_name, &f.sha256, peer, *first, if ctx_req > 0 { want } else { want.min(8192) }, cpu_only)),
+        Some(req) => Some(load_split(&model, file_name, &f.sha256, req, if ctx_req > 0 { want } else { want.min(8192) }, cpu_only)),
         None if cpu_only => None,
         None => load_gpu(&model, want, ctx_req > 0),
     };
     crate::nvidia::set_vram_reserve(0);
-    if let (Some((peer, _)), Some(Err(e))) = (&split, &gpu_res) {
-        return Err(format!("modello non diviso con il PC {}: {}", peer, e));
+    if let (Some(req), Some(Err(e))) = (&split, &gpu_res) {
+        return Err(format!("modello non diviso con {}: {}", req.peers.join(", "), e));
     }
     let (gpu, gpu_note) = match gpu_res {
         Some(Ok(g)) => (Some(g), String::new()),

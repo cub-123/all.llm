@@ -83,6 +83,12 @@ pub fn llm_load_range(m: &allm_llm::model::Model, ctx: usize, end: usize) -> Res
     gsp::llm::load_range(m, ctx, true, end)
 }
 
+/// Strati che la GPU prenderebbe finendo a `end` (con l'uscita se `end` = n_layer), non prima
+/// di `NV_MIN_FIRST`: conti del piano, senza caricare niente.
+pub fn llm_capacity(m: &allm_llm::model::Model, ctx: usize, end: usize) -> usize {
+    gsp::llm::capacity(m, ctx, end)
+}
+
 /// Strati dal primo che entrano nella VRAM libera senza l'uscita (confine di un modello diviso
 /// fra i PC quando questa GPU fa la tappa in mezzo).
 pub fn llm_mid_layers(m: &allm_llm::model::Model, ctx: usize) -> usize {

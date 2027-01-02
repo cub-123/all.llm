@@ -1432,7 +1432,7 @@ fn plan(m: &Model, ctx: usize, exact: bool, free: u64, end: usize) -> Result<NvP
     let n = c.n_layer;
     // Margine per programmi, buffer di lavoro, tabelle e frammentazione.
     let avail = free.saturating_sub(256 << 20);
-    let tied = m.output.data.as_ptr() == m.tok_embd.data.as_ptr();
+    let tied = m.tied;
     // L'embedding in Q2_K, Q3_K, IQ4_XS o Q5_K va nella VRAM come copia in Q8_0 (vedi
     // `build_inner`), anche come uscita se le matrici sono legate.
     let q8 = matches!(m.tok_embd.ty, GgmlType::Q2K | GgmlType::Q3K | GgmlType::IQ4XS | GgmlType::Q5K);
@@ -1470,7 +1470,8 @@ fn plan(m: &Model, ctx: usize, exact: bool, free: u64, end: usize) -> Result<NvP
         let bparts = if batch { (NB * pieces * (c.n_head * c.head_dim * 4 + c.n_head * 8)) as u64 } else { 0 };
         let mut used = want as u64 * pos_fixed + bparts;
         let mut first = end;
-        for l in (0..end).rev() {
+        let min_first = MIN_FIRST.load(core::sync::atomic::Ordering::Relaxed);
+        for l in (min_first.min(end)..end).rev() {
             let Some(w) = layers[l] else { break };
             let slots = if c.is_swa(l) && ring > 0 { (want as u64).min(ring) } else { want as u64 };
             let mut need = w + slots * kv_pos;
@@ -1523,6 +1524,18 @@ fn plan(m: &Model, ctx: usize, exact: bool, free: u64, end: usize) -> Result<NvP
         return Err(format!("il modello non entra nella VRAM nemmeno in parte ({} MiB liberi)", free >> 20));
     }
     Ok(NvPlan { first, ctx: want, kv8: false })
+}
+
+/// Strati che la GPU prenderebbe finendo allo strato `end` escluso (con l'uscita se `end` =
+/// n_layer), non prima di `MIN_FIRST`, con il contesto `ctx`: conti del piano senza caricare
+/// niente (per dividere un modello fra i PC del cluster). 0 se non entra niente.
+pub fn capacity(m: &Model, ctx: usize, end: usize) -> usize {
+    let free = mem::VRAM.lock().as_ref().map_or(0, |v| v.free_total()).saturating_sub(VRAM_RESERVE.load(core::sync::atomic::Ordering::Relaxed));
+    let end = end.min(m.cfg.n_layer);
+    match plan(m, ctx, true, free, end) {
+        Ok(p) => end - p.first.min(end),
+        Err(_) => 0,
+    }
 }
 
 /// Strati che entrano nella VRAM libera dal primo (con l'embedding, senza l'uscita), al
@@ -1923,7 +1936,7 @@ fn build_inner(
     };
 
     // Embedding e uscita (la stessa matrice se sono legate).
-    let tied = m.output.data.as_ptr() == m.tok_embd.data.as_ptr();
+    let tied = m.tied;
     // Embedding nei formati senza programma di embedding (Q2_K, Q3_K, IQ4_XS): copia in Q8_0.
     let q8_tok;
     let tok_t = match m.tok_embd.ty {

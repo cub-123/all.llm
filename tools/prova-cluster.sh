@@ -39,7 +39,7 @@ fine() {
 trap fine EXIT
 fail() {
     echo "PROVA CLUSTER FALLITA: $1" >&2
-    for n in 1 2; do
+    for n in 1 2 3; do
         [ -f "$dir/vm$n.log" ] && { echo "--- macchina $n:" >&2; sed 's/\x1b\[[0-9;]*m//g' "$dir/vm$n.log" | tr -d '\r' | grep -v '^$' | tail -12 >&2; }
     done
     exit 1
@@ -63,6 +63,11 @@ avvia() {
 }
 attendi() { # attendi FILE REGEX SECONDI
     for _ in $(seq 1 $(($3 * 2))); do grep -qaE "$2" "$1" 2>/dev/null && return 0; sleep 0.5; done
+    return 1
+}
+conta() { grep -acE "$2" "$1" 2>/dev/null || true; }
+attendi_dopo() { # attendi_dopo FILE REGEX SECONDI QUANTE_PRIMA: una riga nuova
+    for _ in $(seq 1 $(($3 * 2))); do [ "$(conta "$1" "$2")" -gt "$4" ] && return 0; sleep 0.5; done
     return 1
 }
 
@@ -195,10 +200,58 @@ if [ "$vero" = 1 ]; then
     [ "$r" = "$rif" ] || fail "richiesta alla macchina 2 smistata alla 1: '$r' invece di '$rif'"
     r=$(k2 -s --max-time 30 -X POST -H 'X-Allm-Inoltro: prova' -H 'Content-Type: application/json' -d "$domanda" "$s2/v1/chat/completions")
     grep -q "sta calcolando una parte" <<<"$r" || fail "la macchina 2 con la parte ha accettato una richiesta: $r"
-    # Tolto il modello dalla 1, la 2 libera la sua parte.
+    # Tre macchine: la 3 con l'accesso aperto (come un PC di prova avviato dalla rete: il codice
+    # di abbinamento va anche nel registro). La 1 fa gli strati 0-8, la 2 gli strati 9-18 (in
+    # mezzo: restituisce gli stati residui), la 3 il resto e l'uscita.
+    avvia 3 40080 40443 52:54:00:c1:00:03
+    a3="http://127.0.0.1:40080"
+    attendi "$dir/vm3.log" "HTTPS attivo" 120 || fail "la macchina 3 non ha attivato l'HTTPS"
+    curl -sf --max-time 5 -X POST --data "http://10.0.2.2:38000/$modello.gguf" "$a3/api/scarica" >/dev/null || fail "download del modello sulla macchina 3 rifiutato"
+    attendi "$dir/vm3.log" "Scaricato $modello.gguf|Download fallito" 300 || fail "modello non scaricato sulla macchina 3"
+    nome3=$(curl -sf --max-time 5 "$a3/api/cluster" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["nome"])')
+    k1 -sf --max-time 30 -X POST -d '{"indirizzo":"10.0.2.2:40443","mio":"10.0.2.2:38443"}' "$s1/api/cluster/aggiungi" >/dev/null || fail "aggiunta della macchina 3 rifiutata"
+    codice3=""
+    for _ in $(seq 1 20); do
+        codice3=$(curl -s --max-time 5 "$a3/api/registro" | python3 -I -c 'import re,sys; t=re.sub(r"\x1b\[[0-9;]*m","",sys.stdin.read()); c=re.findall(r"Codice (\d{4}-\d{4})",t); print(c[-1] if c else "")')
+        [ -n "$codice3" ] && break
+        sleep 0.5
+    done
+    [ -n "$codice3" ] || fail "con l'accesso aperto il codice di abbinamento non è nel registro della macchina 3"
+    k1 -sf --max-time 30 -X POST -d "{\"codice\":\"$codice3\"}" "$s1/api/cluster/conferma" >/dev/null || fail "abbinamento della macchina 3 rifiutato"
+    vede3() { k1 -sf --max-time 5 "$s1/api/cluster" | python3 -I -c 'import json,sys; print(int(any(n["nome"]==sys.argv[1] and n["raggiungibile"] and n["modelli"]==1 for n in json.load(sys.stdin)["nodi"])))' "$nome3"; }
+    for _ in $(seq 1 30); do [ "$(vede3)" = 1 ] && break; sleep 0.5; done
+    [ "$(vede3)" = 1 ] || fail "la macchina 1 non vede il modello della 3"
+    carica3() { # carica3 JSON: caricamento diviso dalla 1, attesa della fine
+        local prima
+        prima=$(conta "$dir/vm1.log" "Prova di generazione|Modello non caricato")
+        k1 -sf --max-time 5 -X POST -d "$1" "$s1/api/carica" >/dev/null || fail "caricamento diviso rifiutato: $1"
+        attendi_dopo "$dir/vm1.log" "Prova di generazione|Modello non caricato" 300 "$prima" || fail "modello diviso non caricato: $1"
+        [ "$(conta "$dir/vm1.log" "Modello non caricato")" = 0 ] || fail "modello diviso non caricato: $(grep -a 'Modello non caricato' "$dir/vm1.log" | tail -1)"
+    }
+    carica3 "{\"file\":\"$modello.gguf\",\"cluster\":[\"$nome2\",\"$nome3\"],\"confini\":[9,19]}"
+    grep -qa "per $nome1: CPU strati 9-18, contesto" "$dir/vm2.log" || fail "la macchina 2 non ha caricato gli strati 9-18"
+    grep -qa "per $nome1: CPU strati 19-27 e l'uscita" "$dir/vm3.log" || fail "la macchina 3 non ha caricato gli strati 19-27"
+    div=$(k1 -s --max-time 300 -X POST -H 'Content-Type: application/json' -d "$domanda" "$s1/v1/chat/completions" | testo) || fail "risposta del modello diviso fra tre"
+    [ "$div" = "$rif" ] || fail "modello diviso fra tre: '$div' invece di '$rif'"
+    div2=$(k1 -s --max-time 300 -X POST -H 'Content-Type: application/json' -d "$lunga" "$s1/v1/chat/completions" | testo) || fail "risposta lunga del modello diviso fra tre"
+    [ "$div2" = "$rif2" ] || fail "modello diviso fra tre, domanda di più blocchi: '$div2' invece di '$rif2'"
+    # Confini scelti dalla 1: senza GPU tutto alla sua CPU, tranne l'ultimo strato e l'uscita
+    # alla 3; la 2 non serve e torna al suo modello dopo la preparazione.
+    prima=$(conta "$dir/vm2.log" "Preparazione di $modello.gguf per $nome1 tolta")
+    carica3 "{\"file\":\"$modello.gguf\",\"cluster\":[\"$nome2\",\"$nome3\"]}"
+    attendi_dopo "$dir/vm2.log" "Preparazione di $modello.gguf per $nome1 tolta" 30 "$prima" || fail "la macchina 2 non è stata liberata"
+    grep -qa "per $nome1: CPU strati 27-27 e l'uscita" "$dir/vm3.log" || fail "la macchina 3 non ha caricato l'ultimo strato"
+    div=$(k1 -s --max-time 300 -X POST -H 'Content-Type: application/json' -d "$domanda" "$s1/v1/chat/completions" | testo) || fail "risposta con i confini automatici"
+    [ "$div" = "$rif" ] || fail "confini automatici: '$div' invece di '$rif'"
+    # Tolto il modello dalla 1, la 3 libera la sua parte; poi la 3 esce dal cluster.
+    prima=$(conta "$dir/vm3.log" "Parte di $modello.gguf per $nome1 \(strati 27-27\) tolta")
     k1 -sf --max-time 30 -X POST --data "$modello.gguf" "$s1/api/elimina" >/dev/null || fail "eliminazione del modello sulla macchina 1 rifiutata"
-    attendi "$dir/vm2.log" "Parte di $modello.gguf per $nome1 tolta" 30 || fail "la macchina 2 non ha tolto la sua parte"
-    divisa=", modello diviso fra le due (strati 0-13 sulla 1, 14-27 sulla 2) con le stesse risposte della 2 da sola (anche una domanda di più blocchi), parte liberata"
+    attendi_dopo "$dir/vm3.log" "Parte di $modello.gguf per $nome1 \(strati 27-27\) tolta" 30 "$prima" || fail "la macchina 3 non ha tolto la sua parte"
+    attendi "$dir/vm2.log" "Parte di $modello.gguf per $nome1 \(strati 14-27\) tolta" 5 || fail "la macchina 2 non ha tolto la parte della prova con due"
+    k1 -sf --max-time 30 -X POST -d "{\"nome\":\"$nome3\"}" "$s1/api/cluster/togli" >/dev/null || fail "macchina 3 non tolta dal cluster"
+    kill "${pids[2]}"
+    wait "${pids[2]}" 2>/dev/null || true
+    divisa=", modello diviso fra due (strati 0-13 sulla 1, 14-27 sulla 2) e fra tre (0-8, 9-18, 19-27 e confini automatici) con le stesse risposte della 2 da sola (anche una domanda di più blocchi), parti liberate, codice di abbinamento nel registro con l'accesso aperto"
 fi
 
 # Richiesta già inoltrata: non si inoltra di nuovo (la 1 non ha il modello: risponde lei).

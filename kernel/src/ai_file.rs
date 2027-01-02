@@ -86,7 +86,7 @@ fn skip_ranges(g: &Gguf, a: &Arch) -> Vec<(u64, u64)> {
 
 /// Legge un file del modello dall'archivio dell'SSD (`arch`: quella del primo pezzo, per i
 /// pezzi successivi di un modello diviso). Il modello in uso va tolto prima (serve la RAM).
-fn read_ssd(f: &http::MemFile, arch: Option<&Arch>, res: &mut Resident) -> Result<(Gguf<'static>, Arch), String> {
+fn read_ssd(f: &http::MemFile, arch: Option<&Arch>, res: &mut Resident, range: Option<(usize, usize)>) -> Result<(Gguf<'static>, Arch), String> {
     let off = f.disk.ok_or("il file non è sull'SSD")?;
     let bs = crate::disco::archive_block();
     // 1) Intestazione: metadati e tensori, per sapere cosa lasciare sul disco.
@@ -98,7 +98,12 @@ fn read_ssd(f: &http::MemFile, arch: Option<&Arch>, res: &mut Resident) -> Resul
             .map(|g| {
                 let own = Arch::of(&g);
                 let a = arch.unwrap_or(&own);
-                (skip_ranges(&g, a), own)
+                let mut skip = skip_ranges(&g, a);
+                // Parte di un modello diviso fra i PC: solo gli strati dell'intervallo.
+                if let Some((first, end)) = range {
+                    skip.extend(allm_llm::model::skip_ranges_for(&g, f.len, first, end));
+                }
+                (skip, own)
             })
             .map_err(|e| e.0)
     });
@@ -164,6 +169,13 @@ fn read_ssd(f: &http::MemFile, arch: Option<&Arch>, res: &mut Resident) -> Resul
 /// Legge un modello (tutti i pezzi, se diviso): dalla RAM i file già in memoria, dall'SSD gli
 /// altri. Restituisce il GGUF unito e la memoria letta dall'SSD (None se tutto era in RAM).
 pub(super) fn read_model(files: &[http::MemFile]) -> Result<(Gguf<'static>, Option<Resident>), String> {
+    read_model_range(files, None)
+}
+
+/// Come `read_model`, con i soli strati `range` (da, a escluso) per un PC che ne calcola una
+/// parte (gli altri restano sull'SSD; `Model::load_range` li vede senza dati). Un file già
+/// nella RAM resta tutto com'è.
+pub(super) fn read_model_range(files: &[http::MemFile], range: Option<(usize, usize)>) -> Result<(Gguf<'static>, Option<Resident>), String> {
     let mut res = Resident { blocks: Vec::new() };
     let mut first: Option<(Gguf<'static>, Arch)> = None;
     for f in files {
@@ -173,7 +185,7 @@ pub(super) fn read_model(files: &[http::MemFile]) -> Result<(Gguf<'static>, Opti
             let a = Arch::of(&g);
             (g, a)
         } else {
-            read_ssd(f, first.as_ref().map(|x| &x.1), &mut res).map_err(|e| format!("{}: {}", f.name, e))?
+            read_ssd(f, first.as_ref().map(|x| &x.1), &mut res, range).map_err(|e| format!("{}: {}", f.name, e))?
         };
         match first.as_mut() {
             None => first = Some((g, a)),
@@ -182,6 +194,25 @@ pub(super) fn read_model(files: &[http::MemFile]) -> Result<(Gguf<'static>, Opti
     }
     let (g, _) = first.ok_or("nessun file")?;
     Ok((g, if res.blocks.is_empty() { None } else { Some(res) }))
+}
+
+/// Solo l'intestazione di un modello dell'archivio (metadati e tensori, senza i pesi): per
+/// calcolare quanti strati entrano nelle GPU prima di leggere qualcosa (`Model::load_range`
+/// con un intervallo vuoto). La memoria si libera con il `Resident`.
+pub(super) fn read_header(f: &http::MemFile) -> Result<(Gguf<'static>, Option<Resident>), String> {
+    if f.addr != 0 {
+        let bytes: &'static [u8] = unsafe { core::slice::from_raw_parts(f.addr as *const u8, f.len as usize) };
+        return Gguf::parse(bytes).map(|g| (g, None)).map_err(|e| format!("{}: {}", f.name, e.0));
+    }
+    let off = f.disk.ok_or("il file non è sull'SSD")?;
+    let bs = crate::disco::archive_block();
+    let hlen = f.len.min(HEAD_MAX).div_ceil(4096) * 4096;
+    let hp = crate::phys::alloc(hlen, 4096, None).ok_or("memoria insufficiente per l'intestazione")?;
+    let res = Resident { blocks: alloc::vec![(hp, hlen)] };
+    crate::disco::archive_read(off, 0, hp, hlen.min(f.len.div_ceil(bs) * bs))?;
+    let head: &'static [u8] = unsafe { core::slice::from_raw_parts(hp as *const u8, f.len.min(HEAD_MAX) as usize) };
+    let g = Gguf::parse_parts(f.len, alloc::vec![(0, head)]).map_err(|e| e.0)?;
+    Ok((g, Some(res)))
 }
 
 /// Stato del caricamento per la pagina (null se non c'è un caricamento in corso).

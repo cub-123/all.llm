@@ -115,7 +115,10 @@ pub enum CatalogKind {
 
 /// Lavoro della parte di un modello diviso fra i PC del cluster (`ai::parte`).
 pub enum PartKind {
-    /// Carica la parte: JSON {file, contesto, primo, da}.
+    /// Quanti strati entrano nelle GPU di questo PC (JSON: file, contesto, da); toglie il
+    /// modello di questo PC.
+    Prepare(Vec<u8>),
+    /// Carica la parte: JSON {file, contesto, primo, fine (assente = fino all'uscita), da}.
     Load(Vec<u8>),
     /// Strati della parte per `n` token dalla posizione `pos` (stati residui in binario).
     Step { pos: usize, n: usize, logits: bool, body: Vec<u8> },
@@ -904,11 +907,23 @@ fn handle(
             }
             // "gpu": false = solo sulla CPU (per le misure e i confronti), solo questo caricamento.
             crate::ai::set_cpu_only(j.as_ref().and_then(|j| j.get("gpu")).and_then(|v| v.as_bool()) == Some(false));
-            // "cluster": nome di un altro PC = modello diviso con lui (gli strati dopo il
-            // confine li calcola lui); "primo": confine chiesto (prove), altrimenti lo sceglie lui.
-            let peer = j.as_ref().and_then(|j| j.get("cluster")).and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(String::from);
-            let first = j.as_ref().and_then(|j| j.get("primo")).and_then(|v| v.as_f64()).filter(|v| *v > 0.0).map(|v| v as usize);
-            crate::ai::set_cluster_split(peer.map(|p| (p, first)));
+            // "cluster": nome di un altro PC, o elenco di PC nell'ordine del calcolo = modello
+            // diviso con loro (questo PC i primi strati, l'ultimo PC l'uscita); "confini": primo
+            // strato di ciascuno di quei PC ("primo" con un PC solo), altrimenti li sceglie questo
+            // PC secondo le GPU di tutti.
+            let cl = j.as_ref().and_then(|j| j.get("cluster"));
+            let peers: Vec<String> = match cl {
+                Some(v) if v.as_str().is_some() => v.as_str().filter(|s| !s.is_empty()).map(String::from).into_iter().collect(),
+                Some(v) => v.as_arr().map_or(Vec::new(), |a| a.iter().filter_map(|x| x.as_str()).filter(|s| !s.is_empty()).map(String::from).collect()),
+                None => Vec::new(),
+            };
+            let num = |v: &crate::json::Json| v.as_f64().filter(|v| *v > 0.0).map(|v| v as usize);
+            let borders: Option<Vec<usize>> = match (j.as_ref().and_then(|j| j.get("confini")).and_then(|v| v.as_arr()), j.as_ref().and_then(|j| j.get("primo")).and_then(num)) {
+                (Some(a), _) => a.iter().map(num).collect(),
+                (None, Some(p)) => Some(alloc::vec![p]),
+                (None, None) => None,
+            };
+            crate::ai::set_cluster_split(if peers.is_empty() { None } else { Some(crate::ai::SplitReq { peers, borders }) });
             if FILES.lock().iter().any(|f| f.name == name) {
                 actions.push(Action::Load(name, ctx));
                 json_response("202 Accepted", "{\"ok\":true}")
@@ -969,6 +984,7 @@ fn handle(
         ("POST", p) if p.starts_with("/api/cluster/parte/") => {
             let node = ctx.who.as_ref().is_some_and(|w| matches!(w.how, crate::accessi::How::Node | crate::accessi::How::Open));
             let kind = match p {
+                "/api/cluster/parte/prepara" => Some(PartKind::Prepare(body.to_vec())),
                 "/api/cluster/parte/carica" => Some(PartKind::Load(body.to_vec())),
                 "/api/cluster/parte/togli" => Some(PartKind::Unload),
                 "/api/cluster/parte/passo" => {
