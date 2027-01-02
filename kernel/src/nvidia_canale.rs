@@ -578,7 +578,7 @@ const H_COPY_GR: u32 = 0xcaf0_0016;
 const CHID_GR: u32 = 2;
 /// NV2080_CTRL_CMD_INTERNAL_PERF_BOOST_SET_2X (quello che Kernel RM manda a GSP-RM per
 /// NV2080_CTRL_CMD_PERF_BOOST) e NV2080_CTRL_CMD_PERF_GET_CURRENT_PSTATE.
-const CTRL_PERF_BOOST_SET_2X: u32 = 0x2080_0a9a;
+pub(super) const CTRL_PERF_BOOST_SET_2X: u32 = 0x2080_0a9a;
 const CTRL_PERF_GET_CURRENT_PSTATE: u32 = 0x2080_2068;
 const CTRL_PERF_GET_POWERSTATE: u32 = 0x2080_205a;
 const CTRL_PERF_SET_POWERSTATE: u32 = 0x2080_205b;
@@ -1049,10 +1049,7 @@ impl Gpu {
             Err(e) => format!("? ({})", e),
         };
         out.push(format!("livello ausiliario di prestazioni: {} ({}, ora {})", aux, set_aux, aux_after));
-        let mut boost = [0u8; 8];
-        boost[0] = 0x12;
-        boost[4..8].copy_from_slice(&0xffff_ffffu32.to_le_bytes());
-        let res = rpc.control(hc, H_SUBDEVICE, CTRL_PERF_BOOST_SET_2X, &boost);
+        let res = super::potenza::perf_boost(rpc, true);
         crate::arch::cpu::delay_us(20_000);
         out.push(match res {
             Ok(_) => format!("prestazioni massime chieste a GSP-RM: {} -> {}", before, pstate(rpc)),

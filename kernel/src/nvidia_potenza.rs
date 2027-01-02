@@ -81,6 +81,90 @@ pub(super) fn set_gfx_clock(rpc: &mut Rpc, mhz: Option<u32>) -> Result<(), Strin
     Ok(())
 }
 
+/// Boost delle prestazioni chiesto a GSP-RM (NV2080_CTRL_CMD_INTERNAL_PERF_BOOST_SET_2X, quello
+/// che Kernel RM manda per NV2080_CTRL_CMD_PERF_BOOST): `flags` è un byte con i bit di
+/// NV2080_CTRL_PERF_BOOST_FLAGS (comando 1:0: 0 togli, 2 al massimo; CUDA 4:4). Acceso (0x12,
+/// durata infinita, come un contesto CUDA aperto) la GPU resta in P0 alle frequenze massime
+/// anche senza lavori (4090: 47 W a riposo); tolto (0x10) GSP-RM sceglie da solo lo stato P.
+pub(super) fn perf_boost(rpc: &mut Rpc, on: bool) -> Result<(), String> {
+    let mut p = [0u8; 8];
+    p[0] = if on { 0x12 } else { 0x10 };
+    p[4..8].copy_from_slice(&(if on { 0xffff_ffffu32 } else { 0 }).to_le_bytes());
+    rpc.control(H_CLIENT, H_SUBDEVICE, super::canale::CTRL_PERF_BOOST_SET_2X, &p)?;
+    RESTING.store(!on, Relaxed);
+    Ok(())
+}
+
+/// Riposo (`crate::riposo`): boost tolto dopo tanti secondi senza lavori, rimesso al primo.
+static RESTING: AtomicBool = AtomicBool::new(false);
+/// Entrate nel riposo e risvegli (per il registro e la pagina).
+static RESTS: AtomicU32 = AtomicU32::new(0);
+static WAKES: AtomicU32 = AtomicU32::new(0);
+/// Microsecondi dell'ultimo risveglio (RPC del boost).
+static WAKE_US: AtomicU64 = AtomicU64::new(0);
+
+/// Riposo subito (`true`) o risveglio (passi di prova "riposo" e "sveglia").
+pub(super) fn rest_now(on: bool) -> Result<String, String> {
+    let mut g = RPC.lock();
+    let rpc = g.as_mut().ok_or("GSP-RM non avviato")?;
+    perf_boost(rpc, !on)?;
+    if on {
+        RESTS.fetch_add(1, Relaxed);
+    } else {
+        LAST_BUSY.store(crate::arch::cpu::rdtsc(), Relaxed);
+    }
+    drop(g);
+    // GSP-RM cambia lo stato P in qualche secondo (4090: P5 dopo 3 s, P8 dopo 10 s).
+    crate::arch::cpu::delay_us(12_000_000);
+    Ok(format!("{} dopo 12 s: {}", if on { "a riposo" } else { "al lavoro" }, sensors_text()))
+}
+
+/// Risvegli già scritti nel registro.
+static WAKES_LOGGED: AtomicU32 = AtomicU32::new(0);
+
+/// Dal ciclo principale: boost tolto dopo `riposo::seconds()` senza lavori.
+fn rest_tick() {
+    let w = WAKES.load(Relaxed);
+    if WAKES_LOGGED.swap(w, Relaxed) != w {
+        crate::info!("GPU NVIDIA di nuovo alle prestazioni massime (risveglio in {} µs)", WAKE_US.load(Relaxed));
+    }
+    let s = crate::riposo::seconds();
+    if s == 0 || RESTING.load(Relaxed) || !AUTO.load(Relaxed) || crate::arch::cpu::elapsed_us(LAST_BUSY.load(Relaxed)) < s * 1_000_000 {
+        return;
+    }
+    let Some(mut g) = RPC.try_lock() else { return };
+    if let Some(rpc) = g.as_mut() {
+        match perf_boost(rpc, false) {
+            Ok(()) => {
+                RESTS.fetch_add(1, Relaxed);
+                drop(g);
+                crate::info!("GPU NVIDIA a riposo dopo {} s senza lavori (prestazioni scelte da GSP-RM)", s);
+            }
+            // Non si riprova a ogni secondo.
+            Err(e) => {
+                LAST_BUSY.store(crate::arch::cpu::rdtsc(), Relaxed);
+                drop(g);
+                crate::warn!("GPU NVIDIA: riposo non riuscito: {}", e);
+            }
+        }
+    }
+}
+
+/// Riposo per la pagina e il registro: stato, entrate, risvegli, durata dell'ultimo risveglio.
+pub(super) fn rest_text() -> String {
+    format!(
+        "{}{}, {} volte a riposo, {} risvegli (l'ultimo in {} µs)",
+        if RESTING.load(Relaxed) { "a riposo" } else { "al lavoro" },
+        match crate::riposo::seconds() {
+            0 => String::from(" (riposo spento)"),
+            s => format!(" (riposo dopo {} s)", s),
+        },
+        RESTS.load(Relaxed),
+        WAKES.load(Relaxed),
+        WAKE_US.load(Relaxed)
+    )
+}
+
 /// Indirizzo fisico della pagina dei sensori (0 = non disponibile).
 static RUSD_PA: AtomicU64 = AtomicU64::new(0);
 /// Limite impostato ora in mW (0 = mai impostato).
@@ -156,16 +240,26 @@ fn init_sensors(rpc: &mut Rpc) -> Result<(), String> {
     Ok(())
 }
 
-/// Prima di ogni lavoro della GPU: alza il limite se è quello di riposo.
+/// Prima di ogni lavoro della GPU: rimette il boost se la GPU è a riposo, alza il limite se
+/// è quello di riposo.
 pub(super) fn busy(rpc: &mut Rpc) {
     LAST_BUSY.store(crate::arch::cpu::rdtsc(), Relaxed);
+    if RESTING.load(Relaxed) {
+        let t0 = crate::arch::cpu::rdtsc();
+        if perf_boost(rpc, true).is_ok() {
+            WAKES.fetch_add(1, Relaxed);
+            WAKE_US.store(crate::arch::cpu::elapsed_us(t0), Relaxed);
+        }
+    }
     if AUTO.load(Relaxed) && SUPPORTED.load(Relaxed) && LIMIT_MW.load(Relaxed) != BUSY_MW && set_limit(rpc, BUSY_MW).is_err() {
         SUPPORTED.store(false, Relaxed);
     }
 }
 
-/// Ogni secondo dal ciclo principale: limite di riposo dopo `IDLE_AFTER_S` s senza lavori.
+/// Ogni secondo dal ciclo principale: riposo dopo `riposo::seconds()` senza lavori, limite di
+/// riposo (portatili) dopo `IDLE_AFTER_S` s.
 pub(super) fn tick() {
+    rest_tick();
     if !AUTO.load(Relaxed) || !SUPPORTED.load(Relaxed) || LIMIT_MW.load(Relaxed) == IDLE_MW {
         return;
     }
@@ -300,14 +394,15 @@ pub(super) fn sensors_json() -> Option<String> {
     let w = |v: Option<u32>| v.map(|x| format!("{:.1}", x as f32 / 1000.0)).unwrap_or_else(|| String::from("null"));
     let limit = SUPPORTED.load(Relaxed).then(|| LIMIT_MW.load(Relaxed));
     Some(format!(
-        "{{\"temperatura_c\":{},\"consumo_w\":{},\"stato_p\":{},\"grafica_mhz\":{},\"memoria_mhz\":{},\"utilizzo_pct\":{},\"limite_w\":{}}}",
+        "{{\"temperatura_c\":{},\"consumo_w\":{},\"stato_p\":{},\"grafica_mhz\":{},\"memoria_mhz\":{},\"utilizzo_pct\":{},\"limite_w\":{},\"riposo\":{}}}",
         s.temp_c.map(|t| format!("{:.0}", t)).unwrap_or_else(|| String::from("null")),
         w(s.avg_mw.filter(|a| *a > 0).or(s.gpu_mw)),
         n(s.pstate),
         n(s.gfx_mhz),
         n(s.mem_mhz),
         n(s.busy_pct),
-        w(limit)
+        w(limit),
+        RESTING.load(Relaxed)
     ))
 }
 
@@ -330,7 +425,7 @@ pub(super) fn report() -> Option<String> {
     if RUSD_PA.load(Relaxed) == 0 && LIMIT_MW.load(Relaxed) == 0 {
         return None;
     }
-    Some(format!("{}; {}", sensors_text(), limit_text()))
+    Some(format!("{}; {}; riposo: {}", sensors_text(), limit_text(), rest_text()))
 }
 
 /// Stato della gestione del limite, per i rapporti.

@@ -336,10 +336,11 @@ pub fn explore(fb_range: Option<(u64, u64)>) {
 /// Rapporto dell'esplorazione e dei passi (per `GET /api/gpu`).
 pub fn report() -> String {
     format!(
-        "{}\nfirmware: {}\nraffreddamento: {}\n{}",
+        "{}\nfirmware: {}\nraffreddamento: {}\nriposo: {}\n{}",
         REPORT.lock().clone().unwrap_or_default(),
         firmware_list(),
         cooling_report(),
+        rest_text(),
         steps_report()
     )
 }
@@ -1299,6 +1300,13 @@ pub fn step(name: &str) -> bool {
             }
             Err(_) => Err(String::from("uso: gqa-posti-N (0 = predefinito)")),
         },
+        "riposo" => step_rest(true),
+        "sveglia" => step_rest(false),
+        "consumo" => step_power(),
+        n if n.starts_with("riposo-") => match n[7..].parse::<u64>() {
+            Ok(s) => Ok(crate::riposo::set_text(s)),
+            Err(_) => Err(String::from("uso: riposo-N (secondi, 0 = mai)")),
+        },
         "staffetta-0" | "staffetta-1" => {
             llm::RELAY_ON.store(name == "staffetta-1", core::sync::atomic::Ordering::Relaxed);
             Ok(String::from(if name == "staffetta-1" {
@@ -2071,6 +2079,8 @@ struct RingStarted {
 /// Prima metà di `run_ring`: programma la coda e la avvia senza aspettare (la CPU intanto
 /// può fare altro, purché non usi questa scheda fino a `ring_wait`).
 fn ring_start(t: &Target, body: &[u32]) -> Result<RingStarted, String> {
+    // Schede a riposo: prima di ogni lavoro tornano alle frequenze di lavoro.
+    wake();
     let r = &t.regs;
     if r.r(CP_MEC_CNTL) & (1 << 30) != 0 {
         return Err(String::from("motore di calcolo (MEC1) fermo: prima i passi smc e carica"));
@@ -2981,11 +2991,7 @@ fn step_fan() -> Result<String, String> {
 /// Clock del motore a un livello della tabella: per salire prima la tensione,
 /// per scendere prima la frequenza.
 fn set_engine_level(card_i: usize, level: &Level, up: bool) -> Result<(), String> {
-    let caps = CAPTURE.lock();
-    let c = caps.get(card_i).ok_or("nessuna GPU AMD Polaris")?;
-    let mut a = crate::atom::Atom::new(c.rom.clone())?;
-    let mut card = MmioCard(c.dev.bars[5]);
-    drop(caps);
+    let (mut a, mut card) = atom_of(card_i)?;
     let volt = |a: &mut crate::atom::Atom, card: &mut MmioCard| -> Result<(), String> {
         if level.vddc != 0 {
             let mut ps = [1 | ((level.vddc as u32) << 16), 0, 0, 0];
@@ -3019,6 +3025,7 @@ pub fn tick() {
     for card in 0..MAX_CARDS {
         tick_card(card);
     }
+    rest_tick();
 }
 
 fn tick_card(card: usize) {
@@ -3035,14 +3042,22 @@ fn tick_card(card: usize) {
             c.duty = want;
         }
     }
-    let throttle = !c.throttled && temp >= THROTTLE_AT && temp < 200;
-    let restore = c.throttled && temp <= THROTTLE_END;
+    let mut throttle = !c.throttled && temp >= THROTTLE_AT && temp < 200;
+    let mut restore = c.throttled && temp <= THROTTLE_END;
+    // A riposo la scheda è già al minimo: cambia solo lo stato (il risveglio ne tiene conto).
+    if RESTING[card].load(core::sync::atomic::Ordering::Acquire) && (throttle || restore) {
+        c.throttled = throttle;
+        throttle = false;
+        restore = false;
+    }
     let duty = c.duty;
     drop(all);
     if throttle || restore {
-        let levels = POWERPLAY.lock()[card].as_ref().map(|p| p.sclk.clone()).unwrap_or_default();
-        let pick = if throttle { levels.iter().min_by_key(|l| l.clock) } else { levels.iter().filter(|l| l.vddc != 0).max_by_key(|l| l.clock) };
-        if let Some(l) = pick.cloned() {
+        let (sl, ml) = POWERPLAY.lock()[card].as_ref().map(|p| (p.sclk.clone(), p.mclk.clone())).unwrap_or_default();
+        // Con la scheda calda il livello più basso che dà ancora la tensione chiesta dalla
+        // memoria alla sua frequenza di lavoro.
+        let pick = work_engine_level(&sl, &ml, throttle);
+        if let Some(l) = pick {
             match set_engine_level(card, &l, restore) {
                 Ok(()) => {
                     COOLING.lock()[card].throttled = throttle;
@@ -3060,22 +3075,248 @@ fn tick_card(card: usize) {
     let clk = |v: u32| if v == 0 { String::from("avvio") } else { format!("{} MHz", v / 100) };
     let clk_en = |v: u32| if v == 0 { String::from("boot") } else { format!("{} MHz", v / 100) };
     let throttled = COOLING.lock()[card].throttled;
+    let resting = RESTING[card].load(core::sync::atomic::Ordering::Relaxed);
     SUMMARY.lock()[card] = format!(
-        "{} °C, ventola {}%{}, motore {}, memoria {}",
+        "{} °C, ventola {}%{}, motore {}, memoria {}{}",
         temp,
         duty,
         if throttled { " (clock ridotto per la temperatura)" } else { "" },
         clk(sclk),
-        clk(mclk)
+        clk(mclk),
+        if resting { " (a riposo)" } else { "" }
     );
     SUMMARY_EN.lock()[card] = format!(
-        "{} °C, fan {}%{}, engine {}, memory {}",
+        "{} °C, fan {}%{}, engine {}, memory {}{}",
         temp,
         duty,
         if throttled { " (clock reduced because of the temperature)" } else { "" },
         clk_en(sclk),
-        clk_en(mclk)
+        clk_en(mclk),
+        if resting { " (resting)" } else { "" }
     );
+}
+
+// ---------------------------------------------------------------------------
+// Riposo (`crate::riposo`): dopo tanti secondi senza lavori motore e memoria di ogni scheda
+// pronta scendono al livello più basso della tabella PowerPlay (300 MHz, 750 mV sulle RX 580);
+// `wake`, all'inizio di ogni lavoro (`ring_start`), le riporta al livello di lavoro. Il
+// modello resta nella VRAM.
+// ---------------------------------------------------------------------------
+
+/// TSC dell'ultimo lavoro mandato a una scheda AMD.
+static LAST_JOB: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Schede a riposo.
+static RESTING: [core::sync::atomic::AtomicBool; MAX_CARDS] = [const { core::sync::atomic::AtomicBool::new(false) }; MAX_CARDS];
+static ANY_RESTING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// Entrate nel riposo, risvegli e microsecondi dell'ultimo risveglio (per il registro).
+static RESTS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static WAKES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static WAKE_US: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Interprete ATOM sul VBIOS della scheda `card_i` (senza aspettare i lock: se la scheda è
+/// occupata si riprova dopo).
+fn atom_of(card_i: usize) -> Result<(crate::atom::Atom, MmioCard), String> {
+    let caps = CAPTURE.try_lock().ok_or("elenco delle schede occupato")?;
+    let c = caps.get(card_i).ok_or("nessuna GPU AMD Polaris")?;
+    let a = crate::atom::Atom::new(c.rom.clone())?;
+    Ok((a, MmioCard(c.dev.bars[5])))
+}
+
+/// Memoria a un livello della tabella: per salire prima la tensione VDDCI, per scendere dopo.
+fn set_memory_level(card_i: usize, level: &Level, up: bool) -> Result<(), String> {
+    let (mut a, mut card) = atom_of(card_i)?;
+    let volt = |a: &mut crate::atom::Atom, card: &mut MmioCard| -> Result<(), String> {
+        if level.vddci != 0 {
+            let mut ps = [4 | ((level.vddci as u32) << 16), 0, 0, 0];
+            a.execute(card, 67, &mut ps)?;
+        }
+        Ok(())
+    };
+    if up {
+        volt(&mut a, &mut card)?;
+    }
+    let mut ps = [level.clock & 0xff_ffff, 0, 0, 0, 0, 0, 0, 0];
+    a.execute(&mut card, 11, &mut ps)?;
+    if !up {
+        volt(&mut a, &mut card)?;
+    }
+    CLOCKS.lock()[card_i].1 = level.clock;
+    Ok(())
+}
+
+/// Livello del motore per il lavoro: il più alto, o con la scheda troppo calda il più basso
+/// che dà ancora la tensione VDDC chiesta dalla memoria al livello più alto (a 2000 MHz le RX
+/// 580 vogliono 950 mV).
+fn work_engine_level(sclk: &[Level], mclk: &[Level], hot: bool) -> Option<Level> {
+    let top = sclk.iter().filter(|l| l.vddc != 0).max_by_key(|l| l.clock)?;
+    if !hot {
+        return Some(top.clone());
+    }
+    let need = mclk.iter().max_by_key(|l| l.clock).map_or(0, |m| m.vddc);
+    sclk.iter().filter(|l| l.vddc != 0 && l.vddc >= need).min_by_key(|l| l.clock).or(Some(top)).cloned()
+}
+
+/// Scheda a riposo (`rest`) o al lavoro.
+fn rest_card(card: usize, rest: bool) -> Result<(), String> {
+    let (sclk, mclk) = {
+        let pps = POWERPLAY.try_lock().ok_or("tabelle occupate")?;
+        let pp = pps[card].as_ref().ok_or("tabelle PowerPlay non lette")?;
+        (pp.sclk.clone(), pp.mclk.clone())
+    };
+    let hot = COOLING.try_lock().is_some_and(|c| c[card].throttled);
+    let (mmin, mmax) = (
+        mclk.iter().min_by_key(|l| l.clock).ok_or("nessun livello MCLK")?.clone(),
+        mclk.iter().max_by_key(|l| l.clock).ok_or("nessun livello MCLK")?.clone(),
+    );
+    if rest {
+        // Prima la memoria: al livello alto vuole una tensione VDDC più alta di quella del
+        // motore al minimo.
+        let smin = sclk.iter().min_by_key(|l| l.clock).ok_or("nessun livello SCLK")?.clone();
+        set_memory_level(card, &mmin, false)?;
+        set_engine_level(card, &smin, false)?;
+    } else {
+        let s = work_engine_level(&sclk, &mclk, hot).ok_or("nessun livello SCLK")?;
+        set_engine_level(card, &s, true)?;
+        set_memory_level(card, &mmax, true)?;
+    }
+    Ok(())
+}
+
+/// All'inizio di ogni lavoro: schede a riposo di nuovo al livello di lavoro (tutte insieme: un
+/// modello diviso fra le schede le usa una dopo l'altra).
+fn wake() {
+    LAST_JOB.store(crate::arch::cpu::rdtsc(), core::sync::atomic::Ordering::Relaxed);
+    if !ANY_RESTING.load(core::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let t0 = crate::arch::cpu::rdtsc();
+    let mut all = true;
+    for card in 0..MAX_CARDS {
+        if RESTING[card].load(core::sync::atomic::Ordering::Acquire) {
+            match rest_card(card, false) {
+                Ok(()) => RESTING[card].store(false, core::sync::atomic::Ordering::Release),
+                Err(_) => all = false,
+            }
+        }
+    }
+    if all {
+        ANY_RESTING.store(false, core::sync::atomic::Ordering::Release);
+        WAKES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        WAKE_US.store(crate::arch::cpu::elapsed_us(t0), core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Risvegli già scritti nel registro.
+static WAKES_LOGGED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// Dal ciclo principale: schede a riposo dopo `riposo::seconds()` senza lavori.
+fn rest_tick() {
+    let w = WAKES.load(core::sync::atomic::Ordering::Relaxed);
+    if WAKES_LOGGED.swap(w, core::sync::atomic::Ordering::Relaxed) != w {
+        crate::info!("GPU AMD di nuovo alle frequenze di lavoro (risveglio in {} µs)", WAKE_US.load(core::sync::atomic::Ordering::Relaxed));
+    }
+    let s = crate::riposo::seconds();
+    if s == 0 || crate::arch::cpu::elapsed_us(LAST_JOB.load(core::sync::atomic::Ordering::Relaxed)) < s * 1_000_000 {
+        return;
+    }
+    let mut done = Vec::new();
+    for card in ready_cards() {
+        if RESTING[card].load(core::sync::atomic::Ordering::Acquire) {
+            continue;
+        }
+        match rest_card(card, true) {
+            Ok(()) => {
+                RESTING[card].store(true, core::sync::atomic::Ordering::Release);
+                ANY_RESTING.store(true, core::sync::atomic::Ordering::Release);
+                done.push(card);
+            }
+            Err(e) => {
+                // Si riprova dopo un altro periodo senza lavori, non a ogni secondo.
+                LAST_JOB.store(crate::arch::cpu::rdtsc(), core::sync::atomic::Ordering::Relaxed);
+                crate::warn!("GPU AMD {}: riposo non riuscito: {}", card, e);
+            }
+        }
+    }
+    if !done.is_empty() {
+        RESTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        let (sclk, mclk) = CLOCKS.lock()[done[0]];
+        crate::info!(
+            "GPU AMD a riposo dopo {} s senza lavori ({} {}): motore {} MHz, memoria {} MHz",
+            s,
+            if done.len() > 1 { "schede" } else { "scheda" },
+            done.iter().map(|c| format!("{}", c)).collect::<Vec<_>>().join(", "),
+            sclk / 100,
+            mclk / 100
+        );
+    }
+}
+
+/// Riposo per il registro: stato, entrate, risvegli, durata dell'ultimo risveglio.
+pub fn rest_text() -> String {
+    format!(
+        "{}{}, {} volte a riposo, {} risvegli (l'ultimo in {} µs)",
+        if ANY_RESTING.load(core::sync::atomic::Ordering::Relaxed) { "a riposo" } else { "al lavoro" },
+        match crate::riposo::seconds() {
+            0 => String::from(" (riposo spento)"),
+            s => format!(" (riposo dopo {} s)", s),
+        },
+        RESTS.load(core::sync::atomic::Ordering::Relaxed),
+        WAKES.load(core::sync::atomic::Ordering::Relaxed),
+        WAKE_US.load(core::sync::atomic::Ordering::Relaxed)
+    )
+}
+
+/// Passi "riposo" (subito) e "sveglia": tutte le schede pronte, temperatura e frequenze dopo.
+fn step_rest(on: bool) -> Result<String, String> {
+    if on {
+        let mut v = Vec::new();
+        for card in ready_cards() {
+            rest_card(card, true).map_err(|e| format!("scheda {}: {}", card, e))?;
+            RESTING[card].store(true, core::sync::atomic::Ordering::Release);
+            ANY_RESTING.store(true, core::sync::atomic::Ordering::Release);
+            v.push(card);
+        }
+        RESTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        let clocks = CLOCKS.lock();
+        Ok(format!(
+            "a riposo: {}",
+            v.iter().map(|&c| format!("scheda {} motore {} MHz, memoria {} MHz", c, clocks[c].0 / 100, clocks[c].1 / 100)).collect::<Vec<_>>().join("; ")
+        ))
+    } else {
+        wake();
+        if ANY_RESTING.load(core::sync::atomic::Ordering::Relaxed) {
+            return Err(String::from("risveglio non riuscito per tutte le schede"));
+        }
+        let clocks = CLOCKS.lock();
+        Ok(format!(
+            "al lavoro in {} µs: {}",
+            WAKE_US.load(core::sync::atomic::Ordering::Relaxed),
+            ready_cards().iter().map(|&c| format!("scheda {} motore {} MHz, memoria {} MHz", c, clocks[c].0 / 100, clocks[c].1 / 100)).collect::<Vec<_>>().join("; ")
+        ))
+    }
+}
+
+/// Passo "consumo": potenza della scheda scelta secondo lo SMC (PPSMC_MSG_GetCurrPkgPwr come
+/// smu7_get_gpu_power del driver Linux: watt in virgola fissa 24.8 nell'argomento del
+/// messaggio; 0 se lo SMC non la calcola).
+fn step_power() -> Result<String, String> {
+    let t = target()?;
+    if !COOLING.lock().get(t.card).is_some_and(|c| c.on) {
+        return Err(String::from("SMC non avviato su questa scheda"));
+    }
+    let resp = t.regs.smc_msg(0x282, Some(0));
+    let v = t.regs.r(SMC_MSG_ARG_0);
+    let (sclk, mclk) = CLOCKS.lock()[t.card];
+    Ok(format!(
+        "scheda {}: GetCurrPkgPwr risposta {:#x}, valore {:#x} = {:.1} W (motore {} MHz, memoria {} MHz, {} °C)",
+        t.card,
+        resp,
+        v,
+        v as f32 / 256.0,
+        sclk / 100,
+        mclk / 100,
+        thermal(&t.regs).0
+    ))
 }
 
 /// Scheda `card` pronta per l'inferenza: motore di calcolo attivo e ventola governata dal driver.
@@ -3248,6 +3489,8 @@ pub fn auto_start() {
             None => {
                 tick_card(card);
                 crate::ok!("GPU AMD {} pronta in {:.1} s", card, crate::arch::cpu::elapsed_us(t0) as f64 / 1e6);
+                // Il riposo conta da qui (non subito dopo l'avvio).
+                LAST_JOB.store(crate::arch::cpu::rdtsc(), core::sync::atomic::Ordering::Relaxed);
             }
         }
     }

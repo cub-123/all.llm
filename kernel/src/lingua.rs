@@ -13,6 +13,7 @@ pub fn en(it: &str) -> Option<String> {
     let s = match it {
         // Accesso e account.
         "occupato, riprova" => "busy, try again",
+        "secondi non validi (da 0 a 86400)" => "invalid seconds (from 0 to 86400)",
         "troppi tentativi sbagliati: riprova fra qualche minuto" => "too many wrong attempts: try again in a few minutes",
         "nome utente o password sbagliati" => "wrong username or password",
         "l'accesso è già configurato" => "access is already configured",

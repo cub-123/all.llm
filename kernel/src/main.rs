@@ -35,6 +35,7 @@ mod pci;
 mod phys;
 mod power;
 mod prova_memoria;
+mod riposo;
 mod sha256;
 mod smbios;
 mod sorveglianza;
@@ -765,6 +766,8 @@ extern "sysv64" fn after_exit_boot_services() -> ! {
         sorveglianza::report_previous();
         // Come è finito l'avvio precedente, e il segno di questo.
         vivo::start(&disco::booted_text());
+        // Tempo di riposo delle GPU scelto dalla pagina.
+        riposo::load();
     }
     // IOMMU: dopo i dischi, perché il modo scelto sta nell'archivio dell'SSD.
     if boot.ivrs.is_some() || boot.dmar.is_some() {
@@ -889,6 +892,7 @@ extern "sysv64" fn after_exit_boot_services() -> ! {
             programmi::tick();
             iommu::tick();
             iommu::save();
+            riposo::save();
             accessi::show_pending_code();
             let mut right = format!("attivo da {:02}:{:02}:{:02}", s / 3600, (s / 60) % 60, s % 60);
             if let Some(at) = reboot_at {

@@ -128,7 +128,7 @@ pub fn set_pci(pci: Pci) {
 }
 
 /// Passi del driver che si possono chiedere dalla rete (POST /api/nvidia/passo).
-pub const STEP_NAMES: &[&str] = &["firmware", "avvio-stato", "fwsec", "frts", "gsp", "info", "copia", "copia-vram", "calcolo", "memoria", "matvec", "formati", "visione", "barriere", "pstato", "potenza", "modello", "modello-profilo", "modello-energia", "modello-lungo", "misto-0", "misto-1", "sovrapponi-0", "sovrapponi-1", "flash-0", "flash-1", "salva", "dimentica", "prova-riavvio-gpu", "riavvia-gsp", "barriera-0", "barriera-1", "barriera-2", "barriera-3", "barriera-4"];
+pub const STEP_NAMES: &[&str] = &["firmware", "avvio-stato", "fwsec", "frts", "gsp", "info", "copia", "copia-vram", "calcolo", "memoria", "matvec", "formati", "visione", "barriere", "pstato", "potenza", "modello", "modello-profilo", "modello-energia", "modello-lungo", "misto-0", "misto-1", "sovrapponi-0", "sovrapponi-1", "flash-0", "flash-1", "salva", "dimentica", "prova-riavvio-gpu", "riavvia-gsp", "barriera-0", "barriera-1", "barriera-2", "barriera-3", "barriera-4", "riposo", "sveglia"];
 
 /// Passo che si può chiedere dalla rete: quelli di `STEP_NAMES`, "strati-N" e "flash-N".
 /// Consumo, stato P, frequenze e temperatura della GPU NVIDIA in breve (per le prove).
@@ -150,6 +150,7 @@ pub fn is_step(name: &str) -> bool {
         || name.strip_prefix("posti-").is_some_and(|n| n.parse::<usize>().is_ok())
         || name == "prefetch-0"
         || name == "prefetch-1"
+        || name.strip_prefix("riposo-").is_some_and(|n| n.parse::<u64>().is_ok())
 }
 
 /// Esegue un passo del driver e ne registra l'esito (true se riuscito).
@@ -171,6 +172,10 @@ pub fn step(name: &str) -> bool {
         "barriere" => gsp::barrier_test(),
         "pstato" => gsp::pstate_test(),
         "potenza" => gsp::power_test(),
+        // Riposo: subito, risveglio, secondi senza lavori prima del riposo (0 = mai).
+        "riposo" => gsp::rest_now(true),
+        "sveglia" => gsp::rest_now(false),
+        n if n.starts_with("riposo-") => Ok(crate::riposo::set_text(n[7..].parse().unwrap_or(60))),
         n if n.starts_with("strati-") => gsp::set_max_layers(n[7..].parse().unwrap_or(0)),
         n if n.starts_with("posti-") => gsp::set_batch_slots(n[6..].parse().unwrap_or(0)),
         "prefetch-0" | "prefetch-1" => {

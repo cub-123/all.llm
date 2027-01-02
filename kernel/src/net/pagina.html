@@ -225,7 +225,9 @@
     <dt>RAM</dt><dd id="ram">-</dd>
     <dt data-en="Free for models">Libera per i modelli</dt><dd id="free" class="big">-</dd>
   </dl></section>
-  <section><h2><span>GPU</span></h2><div id="gpus" class="dim">-</div></section>
+  <section><h2><span>GPU</span></h2><div id="gpus" class="dim">-</div>
+    <p class="admin-only" style="margin-top:8px"><label title="Dopo questo tempo senza lavori le GPU scendono alle frequenze più basse (il modello resta caricato); la prima richiesta le riporta su in pochi millisecondi" data-en-title="After this time without work the GPUs go down to their lowest clocks (the model stays loaded); the first request brings them back up in a few milliseconds"><span data-en="GPUs at rest after:">GPU a riposo dopo:</span> <select id="riposo">
+      <option value="60" data-en="1 minute without work">1 minuto senza lavori</option><option value="300" data-en="5 minutes">5 minuti</option><option value="900" data-en="15 minutes">15 minuti</option><option value="3600" data-en="1 hour">1 ora</option><option value="0" data-en="never">mai</option></select></label></p></section>
   <section><h2><span data-en="Network and system">Rete e sistema</span></h2><dl>
     <dt data-en="Network card">Scheda</dt><dd id="nic">-</dd>
     <dt data-en="Link">Collegamento</dt><dd id="link">-</dd>
@@ -286,6 +288,12 @@ async function aggiorna() {
     $('nic').textContent = s.rete; $('link').textContent = EN ? NUM(s.collegamento).replace('nessun collegamento', 'no link') : s.collegamento; $('ip').textContent = s.ip || T('in attesa del DHCP', 'waiting for DHCP');
     $('fw').textContent = s.firmware;
     $('ora').innerHTML = esc(s.ora.replace('T', ' ').replace('Z', '')) + ' <small>' + (s.ora_da_rete ? T('dalla rete (NTP)', 'from the network (NTP)') : '<span class="warn">' + T('dal firmware', 'from the firmware') + '</span>') + '</small>';
+    // Tempo di riposo delle GPU (non mentre l'utente lo sta cambiando).
+    if (document.activeElement !== $('riposo') && s.riposo_s !== undefined) {
+      const v = String(s.riposo_s), sel = $('riposo');
+      if (![...sel.options].some(o => o.value === v)) sel.insertAdjacentHTML('beforeend', '<option value="' + v + '">' + v + ' s</option>');
+      sel.value = v;
+    }
     const g = s.gpu_elenco || [];
     $('gpus').innerHTML = g.length ? g.map(x => {
       let mem;
@@ -374,6 +382,10 @@ async function aggiorna() {
 
 let caricando = '', caricandoDa = 0, mselKey = '', visToccata = false;
 $('vis').onchange = () => visToccata = true;
+$('riposo').onchange = async () => {
+  const r = await fetch('/api/riposo', {method: 'POST', body: JSON.stringify({secondi: +$('riposo').value})});
+  if (!r.ok) alert(T('Impostazione non salvata', 'Setting not saved'));
+};
 async function carica(nome) {
   if (!nome) return;
   caricando = nome; caricandoDa = Date.now(); visToccata = false;

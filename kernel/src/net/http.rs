@@ -855,6 +855,17 @@ fn handle(
             actions.push(Action::IommuTest);
             json_response("202 Accepted", "{\"ok\":true}")
         }
+        // Riposo delle GPU: {"secondi": N} (0 = mai), vale subito e resta dopo un riavvio.
+        ("POST", "/api/riposo") => {
+            let j = crate::json::parse(core::str::from_utf8(body).unwrap_or("")).ok();
+            match j.as_ref().and_then(|j| j.get("secondi")).and_then(crate::json::Json::as_f64) {
+                Some(s) if (0.0..=86_400.0).contains(&s) => {
+                    crate::riposo::choose(s as u64);
+                    json_response("200 OK", "{\"ok\":true}")
+                }
+                _ => json_response("400 Bad Request", &crate::lingua::error_json("secondi non validi (da 0 a 86400)")),
+            }
+        }
         ("POST", "/api/iommu") => {
             let j = crate::json::parse(core::str::from_utf8(body).unwrap_or("")).ok();
             match crate::iommu::set_next(j.as_ref().and_then(|j| j.get("modo")).and_then(crate::json::Json::as_str).unwrap_or("")) {

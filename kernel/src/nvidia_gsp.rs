@@ -81,10 +81,17 @@ pub(super) fn power_short() -> String {
     potenza::sensors_short()
 }
 
-/// Ogni secondo dal ciclo principale: limite di potenza di riposo dopo un po' senza lavori.
+/// Ogni secondo dal ciclo principale: riposo e limite di potenza di riposo dopo un po' senza
+/// lavori.
 pub(super) fn power_tick() {
     potenza::tick()
 }
+
+/// Passi "riposo" (subito) e "sveglia".
+pub(super) fn rest_now(on: bool) -> Result<String, String> {
+    potenza::rest_now(on)
+}
+
 
 /// Sensori della GPU (consumo, temperatura, stato P, frequenze) e limite di potenza.
 pub(super) fn power_text() -> Option<String> {
