@@ -117,6 +117,28 @@ impl<'a> Tensor<'a> {
     pub fn dequant_row(&self, r: usize, out: &mut [f32]) {
         dequant(self.ty, self.row(r), out);
     }
+
+    /// La matrice in Q8_0 (blocchi GGUF da 34 byte: scala f16 = massimo / 127, valori
+    /// arrotondati lontano da zero): per le GPU che non hanno programmi per il suo formato
+    /// (per esempio Q5_K sulle schede AMD). Gli stessi conti della copia della GPU NVIDIA.
+    pub fn to_q8_0(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.rows * self.cols / 32 * 34);
+        let mut row = vec![0.0f32; self.cols];
+        for r in 0..self.rows {
+            self.dequant_row(r, &mut row);
+            for blk in row.chunks(32) {
+                let amax = blk.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+                let d = amax / 127.0;
+                let id = if d != 0.0 { 1.0 / d } else { 0.0 };
+                out.extend_from_slice(&f32_to_f16(d).to_le_bytes());
+                for v in blk {
+                    let q = v * id;
+                    out.push((if q >= 0.0 { q + 0.5 } else { q - 0.5 }) as i32 as i8 as u8);
+                }
+            }
+        }
+        out
+    }
 }
 
 pub fn supported(ty: GgmlType) -> bool {

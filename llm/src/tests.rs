@@ -80,7 +80,12 @@ fn math() {
 
 /// Modello minuscolo in formato GGUF, con pesi casuali.
 fn tiny_model() -> Vec<u8> {
-    let (n_embd, n_head, n_kv, hd, n_ff, n_vocab, n_layer) = (64usize, 4usize, 2usize, 16usize, 96usize, 50usize, 2usize);
+    tiny_model_n(2, true)
+}
+
+/// Modello di prova con `n_layer` strati; con `tied` l'uscita è la matrice di embedding.
+fn tiny_model_n(n_layer: usize, tied: bool) -> Vec<u8> {
+    let (n_embd, n_head, n_kv, hd, n_ff, n_vocab) = (64usize, 4usize, 2usize, 16usize, 96usize, 50usize);
     let mut r = Rng(7);
     let mut t: Vec<(String, Vec<u64>, u32, Vec<u8>)> = Vec::new();
     let mat = |name: &str, rows: usize, cols: usize, r: &mut Rng| {
@@ -104,6 +109,9 @@ fn tiny_model() -> Vec<u8> {
     }
     let v: Vec<f32> = (0..n_embd).map(|_| 1.0 + r.f() * 0.1).collect();
     t.push((String::from("output_norm.weight"), vec![n_embd as u64], 0, f32s(&v)));
+    if !tied {
+        t.push(mat("output.weight", n_vocab, n_embd, &mut r));
+    }
     let meta = vec![
         ("general.architecture", Meta::Str("qwen3".into())),
         ("qwen3.embedding_length", Meta::U32(n_embd as u32)),
@@ -1030,6 +1038,83 @@ fn modello_diviso_fra_due_stati_uguale_al_modello_intero() {
             // Dopo il primo strato servono gli stati residui, non i token.
             assert!(m.forward_layers_in(&mut State::with_range(&m.cfg, 64, th, cut, n), Input::Token(1), cut, n, par, simd()).is_err());
         }
+    }
+}
+
+#[test]
+fn modello_diviso_fra_tre_pc_con_letture_parziali() {
+    // Come tre PC del cluster, ognuno con in memoria solo le parti del file che gli servono
+    // (`skip_ranges_for`, poi `Gguf::parse_parts` e `Model::load_range`): il primo con
+    // l'embedding e gli strati 0-1, il secondo con gli strati 2-3, l'ultimo con lo strato 4 e
+    // l'uscita. Stessi logit al bit del modello intero, un token alla volta e a blocchi.
+    use crate::model::{skip_ranges_for, Input};
+    for tied in [false, true] {
+        let file = tiny_model_n(5, tied);
+        let len = file.len() as u64;
+        let g = Gguf::parse(&file).unwrap();
+        let m = Model::load(&g).unwrap();
+        let (n, e) = (m.cfg.n_layer, m.cfg.n_embd);
+        let cuts = [(0usize, 2usize), (2, 4), (4, n)];
+        let mut parts: Vec<Vec<(u64, &[u8])>> = Vec::new();
+        for &(a, z) in &cuts {
+            let skip = skip_ranges_for(&g, len, a, z);
+            assert!(!skip.is_empty(), "parte {}-{}: niente da lasciare sul disco", a, z);
+            let mut keep = Vec::new();
+            let mut at = 0u64;
+            for (x, y) in skip {
+                if x > at {
+                    keep.push((at, &file[at as usize..x as usize]));
+                }
+                at = at.max(y);
+            }
+            if at < len {
+                keep.push((at, &file[at as usize..]));
+            }
+            parts.push(keep);
+        }
+        let gs: Vec<Gguf> = parts.into_iter().map(|p| Gguf::parse_parts(len, p).unwrap()).collect();
+        let ms: Vec<Model> = gs.iter().zip(cuts).map(|(g, (a, z))| Model::load_range(g, Some((a, z))).unwrap()).collect();
+        // Nel PC di mezzo niente embedding né uscita, e niente strati degli altri.
+        let mid = &gs[1];
+        assert!(!mid.in_memory(mid.tensor("token_embd.weight").unwrap()), "embedding letto nel PC di mezzo");
+        assert!(!mid.in_memory(mid.tensor("blk.0.attn_q.weight").unwrap()), "strato 0 letto nel PC di mezzo");
+        assert!(mid.in_memory(mid.tensor("blk.3.ffn_down.weight").unwrap()));
+        if !tied {
+            assert!(!mid.in_memory(mid.tensor("output.weight").unwrap()));
+            assert!(!gs[0].in_memory(gs[0].tensor("output.weight").unwrap()));
+            assert!(!gs[2].in_memory(gs[2].tensor("token_embd.weight").unwrap()), "embedding letto nell'ultimo PC senza uscita legata");
+        }
+        // Un modello con strati assenti non deve poter calcolare quegli strati per sbaglio.
+        assert!(ms[1].layers[0].wq.data.is_empty() && !ms[1].layers[2].wq.data.is_empty());
+        let tokens: Vec<u32> = (0..40u32).map(|i| (i * 11 + 5) % 50).collect();
+        let par = &StdThreads(3) as &dyn crate::Parallel;
+        let th = par.threads();
+        let mut full = State::new(&m.cfg, 64, th);
+        for &t in &tokens {
+            m.forward(&mut full, t, par, simd()).unwrap();
+        }
+        let mut st: Vec<State> = cuts.iter().map(|&(a, z)| State::with_range(&m.cfg, 64, th, a, z)).collect();
+        for &t in &tokens {
+            ms[0].forward_layers_in(&mut st[0], Input::Token(t), 0, 2, par, simd()).unwrap();
+            let x = st[0].hidden().to_vec();
+            ms[1].forward_layers_in(&mut st[1], Input::Embd(&x), 2, 4, par, simd()).unwrap();
+            let x = st[1].hidden().to_vec();
+            ms[2].forward_layers_in(&mut st[2], Input::Embd(&x), 4, n, par, simd()).unwrap();
+            ms[2].output_logits(&mut st[2], par, simd());
+        }
+        assert!(full.logits == st[2].logits, "uscita legata {}: logit diversi un token alla volta", tied);
+        let mut sb: Vec<State> = cuts.iter().map(|&(a, z)| State::with_range(&m.cfg, 64, th, a, z)).collect();
+        for chunk in [&tokens[..7], &tokens[7..39], &tokens[39..]] {
+            let ins: Vec<Input> = chunk.iter().map(|&t| Input::Token(t)).collect();
+            ms[0].forward_batch_range(&mut sb[0], &ins, 0, 2, false, par, simd()).unwrap();
+            let s0: Vec<f32> = sb[0].batch_hidden_all(0, chunk.len(), e).to_vec();
+            let ins: Vec<Input> = s0.chunks(e).map(Input::Embd).collect();
+            ms[1].forward_batch_range(&mut sb[1], &ins, 2, 4, false, par, simd()).unwrap();
+            let s1: Vec<f32> = sb[1].batch_hidden_all(0, chunk.len(), e).to_vec();
+            let ins: Vec<Input> = s1.chunks(e).map(Input::Embd).collect();
+            ms[2].forward_batch_range(&mut sb[2], &ins, 4, n, true, par, simd()).unwrap();
+        }
+        assert!(full.logits == sb[2].logits, "uscita legata {}: logit diversi a blocchi", tied);
     }
 }
 

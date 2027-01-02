@@ -99,6 +99,9 @@ pub struct Model<'a> {
     pub layers: Vec<Layer<'a>>,
     pub out_norm: Vec<f32>,
     pub output: Tensor<'a>,
+    /// L'uscita è la matrice di embedding (niente `output.weight` nel file). Da qui, non dai
+    /// puntatori: con gli strati lasciati sul disco due tensori assenti hanno dati vuoti.
+    pub tied: bool,
 }
 
 pub(crate) fn tensor<'a>(g: &Gguf<'a>, name: &str) -> Result<Tensor<'a>, String> {
@@ -131,6 +134,60 @@ pub(crate) fn opt_vector(g: &Gguf, name: &str) -> Result<Option<Vec<f32>>, Strin
     if g.tensor(name).is_none() { Ok(None) } else { vector(g, name).map(Some) }
 }
 
+/// Parti del file da lasciare sul disco per un PC del cluster che calcola solo gli strati
+/// `first..end` (con l'uscita se `end` arriva a block_count): i tensori degli altri strati,
+/// l'embedding se non serve (serve al primo strato e all'uscita legata all'embedding) e
+/// l'uscita se non è l'ultimo. Ogni intervallo va dal tensore al successivo (riempimento
+/// compreso), gli intervalli vicini sono uniti: restano poche parti da leggere. Vuoto per i
+/// modelli in più file.
+pub fn skip_ranges_for(g: &Gguf, file_len: u64, first: usize, end: usize) -> Vec<(u64, u64)> {
+    let arch = g.get_str("general.architecture").unwrap_or("");
+    let n = g.get_u64(&format!("{}.block_count", arch)).unwrap_or(0) as usize;
+    if n == 0 || g.tensors.iter().any(|t| t.shard != 0) {
+        return Vec::new();
+    }
+    let tied = g.tensor("output.weight").is_none();
+    let (need_embd, need_out) = (first == 0 || (end >= n && tied), end >= n);
+    let needed = |name: &str| -> bool {
+        if let Some(r) = name.strip_prefix("blk.") {
+            return r.split('.').next().and_then(|x| x.parse::<usize>().ok()).is_none_or(|l| l >= first && l < end);
+        }
+        match name {
+            "token_embd.weight" => need_embd,
+            "output.weight" => need_out,
+            _ => true,
+        }
+    };
+    let mut ts: Vec<(u64, u64, bool)> = g
+        .tensors
+        .iter()
+        .map(|t| (g.file_offset(t), g.file_offset(t) + t.bytes().unwrap_or(0), needed(&t.name)))
+        .collect();
+    ts.sort_unstable_by_key(|x| x.0);
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    for i in 0..ts.len() {
+        if ts[i].2 {
+            continue;
+        }
+        let a = ts[i].0;
+        let b = ts.get(i + 1).map_or(file_len, |x| x.0).max(ts[i].1);
+        match out.last_mut() {
+            Some((_, e)) if *e == a => *e = b,
+            _ => out.push((a, b)),
+        }
+    }
+    out
+}
+
+/// Tensore lasciato sull'SSD (strato di un altro PC del cluster): forma e formato senza i
+/// dati (`data` vuoto). Serve ai pianificatori delle GPU, che contano i byte degli strati.
+pub(crate) fn absent_tensor<'a>(g: &Gguf<'a>, name: &str) -> Result<Tensor<'a>, String> {
+    let t = g.tensor(name).ok_or_else(|| format!("tensore mancante: {}", name))?;
+    let cols = t.dims[0] as usize;
+    let rows = t.dims.iter().skip(1).product::<u64>() as usize;
+    Ok(Tensor { ty: t.ty, rows, cols, data: &[] })
+}
+
 /// Forma attesa di una matrice (righe × colonne) e di un vettore: i file vengono dalla rete
 /// e i prodotti scrivono `rows` risultati nei buffer dimensionati dai metadati.
 pub(crate) fn check_shape(t: &Tensor, rows: usize, cols: usize, name: &str) -> Result<(), String> {
@@ -149,6 +206,15 @@ pub(crate) fn check_len(v: &[f32], n: usize, name: &str) -> Result<(), String> {
 
 impl<'a> Model<'a> {
     pub fn load(g: &Gguf<'a>) -> Result<Self, String> {
+        Self::load_range(g, None)
+    }
+
+    /// Come `load`, con in memoria solo gli strati `keep` (da, a escluso): gli altri, e
+    /// l'embedding o l'uscita se non sono stati letti, hanno forma e formato ma niente dati
+    /// (parte di un modello diviso fra i PC del cluster; il motore calcola solo i suoi
+    /// strati). I loro vettori (norme, bias) sono vuoti; quelli facoltativi restano `Some` se
+    /// il tensore c'è, così i controlli dell'architettura vedono il modello intero.
+    pub fn load_range(g: &Gguf<'a>, keep: Option<(usize, usize)>) -> Result<Self, String> {
         let arch = String::from(g.get_str("general.architecture").ok_or("architettura non indicata")?);
         let rope = match arch.as_str() {
             "llama" | "mistral" | "muse-glimmer" => Rope::Normal,
@@ -169,7 +235,23 @@ impl<'a> Model<'a> {
             return Err(String::from("dimensioni del modello non valide"));
         }
         let head_dim = g.get_u64(&k("attention.key_length")).map(|v| v as usize).unwrap_or(n_embd / n_head);
-        let tok_embd = tensor(g, "token_embd.weight")?;
+        // Con `keep` l'embedding e l'uscita possono essere rimasti sul disco.
+        let maybe = |name: &str| -> Result<Tensor<'a>, String> {
+            match g.tensor(name) {
+                Some(t) if keep.is_some() && !g.in_memory(t) => absent_tensor(g, name),
+                _ => tensor(g, name),
+            }
+        };
+        let tok_embd = maybe("token_embd.weight")?;
+        // Intervallo vuoto: solo l'intestazione (per pianificare la divisione fra i PC); i
+        // vettori globali (norma finale, fattori della RoPE) possono mancare.
+        let header_only = keep.is_some_and(|(a, z)| a >= z);
+        let small = |name: &str| -> Result<Option<Vec<f32>>, String> {
+            match g.tensor(name) {
+                Some(t) if header_only && !g.in_memory(t) => Ok(None),
+                _ => opt_vector(g, name),
+            }
+        };
         let cfg = Config {
             name: String::from(g.get_str("general.name").unwrap_or("")),
             n_layer: u("block_count")?,
@@ -194,7 +276,7 @@ impl<'a> Model<'a> {
             post_norm_eps: 1e-8,
             logit_scale: g.get_f32(&k("logit_scale")).unwrap_or(1.0),
             softcap: g.get_f32(&k("final_logit_softcapping")).unwrap_or(0.0),
-            rope_factors: opt_vector(g, "rope_freqs.weight")?.unwrap_or_default(),
+            rope_factors: small("rope_freqs.weight")?.unwrap_or_default(),
             arch,
         };
         if !cfg.rope_factors.is_empty() && (cfg.rope_factors.len() != cfg.head_dim / 2 || cfg.rope_factors.iter().any(|&f| !(f > 0.0))) {
@@ -212,6 +294,38 @@ impl<'a> Model<'a> {
         let mut layers = Vec::with_capacity(cfg.n_layer);
         for i in 0..cfg.n_layer {
             let b = |s: &str| format!("blk.{}.{}", i, s);
+            if keep.is_some_and(|(a, z)| i < a || i >= z) {
+                let opt = |s: &str| g.tensor(&b(s)).map(|_| Vec::new());
+                let l = Layer {
+                    attn_norm: Vec::new(),
+                    wq: absent_tensor(g, &b("attn_q.weight"))?,
+                    wk: absent_tensor(g, &b("attn_k.weight"))?,
+                    wv: absent_tensor(g, &b("attn_v.weight"))?,
+                    wo: absent_tensor(g, &b("attn_output.weight"))?,
+                    q_norm: opt("attn_q_norm.weight"),
+                    k_norm: opt("attn_k_norm.weight"),
+                    q_bias: opt("attn_q.bias"),
+                    k_bias: opt("attn_k.bias"),
+                    v_bias: opt("attn_v.bias"),
+                    ffn_norm: Vec::new(),
+                    w_gate: absent_tensor(g, &b("ffn_gate.weight"))?,
+                    w_up: absent_tensor(g, &b("ffn_up.weight"))?,
+                    w_down: absent_tensor(g, &b("ffn_down.weight"))?,
+                    attn_gate: g.tensor(&b("attn_gate.weight")).map(|_| absent_tensor(g, &b("attn_gate.weight"))).transpose()?,
+                    attn_post_norm: opt("post_attention_norm.weight"),
+                    ffn_post_norm: opt("post_ffw_norm.weight"),
+                };
+                let (d, qd, kvd, ff) = (n_embd, cfg.n_head * cfg.head_dim, cfg.n_head_kv * cfg.head_dim, cfg.n_ff);
+                check_shape(&l.wq, qd, d, &b("attn_q"))?;
+                check_shape(&l.wk, kvd, d, &b("attn_k"))?;
+                check_shape(&l.wv, kvd, d, &b("attn_v"))?;
+                check_shape(&l.wo, d, qd, &b("attn_output"))?;
+                check_shape(&l.w_gate, ff, d, &b("ffn_gate"))?;
+                check_shape(&l.w_up, ff, d, &b("ffn_up"))?;
+                check_shape(&l.w_down, d, ff, &b("ffn_down"))?;
+                layers.push(l);
+                continue;
+            }
             layers.push(Layer {
                 attn_norm: vector(g, &b("attn_norm.weight"))?,
                 wq: tensor(g, &b("attn_q.weight"))?,
@@ -252,18 +366,21 @@ impl<'a> Model<'a> {
                 check_shape(gw, qd, d, &b("attn_gate"))?;
             }
         }
-        let out_norm = vector(g, "output_norm.weight")?;
-        check_len(&out_norm, n_embd, "output_norm")?;
+        let out_norm = if header_only { small("output_norm.weight")?.unwrap_or_default() } else { vector(g, "output_norm.weight")? };
+        if !header_only {
+            check_len(&out_norm, n_embd, "output_norm")?;
+        }
         // Molti modelli piccoli riusano la matrice di embedding come uscita.
-        let output = opt_tensor(g, "output.weight")?.unwrap_or(tok_embd);
+        let tied = g.tensor("output.weight").is_none();
+        let output = if tied { tok_embd } else { maybe("output.weight")? };
         check_shape(&output, cfg.n_vocab, n_embd, "output")?;
-        Ok(Model { cfg, tok_embd, layers, out_norm, output })
+        Ok(Model { cfg, tok_embd, layers, out_norm, output, tied })
     }
 
     /// Byte occupati dai pesi.
     pub fn weight_bytes(&self) -> usize {
         let t = |x: &Tensor| x.data.len();
-        let mut s = t(&self.tok_embd) + if self.output.data.as_ptr() != self.tok_embd.data.as_ptr() { t(&self.output) } else { 0 };
+        let mut s = t(&self.tok_embd) + if !self.tied { t(&self.output) } else { 0 };
         for l in &self.layers {
             s += t(&l.wq) + t(&l.wk) + t(&l.wv) + t(&l.wo) + t(&l.w_gate) + t(&l.w_up) + t(&l.w_down);
             s += l.attn_gate.as_ref().map_or(0, t);
