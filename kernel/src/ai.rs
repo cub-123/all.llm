@@ -939,15 +939,31 @@ fn load_split(m: &Model, file_name: &str, sha: &str, req: &SplitReq, ctx: usize,
     if req.peers.is_empty() || req.peers.len() >= n {
         return Err(String::from("numero di PC non valido per questo modello"));
     }
+    // Tutti i file del modello (i pezzi, se è diviso in più file) con il loro SHA-256: ogni altro
+    // PC deve averli uguali.
+    let parts: Vec<(String, String)> = {
+        let fl = http::FILES.lock();
+        let sha_of = |n: &str| fl.iter().find(|f| f.name == n).map(|f| f.sha256.clone());
+        match http::split_part(file_name) {
+            Some((_, n)) => (1..=n).map(|k| http::split_name(file_name, k)).map(|nm| (nm.clone(), sha_of(&nm).unwrap_or_default())).collect(),
+            None => alloc::vec![(String::from(file_name), String::from(sha))],
+        }
+    };
     for (i, p) in req.peers.iter().enumerate() {
         if req.peers[..i].contains(p) || *p == net::cluster::my_name() {
             return Err(format!("il PC {} compare due volte", p));
         }
-        let same = net::cluster::PEERS.lock().iter().find(|x| x.name == *p).map(|x| x.models.iter().any(|(nm, _, s)| nm == file_name && s.eq_ignore_ascii_case(sha)));
-        match same {
+        let missing = net::cluster::PEERS.lock().iter().find(|x| x.name == *p).map(|x| {
+            let has = |nm: &str, s: &str| {
+                !s.is_empty()
+                    && (x.models.iter().any(|(m, _, ms)| m == nm && ms.eq_ignore_ascii_case(s)) || x.pieces.iter().any(|(m, ms)| m == nm && ms.eq_ignore_ascii_case(s)))
+            };
+            parts.iter().find(|(nm, s)| !has(nm, s)).map(|(nm, _)| nm.clone())
+        });
+        match missing {
             None => return Err(format!("il PC {} non è abbinato", p)),
-            Some(false) => return Err(format!("il PC {} non ha lo stesso file {} (stesso nome e SHA-256)", p, file_name)),
-            Some(true) => {}
+            Some(Some(nm)) => return Err(format!("il PC {} non ha lo stesso file {} (stesso nome e SHA-256)", p, nm)),
+            Some(None) => {}
         }
     }
     let nv_ok = !cpu_only && crate::nvidia::llm_ready();

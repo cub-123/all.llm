@@ -105,22 +105,25 @@ fn context(c: &allm_llm::model::Config, ctx_req: usize) -> usize {
     (if ctx_req > 0 { ctx_req.clamp(512, native) } else { native.min(8192) }) / 256 * 256
 }
 
-fn model_file(file_name: &str) -> Result<http::MemFile, String> {
-    let f = http::FILES.lock().iter().find(|f| f.name == file_name).cloned().ok_or_else(|| format!("{} non è in questo PC", file_name))?;
-    if http::split_part(file_name).is_some() {
-        return Err(String::from("i modelli divisi in più file non si dividono ancora fra i PC"));
+/// I file del modello: uno, o tutti i pezzi di un modello diviso in più file (dal primo).
+fn model_files(file_name: &str) -> Result<Vec<http::MemFile>, String> {
+    let fl = http::FILES.lock();
+    let get = |n: &str| fl.iter().find(|f| f.name == n).cloned().ok_or_else(|| format!("{} non è in questo PC", n));
+    match http::split_part(file_name) {
+        Some((1, n)) => (1..=n).map(|k| get(&http::split_name(file_name, k))).collect(),
+        Some(_) => Err(String::from("serve il primo pezzo del modello")),
+        None => Ok(alloc::vec![get(file_name)?]),
     }
-    Ok(f)
 }
 
 /// Prima del caricamento: toglie il modello di questo PC e dice quanti strati entrano nelle
 /// sue GPU con il contesto chiesto, come tappa in mezzo e come ultimo PC (solo l'intestazione
 /// del file: conti dei pianificatori, senza leggere i pesi).
 fn prepare(file_name: &str, ctx_req: usize, coord: &str) -> Result<(String, String), String> {
-    let f = model_file(file_name)?;
+    let files = model_files(file_name)?;
     *PART.lock() = None;
     unload_all();
-    let (g, _mem) = file::read_header(&f)?;
+    let (g, _mem) = file::read_headers(&files)?;
     if g.get_str("general.architecture") == Some("qwen4exp") {
         return Err(String::from("Qwen4 non si divide ancora fra i PC"));
     }
@@ -157,12 +160,12 @@ fn prepare(file_name: &str, ctx_req: usize, coord: &str) -> Result<(String, Stri
 /// Carica la parte `first..end` (senza `end`: fino all'ultimo strato, con l'uscita). Risposta
 /// JSON con confini e contesto, e il testo per il registro.
 fn load(file_name: &str, ctx_req: usize, first_req: Option<usize>, end_req: Option<usize>, coord: &str) -> Result<(String, String), String> {
-    let f = model_file(file_name)?;
+    let files = model_files(file_name)?;
     let first = first_req.ok_or("confine mancante")?;
     *PART.lock() = None;
     unload_all();
     let keep = (first, end_req.unwrap_or(usize::MAX));
-    let (g, mem) = file::read_model_range(core::slice::from_ref(&f), Some(keep))?;
+    let (g, mem) = file::read_model_range(&files, Some(keep))?;
     if g.get_str("general.architecture") == Some("qwen4exp") {
         return Err(String::from("Qwen4 non si divide ancora fra i PC"));
     }

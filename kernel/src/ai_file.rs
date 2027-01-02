@@ -86,7 +86,7 @@ fn skip_ranges(g: &Gguf, a: &Arch) -> Vec<(u64, u64)> {
 
 /// Legge un file del modello dall'archivio dell'SSD (`arch`: quella del primo pezzo, per i
 /// pezzi successivi di un modello diviso). Il modello in uso va tolto prima (serve la RAM).
-fn read_ssd(f: &http::MemFile, arch: Option<&Arch>, res: &mut Resident, range: Option<(usize, usize)>) -> Result<(Gguf<'static>, Arch), String> {
+fn read_ssd(f: &http::MemFile, arch: Option<&Arch>, res: &mut Resident, range: Option<(usize, usize)>, tied: Option<bool>) -> Result<(Gguf<'static>, Arch), String> {
     let off = f.disk.ok_or("il file non è sull'SSD")?;
     let bs = crate::disco::archive_block();
     // 1) Intestazione: metadati e tensori, per sapere cosa lasciare sul disco.
@@ -99,9 +99,17 @@ fn read_ssd(f: &http::MemFile, arch: Option<&Arch>, res: &mut Resident, range: O
                 let own = Arch::of(&g);
                 let a = arch.unwrap_or(&own);
                 let mut skip = skip_ranges(&g, a);
-                // Parte di un modello diviso fra i PC: solo gli strati dell'intervallo.
+                // Parte di un modello diviso fra i PC: solo gli strati dell'intervallo (numero di
+                // strati dal primo pezzo, uscita legata da tutti i pezzi se il modello è diviso
+                // in più file).
                 if let Some((first, end)) = range {
-                    skip.extend(allm_llm::model::skip_ranges_for(&g, f.len, first, end));
+                    let k = allm_llm::model::Keep {
+                        first,
+                        end,
+                        n_layer: a.blocks as usize,
+                        tied: tied.unwrap_or_else(|| g.tensor("output.weight").is_none()),
+                    };
+                    skip.extend(allm_llm::model::skip_ranges_keep(&g, f.len, &k));
                 }
                 (skip, own)
             })
@@ -176,6 +184,18 @@ pub(super) fn read_model(files: &[http::MemFile]) -> Result<(Gguf<'static>, Opti
 /// parte (gli altri restano sull'SSD; `Model::load_range` li vede senza dati). Un file già
 /// nella RAM resta tutto com'è.
 pub(super) fn read_model_range(files: &[http::MemFile], range: Option<(usize, usize)>) -> Result<(Gguf<'static>, Option<Resident>), String> {
+    // Modello in più file letto in parte: l'uscita è legata all'embedding solo se nessun pezzo
+    // ha `output.weight` (si guardano prima le intestazioni di tutti).
+    let tied = if range.is_some() && files.len() > 1 {
+        let mut has_out = false;
+        for f in files {
+            let (g, _mem) = read_header(f)?;
+            has_out |= g.tensor("output.weight").is_some();
+        }
+        Some(!has_out)
+    } else {
+        None
+    };
     let mut res = Resident { blocks: Vec::new() };
     let mut first: Option<(Gguf<'static>, Arch)> = None;
     for f in files {
@@ -185,7 +205,7 @@ pub(super) fn read_model_range(files: &[http::MemFile], range: Option<(usize, us
             let a = Arch::of(&g);
             (g, a)
         } else {
-            read_ssd(f, first.as_ref().map(|x| &x.1), &mut res, range).map_err(|e| format!("{}: {}", f.name, e))?
+            read_ssd(f, first.as_ref().map(|x| &x.1), &mut res, range, tied).map_err(|e| format!("{}: {}", f.name, e))?
         };
         match first.as_mut() {
             None => first = Some((g, a)),
@@ -213,6 +233,25 @@ pub(super) fn read_header(f: &http::MemFile) -> Result<(Gguf<'static>, Option<Re
     let head: &'static [u8] = unsafe { core::slice::from_raw_parts(hp as *const u8, f.len.min(HEAD_MAX) as usize) };
     let g = Gguf::parse_parts(f.len, alloc::vec![(0, head)]).map_err(|e| e.0)?;
     Ok((g, Some(res)))
+}
+
+/// Le intestazioni di tutti i pezzi di un modello, unite (metadati dal primo, tensori da tutti):
+/// per pianificare la divisione fra i PC senza leggere i pesi.
+pub(super) fn read_headers(files: &[http::MemFile]) -> Result<(Gguf<'static>, Option<Resident>), String> {
+    let mut res = Resident { blocks: Vec::new() };
+    let mut out: Option<Gguf<'static>> = None;
+    for f in files {
+        let (g, mem) = read_header(f)?;
+        if let Some(mut m) = mem {
+            res.blocks.append(&mut m.blocks);
+        }
+        match out.as_mut() {
+            None => out = Some(g),
+            Some(g0) => g0.add_shard(g),
+        }
+    }
+    let g = out.ok_or("nessun file")?;
+    Ok((g, if res.blocks.is_empty() { None } else { Some(res) }))
 }
 
 /// Stato del caricamento per la pagina (null se non c'è un caricamento in corso).

@@ -59,6 +59,10 @@ pub struct Peer {
     pub loaded: Option<String>,
     /// Modelli nel suo archivio: nome, byte, SHA-256.
     pub models: Vec<(String, u64, String)>,
+    /// Pezzi dopo il primo dei modelli divisi in più file: nome e SHA-256 (per controllare che
+    /// un altro PC abbia lo stesso modello prima di dividerlo con lui; non sono modelli da
+    /// elencare).
+    pub pieces: Vec<(String, String)>,
     /// Sta calcolando una parte di un modello di un PC del cluster: file e PC (lo smistamento
     /// lo salta).
     pub part: Option<(String, String)>,
@@ -169,6 +173,7 @@ fn peer(name: String, addr: String, ca: Vec<u8>, token: String, their: [u8; 32])
         error: String::new(),
         loaded: None,
         models: Vec::new(),
+        pieces: Vec::new(),
         part: None,
         cfg,
         polling: false,
@@ -249,11 +254,18 @@ pub fn node_json() -> String {
         .filter(|f| http::is_model_file(&f.name))
         .map(|f| format!("{{\"nome\":\"{}\",\"byte\":{},\"sha256\":\"{}\"}}", json_escape(&f.name), f.len, f.sha256))
         .collect();
+    let pieces: Vec<String> = http::FILES
+        .lock()
+        .iter()
+        .filter(|f| http::split_part(&f.name).is_some_and(|(k, _)| k > 1))
+        .map(|f| format!("{{\"nome\":\"{}\",\"sha256\":\"{}\"}}", json_escape(&f.name), f.sha256))
+        .collect();
     format!(
-        "{{\"nome\":\"{}\",\"modello\":{},\"modelli\":[{}],\"parte\":{}}}",
+        "{{\"nome\":\"{}\",\"modello\":{},\"modelli\":[{}],\"pezzi\":[{}],\"parte\":{}}}",
         json_escape(&my_name()),
         loaded.map_or(String::from("null"), |m| format!("\"{}\"", json_escape(&m))),
         models.join(","),
+        pieces.join(","),
         part.map_or(String::from("null"), |(f, pc)| format!("{{\"file\":\"{}\",\"per\":\"{}\"}}", json_escape(&f), json_escape(&pc)))
     )
 }
@@ -284,6 +296,13 @@ pub fn update(name: &str, body: Result<&[u8], String>) {
                     Some((String::from(n), m.get("byte").and_then(Json::as_f64).unwrap_or(0.0) as u64, String::from(m.get("sha256").and_then(Json::as_str).unwrap_or(""))))
                 })
                 .collect();
+            p.pieces = j
+                .get("pezzi")
+                .and_then(Json::as_arr)
+                .unwrap_or(&[])
+                .iter()
+                .filter_map(|m| Some((String::from(m.get("nome").and_then(Json::as_str)?), String::from(m.get("sha256").and_then(Json::as_str).unwrap_or("")))))
+                .collect();
         }
         Err(e) => {
             p.reachable = false;
@@ -302,7 +321,7 @@ pub fn status_json() -> String {
             ps.iter()
                 .map(|p| {
                     format!(
-                        "{{\"nome\":\"{}\",\"indirizzo\":\"{}\",\"raggiungibile\":{},\"visto_s\":{},\"errore\":\"{}\",\"errore_en\":\"{}\",\"modello\":{},\"modelli\":{},\"impronta\":\"{}\",\"parte\":{}}}",
+                        "{{\"nome\":\"{}\",\"indirizzo\":\"{}\",\"raggiungibile\":{},\"visto_s\":{},\"errore\":\"{}\",\"errore_en\":\"{}\",\"modello\":{},\"modelli\":{},\"pezzi\":{},\"impronta\":\"{}\",\"parte\":{}}}",
                         json_escape(&p.name),
                         json_escape(&p.addr),
                         p.reachable,
@@ -311,6 +330,7 @@ pub fn status_json() -> String {
                         json_escape(&crate::lingua::en(&p.error).unwrap_or_else(|| p.error.clone())),
                         p.loaded.as_ref().map_or(String::from("null"), |m| format!("\"{}\"", json_escape(m))),
                         p.models.len(),
+                        p.pieces.len(),
                         fingerprint(&p.ca),
                         p.part.as_ref().map_or(String::from("null"), |(f, pc)| format!("{{\"file\":\"{}\",\"per\":\"{}\"}}", json_escape(f), json_escape(pc)))
                     )

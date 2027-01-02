@@ -243,15 +243,47 @@ if [ "$vero" = 1 ]; then
     grep -qa "per $nome1: CPU strati 27-27 e l'uscita" "$dir/vm3.log" || fail "la macchina 3 non ha caricato l'ultimo strato"
     div=$(k1 -s --max-time 300 -X POST -H 'Content-Type: application/json' -d "$domanda" "$s1/v1/chat/completions" | testo) || fail "risposta con i confini automatici"
     [ "$div" = "$rif" ] || fail "confini automatici: '$div' invece di '$rif'"
-    # Tolto il modello dalla 1, la 3 libera la sua parte; poi la 3 esce dal cluster.
-    prima=$(conta "$dir/vm3.log" "Parte di $modello.gguf per $nome1 \(strati 27-27\) tolta")
-    k1 -sf --max-time 30 -X POST --data "$modello.gguf" "$s1/api/elimina" >/dev/null || fail "eliminazione del modello sulla macchina 1 rifiutata"
-    attendi_dopo "$dir/vm3.log" "Parte di $modello.gguf per $nome1 \(strati 27-27\) tolta" 30 "$prima" || fail "la macchina 3 non ha tolto la sua parte"
+    # Modello in tre file (come quelli oltre 50 GB di Hugging Face), diviso fra le tre macchine:
+    # ogni macchina ha tutti i pezzi; le parti la 2 e la 3 le leggono da pezzi diversi.
+    python3 "$(dirname "$0")/gguf-dividi.py" "$modello_vero" 3 "$dir/web" >/dev/null || fail "modello non diviso in pezzi"
+    pezzo() { echo "$modello-0000$1-of-00003.gguf"; }
+    for k in 1 2 3; do
+        p=$(pezzo $k)
+        for n in 1 2 3; do
+            case $n in 1) c="k1"; u="$s1";; 2) c="k2"; u="$s2";; 3) c="curl"; u="$a3";; esac
+            $c -sf --max-time 5 -X POST --data "http://10.0.2.2:38000/$p" "$u/api/scarica" >/dev/null || fail "download di $p sulla macchina $n rifiutato"
+            attendi "$dir/vm$n.log" "Scaricato $p|Download fallito" 300 || fail "$p non scaricato sulla macchina $n"
+        done
+    done
+    # La 1 deve vedere i pezzi nuovi delle altre due (stato ogni 5 s): due modelli (il file intero
+    # e il primo pezzo) e due pezzi dopo il primo per macchina.
+    vedono() { k1 -sf --max-time 5 "$s1/api/cluster" | python3 -I -c 'import json,sys; print(int(all(n["modelli"]==2 and n["pezzi"]==2 for n in json.load(sys.stdin)["nodi"] if n["nome"] in sys.argv[1:])))' "$nome2" "$nome3"; }
+    for _ in $(seq 1 30); do [ "$(vedono)" = 1 ] && break; sleep 0.5; done
+    carica3 "{\"file\":\"$(pezzo 1)\",\"cluster\":[\"$nome2\",\"$nome3\"],\"confini\":[9,19]}"
+    grep -qa "Parte di $(pezzo 1) per $nome1: CPU strati 9-18, contesto" "$dir/vm2.log" || fail "la macchina 2 non ha caricato gli strati 9-18 del modello in pezzi"
+    # Il modello in pezzi si chiama come il primo pezzo (senza .gguf).
+    id_p="${modello}-00001-of-00003"
+    prima=$(conta "$dir/vm1.log" "Caricamento di")
+    div=$(k1 -s --max-time 300 -X POST -H 'Content-Type: application/json' -d "${domanda/\"$modello\"/\"$id_p\"}" "$s1/v1/chat/completions" | testo) || fail "risposta del modello in pezzi diviso fra tre"
+    [ "$div" = "$rif" ] || fail "modello in pezzi diviso fra tre: '$div' invece di '$rif'"
+    div2=$(k1 -s --max-time 300 -X POST -H 'Content-Type: application/json' -d "${lunga/\"$modello\"/\"$id_p\"}" "$s1/v1/chat/completions" | testo) || fail "risposta lunga del modello in pezzi"
+    [ "$div2" = "$rif2" ] || fail "modello in pezzi, domanda di più blocchi: '$div2' invece di '$rif2'"
+    [ "$(conta "$dir/vm1.log" "Caricamento di")" = "$prima" ] || fail "la macchina 1 ha caricato un altro modello durante le domande al modello in pezzi"
+    grep -qa "Prova di generazione.*allm-0002, allm-0003" "$dir/vm1.log" || fail "il modello in pezzi non è diviso fra le tre macchine"
+    # Tolto il modello dalla 1, le altre liberano le loro parti; poi la 3 esce dal cluster.
+    prima=$(conta "$dir/vm3.log" "Parte di $(pezzo 1) per $nome1 \(strati 19-27\) tolta")
+    k1 -sf --max-time 30 -X POST --data "$(pezzo 1)" "$s1/api/elimina" >/dev/null || fail "eliminazione del modello in pezzi sulla macchina 1 rifiutata"
+    attendi_dopo "$dir/vm3.log" "Parte di $(pezzo 1) per $nome1 \(strati 19-27\) tolta" 30 "$prima" || fail "la macchina 3 non ha tolto la sua parte"
+    attendi "$dir/vm3.log" "Parte di $modello.gguf per $nome1 \(strati 27-27\) tolta" 5 || fail "la macchina 3 non ha tolto la parte dei confini automatici"
+    # Come prima delle prove seguenti: la 1 senza il modello (eliminato il primo pezzo, anche gli
+    # altri pezzi non ci sono più).
+    k1 -sf --max-time 5 "$s1/api/stato" | grep -q "$(pezzo 2)" && fail "eliminato il primo pezzo, gli altri sono rimasti sulla macchina 1"
+    k1 -sf --max-time 30 -X POST --data "$modello.gguf" "$s1/api/elimina" >/dev/null || fail "eliminazione di $modello.gguf sulla macchina 1 rifiutata"
     attendi "$dir/vm2.log" "Parte di $modello.gguf per $nome1 \(strati 14-27\) tolta" 5 || fail "la macchina 2 non ha tolto la parte della prova con due"
     k1 -sf --max-time 30 -X POST -d "{\"nome\":\"$nome3\"}" "$s1/api/cluster/togli" >/dev/null || fail "macchina 3 non tolta dal cluster"
     kill "${pids[2]}"
     wait "${pids[2]}" 2>/dev/null || true
-    divisa=", modello diviso fra due (strati 0-13 sulla 1, 14-27 sulla 2) e fra tre (0-8, 9-18, 19-27 e confini automatici) con le stesse risposte della 2 da sola (anche una domanda di più blocchi), parti liberate, codice di abbinamento nel registro con l'accesso aperto"
+    divisa=", modello diviso fra due (strati 0-13 sulla 1, 14-27 sulla 2) e fra tre (0-8, 9-18, 19-27 e confini automatici, anche con il modello in tre file) con le stesse risposte della 2 da sola (anche una domanda di più blocchi), parti liberate, codice di abbinamento nel registro con l'accesso aperto"
 fi
 
 # Richiesta già inoltrata: non si inoltra di nuovo (la 1 non ha il modello: risponde lei).
