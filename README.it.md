@@ -189,14 +189,24 @@ PC, dove c'è la sua cache. Se quel PC non risponde, la richiesta la fa il PC ch
 ricevuta. Così un client configurato con un solo indirizzo (per esempio `allm.local`)
 raggiunge tutti i modelli.
 
-Un modello si può anche dividere a strati fra due PC del cluster che hanno lo stesso file
-(«dividi con» accanto al contesto al caricamento, oppure `"cluster": "<PC>"` in
-`POST /api/carica`, con `"primo": N` per scegliere il confine): questo PC calcola i primi
-strati, sulla sua GPU e poi sulla CPU se non entrano tutti, l'altro PC il resto e l'uscita. Se
-questo PC ha una GPU NVIDIA, lei prende dal primo strato quanti più strati entrano;
-altrimenti l'altro PC prende gli ultimi strati che entrano nella sua GPU. Fra i due viaggia
-solo lo stato residuo di ogni token (20-30 KB). qwen3:32b sui due PC di prova (stessa
-risposta, token per token, della sola RTX 4090):
+Un modello si può anche dividere a strati fra più PC del cluster che hanno lo stesso file
+(«dividi con» accanto al contesto al caricamento, oppure `"cluster": ["<PC>", ...]` in
+`POST /api/carica`, con `"confini": [N, ...]` per scegliere i confini): questo PC calcola i
+primi strati, gli altri PC i successivi nell'ordine dell'elenco, l'ultimo anche l'uscita.
+Questo PC chiede a ogni altro PC quanti strati entrano nelle sue GPU (leggendo solo
+l'intestazione del file), poi riempie prima le GPU NVIDIA, poi le schede AMD, e il resto lo
+dà alla sua CPU. Ogni PC legge dal suo SSD solo gli strati che calcola. Fra i PC viaggia solo
+lo stato residuo di ogni token (20-30 KB).
+
+Llama 3.3 70B Instruct Q4_K_M (42,5 GB) sui PC di prova, stessa risposta greedy con due e con
+tre PC:
+
+| Divisione | Generazione | Domanda |
+|---|---|---|
+| PC con la RTX 4090 (CPU strati 0-11, RTX 4090 12-54) + due RX 580 (55-79) | 3,5 token/s | 1653 token in 54 s |
+| RTX 4090 (0-42) + una RX 580 (43-52) + RTX 5080 del portatile (53-79) | 8,6 token/s | 1653 token in 24 s |
+
+qwen3:32b su due PC (stessa risposta, token per token, della sola RTX 4090):
 
 | Divisione | Generazione | Domanda |
 |---|---|---|

@@ -145,28 +145,45 @@ tentativi di avvio.
   fa questo PC. `/v1/models` e `/api/tags` aggiungono i modelli degli altri PC. Togliere un PC
   lo avvisa, e lui toglie questo. `make test-cluster` avvia due macchine QEMU con l'accesso
   configurato su tutte e due.
-- Un modello diviso a strati fra due PC (`Gpu::Remote`, `ai_parte.rs`). Il PC che lo carica
-  chiede all'altro di caricare la sua parte (`POST /api/cluster/parte/carica`): la GPU di
-  quel PC prende gli ultimi strati che entrano, mai prima del confine (`MIN_FIRST` dei
-  pianificatori NVIDIA e AMD), la sua CPU gli strati fra il confine e la GPU, con la cache KV
-  solo per quelli (`State::with_range`, `Model::forward_layers_in`, `forward_batch_range`:
-  gli stessi conti del modello intero, logit identici al bit, una prova automatica controlla
-  ogni confine). Il primo PC calcola gli strati prima del confine sulla CPU e sulla sua GPU
-  come tappa in mezzo (`ai::Mid`): schede AMD con lo stato lasciato nella RAM di sistema (anche
-  a blocchi: `batch_states`), oppure la GPU NVIDIA con una lista di lanci senza l'uscita
-  (`nvidia_llm::load_range`: l'ultimo lancio somma il residuo dell'ultimo strato, il copy engine
-  porta lo stato di un token o del blocco nella RAM di sistema; `forward_state`,
-  `batch_states`). Con una GPU NVIDIA il confine lo sceglie il primo PC: quanti più strati
-  entrano dal primo (`mid_layers`, con il contesto che sceglierà l'altro PC). Al caricamento
-  controlla lo stato della NVIDIA al confine con la CPU per un token. Poi manda all'altro PC
-  gli stati residui di ogni token o blocco
-  (`POST /api/cluster/parte/passo`, f32 in binario) e riceve i logit dell'ultimo token. Le
-  chiamate partono dal ciclo principale e fanno girare la rete finché arriva la risposta
-  (`cluster::call`). Finché tiene una parte l'altro PC rifiuta le altre richieste e lo
-  smistamento salta i suoi modelli; togliere o cambiare il modello sul primo PC lo libera (si
-  libera anche da solo dopo 30 minuti senza richieste) e lui ricarica il suo ultimo modello.
-  Con i modelli con strati a finestra il riuso della cache KV riparte solo da un punto nelle
-  ultime 2048 posizioni (l'altro PC tiene sulla GPU solo un anello di quegli strati).
+- Un modello diviso a strati fra più PC (`Gpu::Remote` con i suoi `Hop`, `ai_parte.rs`). Il
+  primo PC (quello che carica il modello) chiede a ogni altro PC quanti strati entrano nelle
+  sue GPU con il contesto comune (`POST /api/cluster/parte/prepara`: quel PC legge solo
+  l'intestazione del file, `Model::load_range` con un intervallo vuoto dà tensori con forma e
+  formato senza dati, e i pianificatori veri contano gli strati: `nvidia_llm::capacity`,
+  `amdgpu_llm::capacity`, come tappa in mezzo e come ultimo PC). `assign_layers` riempie prima
+  le GPU NVIDIA, poi le schede AMD, nell'ordine dei PC, e dà il resto alla CPU del primo PC,
+  che ha tutto il file; il primo PC e l'ultimo hanno almeno uno strato, i PC rimasti senza
+  strati vengono liberati. Ogni altro PC carica poi `first..end`
+  (`POST /api/cluster/parte/carica`): legge dall'SSD solo quegli strati
+  (`model::skip_ranges_for`, `ai_file::read_model_range`: una parte con 27 strati di un
+  modello da 70B legge 12,9 GiB su 39,6), le sue GPU prendono gli ultimi strati dell'intervallo
+  che entrano, mai prima di `first` (`MIN_FIRST` dei pianificatori), schede AMD prima della
+  NVIDIA come nel modello misto, la sua CPU gli strati fra `first` e le GPU con la cache KV
+  solo per quelli (`State::with_range`, `Model::forward_layers_in`, `forward_batch_range`: gli
+  stessi conti del modello intero, logit identici al bit, prove automatiche per ogni confine e
+  per una divisione in tre con letture parziali). Un PC in mezzo restituisce gli stati residui
+  dopo il suo ultimo strato, l'ultimo PC i logit. Sul primo PC la tappa in mezzo è `ai::Mid`:
+  schede AMD con lo stato lasciato nella RAM di sistema (anche a blocchi: `batch_states`) e/o
+  la GPU NVIDIA con una lista di lanci senza l'uscita (`nvidia_llm::load_range`: l'ultimo lancio
+  somma il residuo dell'ultimo strato, il copy engine porta lo stato di un token o del blocco
+  nella RAM di sistema; `forward_state`, `batch_states`). Al caricamento controlla lo stato
+  della NVIDIA al confine con la CPU per un token. Per ogni token o blocco manda gli stati
+  residui al primo degli altri PC (`POST /api/cluster/parte/passo`, f32 in binario), passa la
+  sua risposta al successivo e riceve dall'ultimo i logit dell'ultimo token. Le chiamate
+  partono dal ciclo principale e fanno girare la rete finché arriva la risposta
+  (`cluster::call`). Finché tiene una parte un PC rifiuta le altre richieste e lo smistamento
+  salta i suoi modelli; togliere o cambiare il modello sul primo PC lo libera (si libera anche
+  da solo dopo 30 minuti senza richieste, o 5 minuti dopo un `prepara` senza `carica`) e lui
+  ricarica il suo ultimo modello. Il contesto comune scende se la CPU del primo PC non tiene la
+  cache KV dei suoi strati. Con i modelli con strati a finestra il riuso della cache KV riparte
+  solo da un punto nelle ultime 2048 posizioni (gli altri PC tengono sulle GPU solo un anello di
+  quegli strati).
+- Le matrici nei formati senza programmi AMD (Q5_K, che i file Q4_K_M usano per `attn_v` in
+  metà degli strati, Q2_K, Q3_K, IQ4_XS, ...) vanno nella VRAM delle schede AMD come copia in
+  Q8_0 (`Tensor::to_q8_0`, la stessa conversione che la GPU NVIDIA usa per quegli embedding).
+- Con l'accesso aperto (nessun amministratore, per esempio un PC di prova avviato dalla rete)
+  il codice di abbinamento va anche nel registro e nella console di rete; con l'accesso
+  configurato compare solo sullo schermo di quel PC.
 
 ## Dischi: installazione, aggiornamenti, archivio dei modelli
 

@@ -189,14 +189,24 @@ same PC, where its cache is. If that PC does not answer, the receiving PC serves
 itself. So a client configured for one address (for example `allm.local`) reaches every
 model.
 
-A model can also be split by layers across two PCs of the cluster that have the same file
-("split with" next to the context when loading, or `"cluster": "<PC>"` in
-`POST /api/carica`, with `"primo": N` to choose the border): this PC computes the first
-layers, on its GPU and then on the CPU if they do not all fit, the other PC the rest and the
-output. If this PC has an NVIDIA GPU, it takes as many layers as fit from the first one;
-otherwise the other PC takes the last layers that fit in its GPU. Only the residual state of
-each token travels between the two (20-30 KB). qwen3:32b on the two test PCs (same answer,
-token for token, as the RTX 4090 alone):
+A model can also be split by layers across several PCs of the cluster that have the same
+file ("split with" next to the context when loading, or `"cluster": ["<PC>", ...]` in
+`POST /api/carica`, with `"confini": [N, ...]` to choose the borders): this PC computes the
+first layers, the other PCs the next ones in the order of the list, the last one also the
+output. This PC asks every other PC how many layers fit in its GPUs (reading only the file
+header), then fills the NVIDIA GPUs first, then the AMD cards, and gives what is left to its
+own CPU. Each PC reads from its SSD only the layers it computes. Only the residual state of
+each token travels between the PCs (20-30 KB).
+
+Llama 3.3 70B Instruct Q4_K_M (42.5 GB) on the test PCs, same greedy answer with two and
+three PCs:
+
+| Split | Generation | Prompt |
+|---|---|---|
+| RTX 4090 PC (CPU layers 0-11, RTX 4090 12-54) + two RX 580 (55-79) | 3.5 tokens/s | 1653 tokens in 54 s |
+| RTX 4090 (0-42) + one RX 580 (43-52) + laptop RTX 5080 (53-79) | 8.6 tokens/s | 1653 tokens in 24 s |
+
+qwen3:32b on two PCs (same answer, token for token, as the RTX 4090 alone):
 
 | Split | Generation | Prompt |
 |---|---|---|

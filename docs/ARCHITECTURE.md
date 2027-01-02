@@ -138,28 +138,45 @@ leads to an automatic reboot after 30 s, and slot A has a boot-attempt counter.
   locally. `/v1/models` and `/api/tags` add the other PCs' models. Removing a PC tells it to
   remove this one too. `make test-cluster` runs two QEMU machines with access configured on
   both.
-- One model split by layers across two PCs (`Gpu::Remote`, `ai_parte.rs`). The PC that loads
-  it asks the other to load its part (`POST /api/cluster/parte/carica`): that PC's GPU takes
-  the last layers that fit, never before the border (`MIN_FIRST` of the NVIDIA and AMD
-  planners), its CPU the layers between the border and the GPU, with a KV cache for those
-  only (`State::with_range`, `Model::forward_layers_in`, `forward_batch_range`: the same
-  operations as the whole model, identical logits bit for bit, a unit test checks every
-  border). The first PC computes the layers before the border on the CPU and on its GPU as the
-  middle stage (`ai::Mid`): AMD cards with the state left in system RAM (blocks included:
-  `batch_states`), or the NVIDIA GPU with a list of launches without the output
-  (`nvidia_llm::load_range`: the last launch adds the residual of the last layer, the copy
-  engine brings the state of one token or of the block into system RAM; `forward_state`,
-  `batch_states`). With an NVIDIA GPU the first PC sets the border itself: as many layers as
-  fit from the first one (`mid_layers`, with the context the other PC will choose). At load
-  time it checks the NVIDIA state at the border against the CPU for one token. Then it sends
-  the residual states of each token or block to the other PC
-  (`POST /api/cluster/parte/passo`, f32 in binary) and gets the logits of the last token back.
-  The calls leave from the main loop and spin the network until the answer arrives
-  (`cluster::call`). While it holds a part, the other PC refuses other requests and its models
-  are skipped by the routing; removing or changing the model on the first PC frees it (it
-  also frees itself after 30 minutes without requests) and it reloads its own last model. For
-  models with sliding-window layers the KV reuse restarts only from a point within the last
-  2048 positions (the other PC keeps only a ring of those layers on its GPU).
+- One model split by layers across several PCs (`Gpu::Remote` with its `Hop`s, `ai_parte.rs`).
+  The first PC (the one that loads the model) asks every other PC how many layers fit in its
+  GPUs with the common context (`POST /api/cluster/parte/prepara`: that PC reads only the file
+  header, `Model::load_range` with an empty range gives tensors with shape and format but no
+  data, and the real planners count the layers: `nvidia_llm::capacity`,
+  `amdgpu_llm::capacity`, as a middle stage and as the last PC). `assign_layers` fills the
+  NVIDIA GPUs first, then the AMD cards, in the order of the PCs, and gives what is left to the
+  CPU of the first PC, which holds the whole file; the first PC and the last one get at least
+  one layer, PCs left without layers are released. Each other PC then loads `first..end`
+  (`POST /api/cluster/parte/carica`): it reads from the SSD only those layers
+  (`model::skip_ranges_for`, `ai_file::read_model_range`: a part with 27 layers of a 70B model
+  reads 12.9 GiB of 39.6), its GPUs take the last layers of the range that fit, never before
+  `first` (`MIN_FIRST` of the planners), AMD cards before the NVIDIA as in the mixed model, its
+  CPU the layers between `first` and the GPUs with a KV cache for those only
+  (`State::with_range`, `Model::forward_layers_in`, `forward_batch_range`: the same operations
+  as the whole model, identical logits bit for bit, unit tests check every border and a split
+  in three with partial reads). A middle PC returns the residual states after its last layer,
+  the last PC the logits. On the first PC the middle stage is `ai::Mid`: AMD cards with the
+  state left in system RAM (blocks included: `batch_states`) and/or the NVIDIA GPU with a list
+  of launches without the output (`nvidia_llm::load_range`: the last launch adds the residual
+  of the last layer, the copy engine brings the state of one token or of the block into system
+  RAM; `forward_state`, `batch_states`). At load time it checks the NVIDIA state at the border
+  against the CPU for one token. For each token or block it sends the residual states to the
+  first other PC (`POST /api/cluster/parte/passo`, f32 in binary), passes its answer to the
+  next one and gets the logits of the last token from the last one. The calls leave from the
+  main loop and spin the network until the answer arrives (`cluster::call`). While it holds a
+  part, a PC refuses other requests and its models are skipped by the routing; removing or
+  changing the model on the first PC frees it (it also frees itself after 30 minutes without
+  requests, or 5 minutes after a `prepara` without `carica`) and it reloads its own last
+  model. The common context goes down if the CPU of the first PC cannot hold the KV cache of
+  its layers. For models with sliding-window layers the KV reuse restarts only from a point
+  within the last 2048 positions (the other PCs keep only a ring of those layers on their
+  GPUs).
+- Matrices in formats without AMD programs (Q5_K, which Q4_K_M files use for `attn_v` in half
+  the layers, Q2_K, Q3_K, IQ4_XS, ...) go into the AMD VRAM as a Q8_0 copy (`Tensor::to_q8_0`,
+  the same conversion the NVIDIA GPU uses for such embeddings).
+- With the access open (no administrator, for example a test PC booted from the network) the
+  pairing code also goes to the log and the network console; with the access configured it is
+  shown only on the screen of that PC.
 
 ## Storage: installation, updates, model archive
 

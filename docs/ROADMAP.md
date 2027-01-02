@@ -150,11 +150,14 @@ Legend: ✅ done · 🔨 in progress · ⏳ to do
 - ⏳ Several NVIDIA GPUs together; tensor parallelism with PCIe peer-to-peer transfers.
 - ✅ Cluster of PCs, first step: pairing with a code and a fingerprint check, and routing of
   model requests to the PC that has the model, from any PC of the cluster.
-- ✅ One model split by layers across two PCs of the cluster (residual state over the
-  network; the first PC on CPU and GPU, AMD or NVIDIA, the second on GPU and CPU).
-- ⏳ More than two PCs for one model, AMD and NVIDIA together on the first PC, a
-  persistent connection between the PCs (today about 15 ms per token for a new HTTPS
-  connection and the logits), split models in several files and Qwen4.
+- ✅ One model split by layers across several PCs of the cluster (residual state over the
+  network): borders from the GPU capacity of every PC (NVIDIA first, then AMD, the rest on the
+  CPU of the first PC), each PC reads from its SSD only its layers, AMD and NVIDIA together
+  in the same PC. Llama 3.3 70B on three PCs (RTX 4090, RX 580, laptop RTX 5080): 8.6 tokens/s.
+- ⏳ A persistent connection between the PCs (today about 15 ms per hop for a new HTTPS
+  connection), the parts of the other PCs loaded in parallel, the first PC reading only its
+  layers too, split models in several files and Qwen4. AMD and NVIDIA in the same PC are
+  not yet tested on hardware (no test PC has both right now).
 
 ## Phase 8 — Apps written by the AI ✅
 
