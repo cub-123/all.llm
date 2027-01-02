@@ -205,15 +205,16 @@ fi
 r=$(k1 -s --max-time 30 -X POST -H 'X-Allm-Inoltro: prova' -d "$chat" "$s1/v1/chat/completions")
 grep -q '"error"' <<<"$r" || fail "richiesta già inoltrata inoltrata di nuovo: $r"
 
-# La 2 sparisce: la richiesta la fa la 1 (e lo annota). Prima la 1 deve aver visto di nuovo il
-# la 2 libera (stato ogni 5 s; con la parte caricata lo smistamento la salta).
-libera() { k1 -sf --max-time 5 "$s1/api/cluster" | python3 -I -c 'import json,sys; n=json.load(sys.stdin)["nodi"]; print(int(bool(n) and n[0]["raggiungibile"] and n[0]["parte"] is None))'; }
-for _ in $(seq 1 30); do [ "$(libera)" = 1 ] && break; sleep 0.5; done
-# La 2 sparisce: la richiesta la fa la 1 (e lo annota).
+# La 2 sparisce: la richiesta la fa la 1 (e lo annota). Prima la 1 deve vedere la 2 libera
+# (con la parte caricata lo smistamento la salta) e appena controllata: lo stato si chiede ogni
+# 5 s, e un controllo fallito fra lo spegnimento e la richiesta la segnerebbe irraggiungibile
+# (la 1 servirebbe la richiesta da sola, senza passare dal ripiego che si vuole provare).
+libera() { k1 -sf --max-time 5 "$s1/api/cluster" | python3 -I -c 'import json,sys; n=json.load(sys.stdin)["nodi"]; print(int(bool(n) and n[0]["raggiungibile"] and n[0]["parte"] is None and n[0]["visto_s"] == 0))'; }
+for _ in $(seq 1 100); do [ "$(libera)" = 1 ] && break; sleep 0.2; done
 kill "${pids[1]}"
 wait "${pids[1]}" 2>/dev/null || true
 k1 -s --max-time 60 -X POST -d "$chat" "$s1/v1/chat/completions" >/dev/null
-attendi "$dir/vm1.log" "Cluster: $nome2 non risponde" 20 || fail "nessun ripiego sulla macchina 1 con la 2 spenta"
+attendi "$dir/vm1.log" "Cluster: $nome2 non risponde" 20 || fail "nessun ripiego sulla macchina 1 con la 2 spenta (stato del cluster sulla 1: $(k1 -s --max-time 5 "$s1/api/cluster"))"
 
 # Rimozione: riaccesa la 2 (stesso disco, la RAM è vuota), la 1 la toglie e la 2 toglie la 1.
 # Il registro di prima si sposta: altrimenti l'attesa qui sotto lo trova ancora pieno.
