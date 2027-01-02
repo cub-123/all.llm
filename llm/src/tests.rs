@@ -85,6 +85,11 @@ fn tiny_model() -> Vec<u8> {
 
 /// Modello di prova con `n_layer` strati; con `tied` l'uscita è la matrice di embedding.
 fn tiny_model_n(n_layer: usize, tied: bool) -> Vec<u8> {
+    tiny_model_parts(n_layer, tied, 1).remove(0)
+}
+
+/// Lo stesso modello di prova diviso in `parts` file (1 = un file solo).
+fn tiny_model_parts(n_layer: usize, tied: bool, parts: usize) -> Vec<Vec<u8>> {
     let (n_embd, n_head, n_kv, hd, n_ff, n_vocab) = (64usize, 4usize, 2usize, 16usize, 96usize, 50usize);
     let mut r = Rng(7);
     let mut t: Vec<(String, Vec<u64>, u32, Vec<u8>)> = Vec::new();
@@ -125,7 +130,13 @@ fn tiny_model_n(n_layer: usize, tied: bool) -> Vec<u8> {
         ("qwen3.attention.layer_norm_rms_epsilon", Meta::F32(1e-6)),
     ];
     let refs: Vec<(&str, Vec<u64>, u32, Vec<u8>)> = t.iter().map(|(n, d, ty, b)| (n.as_str(), d.clone(), *ty, b.clone())).collect();
-    writer::write(&meta, &refs)
+    if parts <= 1 {
+        return alloc::vec![writer::write(&meta, &refs)];
+    }
+    // Come gguf-split di llama.cpp: i tensori in ordine divisi in `parts` file, i metadati solo
+    // nel primo.
+    let per = refs.len().div_ceil(parts);
+    refs.chunks(per).enumerate().map(|(i, c)| writer::write(if i == 0 { &meta } else { &[] }, c)).collect()
 }
 
 /// Implementazione di riferimento, semplice e in doppia precisione, con i pesi dequantizzati.
@@ -1115,6 +1126,83 @@ fn modello_diviso_fra_tre_pc_con_letture_parziali() {
             ms[2].forward_batch_range(&mut sb[2], &ins, 4, n, true, par, simd()).unwrap();
         }
         assert!(full.logits == sb[2].logits, "uscita legata {}: logit diversi a blocchi", tied);
+    }
+}
+
+#[test]
+fn modello_in_tre_file_diviso_fra_tre_pc() {
+    // Modello in tre pezzi (solo il primo con i metadati, `output.weight` nell'ultimo), diviso
+    // fra tre PC che da ogni pezzo leggono solo le loro parti (`skip_ranges_keep` con il numero
+    // di strati del primo pezzo e l'uscita legata vista su tutti i pezzi): stessi logit al bit
+    // del modello intero letto da un file solo.
+    use crate::model::{skip_ranges_keep, Input, Keep};
+    for tied in [false, true] {
+        let whole = tiny_model_n(5, tied);
+        let gw = Gguf::parse(&whole).unwrap();
+        let m = Model::load(&gw).unwrap();
+        let n = m.cfg.n_layer;
+        let files = tiny_model_parts(5, tied, 3);
+        assert_eq!(files.len(), 3);
+        let heads: Vec<Gguf> = files.iter().map(|f| Gguf::parse(f).unwrap()).collect();
+        assert!(heads[1].get_str("general.architecture").is_none(), "metadati nei pezzi dopo il primo");
+        let has_out = heads.iter().any(|h| h.tensor("output.weight").is_some());
+        assert_eq!(has_out, !tied);
+        let cuts = [(0usize, 2usize), (2, 4), (4, n)];
+        let mut models: Vec<Model> = Vec::new();
+        let mut kept = [0u64; 3];
+        let ggufs: Vec<Gguf> = cuts
+            .iter()
+            .enumerate()
+            .map(|(pc, &(a, z))| {
+                let k = Keep { first: a, end: z, n_layer: n, tied: !has_out };
+                let mut merged: Option<Gguf> = None;
+                for (f, h) in files.iter().zip(&heads) {
+                    let len = f.len() as u64;
+                    let mut keep = Vec::new();
+                    let mut at = 0u64;
+                    for (x, y) in skip_ranges_keep(h, len, &k) {
+                        if x > at {
+                            keep.push((at, &f[at as usize..x as usize]));
+                        }
+                        at = at.max(y);
+                    }
+                    if at < len {
+                        keep.push((at, &f[at as usize..]));
+                    }
+                    kept[pc] += keep.iter().map(|p| p.1.len() as u64).sum::<u64>();
+                    let g = Gguf::parse_parts(len, keep).unwrap();
+                    match merged.as_mut() {
+                        None => merged = Some(g),
+                        Some(m0) => m0.add_shard(g),
+                    }
+                }
+                merged.unwrap()
+            })
+            .collect();
+        let total: u64 = files.iter().map(|f| f.len() as u64).sum();
+        for (pc, b) in kept.iter().enumerate() {
+            assert!(*b < total * 3 / 4, "PC {}: letti {} byte su {}", pc, b, total);
+        }
+        for (g, &(a, z)) in ggufs.iter().zip(&cuts) {
+            models.push(Model::load_range(g, Some((a, z))).unwrap());
+        }
+        let tokens: Vec<u32> = (0..30u32).map(|i| (i * 13 + 2) % 50).collect();
+        let par = &StdThreads(3) as &dyn crate::Parallel;
+        let th = par.threads();
+        let mut full = State::new(&m.cfg, 64, th);
+        for &t in &tokens {
+            m.forward(&mut full, t, par, simd()).unwrap();
+        }
+        let mut st: Vec<State> = cuts.iter().map(|&(a, z)| State::with_range(&m.cfg, 64, th, a, z)).collect();
+        for &t in &tokens {
+            models[0].forward_layers_in(&mut st[0], Input::Token(t), 0, 2, par, simd()).unwrap();
+            let x = st[0].hidden().to_vec();
+            models[1].forward_layers_in(&mut st[1], Input::Embd(&x), 2, 4, par, simd()).unwrap();
+            let x = st[1].hidden().to_vec();
+            models[2].forward_layers_in(&mut st[2], Input::Embd(&x), 4, n, par, simd()).unwrap();
+            models[2].output_logits(&mut st[2], par, simd());
+        }
+        assert!(full.logits == st[2].logits, "uscita legata {}: logit diversi", tied);
     }
 }
 

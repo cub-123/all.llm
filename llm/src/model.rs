@@ -134,20 +134,40 @@ pub(crate) fn opt_vector(g: &Gguf, name: &str) -> Result<Option<Vec<f32>>, Strin
     if g.tensor(name).is_none() { Ok(None) } else { vector(g, name).map(Some) }
 }
 
+/// Strati che un PC del cluster calcola (`first..end`; con `end` = n_layer anche l'uscita), con
+/// quello che serve per decidere cosa leggere di un pezzo di un modello diviso in più file: i
+/// pezzi dopo il primo non hanno i metadati (numero di strati) e `output.weight` può stare in un
+/// altro pezzo (uscita legata all'embedding solo se non c'è in nessuno).
+#[derive(Clone, Copy, Debug)]
+pub struct Keep {
+    pub first: usize,
+    pub end: usize,
+    pub n_layer: usize,
+    pub tied: bool,
+}
+
 /// Parti del file da lasciare sul disco per un PC del cluster che calcola solo gli strati
 /// `first..end` (con l'uscita se `end` arriva a block_count): i tensori degli altri strati,
 /// l'embedding se non serve (serve al primo strato e all'uscita legata all'embedding) e
 /// l'uscita se non è l'ultimo. Ogni intervallo va dal tensore al successivo (riempimento
-/// compreso), gli intervalli vicini sono uniti: restano poche parti da leggere. Vuoto per i
-/// modelli in più file.
+/// compreso), gli intervalli vicini sono uniti: restano poche parti da leggere.
 pub fn skip_ranges_for(g: &Gguf, file_len: u64, first: usize, end: usize) -> Vec<(u64, u64)> {
     let arch = g.get_str("general.architecture").unwrap_or("");
     let n = g.get_u64(&format!("{}.block_count", arch)).unwrap_or(0) as usize;
     if n == 0 || g.tensors.iter().any(|t| t.shard != 0) {
         return Vec::new();
     }
-    let tied = g.tensor("output.weight").is_none();
-    let (need_embd, need_out) = (first == 0 || (end >= n && tied), end >= n);
+    skip_ranges_keep(g, file_len, &Keep { first, end, n_layer: n, tied: g.tensor("output.weight").is_none() })
+}
+
+/// Come `skip_ranges_for` per un solo file (o un pezzo di un modello diviso, letto da solo),
+/// con numero di strati e uscita legata dati da `k`.
+pub fn skip_ranges_keep(g: &Gguf, file_len: u64, k: &Keep) -> Vec<(u64, u64)> {
+    let (first, end, n) = (k.first, k.end, k.n_layer);
+    if n == 0 {
+        return Vec::new();
+    }
+    let (need_embd, need_out) = (first == 0 || (end >= n && k.tied), end >= n);
     let needed = |name: &str| -> bool {
         if let Some(r) = name.strip_prefix("blk.") {
             return r.split('.').next().and_then(|x| x.parse::<usize>().ok()).is_none_or(|l| l >= first && l < end);
@@ -161,6 +181,7 @@ pub fn skip_ranges_for(g: &Gguf, file_len: u64, first: usize, end: usize) -> Vec
     let mut ts: Vec<(u64, u64, bool)> = g
         .tensors
         .iter()
+        .filter(|t| t.shard == 0)
         .map(|t| (g.file_offset(t), g.file_offset(t) + t.bytes().unwrap_or(0), needed(&t.name)))
         .collect();
     ts.sort_unstable_by_key(|x| x.0);
