@@ -303,9 +303,14 @@ niente driver Linux o CUDA, non niente firmware.
   con un semaforo che porta il loro numero di sequenza.
 - **Energia e sensori** (`nvidia_potenza.rs`): sui portatili la GPU resta in P4 finché nessuno
   alza il limite di potenza del Dynamic Boost (sotto Linux lo fa `nvidia-powerd`): all.llm
-  manda lo stesso controllo, 80 W a riposo e 150 W appena arriva un lavoro. I sensori
-  (consumo, temperatura, stato P, frequenze) arrivano da una pagina della RAM di sistema che
-  GSP-RM aggiorna ogni 500 ms.
+  manda lo stesso controllo, 80 W a riposo e 150 W appena arriva un lavoro. Alla preparazione
+  del canale all.llm chiede a GSP-RM le prestazioni massime (`PERF_BOOST` al massimo senza
+  scadenza, come un contesto CUDA aperto): senza lavori la GPU resterebbe in P0 alle frequenze
+  più alte (RTX 4090: 47 W). **A riposo** (`crate::riposo`, lo stesso tempo delle schede AMD)
+  il boost si toglie e GSP-RM porta da solo la GPU in P8 (RTX 4090: 4,1 W, grafica 210 MHz,
+  memoria 405 MHz; RTX 5080 del portatile: 6,8 W); il lavoro successivo (`Gpu::submit_raw`) lo
+  rimette in 8 ms. I sensori (consumo, temperatura, stato P, frequenze) arrivano da una pagina
+  della RAM di sistema che GSP-RM aggiorna ogni 500 ms.
 - **Più schede NVIDIA**: il driver lavora sulla prima scheda di una famiglia supportata (da
   Turing in poi); le più vecchie sono solo elencate.
 
@@ -365,7 +370,15 @@ tabella PowerPlay, calcola le tensioni EVV ed esegue SetVoltage, SetEngineClock 
 SetMemoryClock per portare i clock al livello più alto; esegue anche ASIC_Init per avviare una
 seconda scheda lasciata non inizializzata dal firmware. Senza la gestione dell'energia dello SMC
 la ventola resterebbe al valore del VBIOS: il driver la governa ogni secondo con la curva del
-produttore e abbassa il clock del motore sopra 90 °C.
+produttore e abbassa il clock del motore sopra 90 °C (al livello più basso che dà ancora la
+tensione chiesta dalla memoria alla sua frequenza di lavoro). **A riposo** (`crate::riposo`:
+dopo 1 minuto senza lavori di base, si sceglie dalla pagina e si salva sull'SSD) motore e
+memoria di ogni scheda scendono al livello più basso della tabella PowerPlay (300 MHz, 750 mV
+sulle RX 580: prima la memoria, che a 2000 MHz vuole una tensione più alta), e il primo lavoro
+(`ring_start`) li riporta su in circa 6 ms per due schede; il modello resta nella VRAM (20
+cicli riposo/risveglio, stessa risposta greedy di un caricamento nuovo). A riposo le due RX 580
+del PC di prova sono passate da 65 e 49 °C a 43 e 28 °C. Lo SMC non dà il consumo senza la sua
+gestione dell'energia (passo `consumo`: 0 W).
 
 I programmi per l'inferenza sono scritti in OpenCL C (`kernel/src/gpu/inferenza.cl`) e
 compilati con il backend AMDGPU di LLVM; gli indirizzi della GPU corrispondono alla RAM fisica

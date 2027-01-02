@@ -71,6 +71,13 @@ I risultati si confrontano con il motore della CPU (e il motore della CPU con ll
 stessi token più probabili e stesso testo greedy. Le velocità della domanda di Qwen4 sono
 misurate tramite le API su un testo vario (codice sorgente e documentazione).
 
+**A riposo** le GPU scendono alle frequenze più basse dopo 1 minuto senza lavori (si sceglie
+nella pagina, «GPU a riposo dopo», oppure con `POST /api/riposo {"secondi": N}`, 0 = mai): il
+modello resta caricato e la prima richiesta le riporta su in pochi millisecondi. RTX 4090 a
+riposo 4,1 W invece di 47 W (P8 invece di P0), RTX 5080 del portatile 6,8 W invece di 17,5; le
+due RX 580 a 300 MHz (motore e memoria) invece di 1366 e 2000 MHz, e da 65 e 49 °C a 43 e
+28 °C (il loro consumo non si misura).
+
 ## Hardware supportato
 
 | Componente | Supportato | Provato su |

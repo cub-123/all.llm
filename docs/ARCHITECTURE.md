@@ -294,8 +294,14 @@ CUDA drivers, not no firmware.
   a semaphore carrying their sequence number.
 - **Power and sensors** (`nvidia_potenza.rs`): on laptops the GPU stays in P4 until someone
   raises the Dynamic Boost power limit (Linux's `nvidia-powerd` does it): all.llm sends the
-  same control, 80 W at rest and 150 W as soon as a job arrives. Sensors (power, temperature,
-  P-state, clocks) come from a page of system RAM that GSP-RM refreshes every 500 ms.
+  same control, 80 W at rest and 150 W as soon as a job arrives. At channel setup all.llm asks
+  GSP-RM for maximum performance (`PERF_BOOST` to max with no end, as an open CUDA context
+  does): without work the GPU would stay in P0 at the highest clocks (RTX 4090: 47 W).
+  **At rest** (`crate::riposo`, same delay as the AMD cards) the boost is cleared and GSP-RM
+  takes the GPU down to P8 by itself (RTX 4090: 4.1 W, 210 MHz graphics, 405 MHz memory;
+  laptop RTX 5080: 6.8 W); the next job (`Gpu::submit_raw`) sets it again in 8 ms. Sensors
+  (power, temperature, P-state, clocks) come from a page of system RAM that GSP-RM refreshes
+  every 500 ms.
 - **Several NVIDIA cards**: the driver works on the first card of a supported family
   (Turing or newer); older cards are only listed.
 
@@ -353,7 +359,14 @@ PowerPlay table, computes EVV voltages and runs SetVoltage, SetEngineClock and
 SetMemoryClock to bring the clocks to their highest level; it also runs ASIC_Init to start
 a second card that the firmware left uninitialized. Without the SMC's power management the
 fan would stay at the VBIOS value: the driver drives it every second with the manufacturer's
-curve and drops the engine clock above 90 °C.
+curve and drops the engine clock above 90 °C (to the lowest level that still gives the voltage
+the memory needs at its working clock). **At rest** (`crate::riposo`: after 1 minute without
+jobs by default, chosen on the page and saved on the SSD) engine and memory of every card go
+to the lowest PowerPlay level (300 MHz, 750 mV on the RX 580: memory first, because at
+2000 MHz it needs a higher voltage), and the first job (`ring_start`) brings them back in about
+6 ms for two cards; the model stays in the VRAM (20 rest/wake cycles, same greedy answer as a
+fresh load). At rest the two RX 580 of the test PC went from 65 and 49 °C to 43 and 28 °C. The
+SMC does not report the power without its power management (`consumo` step: 0 W).
 
 The inference programs are written in OpenCL C (`kernel/src/gpu/inferenza.cl`) and compiled
 with LLVM's AMDGPU backend; GPU addresses map to physical RAM through the memory
