@@ -95,6 +95,9 @@ struct DiskOut {
 /// ricomincia dal primo se intanto lo scaricamento è andato avanti.
 const RETRY_S: [u64; 10] = [5, 10, 20, 40, 60, 60, 60, 60, 60, 60];
 
+/// Socket chiusi con `abort`, da togliere dopo il giro della rete che spedisce il reset.
+pub static CLOSED: spin::Mutex<Vec<SocketHandle>> = spin::Mutex::new(Vec::new());
+
 /// Buffer di scrittura sull'SSD (si scrive a pezzi da 4 MiB).
 const DISK_BUF: usize = 4 << 20;
 
@@ -291,8 +294,13 @@ impl Fetch {
 
     fn close_socket(&mut self, sockets: &mut SocketSet<'static>) {
         if let Some(h) = self.tcp.take() {
+            // Il reset parte al prossimo giro della rete: il socket si toglie solo dopo
+            // (`Stack::poll`). Togliendolo subito, l'altra parte non sapeva mai che la
+            // connessione era finita e, se è un all.llm, teneva occupato per sempre uno dei
+            // suoi posti (02/01/2027: la porta 443 di un PC del cluster piena dopo 8
+            // richieste di stato).
             sockets.get_mut::<tcp::Socket>(h).abort();
-            sockets.remove(h);
+            CLOSED.lock().push(h);
         }
         self.tls = None;
         self.pending_out.clear();

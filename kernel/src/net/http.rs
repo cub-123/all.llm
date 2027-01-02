@@ -193,6 +193,9 @@ struct Conn {
     raw_sent: usize,
     /// TSC dell'ultima attività del client (0 = connessione non ancora aperta).
     seen: u64,
+    /// TSC della fine della risposta (0 = non ancora finita): se il client non chiude entro
+    /// 10 s la connessione si chiude di forza, così nessuno tiene occupato un posto per sempre.
+    done_at: u64,
 }
 
 /// Ultimo errore TLS di un client (per `/api/stato`; solo `try_lock`).
@@ -1245,6 +1248,7 @@ impl Server {
                     raw_out: Vec::new(),
                     raw_sent: 0,
                     seen: 0,
+                    done_at: 0,
                 });
             }
         }
@@ -1320,6 +1324,7 @@ impl Server {
                 c.raw_sent = 0;
                 let _ = s.listen(c.port);
                 c.seen = 0;
+                c.done_at = 0;
                 continue;
             }
             if !s.is_active() {
@@ -1409,6 +1414,14 @@ impl Server {
                 }
             }
             let done = !c.resp.is_empty() && c.sent == c.resp.len() && (!c.streaming || c.stream_done);
+            if done {
+                if c.done_at == 0 {
+                    c.done_at = crate::arch::cpu::rdtsc();
+                } else if crate::arch::cpu::elapsed_us(c.done_at) > 10_000_000 {
+                    s.abort();
+                    continue;
+                }
+            }
             match c.tls.as_mut() {
                 None => {
                     if !c.resp.is_empty() && c.sent < c.resp.len() && s.can_send() {

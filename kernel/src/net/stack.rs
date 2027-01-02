@@ -321,7 +321,13 @@ impl Stack {
                 crate::sysinfo::update(|i| i.link = String::from(cur.1));
             }
         }
+        // Socket chiusi dal client HTTP nel giro scorso: il giro qui sotto spedisce il loro
+        // reset, poi si tolgono.
+        let closed: Vec<SocketHandle> = core::mem::take(&mut *super::fetch::CLOSED.lock());
         self.iface.poll(t, &mut SmolDev { dev }, &mut self.sockets);
+        for h in closed {
+            self.sockets.remove(h);
+        }
         self.watch_nic(t, dev, events);
 
         // DHCP
